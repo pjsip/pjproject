@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -21,8 +21,21 @@
 #include <pjmedia.h>
 #include <pjmedia-codec.h>
 
-/* Ignore gap >30s */
+/* Do not fill a gap >30s when the RTP stream restarts across it, or
+ * when its RTP timestamps do not show it (capture clock step)
+ */
 #define GAP_IGNORE_SECONDS 30
+
+/* Jitter buffer capacity, in ms */
+#define JB_MAX_MS 1000
+
+/* Jitter buffer delay, in ms. Latency costs nothing offline, so keep enough
+ * to absorb reordering and jitter.
+ */
+#define JB_DELAY_MS 200
+
+/* Longest decoded frame: an Opus frame is at most 60 ms, 48 kHz stereo */
+#define MAX_FRAME_SAMPLES 5760
 
 static const char *USAGE =
 "pcaputil [options] INPUT OUTPUT\n"
@@ -91,6 +104,28 @@ static struct app
     pjmedia_transport   *srtp;
     pjmedia_rtp_session  rtp_sess;
     pj_bool_t            rtp_sess_init;
+    pj_bool_t            has_ssrc;
+    pj_uint32_t          ssrc;
+    pj_uint32_t          prev_ssrc;
+    pj_uint64_t          ssrc_switch_ts;
+    pjmedia_jbuf        *jb;
+    unsigned             jb_max;
+    pj_bool_t            is_opus;
+    unsigned             clock_rate;
+    unsigned             samples_per_frame;
+    unsigned             ts_span;
+    pj_int32_t           max_ts_frames;
+    pj_bool_t            g722_check;
+    unsigned             last_cnt;
+    pj_uint16_t          last_seq;
+    pj_uint32_t          last_ts;
+    pj_uint32_t          last_idx;
+    pj_uint32_t          next_idx;
+    pj_bool_t            flushed;
+    unsigned             plc_cnt;
+    unsigned             max_plc_cnt;
+    pj_uint64_t          tick_ns;
+    pj_uint64_t          next_pull;
 } app;
 
 struct args
@@ -125,6 +160,7 @@ static void cleanup()
         pjmedia_port_destroy(app.wav);
     }
     if (app.pcap) pj_pcap_close(app.pcap);
+    if (app.jb) pjmedia_jbuf_destroy(app.jb);
     if (app.codec) {
         pjmedia_codec_mgr *cmgr;
         pjmedia_codec_close(app.codec);
@@ -192,7 +228,8 @@ struct rtp_packet
     pjmedia_rtp_hdr *rtp;
     pj_uint8_t      *payload;
     unsigned         payload_len;
-    pj_uint32_t      rtp_ts;
+    pj_uint16_t      seq;
+    pj_bool_t        restart;
     pj_timestamp     packet_ts;
 };
 
@@ -215,8 +252,10 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
 
         status = pj_pcap_read_udp_with_timestamp(app.pcap, NULL, pkt->buffer, &sz, &pkt->packet_ts);
         if (status != PJ_SUCCESS) {
-            if (status == PJ_EEOF)
+            if (status == PJ_EEOF && check_pt)
                 return PJ_FALSE;
+            if (status == PJ_EEOF)
+                err_exit("No RTP packet found", 0);
             err_exit("Error reading PCAP file", status);
         }
 
@@ -260,11 +299,20 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
         }
 #endif
 
+        /* Drop late packets of the stream we just switched from */
+        if (app.has_ssrc && r->ssrc == app.prev_ssrc &&
+            r->ssrc != app.ssrc && pkt->packet_ts.u64 <
+            app.ssrc_switch_ts + JB_DELAY_MS * 1000000ull)
+        {
+            printf("Skipping late packet of previous SSRC\n");
+            continue;
+        }
+
         /* Update RTP session */
         pjmedia_rtp_session_update2(&app.rtp_sess, r, &seq_st, PJ_FALSE);
 
-        /* Skip out-of-order packet */
-        if (seq_st.diff == 0) {
+        /* Skip out-of-order packet, unless the jitter buffer reorders */
+        if (!app.jb && seq_st.diff == 0) {
             printf("Skipping out of order packet\n");
             continue;
         }
@@ -284,7 +332,16 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
 
         pkt->rtp = (pjmedia_rtp_hdr*)r;
         pkt->payload = (pj_uint8_t*)p;
-        pkt->rtp_ts = pj_ntohl(pkt->rtp->ts);
+        pkt->seq = pj_ntohs(pkt->rtp->seq);
+        /* The RTP session flags a restart only on a big seq jump */
+        pkt->restart = seq_st.status.flag.restart;
+        if (app.has_ssrc && r->ssrc != app.ssrc) {
+            pkt->restart = PJ_TRUE;
+            app.prev_ssrc = app.ssrc;
+            app.ssrc_switch_ts = pkt->packet_ts.u64;
+        }
+        app.has_ssrc = PJ_TRUE;
+        app.ssrc = r->ssrc;
 
         /* We have good packet */
         break;
@@ -317,13 +374,231 @@ static pj_status_t play_cb(void *user_data, pjmedia_frame *f)
         return PJ_SUCCESS;
     }
 
-    pj_memcpy(f->buf, play_frm.buf, play_frm.size);
-    f->size = play_frm.size;
+    /* An Opus ptime change makes frames longer than the device
+     * frame, play only their start
+     */
+    if (play_frm.size < f->size)
+        f->size = play_frm.size;
+    pj_memcpy(f->buf, play_frm.buf, f->size);
 
     play_frm_copied = PJ_TRUE;
     return PJ_SUCCESS;
 }
 
+
+static void write_pcm(pjmedia_frame *pcm_frame)
+{
+    pj_status_t status;
+
+    if (app.wav) {
+        T( pjmedia_port_put_frame(app.wav, pcm_frame) );
+    }
+    if (app.aud_strm) {
+        T( wait_play(pcm_frame) );
+    }
+}
+
+/* Decode (or conceal) one jitter buffer frame and write it. */
+static void write_frame(char ftype, const void *buf, pj_size_t size,
+                        pj_uint32_t bit_info)
+{
+    short pcm[MAX_FRAME_SAMPLES];
+    pjmedia_frame frame_in, pcm_frame;
+    pj_status_t status;
+
+    pj_assert(app.samples_per_frame <= PJ_ARRAY_SIZE(pcm));
+
+    pcm_frame.buf = pcm;
+    pcm_frame.size = app.samples_per_frame * 2;
+    status = PJ_EUNKNOWN;
+    if (ftype == PJMEDIA_JB_NORMAL_FRAME) {
+        frame_in.buf = (void*)buf;
+        frame_in.size = size;
+        frame_in.bit_info = bit_info;
+        frame_in.type = PJMEDIA_FRAME_TYPE_AUDIO;
+        /* Fails for the frame across an Opus ptime change */
+        status = pjmedia_codec_decode(app.codec, &frame_in,
+                                      (unsigned)pcm_frame.size, &pcm_frame);
+        if (status == PJ_SUCCESS)
+            app.plc_cnt = 0;
+    } else if (app.plc_cnt < app.max_plc_cnt) {
+        status = pjmedia_codec_recover(app.codec, (unsigned)pcm_frame.size,
+                                       &pcm_frame);
+        if (status == PJ_SUCCESS)
+            ++app.plc_cnt;
+    }
+    if (status != PJ_SUCCESS) {
+        /* Silence before the first frame, after PLC limit, without PLC,
+         * or when decoding failed
+         */
+        pcm_frame.size = app.samples_per_frame * 2;
+        pj_bzero(pcm_frame.buf, pcm_frame.size);
+    }
+    write_pcm(&pcm_frame);
+    app.next_pull += app.tick_ns;
+}
+
+/* Pull one frame and write it. */
+static void jb_pull_one(void)
+{
+    pj_uint8_t buf[PJMEDIA_MAX_MTU];
+    pj_size_t size = sizeof(buf);
+    pj_uint32_t bit_info;
+    char ftype;
+
+    pjmedia_jbuf_get_frame3(app.jb, buf, &size, &ftype, &bit_info,
+                            NULL, NULL);
+    write_frame(ftype, buf, size, bit_info);
+}
+
+/* Pull one frame per ptime tick of wall-clock time up to time t. */
+static void jb_pull_until(pj_uint64_t t)
+{
+    while (app.next_pull <= t)
+        jb_pull_one();
+}
+
+/* Play out frames early when the jitter buffer has no room for extra
+ * frames, rather than have it drop them. This happens when capture time
+ * does not advance (e.g. synthetic pcaps), which then plays by RTP
+ * timestamps.
+ */
+static void jb_make_room(pj_int32_t extra)
+{
+    pjmedia_jb_state state;
+
+    for (;;) {
+        pjmedia_jbuf_get_state(app.jb, &state);
+        if (state.size < state.prefetch ||
+            (pj_int32_t)state.size + extra <= (pj_int32_t)state.max_count)
+        {
+            break;
+        }
+        jb_pull_one();
+    }
+}
+
+/* Write out all buffered frames now, even while the jitter buffer is
+ * still prefetching, and restart prefetching for the next packet.
+ */
+static void jb_flush(void)
+{
+    pjmedia_jb_state state;
+    const void *buf;
+    pj_size_t size;
+    pj_uint32_t bit_info;
+    char ftype;
+    unsigned i;
+
+    pjmedia_jbuf_get_state(app.jb, &state);
+    for (i = 0; i < state.size; ++i) {
+        pjmedia_jbuf_peek_frame(app.jb, i, &buf, &size, &ftype, &bit_info,
+                                NULL, NULL);
+        write_frame(ftype, buf, size, bit_info);
+    }
+    pjmedia_jbuf_reset(app.jb);
+    app.flushed = PJ_TRUE;
+}
+
+/* Set the duration of a jitter buffer frame */
+static void set_frame_len(unsigned samples)
+{
+    unsigned prefetch;
+
+    if (samples == 0 || samples > MAX_FRAME_SAMPLES)
+        err_exit("Unsupported frame length", PJ_ETOOBIG);
+
+    app.samples_per_frame = app.ts_span = samples;
+    app.tick_ns = (pj_uint64_t)samples * 1000000000 / app.clock_rate;
+    app.max_plc_cnt = (PJMEDIA_MAX_PLC_DURATION_MSEC * app.clock_rate / 1000
+                       + samples - 1) / samples;
+
+    /* Keep the delay in time, within the frame count of the buffer */
+    prefetch = JB_DELAY_MS * app.clock_rate / 1000 / samples;
+    prefetch = PJ_MAX(1, PJ_MIN(prefetch, app.jb_max / 2));
+    pjmedia_jbuf_set_ptime2(app.jb, samples * 2000 / app.clock_rate, 2);
+    pjmedia_jbuf_set_fixed(app.jb, prefetch);
+    app.max_ts_frames = (pj_int32_t)(app.jb_max - prefetch);
+}
+
+/* Parse RTP payload into frames and put them into the jitter buffer,
+ * indexed by RTP timestamp like stream.c does.
+ */
+static void jb_put_packet(struct rtp_packet *pkt)
+{
+    pjmedia_frame frames[16];
+    unsigned i, frame_cnt = PJ_ARRAY_SIZE(frames);
+    pj_uint32_t ts = pj_ntohl(pkt->rtp->ts);
+    pj_int16_t delta = (pj_int16_t)(pkt->seq - app.last_seq);
+    pj_int32_t ts_delta = (pj_int32_t)(ts - app.last_ts);
+    pj_bool_t new_base = !app.next_idx || pkt->restart;
+    pj_int32_t max_ts_delta;
+    pj_uint32_t idx;
+    pj_status_t status;
+
+    /* Drop late and duplicate packets that a just reset jitter buffer
+     * would take as its new start, or whose timestamp does not fit.
+     */
+    max_ts_delta = app.max_ts_frames * (pj_int32_t)app.ts_span;
+    if (!new_base && delta <= 0 &&
+        (app.flushed || ts_delta > 0 || ts_delta < -max_ts_delta))
+    {
+        return;
+    }
+
+    pj_bzero(frames, sizeof(frames));
+    T( pjmedia_codec_parse(app.codec, pkt->payload, pkt->payload_len,
+                           &pkt->packet_ts, &frame_cnt, frames) );
+    if (frame_cnt == 0)
+        return;
+
+    /* Opus signals a change of frame duration, like stream.c handles */
+    if (app.is_opus && frames[0].bit_info > 0xFFFF) {
+        frames[0].bit_info &= 0xFFFF;
+        if (frames[0].bit_info != app.samples_per_frame) {
+            jb_flush();
+            set_frame_len(frames[0].bit_info);
+        }
+    }
+    max_ts_delta = app.max_ts_frames * (pj_int32_t)app.ts_span;
+
+    /* G.722 RTP clock should be 8kHz, but some senders use 16kHz */
+    if (app.g722_check && delta == 1 && !new_base) {
+        if (ts_delta == 2 * (pj_int32_t)(app.last_cnt * app.ts_span)) {
+            app.ts_span *= 2;
+            max_ts_delta *= 2;
+            app.g722_check = PJ_FALSE;
+        } else if (ts_delta == (pj_int32_t)(app.last_cnt * app.ts_span)) {
+            app.g722_check = PJ_FALSE;
+        }
+    }
+
+    /* Continue right after the last frame when the timestamp cannot be
+     * trusted, starting at an offset that keeps late indexes positive.
+     */
+    idx = app.last_idx + ts_delta / (pj_int32_t)app.ts_span;
+    if (new_base || app.flushed ||
+        (delta > 0 && (ts_delta > max_ts_delta ||
+                       (pj_int32_t)(idx - app.next_idx) < 0)))
+    {
+        new_base = PJ_TRUE;
+        idx = app.next_idx ? app.next_idx : 0x10000;
+    }
+    jb_make_room((pj_int32_t)(idx + frame_cnt - app.next_idx));
+    if (new_base || delta > 0) {
+        app.last_seq = pkt->seq;
+        app.last_ts = ts;
+        app.last_idx = idx;
+        app.next_idx = idx + frame_cnt;
+        app.last_cnt = frame_cnt;
+    }
+    app.flushed = PJ_FALSE;
+
+    for (i=0; i<frame_cnt; ++i) {
+        pjmedia_jbuf_put_frame3(app.jb, frames[i].buf, frames[i].size,
+                                frames[i].bit_info, idx + i, 0, NULL);
+    }
+}
 
 static void pcap2wav(const struct args *args)
 {
@@ -334,6 +609,7 @@ static void pcap2wav(const struct args *args)
     const pjmedia_codec_info *ci;
     pjmedia_codec_param param;
     unsigned samples_per_frame;
+    pj_str_t jb_name = pj_str("pcaputil");
     pj_status_t status;
 
     /* Initialize all codecs */
@@ -385,6 +661,7 @@ static void pcap2wav(const struct args *args)
 
     /* Init audio device or WAV file */
     samples_per_frame = param.info.clock_rate * param.info.frm_ptime / 1000;
+    app.samples_per_frame = samples_per_frame;
     if (pj_strcmp2(&args->wav_filename, "-") == 0) {
         pjmedia_aud_param aud_param;
 
@@ -410,79 +687,67 @@ static void pcap2wav(const struct args *args)
         T( pjmedia_wav_writer_port_create(app.pool, args->wav_filename.ptr,
                                           param.info.clock_rate, param.info.channel_cnt,
                                           samples_per_frame,
-                                          param.info.pcm_bits_per_sample, 0, 0,
+                                          param.info.pcm_bits_per_sample, 0,
+                                          MAX_FRAME_SAMPLES * 2 * 4,
                                           &app.wav) );
     } else {
         err_exit("invalid output file", PJ_EINVAL);
     }
 
-    /* Loop reading PCAP and writing WAV file */
-    for (;;) {
-        struct rtp_packet pkt1;
-        pjmedia_frame frames[16], pcm_frame;
-        short pcm[PJMEDIA_MAX_MTU];
-        unsigned i, frame_cnt;
-        long samples_cnt, ts_gap_samples;
-
-        pj_assert(sizeof(pcm) >= samples_per_frame);
-
-        /* Parse first packet */
-        frame_cnt = PJ_ARRAY_SIZE(frames);
-        T( pjmedia_codec_parse(app.codec, pkt.payload, pkt.payload_len,
-                                &pkt.packet_ts, &frame_cnt, frames) );
-
-        /* Decode and write to WAV file */
-        samples_cnt = 0;
-        for (i=0; i<frame_cnt; ++i) {
-            pcm_frame.buf = pcm;
-            pcm_frame.size = samples_per_frame * 2;
-
-            T( pjmedia_codec_decode(app.codec, &frames[i],
-                                    (unsigned)pcm_frame.size, &pcm_frame) );
-            if (app.wav) {
-                T( pjmedia_port_put_frame(app.wav, &pcm_frame) );
-            }
-            if (app.aud_strm) {
-                T( wait_play(&pcm_frame) );
-            }
-            samples_cnt += samples_per_frame;
-        }
-
-        /* Read next packet */
-        if (!read_rtp(&pkt1, PJ_TRUE)) {
-            break;
-        }
-
-        /* Fill in the gap (if any) between pkt and pkt1 */
-        ts_gap_samples = pkt1.rtp_ts - pkt.rtp_ts - samples_cnt;
-
-        if (ts_gap_samples <= (long)param.info.clock_rate * GAP_IGNORE_SECONDS) { /* Ignore gap >30s */
-            while (ts_gap_samples >= (long)samples_per_frame) {
-                pcm_frame.buf = pcm;
-                pcm_frame.size = samples_per_frame * 2;
-
-                if (app.codec->op->recover) {
-                    T( pjmedia_codec_recover(app.codec, (unsigned)pcm_frame.size,
-                                            &pcm_frame) );
-                } else {
-                    pj_bzero(pcm_frame.buf, pcm_frame.size);
-                }
-
-                if (app.wav) {
-                    T( pjmedia_port_put_frame(app.wav, &pcm_frame) );
-                }
-                if (app.aud_strm) {
-                    T( wait_play(&pcm_frame) );
-                }
-                ts_gap_samples -= samples_per_frame;
-            }
-        }
-
-        /* Next */
-        pkt = pkt1;
-        pkt.rtp = (pjmedia_rtp_hdr*)pkt.buffer;
-        pkt.payload = pkt.buffer + (pkt1.payload - pkt1.buffer);
+    /* Jitter buffer */
+    app.jb_max = JB_MAX_MS / param.info.frm_ptime;
+    T( pjmedia_jbuf_create(app.pool, &jb_name, PJMEDIA_MAX_MTU,
+                           param.info.frm_ptime, app.jb_max, &app.jb) );
+    app.clock_rate = param.info.clock_rate;
+    app.is_opus = !pj_stricmp2(&ci->encoding_name, "opus");
+    set_frame_len(samples_per_frame);
+    if (param.info.pt == PJMEDIA_RTP_PT_G722) {
+        app.ts_span /= 2;
+        app.g722_check = PJ_TRUE;
     }
+
+    /* No PLC until the first decoded frame, then at most 240ms */
+    app.plc_cnt = (unsigned)-1;
+
+    /* Feed packets to the jitter buffer in pcap wall-clock order and pull
+     * one frame per ptime tick of wall-clock time, like a live receiver.
+     * Pauses are thus filled with the real elapsed time, regardless of
+     * RTP timestamps.
+     */
+    app.next_pull = pkt.packet_ts.u64 + app.tick_ns;
+    for (;;) {
+        jb_put_packet(&pkt);
+
+        if (!read_rtp(&pkt, PJ_TRUE))
+            break;
+
+        /* No packet can join the buffered frames in time: play them out
+         * instead of waiting for the next talkspurt to end prefetching.
+         */
+        if (pkt.packet_ts.u64 > app.next_pull + JB_DELAY_MS * 1000000ull) {
+            pj_uint64_t gap = pkt.packet_ts.u64 - app.next_pull;
+            pj_int64_t rtp_gap = (pj_int32_t)(pj_ntohl(pkt.rtp->ts) -
+                                              app.last_ts) /
+                                 (pj_int32_t)app.ts_span *
+                                 (pj_int64_t)app.tick_ns;
+
+            /* Half the gap is enough in RTP time, to allow for drift */
+            if (gap > GAP_IGNORE_SECONDS * 1000000000ull &&
+                (pkt.restart || rtp_gap < (pj_int64_t)(gap / 2)))
+            {
+                fprintf(stderr, "Skipping %us gap\n",
+                        (unsigned)(gap / 1000000000));
+                app.next_pull = pkt.packet_ts.u64;
+            }
+            jb_flush();
+        }
+
+        jb_pull_until(pkt.packet_ts.u64);
+    }
+    jb_flush();
+
+    /* Push out samples still delayed in the decoder */
+    write_frame(PJMEDIA_JB_ZERO_EMPTY_FRAME, NULL, 0, 0);
 }
 
 

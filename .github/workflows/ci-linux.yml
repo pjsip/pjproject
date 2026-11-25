@@ -105,6 +105,8 @@ jobs:
         fi
     - name: make
       run: $MAKE_FAST
+    - name: pcaputil test
+      run: python3 tests/pcaputil/pcaputil_test.py
     - name: get SSL info
       run: pjlib/bin/pjlib-test-`make infotarget` --config --list | grep SSL
     - name: verify oepnssl is used
