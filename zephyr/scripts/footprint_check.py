@@ -52,6 +52,10 @@ def main():
     if target not in limits:
         sys.exit("footprint_check: no limits for target %s" % target)
     baseline = limits[target]
+    for key in ("flash", "ram", "heap_peak"):
+        if not isinstance(baseline.get(key), int) or baseline[key] <= 0:
+            sys.exit("footprint_check: the %s limit for %s in %s must be a "
+                     "positive integer" % (key, target, limits_file))
     now = measure(target, build_log, run_log)
     names = {"flash": "flash", "ram": "static RAM",
              "heap_peak": "heap peak of two calls"}

@@ -988,7 +988,6 @@ static int socketpair_test()
         return rc;
 #endif
 
-#if defined(PJ_HAS_IPV6) && PJ_HAS_IPV6
     /* AF_INET6 */
     rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_DGRAM(), 0);
     if (rc != PJ_SUCCESS)
@@ -997,7 +996,6 @@ static int socketpair_test()
     rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_STREAM(), 0);
     if (rc != PJ_SUCCESS)
         return rc;
-#endif
 #endif
 
     return 0;

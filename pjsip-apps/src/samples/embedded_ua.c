@@ -208,17 +208,19 @@
 #endif
 
 /* Jitter buffer size in milliseconds, the most audio it holds. Its memory
- * comes out of each call's stream pool; pjmedia's own default is 500 ms.
+ * comes out of each call's stream pool, which is why the Zephyr Kconfig
+ * defaults to 200 ms; elsewhere -1 leaves it to pjmedia's default.
  */
 #ifndef CONFIG_EMBUA_JB_SIZE
-#  define CONFIG_EMBUA_JB_SIZE              200
+#  define CONFIG_EMBUA_JB_SIZE              (-1)
 #endif
 
 /* Run-time log level. Each line goes out from the thread that logs it, so
- * 4 and above (every SIP message in full) stall the media on a slow console.
+ * 4 and above (every SIP message in full) stall the media on a slow console,
+ * which is why the Zephyr Kconfig defaults to 3.
  */
 #ifndef CONFIG_EMBUA_LOG_LEVEL
-#  define CONFIG_EMBUA_LOG_LEVEL            3
+#  define CONFIG_EMBUA_LOG_LEVEL            5
 #endif
 
 /* The SIP server and the account, as quoted strings. */
@@ -889,8 +891,9 @@ static void init(void)
     CHKS( pjmedia_codec_g722_init(g.med_endpt), 140);
 #endif
 
-    /* Likewise no event worker thread. Safe because nothing this application
-     * uses publishes with PJMEDIA_EVENT_PUBLISH_POST_EVENT.
+    /* Likewise no event worker thread: the stream's RTCP feedback events,
+     * which it posts, are then delivered from the thread that publishes
+     * them (see PJMEDIA_EVENT_MGR_NO_THREAD).
      */
     CHKS( pjmedia_event_mgr_create(g.pool, PJMEDIA_EVENT_MGR_NO_THREAD,
                                    &g.event_mgr), 150);

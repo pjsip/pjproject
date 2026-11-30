@@ -87,7 +87,8 @@ set(_site_content "")
 if(EXISTS ${_site})
   file(READ ${_site} _site_content)
 endif()
-if(NOT _site_content MATCHES "PJ_CONFIG_ZEPHYR")
+if(NOT _site_content MATCHES
+   "(^|\n)[ \t]*#[ \t]*define[ \t]+PJ_CONFIG_ZEPHYR[ \t]+1([ \t\r\n]|$)")
   message(FATAL_ERROR "${_site} is missing or does not select the Zephyr "
     "preset. Create it with at least:\n"
     "    #define PJ_CONFIG_ZEPHYR 1\n"

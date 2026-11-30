@@ -1736,8 +1736,12 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_raw_to_uri(pjsip_endpoint *endpt,
     }
 
     /* Copy data (note: data_len may be zero!) */
-    tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
-    tdata->buf.end = tdata->buf.start + data_len + 1;
+    if (tdata->buf.start == NULL ||
+        (tdata->buf.end - tdata->buf.start) < (int)data_len + 1)
+    {
+        tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
+        tdata->buf.end = tdata->buf.start + data_len + 1;
+    }
     if (data_len)
         pj_memcpy(tdata->buf.start, raw_data, data_len);
     tdata->buf.cur = tdata->buf.start + data_len;

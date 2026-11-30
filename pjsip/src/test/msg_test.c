@@ -939,7 +939,9 @@ static int msg_benchmark(unsigned *p_detect, unsigned *p_parse,
 /*****************************************************************************/
 /* Test various header parsing and production */
 static int hdr_test_accept0(pjsip_hdr *h);
+#if PJSIP_MAX_ACCEPT_COUNT < 160
 static int hdr_test_accept_overflow(pjsip_hdr *h);
+#endif
 static int hdr_test_accept1(pjsip_hdr *h);
 static int hdr_test_accept2(pjsip_hdr *h);
 static int hdr_test_allow0(pjsip_hdr *h);
@@ -997,6 +999,7 @@ struct hdr_test_t
         &hdr_test_accept0
     },
 
+#if PJSIP_MAX_ACCEPT_COUNT < 160
     {
         /* Overflowing generic string header */
         "Accept", NULL,
@@ -1011,6 +1014,7 @@ struct hdr_test_t
         &hdr_test_accept_overflow,
         HDR_FLAG_DONT_PRINT
     },
+#endif
 
     {
         /* Normal Accept */
@@ -1019,6 +1023,7 @@ struct hdr_test_t
         &hdr_test_accept1
     },
 
+#if PJSIP_GENERIC_ARRAY_MAX_COUNT < 40
     {
         /* Overflowing Require: fails, unlike the other array headers */
         "Require", NULL,
@@ -1027,6 +1032,7 @@ struct hdr_test_t
         NULL,
         HDR_FLAG_PARSE_FAIL
     },
+#endif
 
     {
         /* Accept with params */
@@ -1236,6 +1242,7 @@ struct hdr_test_t
     }
 };
 
+#if PJSIP_MAX_ACCEPT_COUNT < 160
 /* More elements than the array holds: the first ones are kept, the
  * rest dropped, and the header still parses.
  */
@@ -1257,6 +1264,7 @@ static int hdr_test_accept_overflow(pjsip_hdr *h)
 
     return 0;
 }
+#endif
 
 /* "" */
 static int hdr_test_accept0(pjsip_hdr *h)

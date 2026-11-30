@@ -352,7 +352,9 @@ typedef enum pjmedia_event_mgr_flag
      * Tell the event manager not to create any event worker thread.
      * An event published with PJMEDIA_EVENT_PUBLISH_POST_EVENT is then
      * delivered synchronously, from the publisher's thread, as if it had
-     * been published without the flag.
+     * been published without the flag: the subscribers run under the
+     * event manager's mutex and whatever lock the publisher holds, which
+     * is what posting an event normally avoids.
      */
     PJMEDIA_EVENT_MGR_NO_THREAD = 1
 

@@ -898,10 +898,8 @@ static void *thread_main(void *param)
 
 static void destroy_thread_attr(pj_thread_t *rec)
 {
-    if (rec->has_attr) {
-        pthread_attr_destroy(&rec->attr);
+    if (rec->has_attr && pthread_attr_destroy(&rec->attr) == 0)
         rec->has_attr = PJ_FALSE;
-    }
 }
 
 static pj_status_t create_thread(const char *thread_name,
@@ -919,6 +917,8 @@ static pj_status_t create_thread(const char *thread_name,
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(proc && rec, PJ_EINVAL);
+
+    rec->has_attr = PJ_FALSE;
 
     /* Set name. */
     if (!thread_name)
@@ -1156,17 +1156,16 @@ PJ_DEF(pj_status_t) pj_thread_join(pj_thread_t *p)
 
     PJ_LOG(6, (pj_thread_this()->obj_name, "Joining thread %s", p->obj_name));
     result = pthread_join( rec->thread, &ret);
-    destroy_thread_attr(rec);
 
-    if (result == 0)
-        return PJ_SUCCESS;
-    else {
-        /* Calling pthread_join() on a thread that no longer exists and
-         * getting back ESRCH isn't an error (in this context).
-         * Thanks Phil Torre <ptorre@zetron.com>.
-         */
-        return result==ESRCH ? PJ_SUCCESS : PJ_RETURN_OS_ERROR(result);
-    }
+    /* Calling pthread_join() on a thread that no longer exists and
+     * getting back ESRCH isn't an error (in this context).
+     * Thanks Phil Torre <ptorre@zetron.com>.
+     */
+    if (result != 0 && result != ESRCH)
+        return PJ_RETURN_OS_ERROR(result);
+
+    destroy_thread_attr(rec);
+    return PJ_SUCCESS;
 #else
     PJ_CHECK_STACK();
     pj_assert(!"No multithreading support!");
