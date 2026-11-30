@@ -1704,7 +1704,8 @@ typedef struct pjsua_callback
      * of a request received from a trusted SIP server, and reject the
      * request when the check fails. If neither this callback nor
      * on_call_replace_request2() is implemented, the replacement is
-     * accepted without this check.
+     * accepted without this check. A request to replace a call that is
+     * being hung up is declined with 603 without calling this callback.
      *
      * @param call_id       The call ID to be replaced.
      * @param rdata         The incoming INVITE request to replace the call.

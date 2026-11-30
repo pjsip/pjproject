@@ -2347,7 +2347,8 @@ public:
      * it in this callback, e.g. based on the P-Asserted-Identity (RFC 3325)
      * of a request received from a trusted SIP server, and reject the
      * request when the check fails. By default, the replacement is
-     * accepted without this check.
+     * accepted without this check. A request to replace a call that is
+     * being hung up is declined with 603 without calling this callback.
      *
      * In this callback, application should create a new Call instance and
      * return the Call object via prm.newCall. In creating the new Call

@@ -1573,8 +1573,27 @@ static pj_status_t process_incoming_call_replace(pjsua_call *call,
     /* Get the replaced call instance */
     replaced_call = (pjsua_call*) replaced_dlg->mod_data[pjsua_var.mod.id];
 
+    /* The replaced call may have been hung up after the request was
+     * checked, e.g. while the media transport was being created.
+     */
+    if (replaced_call->hanging_up) {
+        PJ_LOG(3,(THIS_FILE, "Declining replacement call %d, call %d is "
+                             "being hung up", call->index,
+                             replaced_call->index));
+
+        status = pjsip_inv_answer(call->inv, PJSIP_SC_DECLINE, NULL, NULL,
+                                  &tdata);
+        if (status == PJ_SUCCESS && tdata)
+            status = pjsip_inv_send_msg(call->inv, tdata);
+
+        if (status != PJ_SUCCESS)
+            pjsua_perror(THIS_FILE, "Error declining session", status);
+
+        return status;
+    }
+
     /* Notify application */
-    if (!replaced_call->hanging_up && pjsua_var.ua_cfg.cb.on_call_replaced)
+    if (pjsua_var.ua_cfg.cb.on_call_replaced)
         pjsua_var.ua_cfg.cb.on_call_replaced(replaced_call->index,
                                              call->index);
 
@@ -2197,11 +2216,28 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
         goto on_return;
     }
 
-    /* Reject Replaces for app-managed calls, as no app SDP is available. */
     if (replaced_dlg) {
         const pjsua_call *replaced_call = (const pjsua_call*)
                         replaced_dlg->mod_data[pjsua_var.mod.id];
 
+        /* Decline Replaces for a call that is being hung up, as for a
+         * terminated dialog (RFC 3891 Section 3).
+         */
+        if (replaced_call->hanging_up) {
+            int st_code = PJSIP_SC_DECLINE;
+            pj_str_t st_text = *pjsip_get_status_text(st_code);
+
+            PJ_LOG(3,(THIS_FILE, "Declining Replaces for call %d, which is "
+                                 "being hung up", replaced_call->index));
+            pjsip_endpt_respond(pjsua_var.endpt, NULL, rdata,
+                                st_code, &st_text, NULL, NULL, NULL);
+            ret_st_code = st_code;
+            goto on_return;
+        }
+
+        /* Reject Replaces for app-managed calls, as no app SDP is
+         * available.
+         */
         if ((replaced_call->opt.flag & PJSUA_CALL_MEDIA_APP_MANAGED) ||
             acc_media_app_managed_default(replaced_call->acc_id))
         {
