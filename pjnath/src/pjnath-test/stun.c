@@ -180,7 +180,7 @@ static struct test
         NULL
     },
     {
-        "Attribute other than FINGERPRINT after MESSAGE-INTEGRITY is allowed",
+        "Attribute other than FINGERPRINT after MESSAGE-INTEGRITY is ignored",
         "\x00\x01\x00\x20\x21\x12\xa4\x42"
         "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         "\x00\x08\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -192,7 +192,7 @@ static struct test
         NULL
     },
     {
-        "Attribute between MESSAGE-INTEGRITY and FINGERPRINT is allowed", 
+        "Attribute between MESSAGE-INTEGRITY and FINGERPRINT is ignored",
         "\x00\x01\x00\x28\x21\x12\xa4\x42"
         "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         "\x00\x08\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -399,11 +399,11 @@ static int verify2(pj_stun_msg *msg)
 }
 
 
-/* Attribute between MESSAGE-INTEGRITY and FINGERPRINT is allowed */
+/* Attribute between MESSAGE-INTEGRITY and FINGERPRINT is ignored */
 static int verify5(pj_stun_msg *msg)
 {
-    if (msg->attr_count != 3) {
-        PJ_LOG(1,(THIS_FILE, "    expecting 3 attribute count"));
+    if (msg->attr_count != 2) {
+        PJ_LOG(1,(THIS_FILE, "    expecting 2 attribute count"));
         return -500;
     }
 
@@ -411,13 +411,9 @@ static int verify5(pj_stun_msg *msg)
         PJ_LOG(1,(THIS_FILE, "    expecting MESSAGE-INTEGRITY"));
         return -510;
     }
-    if (msg->attr[1]->type != PJ_STUN_ATTR_REFRESH_INTERVAL) {
-        PJ_LOG(1,(THIS_FILE, "    expecting REFRESH-INTERVAL"));
-        return -520;
-    }
-    if (msg->attr[2]->type != PJ_STUN_ATTR_FINGERPRINT) {
+    if (msg->attr[1]->type != PJ_STUN_ATTR_FINGERPRINT) {
         PJ_LOG(1,(THIS_FILE, "    expecting FINGERPRINT"));
-        return -530;
+        return -520;
     }
 
     return 0;
@@ -993,6 +989,118 @@ static int decode_short_pdu_test(void)
 }
 
 
+/* Attributes appended after MESSAGE-INTEGRITY must be ignored */
+static int attr_after_msgint(void)
+{
+    pj_pool_t *pool = pj_pool_create(mem, NULL, 1000, 1000, NULL);
+    pj_stun_msg *msg0, *msg1;
+    pj_uint8_t packet[500];
+    pj_stun_auth_cred cred;
+    unsigned attr_cnt, body_len;
+    pj_size_t len;
+    pj_status_t rc;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  attribute after MESSAGE-INTEGRITY"));
+
+    pj_bzero(&cred, sizeof(cred));
+    cred.type = PJ_STUN_AUTH_CRED_STATIC;
+    cred.data.static_cred.username = USERNAME;
+    cred.data.static_cred.data_type = PJ_STUN_PASSWD_PLAIN;
+    cred.data.static_cred.data = PASSWORD;
+
+    rc = pj_stun_msg_create(pool, PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
+                            NULL, &msg0);
+    rc += pj_stun_msg_add_string_attr(pool, msg0, PJ_STUN_ATTR_USERNAME,
+                                      &USERNAME);
+    rc += pj_stun_msg_add_uint_attr(pool, msg0, PJ_STUN_ATTR_PRIORITY, 1);
+    rc += pj_stun_msg_add_msgint_attr(pool, msg0);
+    rc += pj_stun_msg_encode(msg0, packet, sizeof(packet), 0, &PASSWORD, &len);
+    if (rc != PJ_SUCCESS) {
+        ret = -4420;
+        goto on_return;
+    }
+    attr_cnt = msg0->attr_count;
+
+    /* The untampered message authenticates */
+    rc = pj_stun_msg_decode(pool, packet, len,
+                            PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
+                            &msg1, NULL, NULL);
+    if (rc != PJ_SUCCESS || msg1->attr_count != attr_cnt) {
+        ret = -4430;
+        goto on_return;
+    }
+    rc = pj_stun_authenticate_request(packet, (unsigned)len, msg1, &cred,
+                                      pool, NULL, NULL);
+    if (rc != PJ_SUCCESS) {
+        ret = -4440;
+        goto on_return;
+    }
+
+    /* Append an empty USE-CANDIDATE after MESSAGE-INTEGRITY and grow the
+     * message length by those four bytes, the way an attacker without the
+     * key would.
+     */
+    packet[len+0] = (pj_uint8_t)(PJ_STUN_ATTR_USE_CANDIDATE >> 8);
+    packet[len+1] = (pj_uint8_t)(PJ_STUN_ATTR_USE_CANDIDATE & 0xFF);
+    packet[len+2] = 0;
+    packet[len+3] = 0;
+    len += 4;
+    body_len = ((packet[2] << 8) | packet[3]) + 4;
+    packet[2] = (pj_uint8_t)(body_len >> 8);
+    packet[3] = (pj_uint8_t)(body_len & 0xFF);
+
+    rc = pj_stun_msg_decode(pool, packet, len,
+                            PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
+                            &msg1, NULL, NULL);
+    if (rc != PJ_SUCCESS) {
+        ret = -4450;
+        goto on_return;
+    }
+    if (msg1->attr_count != attr_cnt ||
+        pj_stun_msg_find_attr(msg1, PJ_STUN_ATTR_USE_CANDIDATE, 0) != NULL)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: attribute after MESSAGE-INTEGRITY "
+                             "was not ignored"));
+        ret = -4460;
+        goto on_return;
+    }
+    rc = pj_stun_authenticate_request(packet, (unsigned)len, msg1, &cred,
+                                      pool, NULL, NULL);
+    if (rc == PJ_SUCCESS) {
+        PJ_LOG(3,(THIS_FILE, "    error: tampered message authenticated"));
+        ret = -4470;
+        goto on_return;
+    }
+
+    /* FINGERPRINT is the one attribute allowed after MESSAGE-INTEGRITY */
+    rc = pj_stun_msg_create(pool, PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
+                            NULL, &msg0);
+    rc += pj_stun_msg_add_string_attr(pool, msg0, PJ_STUN_ATTR_USERNAME,
+                                      &USERNAME);
+    rc += pj_stun_msg_add_msgint_attr(pool, msg0);
+    rc += pj_stun_msg_add_uint_attr(pool, msg0, PJ_STUN_ATTR_FINGERPRINT, 0);
+    rc += pj_stun_msg_encode(msg0, packet, sizeof(packet), 0, &PASSWORD, &len);
+    rc += pj_stun_msg_decode(pool, packet, len,
+                             PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
+                             &msg1, NULL, NULL);
+    if (rc != PJ_SUCCESS || msg1->attr_count != msg0->attr_count ||
+        pj_stun_msg_find_attr(msg1, PJ_STUN_ATTR_FINGERPRINT, 0) == NULL)
+    {
+        ret = -4480;
+        goto on_return;
+    }
+    rc = pj_stun_authenticate_request(packet, (unsigned)len, msg1, &cred,
+                                      pool, NULL, NULL);
+    if (rc != PJ_SUCCESS)
+        ret = -4490;
+
+on_return:
+    pj_pool_release(pool);
+    return ret;
+}
+
+
 int stun_test(void)
 {
     int pad, rc;
@@ -1016,6 +1124,10 @@ int stun_test(void)
         goto on_return;
 
     rc = decode_short_pdu_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = attr_after_msgint();
     if (rc != 0)
         goto on_return;
 
