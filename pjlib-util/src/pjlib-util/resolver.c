@@ -2523,9 +2523,12 @@ static void on_timeout( pj_timer_heap_t *timer_heap,
 
     /* Recheck that this query is still pending, since there is a slight
      * possibility of race condition (timer elapsed while at the same time
-     * response arrives)
+     * response arrives). The id may since belong to another query, or the
+     * node to a new query, which has scheduled this timer entry again.
      */
-    if (pj_hash_get(resolver->hquerybyid, &q->id, sizeof(q->id), NULL)==NULL) {
+    if (pj_hash_get(resolver->hquerybyid, &q->id, sizeof(q->id), NULL) != q ||
+        pj_timer_entry_running(&q->timer_entry))
+    {
         /* Yeah, this query is done. */
         pj_grp_lock_release(resolver->grp_lock);
         return;

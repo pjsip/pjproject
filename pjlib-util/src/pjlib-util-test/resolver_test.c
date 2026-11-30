@@ -2047,6 +2047,152 @@ static int dns_poll_lock_test(void)
     return rc;
 }
 
+static pj_timer_heap_t *reuse_th;
+static volatile pj_bool_t reuse_quit;
+static volatile int reuse_polls;
+static int reuse_cb_count[2];
+static pj_status_t reuse_cb_status[2];
+
+/* Polls the timer heap without the resolver lock, as e.g. pjsip does */
+static int reuse_timer_thread(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+
+    while (!reuse_quit) {
+        pj_timer_heap_poll(reuse_th, NULL);
+        ++reuse_polls;
+        pj_thread_sleep(5);
+    }
+
+    return 0;
+}
+
+static void reuse_cb(void *user_data, pj_status_t status,
+                     pj_dns_parsed_packet *resp)
+{
+    int idx = (int)(pj_ssize_t)user_data;
+
+    PJ_UNUSED_ARG(resp);
+
+    reuse_cb_status[idx] = status;
+    reuse_cb_count[idx]++;
+}
+
+/* A timeout timer that fires while the answer of its query is processed
+ * must not time out the next query reusing the query node.
+ */
+static int dns_timeout_reused_node_test(void)
+{
+    pj_str_t name1 = pj_str("name_reuse1");
+    pj_str_t name2 = pj_str("name_reuse2");
+    pj_str_t ns = pj_str("127.0.0.1");
+    pj_uint16_t port = g_server[0].port;
+    pj_lock_t *th_lock;
+    pj_ioqueue_t *ioq = NULL;
+    pj_dns_resolver *res = NULL;
+    pj_grp_lock_t *grp_lock = NULL;
+    pj_thread_t *thread = NULL;
+    pj_dns_settings s;
+    pj_bool_t locked = PJ_FALSE;
+    int polls;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  timeout of a reused query node test"));
+
+    reuse_th = NULL;
+    reuse_quit = PJ_FALSE;
+    reuse_polls = 0;
+    pj_bzero(reuse_cb_count, sizeof(reuse_cb_count));
+
+    /* The first query is answered */
+    g_server[0].action = PJ_DNS_RCODE_NXDOMAIN;
+
+    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 16, &reuse_th), NULL,
+                    {rc = -980; goto on_return;});
+    PJ_TEST_SUCCESS(pj_lock_create_simple_mutex(pool, NULL, &th_lock), NULL,
+                    {rc = -981; goto on_return;});
+    pj_timer_heap_set_lock(reuse_th, th_lock, PJ_TRUE);
+    /* The answers are read only when this thread polls */
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioq), NULL,
+                    {rc = -982; goto on_return;});
+    PJ_TEST_SUCCESS(pj_dns_resolver_create(mem, NULL, 0, reuse_th, ioq, &res),
+                    NULL, {rc = -983; goto on_return;});
+    pj_dns_resolver_get_settings(res, &s);
+    s.qretr_delay = 200;
+    s.qretr_count = 0;
+    s.sys_fallback = PJ_FALSE;
+    PJ_TEST_SUCCESS(pj_dns_resolver_set_settings(res, &s), NULL,
+                    {rc = -984; goto on_return;});
+    PJ_TEST_SUCCESS(pj_dns_resolver_set_ns(res, 1, &ns, &port), NULL,
+                    {rc = -985; goto on_return;});
+    grp_lock = pj_dns_resolver_get_grp_lock(res);
+    PJ_TEST_SUCCESS(pj_thread_create(pool, NULL, &reuse_timer_thread, NULL,
+                                     0, 0, &thread),
+                    NULL, {rc = -986; goto on_return;});
+
+    /* With the resolver lock held, the timeout callback of the first query
+     * waits for the lock once its timer fires.
+     */
+    pj_grp_lock_acquire(grp_lock);
+    locked = PJ_TRUE;
+    PJ_TEST_SUCCESS(pj_dns_resolver_start_query(res, &name1, PJ_DNS_TYPE_A,
+                                                0, &reuse_cb, (void*)0,
+                                                NULL),
+                    NULL, {rc = -987; goto on_return;});
+    for (i = 0; pj_timer_heap_count(reuse_th) != 0 && i < 500; ++i)
+        pj_thread_sleep(10);
+    PJ_TEST_EQ(pj_timer_heap_count(reuse_th), 0, NULL,
+               {rc = -988; goto on_return;});
+
+    /* Meanwhile, the answer releases the query node */
+    for (i = 0; reuse_cb_count[0] == 0 && i < 500; ++i) {
+        pj_time_val timeout = {0, 10};
+        pj_ioqueue_poll(ioq, &timeout);
+    }
+    PJ_TEST_EQ(reuse_cb_count[0], 1, NULL, {rc = -989; goto on_return;});
+    PJ_TEST_EQ(reuse_cb_status[0],
+               PJ_STATUS_FROM_DNS_RCODE(PJ_DNS_RCODE_NXDOMAIN), NULL,
+               {rc = -990; goto on_return;});
+
+    /* And a new query reuses it, with its timeout far away */
+    g_server[0].action = ACTION_IGNORE;
+    s.qretr_delay = 10000;
+    PJ_TEST_SUCCESS(pj_dns_resolver_set_settings(res, &s), NULL,
+                    {rc = -991; goto on_return;});
+    PJ_TEST_SUCCESS(pj_dns_resolver_start_query(res, &name2, PJ_DNS_TYPE_A,
+                                                0, &reuse_cb, (void*)1,
+                                                NULL),
+                    NULL, {rc = -992; goto on_return;});
+
+    /* Let the timeout callback of the first query run */
+    polls = reuse_polls;
+    pj_grp_lock_release(grp_lock);
+    locked = PJ_FALSE;
+    for (i = 0; reuse_polls == polls && i < 500; ++i)
+        pj_thread_sleep(10);
+    PJ_TEST_NEQ(reuse_polls, polls, NULL, {rc = -993; goto on_return;});
+    PJ_TEST_EQ(reuse_cb_count[1], 0, NULL, {rc = -994; goto on_return;});
+
+on_return:
+    if (locked)
+        pj_grp_lock_release(grp_lock);
+    if (res)
+        pj_dns_resolver_destroy(res, PJ_FALSE);
+    if (thread) {
+        reuse_quit = PJ_TRUE;
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    if (ioq)
+        pj_ioqueue_destroy(ioq);
+    if (reuse_th)
+        pj_timer_heap_destroy(reuse_th);
+    reuse_th = NULL;
+
+    return rc;
+}
+
 /* DNS test */
 static int dns_test(void)
 {
@@ -6570,8 +6716,12 @@ static int srv_resolver_cancel_state_test(void)
     PJ_TEST_SUCCESS(pj_dns_resolver_set_ns(res, 1, &ns, &port), NULL,
                     {rc = -2801; goto on_return;});
 
-    /* A pending DNS query: cancelled, and cancelled already */
+    /* A pending DNS query: cancelled, and cancelled already. The server
+     * ignores the query until then, so that its answer can't come first:
+     * the answer to the query or to its retransmission is cached.
+     */
     busy_cb_count = 0;
+    g_server[0].action = ACTION_IGNORE;
     PJ_TEST_SUCCESS(pj_dns_resolver_start_query(res, &name, PJ_DNS_TYPE_A, 0,
                                                 &busy_cb, NULL, &busy_q),
                     NULL, {rc = -2802; goto on_return;});
@@ -6583,6 +6733,7 @@ static int srv_resolver_cancel_state_test(void)
         PJ_TEST_EQ(cancel_prm.cb_busy, PJ_FALSE, NULL,
                    {rc = -2804; goto on_return;});
     }
+    g_server[0].action = ACTION_CB;
     PJ_TEST_EQ(wait_cached_count(res, 1), 0, NULL,
                {rc = -2805; goto on_return;});
     PJ_TEST_EQ(busy_cb_count, 0, NULL, {rc = -2806; goto on_return;});
@@ -6628,12 +6779,16 @@ static int srv_resolver_cancel_state_test(void)
     PJ_TEST_EQ(job.cancel_status, PJ_EINVALIDOP, NULL,
                {rc = -2814; goto on_return;});
 
-    /* A resolution can be cancelled after its resolver is destroyed */
+    /* A resolution can be cancelled after its resolver is destroyed. Here
+     * and in the next case, the server ignores the SRV query, so that no
+     * answer can complete the resolution before the resolver is destroyed.
+     */
     PJ_TEST_SUCCESS(pj_dns_resolver_create(mem, NULL, 0, timer_heap,
                                            ioqueue, &res2),
                     NULL, {rc = -2820; goto on_return;});
     PJ_TEST_SUCCESS(pj_dns_resolver_set_ns(res2, 1, &ns, &port), NULL,
                     {rc = -2821; goto on_return;});
+    g_server[0].action = ACTION_IGNORE;
     PJ_TEST_SUCCESS(cancel_job_start(&job, res2, "gone." DOMAIN5, PJ_FALSE,
                                      PJ_FALSE),
                     NULL, {rc = -2822; goto on_return;});
@@ -6684,6 +6839,7 @@ static int srv_resolver_cancel_state_test(void)
     PJ_TEST_EQ(job.cancel_status, PJ_EINVALIDOP, NULL,
                {rc = -2861; goto on_return;});
     PJ_TEST_EQ(res_gone, PJ_TRUE, NULL, {rc = -2862; goto on_return;});
+    g_server[0].action = ACTION_CB;
 
     /* A resolution can be cancelled after its callback, once its resolver
      * is destroyed: the query no longer keeps the resolver.
@@ -6897,6 +7053,11 @@ int resolver_test(void)
 
     PJ_LOG(3,(THIS_FILE, "dns_poll_lock_test"));
     rc = dns_poll_lock_test();
+    if (rc != 0)
+        goto on_error;
+
+    PJ_LOG(3,(THIS_FILE, "dns_timeout_reused_node_test"));
+    rc = dns_timeout_reused_node_test();
     if (rc != 0)
         goto on_error;
 
