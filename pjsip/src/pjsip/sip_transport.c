@@ -1149,7 +1149,7 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_send_raw(pjsip_tpmgr *mgr,
 
     /* Allocate buffer */
     if (tdata->buf.start == NULL ||
-        (tdata->buf.end - tdata->buf.start) < (int)data_len)
+        (pj_size_t)(tdata->buf.end - tdata->buf.start) < data_len)
     {
         /* Note: data_len may be zero, so allocate +1 */
         tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
