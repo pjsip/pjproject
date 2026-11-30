@@ -933,8 +933,8 @@ on_error:
     return rc;
 }
 
-/* The OS has socketpair() but not for this family/type (Zephyr: AF_UNIX
- * stream only).
+/* The OS does not have this family/type of socket pair (Zephyr: AF_UNIX
+ * stream only, and no AF_INET6 when built without IPv6).
  */
 static pj_bool_t sockpair_unsupported(pj_status_t rc)
 {
@@ -949,6 +949,9 @@ static pj_bool_t sockpair_unsupported(pj_status_t rc)
 #endif
 #if defined(EOPNOTSUPP)
         rc == PJ_STATUS_FROM_OS(EOPNOTSUPP) ||
+#endif
+#if defined(EPFNOSUPPORT)
+        rc == PJ_STATUS_FROM_OS(EPFNOSUPPORT) ||
 #endif
         0)
     {
@@ -990,11 +993,11 @@ static int socketpair_test()
 
     /* AF_INET6 */
     rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_DGRAM(), 0);
-    if (rc != PJ_SUCCESS)
+    if (rc != PJ_SUCCESS && !sockpair_unsupported(rc))
         return rc;
 #if PJ_HAS_TCP
     rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_STREAM(), 0);
-    if (rc != PJ_SUCCESS)
+    if (rc != PJ_SUCCESS && !sockpair_unsupported(rc))
         return rc;
 #endif
 
