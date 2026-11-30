@@ -10,8 +10,8 @@ Usage: tests/pcaputil/pcaputil_test.py [PCAPUTIL] [scenario...]
 PCAPUTIL defaults to the newest pjsip-apps/bin/samples/<target>/pcaputil
 (autoconf) or <build>/pjsip-apps/bin/samples/pcaputil (CMake).
 """
-import ctypes, ctypes.util, glob, math, os, random, struct, subprocess, \
-    sys, tempfile, wave
+import ctypes, ctypes.util, glob, io, math, os, random, struct, \
+    subprocess, sys, tempfile, wave
 
 PTIME = 0.02
 N = 1000
@@ -435,7 +435,7 @@ def run_codec(tool, tmp, name):
     r = subprocess.run([tool] + (['--codec=' + codec] if codec else []) +
                        [pcap, wav], capture_output=True, text=True)
     if r.returncode:
-        return 'skipped (no codec)' if 'Codec ID must be' in r.stdout \
+        return 'skipped (no codec)' if 'Codec ID must be' in r.stderr \
             else 'FAIL: exit %d' % r.returncode
     w = wave.open(wav)
     rate, data = w.getframerate(), w.readframes(w.getnframes())
@@ -473,8 +473,33 @@ def ck_no_rtp(tool, tmp):
     write_pcap(pcap, [])
     r = subprocess.run([tool, pcap, os.path.join(tmp, 'no_rtp.wav')],
                        capture_output=True, text=True)
-    return 'ok' if r.returncode == 1 and 'No RTP packet' in r.stdout \
+    return 'ok' if r.returncode == 1 and 'No RTP packet' in r.stderr \
         else 'FAIL: exit %d' % r.returncode
+
+
+def ck_stdout(tool, tmp):
+    """Only the WAV goes to stdout, the messages go to stderr."""
+    if not os.path.exists('/dev/stdout'):
+        return 'skipped (no /dev/stdout)'
+    pcap, wav = os.path.join(tmp, 'stdout.pcap'), \
+                os.path.join(tmp, 'stdout.wav')
+    write_pcap(pcap, stream(100))
+    subprocess.run([tool, pcap, wav], check=True, capture_output=True)
+    r = subprocess.run([tool, pcap, '/dev/stdout'], capture_output=True)
+    if r.returncode:
+        return 'FAIL: exit %d' % r.returncode
+    try:
+        with wave.open(io.BytesIO(r.stdout)) as w:
+            pipe = w.readframes(w.getnframes())
+    except (EOFError, wave.Error) as e:
+        return 'FAIL: stdout is not a WAV: %s' % e
+    with wave.open(wav) as w:
+        if pipe != w.readframes(w.getnframes()):
+            return 'FAIL: stdout differs from file output'
+    r = subprocess.run([tool, pcap, os.path.join(tmp, 'stdout.wv')],
+                       capture_output=True)
+    return 'ok' if r.returncode == 1 else \
+        'FAIL: exit %d for a non-WAV name' % r.returncode
 
 
 CHECKS = {k[3:]: v for k, v in globals().items() if k.startswith('ck_')}
