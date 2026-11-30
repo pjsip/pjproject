@@ -1623,7 +1623,7 @@ static pj_status_t and_media_decode(pjmedia_vid_codec *codec,
         and_media_data->format_changed = PJ_FALSE;
     }
 
-    if ((and_media_data->dec_input_buf_max_size > 0) &&
+    if (and_media_data->dec_input_buf &&
         (and_media_data->dec_input_buf_len + buf_size >
          and_media_data->dec_input_buf_max_size))
     {
