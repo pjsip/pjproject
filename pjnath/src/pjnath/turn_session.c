@@ -2037,8 +2037,10 @@ static void dns_srv_resolver_cb(void *user_data,
         set_state(sess, PJ_TURN_STATE_DESTROYING);
         /* A pending_destroy is an application-requested shutdown, so report
          * its success, not the PJ_ECANCELLED the cancelled SRV job reports.
+         * A DNS failure which raced the shutdown is still reported.
          */
-        sess_shutdown(sess, sess->pending_destroy ? PJ_SUCCESS : status);
+        sess_shutdown(sess, (sess->pending_destroy &&
+                             status == PJ_ECANCELLED) ? PJ_SUCCESS : status);
         goto on_return;
     }
 
