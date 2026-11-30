@@ -43,10 +43,10 @@ The sizes of the whole embedded_ua image on the AN521, Zephyr and its network st
 
 | Build | Flash | RAM, one call | RAM, four calls |
 |---|---|---|---|
-| SIP over UDP, single thread | 345 KB | 177 KB | 379 KB |
-| SIP over UDP, threads | 354 KB | 207 KB | 411 KB |
-| SIP over TLS, single thread | 454 KB | 299 KB | 498 KB |
-| SIP over TLS, threads | 464 KB | 329 KB | 531 KB |
+| SIP over UDP, single thread | 347 KB | 177 KB | 379 KB |
+| SIP over UDP, threads | 355 KB | 207 KB | 411 KB |
+| SIP over TLS, single thread | 455 KB | 299 KB | 498 KB |
+| SIP over TLS, threads | 465 KB | 329 KB | 531 KB |
 
 Most of the RAM is what the configuration sets aside rather than pjproject's own data: the heap arena for pjlib's pools, the kernel heap the media thread's stack comes from in the threaded build, and about 80 KB of network buffers, most of it the receive pool for four INVITEs at once (the LAN9118 note under Known limitations). The image is the same size however many calls are active, since calls draw on the arena at run time.
 
@@ -63,7 +63,7 @@ On the NUCLEO-H563ZI the heap behaves as on the emulator: the same pools from th
 | Build | Flash | RAM | Heap peak, four calls | Same on AN521 | Arena |
 |---|---|---|---|---|---|
 | SIP over UDP, single thread | 364 KB | 390 KB | 224 KB | 224 KB | 244 KB |
-| SIP over UDP, threads | 372 KB | 422 KB | 236 KB | 236 KB | 257 KB |
+| SIP over UDP, threads | 373 KB | 422 KB | 236 KB | 236 KB | 257 KB |
 | SIP over TLS, single thread | 470 KB | 509 KB | 284 KB | 284 KB | 299 KB |
 | SIP over TLS, threads | 479 KB | 542 KB | 297 KB | 297 KB | 312 KB |
 
@@ -91,7 +91,7 @@ pjsua-lib is supported, with [simple_pjsua](pjsip-apps/src/samples/simple_pjsua.
 | simple_pjsua, AN521 | 621 KB | 389 KB |
 | simple_pjsua, NUCLEO-H563ZI | 638 KB | 400 KB |
 | embedded_ua over UDP with threads, AN521 | 355 KB | 411 KB |
-| embedded_ua over UDP with threads, NUCLEO-H563ZI | 372 KB | 422 KB |
+| embedded_ua over UDP with threads, NUCLEO-H563ZI | 373 KB | 422 KB |
 
 The extra flash is pjsua-lib itself: presence, REFER, instant messaging, the conference bridge, the players and recorders and the rest of its API. The image has less RAM only because it is sized for one call where embedded_ua's is sized for four: a 144 KB heap arena, a 64 KB kernel heap for three 20 KB thread stacks, and 9 KB of static pjsua-lib state with the preset's limits (section 3). Where the RAM goes at run time, from the heap statistics the sample logs every ten seconds when built with `CONFIG_SYS_HEAP_RUNTIME_STATS=y`, the same bytes on the AN521 and on the board:
 
@@ -544,7 +544,7 @@ The sample has no certificate of its own, so it cannot accept TLS connections: t
 embedded_ua has no console input. Send it a SIP MESSAGE (in pjsua: use `i`) with one of these bodies:
 
 - **`call <uri>`** makes it place a call,
-- **`mem`** logs its pool usage (and the C heap, when built with `CONFIG_SYS_HEAP_RUNTIME_STATS=y`),
+- **`mem`** logs its pool usage and the C heap (from `CONFIG_SYS_HEAP_RUNTIME_STATS=y`, which the sample's `prj.conf` sets),
 - **`quit`** ends every call, unregisters and exits.
 
 The commands are not authenticated: anyone who can send a MESSAGE to the sample's SIP port can end it or make it place calls, as embedded_ua.c lists among its limitations.
@@ -641,7 +641,7 @@ The "CI Zephyr" workflow ([`.github/workflows/ci-zephyr.yml`](.github/workflows/
 - the same built for the AN521, where the link fails when an image outgrows 640 KB of RAM
 - pjlib-test run on native_sim, single threaded
 - pjlib-test run on native_sim, with threads
-- the footprint check: embedded_ua's UDP build for the AN521 with the self-call overlay (no registration, no DHCP, heap statistics on: a few KB smaller than the image in "Footprint"), run under QEMU with two calls to itself, and its flash, RAM and heap peak compared with the target's entry in [`zephyr/ci-footprint-limits.json`](zephyr/ci-footprint-limits.json) by [`zephyr/scripts/footprint_check.py`](zephyr/scripts/footprint_check.py); growth beyond 2% fails the job, and a change that legitimately grows the image updates the entry with the JSON the check prints
+- the footprint check: embedded_ua's UDP build for the AN521 with the self-call overlay (no registration, no DHCP: a few KB smaller than the image in "Footprint"), run under QEMU with two calls to itself, and its flash, RAM and heap peak compared with the target's entry in [`zephyr/ci-footprint-limits.json`](zephyr/ci-footprint-limits.json) by [`zephyr/scripts/footprint_check.py`](zephyr/scripts/footprint_check.py); growth beyond 2% fails the job, and a change that legitimately grows the image updates the entry with the JSON the check prints
 
 The other suites are built but not run: what Zephyr does differently they found once, and those things are fixed in the tests. What a library change breaks on Zephyr afterwards is the build, a call into something its libc or POSIX layer lacks, or the footprint, and the builds catch both in a fraction of the time the suites take.
 

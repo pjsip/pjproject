@@ -31,7 +31,8 @@
  *  - SIP user agent (RFC 3261), both making and receiving calls.
  *  - Optional registration, with refresh, retry and un-registration.
  *  - Digest authentication, answering 401/407 on REGISTER and INVITE.
- *  - Multiple concurrent calls (4 by default); any beyond get 486.
+ *  - Multiple concurrent calls (4 by default); any beyond get 486, as
+ *    does a call while the heap is too low for it.
  *  - Incoming calls answered automatically, with 180 then 200.
  *  - Reliable provisional responses with PRACK (RFC 3262).
  *  - Mid-call offer/answer in re-INVITE and UPDATE (RFC 3311).
@@ -213,6 +214,13 @@
  */
 #ifndef CONFIG_EMBUA_JB_SIZE
 #  define CONFIG_EMBUA_JB_SIZE              (-1)
+#endif
+
+/* The free heap a new call needs, in bytes; with less, the call is refused
+ * (see create_call()). Only where heap_free() can tell; 0 disables it.
+ */
+#ifndef CONFIG_EMBUA_CALL_MIN_MEM
+#  define CONFIG_EMBUA_CALL_MIN_MEM         (64*1024)
 #endif
 
 /* Run-time log level. Each line goes out from the thread that logs it, so
@@ -503,6 +511,20 @@ int malloc_runtime_stats_get(struct sys_memory_stats *stats);
 extern struct k_heap _system_heap;
 #  endif
 #endif /* __ZEPHYR__ */
+
+/* Free bytes in the heap the pools come from, or -1 where the platform
+ * cannot tell: the one function to port for the check in create_call().
+ */
+static long heap_free(void)
+{
+#if defined(__ZEPHYR__) && defined(CONFIG_SYS_HEAP_RUNTIME_STATS)
+    struct sys_memory_stats st;
+
+    if (malloc_runtime_stats_get(&st) == 0)
+        return (long)st.free_bytes;
+#endif
+    return -1;
+}
 
 static void dump_heap(void)
 {
@@ -1177,6 +1199,7 @@ static pj_status_t create_call(const pjmedia_sdp_session *rem_sdp,
 #endif
     pjmedia_transport *udp_tp;
     pjmedia_sdp_session *sdp;
+    long avail;
     int i;
     pj_status_t status;
 
@@ -1188,6 +1211,17 @@ static pj_status_t create_call(const pjmedia_sdp_session *rem_sdp,
     }
     if (call == NULL)
         return PJ_ETOOMANY;
+
+    /* Refuse the call now if the heap is too low for it: a pool that
+     * cannot grow while the call is set up throws an exception that
+     * nothing on that path handles.
+     */
+    avail = heap_free();
+    if (avail >= 0 && avail < CONFIG_EMBUA_CALL_MIN_MEM) {
+        PJ_LOG(3,(THIS_FILE, "Call refused: %ld bytes of heap free, a call "
+                  "needs %d", avail, (int)CONFIG_EMBUA_CALL_MIN_MEM));
+        return PJ_ENOMEM;
+    }
 
     pj_bzero(call, sizeof(*call));
     call->pool = pj_pool_create(&g.cp.factory, "call%p", 512, 512, NULL);
@@ -1483,7 +1517,7 @@ static pj_bool_t on_rx_request( pjsip_rx_data *rdata )
     rem_sdp = pjsip_rdata_get_sdp_info(rdata)->sdp;
 
     status = create_call(rem_sdp, &call, &local_sdp);
-    if (status == PJ_ETOOMANY) {
+    if (status == PJ_ETOOMANY || status == PJ_ENOMEM) {
         RESPOND_ERR(PJSIP_SC_BUSY_HERE);
     } else if (status != PJ_SUCCESS) {
         /* Typically the offer is not SRTP capable. */

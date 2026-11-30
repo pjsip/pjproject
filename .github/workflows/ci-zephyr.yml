@@ -127,7 +127,7 @@ jobs:
         path: twister-out/**/*.log
 
   # Footprint: embedded_ua's UDP build for the AN521 with the self-call
-  # overlay (no registration, no DHCP, heap statistics on), run under QEMU
+  # overlay (no registration, no DHCP), run under QEMU
   # with two calls to itself (EMBUA_SELF_CALLS, no network beyond loopback),
   # and its flash, RAM and heap peak compared with its entry in
   # zephyr/ci-footprint-limits.json. Growth beyond 2% fails; the entry is

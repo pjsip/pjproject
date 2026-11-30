@@ -40,6 +40,18 @@ config EMBUA_JB_SIZE
 	  14 bytes per millisecond, comes out of each call's stream pool.
 	  200 ms suits a LAN; pjmedia's own default is 500 ms.
 
+config EMBUA_CALL_MIN_MEM
+	int "Free heap a new call needs, in bytes"
+	range 0 1048576
+	default 65536
+	help
+	  A call, made or received, is refused (486 for an incoming one)
+	  while the C library heap has less than this free, since running
+	  out of heap partway through setting a call up is fatal. A call
+	  takes up to 61 KB while it is answered and 46 KB once it is
+	  established. Needs CONFIG_SYS_HEAP_RUNTIME_STATS, which prj.conf
+	  sets; 0 disables the check.
+
 config EMBUA_LOG_LEVEL
 	int "Log level"
 	range 0 6
@@ -91,7 +103,10 @@ endmenu
 # own bookkeeping and fragmentation (at the bare peak the fourth call
 # fails with "No memory"). Threads add per-object locks and the
 # pre-allocated I/O queue keys, TLS the record buffers and the retained
-# messages of its connection.
+# messages of its connection. It has no room for what earlier calls leave
+# behind: an ended call still holds about 23 KB until its transactions have
+# timed out, 32 s over UDP. With that in the way a new call is refused
+# (EMBUA_CALL_MIN_MEM) rather than run out of heap.
 config COMMON_LIBC_MALLOC_ARENA_SIZE
 	default 319488 if PJPROJECT_TLS && PJPROJECT_THREADS
 	default 306176 if PJPROJECT_TLS
