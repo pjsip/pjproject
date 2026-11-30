@@ -155,7 +155,11 @@ struct pj_dns_async_query
 {
     PJ_DECL_LIST_MEMBER(pj_dns_async_query);    /**< List member.           */
 
+    /* Kept when the node is recycled, see alloc_qnode() */
     pj_dns_resolver     *resolver;      /**< The resolver instance.         */
+    pj_timer_entry       timer_entry;   /**< Timer to manage timeouts       */
+
+    /* Cleared when the node is recycled, from here on */
     pj_uint16_t          id;            /**< Transaction ID.                */
 
     unsigned             transmit_cnt;  /**< Number of transmissions.       */
@@ -163,7 +167,6 @@ struct pj_dns_async_query
     struct res_key       key;           /**< Key to index this query.       */
     pj_hash_entry_buf    hbufid;        /**< Hash buffer 1                  */
     pj_hash_entry_buf    hbufkey;       /**< Hash buffer 2                  */
-    pj_timer_entry       timer_entry;   /**< Timer to manage timeouts       */
     struct sys_fallback_state sys;      /**< System resolver fallback.      */
     unsigned             options;       /**< Query options.                 */
     void                *user_data;     /**< Application data.              */
@@ -920,15 +923,26 @@ static pj_dns_async_query *alloc_qnode(pj_dns_resolver *resolver,
     options |= resolver->settings.options;
 
     if (!pj_list_empty(&resolver->query_free_nodes)) {
+        pj_size_t kept;
+
         q = resolver->query_free_nodes.next;
         pj_list_erase(q);
-        pj_bzero(q, sizeof(*q));
+
+        /* A timeout callback of its previous query may still read the
+         * resolver and the timer entry's data without the lock (see
+         * on_timeout()), so only the fields from id on are cleared. The
+         * others never change: pj_timer_entry_init() below writes back the
+         * same callback and data.
+         */
+        kept = (pj_size_t)((char*)&q->id - (char*)q);
+        pj_bzero((char*)q + kept, sizeof(*q) - kept);
     } else {
         q = PJ_POOL_ZALLOC_T(resolver->pool, pj_dns_async_query);
+        q->resolver = resolver;
     }
+    pj_timer_entry_init(&q->timer_entry, 0, q, &on_timeout);
 
     /* Init query */
-    q->resolver = resolver;
     q->options = options;
     q->user_data = user_data;
     q->cb = cb;
@@ -1051,8 +1065,6 @@ static pj_status_t transmit_query(pj_dns_resolver *resolver,
     /* Start retransmit/timeout timer for the query */
     pj_assert(q->timer_entry.id == 0);
     q->timer_entry.id = 1;
-    q->timer_entry.user_data = q;
-    q->timer_entry.cb = &on_timeout;
 
     delay.sec = 0;
     delay.msec = resolver->settings.qretr_delay;
@@ -2516,6 +2528,7 @@ static void on_timeout( pj_timer_heap_t *timer_heap,
 
     PJ_UNUSED_ARG(timer_heap);
 
+    /* Unlocked: the node may have been recycled, but these never change */
     q = (pj_dns_async_query *) entry->user_data;
     resolver = q->resolver;
 
