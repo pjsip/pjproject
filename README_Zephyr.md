@@ -34,7 +34,11 @@ The preset builds G.711 only; G.722 and the resampler are a `config_site.h` sett
 
 ## Footprint
 
-The sizes of the whole embedded_ua image on the AN521, Zephyr and its network stack included, for the four ways the sample builds, G.711 with SDES-SRTP, at `-Os`, Zephyr's default optimisation level ("Optimisation level" below). How to read them:
+The sizes of the whole embedded_ua image on the AN521, Zephyr and its network stack included, for the four ways the sample builds, G.711 with SDES-SRTP, at `-Os`, Zephyr's default optimisation level ("Optimisation level" below).
+
+**A call in these figures carries its media end to end.** What arrives is decrypted from SRTP, put through the jitter buffer and decoded to PCM, and PCM is encoded, packetised and encrypted as SRTP on the way out. Only the sound device is absent: the sample loops the decoded PCM back to the encoder.
+
+How to read them:
 
 - The figures are the FLASH and RAM lines that `west build` prints at the end of the link, rounded to KB.
 - RAM is the static allocation: data and BSS, including the heap arena, the kernel heap and the thread stacks. pjproject's pools come out of the arena, so they are inside this number, not on top of it.
@@ -44,8 +48,8 @@ The sizes of the whole embedded_ua image on the AN521, Zephyr and its network st
 | Build | Flash | RAM, one call | RAM, four calls |
 |---|---|---|---|
 | SIP over UDP, single thread | 347 KB | 177 KB | 379 KB |
-| SIP over UDP, threads | 355 KB | 207 KB | 411 KB |
-| SIP over TLS, single thread | 455 KB | 299 KB | 498 KB |
+| SIP over UDP, threads | 356 KB | 207 KB | 411 KB |
+| SIP over TLS, single thread | 456 KB | 299 KB | 498 KB |
 | SIP over TLS, threads | 465 KB | 329 KB | 531 KB |
 
 Most of the RAM is what the configuration sets aside rather than pjproject's own data: the heap arena for pjlib's pools, the kernel heap the media thread's stack comes from in the threaded build, and about 80 KB of network buffers, most of it the receive pool for four INVITEs at once (the LAN9118 note under Known limitations). The image is the same size however many calls are active, since calls draw on the arena at run time.
@@ -90,10 +94,10 @@ pjsua-lib is supported, with [simple_pjsua](pjsip-apps/src/samples/simple_pjsua.
 |---|---|---|
 | simple_pjsua, AN521 | 621 KB | 389 KB |
 | simple_pjsua, NUCLEO-H563ZI | 638 KB | 400 KB |
-| embedded_ua over UDP with threads, AN521 | 355 KB | 411 KB |
+| embedded_ua over UDP with threads, AN521 | 356 KB | 411 KB |
 | embedded_ua over UDP with threads, NUCLEO-H563ZI | 373 KB | 422 KB |
 
-The extra flash is pjsua-lib itself: presence, REFER, instant messaging, the conference bridge, the players and recorders and the rest of its API. The image has less RAM only because it is sized for one call where embedded_ua's is sized for four: a 144 KB heap arena, a 64 KB kernel heap for three 20 KB thread stacks, and 9 KB of static pjsua-lib state with the preset's limits (section 3). Where the RAM goes at run time, from the heap statistics the sample logs every ten seconds when built with `CONFIG_SYS_HEAP_RUNTIME_STATS=y`, the same bytes on the AN521 and on the board:
+The extra flash is pjsua-lib itself: presence, REFER, instant messaging, the conference bridge, the players and recorders and the rest of its API. About 65 KB of it is pjnath, the ICE, STUN and TURN library, which pjsua-lib links in and embedded_ua does not use at all. The image has less RAM only because it is sized for one call where embedded_ua's is sized for four: a 176 KB heap arena, which covers the 157 KB peak of a second call set up through a proxy while the first still holds 23 KB, a 64 KB kernel heap for three 20 KB thread stacks, and 9 KB of static pjsua-lib state with the preset's limits (section 3). Where the RAM goes at run time, from the heap statistics the sample logs every ten seconds when built with `CONFIG_SYS_HEAP_RUNTIME_STATS=y`, the same bytes on the AN521 and on the board:
 
 | State | Heap arena in use | Arena peak so far | Kernel heap in use |
 |---|---|---|---|
@@ -573,7 +577,7 @@ What pjsua-lib needed, beyond what an application on pjsip needs:
 - `PJSIP_MAX_MODULE` 32, set by the sample's CMakeLists for its build: pjsua-lib registers 20 modules where the preset allows 16, enough for an application on pjsip, the recommended way on a small target.
 - In the preset, `PJMEDIA_CONF_THREADS` 1, as the parallel conference bridge would start three more threads on a single core, and `PJSUA_DEFAULT_CLOCK_RATE` 8000, as the bridge runs at G.711's rate since the preset builds no resampler (16000 for G.722).
 - The preset's limits on pjsua-lib's static state, one object with an array per limit: at the desktop defaults (8 accounts, 256 buddies, 32 players and recorders) it is 195 KB on a Cortex-M; with the preset's 1 account, 2 buddies, 2 players and 2 recorders it is 9 KB. The echo canceller is off, as the preset builds none and the null sound device has nothing to cancel.
-- Heaps sized from measurements with one G.711 call, as embedded_ua's: a 144 KB arena and a 64 KB kernel heap for the three stacks. What they hold at each stage of a call, and the image sizes, are in "Footprint". Built with `CONFIG_SYS_HEAP_RUNTIME_STATS=y`, the sample logs both heaps' use and peak every ten seconds.
+- Heaps sized from measurements with one G.711 call, as embedded_ua's: a 176 KB arena and a 64 KB kernel heap for the three stacks. What they hold at each stage of a call, and the image sizes, are in "Footprint". Built with `CONFIG_SYS_HEAP_RUNTIME_STATS=y`, the sample logs both heaps' use and peak every ten seconds.
 
 ## 4. Run on a Cortex-M33 under QEMU
 
@@ -885,7 +889,7 @@ To change any of this, add to the same file. The codec, logging, I/O queue, SRTP
 #ifdef __ZEPHYR__
 #   define PJMEDIA_HAS_G722_CODEC 1    /* G.722 as well as G.711 */
 #   define PJMEDIA_RESAMPLE_IMP PJMEDIA_RESAMPLE_LIBRESAMPLE  /* needed to switch between the two mid-call */
-#   define PJMEDIA_HAS_SRTP 0          /* plain RTP; libsrtp stays out of the image */
+#   define PJMEDIA_HAS_SRTP 0          /* plain RTP; libsrtp stays out of the image. embedded_ua then needs CONFIG_EMBUA_USE_SRTP=0 */
 #   define PJ_LOG_MAX_LEVEL 3          /* info and below */
 #   define PJ_IOQUEUE_MAX_HANDLES 32   /* CONFIG_ZVFS_OPEN_MAX must be at least this */
 
@@ -905,7 +909,7 @@ The test applications in `zephyr/tests` need larger limits than the preset's, a 
 
 The sample's build settings are `CONFIG_EMBUA_*` macros that `embedded_ua.c` reads on every platform; on Zephyr they are options in the sample's Kconfig, set in `prj.conf`, in menuconfig or with `-DCONFIG_...` on the west command line, each described there. Three things the help text cannot say:
 
-- `CONFIG_EMBUA_AUDIO_CODEC` set to G.722 also needs `PJMEDIA_HAS_G722_CODEC` in `config_site.h`; the codec, SRTP, transport and media thread options follow the `CONFIG_PJPROJECT_*` options by default.
+- `CONFIG_EMBUA_AUDIO_CODEC` set to G.722 also needs `PJMEDIA_HAS_G722_CODEC` in `config_site.h`; the transport and media thread options follow `CONFIG_PJPROJECT_TLS` and `CONFIG_PJPROJECT_THREADS` by default, while SRTP is on unless `CONFIG_EMBUA_USE_SRTP=0`, which a build with `PJMEDIA_HAS_SRTP` 0 must set.
 - `CONFIG_EMBUA_LOG_LEVEL` above 3 stalls the media while a call is set up on a slow UART: each line is written to the console by the thread that logs it.
 - The on/off settings are ints rather than Kconfig bools, so that the macro is always defined. Without registration the sample is reached at `sip:<address>:55060`.
 
@@ -932,7 +936,7 @@ Random numbers come from Zephyr's `sys_rand32_get()` rather than the C library's
 - IPv6 is disabled on Zephyr.
 - QEMU's MPS2 boards drop full-size Ethernet frames: Zephyr's `smsc911x` driver rounds the frame length up before subtracting the checksum, asks for a buffer two bytes larger than the network stack allows for a 1514-byte frame, and the frame is lost. The first fragment of a SIP INVITE is such a frame. Until the driver is fixed, keep the host side of the TAP at MTU 1400 so that every frame is smaller; the `pjproject-target` snippet caps the guest's own IPv4 MTU at 1400 as well, so that nothing it sends is larger either, while `prj.conf` keeps 1500 for real hardware. Real hardware and native_sim are not affected.
 - QEMU's LAN9118 model stops delivering usable frames once the driver has skipped one: when Zephyr's `smsc911x` driver cannot get a receive buffer it tells the controller to skip the frame, and the model's FIFO accounting does not follow (the `RX_DP_CTRL` handler in QEMU's `hw/net/lan9118.c` leaves the packet size and the used count stale). On QEMU the receive pools must therefore never run dry, and several INVITEs arriving within a second can drain them, each waiting in the pool, whole, while the main thread sets up the call before it. The sample's pool takes four at once with the help of `CONFIG_NET_IPV4_FRAGMENT_MAX_COUNT=2`, which serialises the burst two calls at a time. Logging every SIP message makes it worse. Real hardware drops the frame and carries on, and a pool of 40 packets and 80 buffers took the same burst on the NUCLEO-H563ZI (section 6).
-- The QEMU boards have no entropy device, so the sample uses Zephyr's test random generator, seeded from the timer so that each boot differs, and `pj_csrand_bytes()` draws from the same generator through `CONFIG_TEST_CSPRNG_GENERATOR`. Neither is a secure source; a real board must use its hardware RNG.
+- The QEMU boards have no entropy device, so the sample uses Zephyr's test random generator, seeded from the timer so that each boot differs, and `pj_csrand_bytes()` draws from the same generator through `CONFIG_TEST_CSPRNG_GENERATOR`. Neither is a secure source; a real board must use its hardware RNG. With the test generator `pj_csrand_bytes()` says so in the log the first time it is used.
 - QEMU's AN521 model clocks SysTick at 20 MHz, while Zephyr's board files declare the real board's 25 MHz. Left alone, the guest's clock runs at 80% of real time: the sample sends 40 RTP packets a second instead of 50, the audio from it breaks up, and pjsua reports RTTs of half a second. The `pjproject-target` snippet therefore sets `CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=20000000` for that board; an application of your own gets it from the snippet, and must not have it on the hardware. The AN385 model and native_sim are not affected.
 - Even with the SysTick rate corrected, the AN521 guest's clock runs slightly slow under QEMU and the guest logs "Frame lost, recovered!" about once a second during a call, with an occasional "Internal RTCP NTP clock skew detected". Nothing is lost: pjsua reports zero loss and the jitter buffer's summary shows `discard=0`. The guest reads frames a little slower than they arrive, so the jitter buffer discards one now and then and conceals the gap, which is what the message reports. The cause is QEMU's timer model losing time when the host deschedules the emulator; it goes away with periodic kernel ticks (`CONFIG_TICKLESS_KERNEL=n` and `CONFIG_SYS_CLOCK_TICKS_PER_SEC=1000`), which the sample does not set because real hardware runs tickless.
 - Logging at a `PJ_LOG_MAX_LEVEL` below 5 produces a few unused-variable warnings in pjproject's own code. They are harmless.

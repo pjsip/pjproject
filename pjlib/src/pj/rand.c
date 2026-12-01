@@ -54,6 +54,7 @@
        defined(CONFIG_TEST_CSPRNG_GENERATOR)
 #       define CSRAND_ZEPHYR    1
 #       include <zephyr/random/random.h>
+#       include <pj/log.h>
 #   endif
 #elif defined(PJ_HAS_GETRANDOM) && PJ_HAS_GETRANDOM != 0
     /* /dev/urandom stays as the fallback for kernels without the syscall */
@@ -160,7 +161,18 @@ static pj_status_t getrandom_fill(pj_uint8_t *p, pj_size_t len)
 #if defined(CSRAND_ZEPHYR)
 static pj_status_t zephyr_fill(pj_uint8_t *p, pj_size_t len)
 {
-    int rc = sys_csrand_get(p, len);
+    int rc;
+#if defined(CONFIG_TEST_CSPRNG_GENERATOR)
+    static pj_bool_t warned;
+
+    if (!warned) {
+        warned = PJ_TRUE;
+        PJ_LOG(2,("rand.c", "Warning: pj_csrand_bytes() draws from Zephyr's "
+                  "test generator, which is not secure"));
+    }
+#endif
+
+    rc = sys_csrand_get(p, len);
     return (rc == 0) ? PJ_SUCCESS : PJ_RETURN_OS_ERROR(-rc);
 }
 #endif

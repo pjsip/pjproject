@@ -128,6 +128,11 @@
  * e.g. -DCONFIG_EMBUA_USE_SRTP=0. On Zephyr they are the sample's Kconfig
  * options, which always define them, so the defaults here apply elsewhere.
  */
+#if defined(EMBUA_AUDIO_CODEC) || defined(EMBUA_USE_SRTP) || \
+    defined(EMBUA_SIP_TRANSPORT) || defined(EMBUA_USE_MEDIA_THREAD) || \
+    defined(EMBUA_USE_REGISTRATION)
+#  error The EMBUA_ settings are now CONFIG_EMBUA_, e.g. CONFIG_EMBUA_USE_SRTP
+#endif
 
 /* Audio codec: G.711 (PCMU and PCMA) or G.722. */
 #ifndef CONFIG_EMBUA_AUDIO_CODEC

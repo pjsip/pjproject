@@ -89,8 +89,8 @@ config EMBUA_HOST_TAP_IFACE
 	default "zeth"
 	help
 	  The host side of the emulated Ethernet link, created once with
-	  "ip tuntap add dev zeth mode tap". Used by "west build -t run" on
-	  the QEMU MPS2 boards; native_sim takes it from its devicetree.
+	  "ip tuntap add dev zeth mode tap". Used by run-qemu.sh on the
+	  QEMU MPS2 boards; native_sim takes it from its devicetree.
 
 endmenu
 

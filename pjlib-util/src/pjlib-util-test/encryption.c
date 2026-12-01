@@ -65,7 +65,8 @@ static void digest_to_hex(const pj_uint8_t digest[PJ_SHA1_DIGEST_SIZE],
 
 static int sha1_test1(void)
 {
-    enum { MILLION = 1000000, BLOCK = 1000 };
+    enum { MILLION = 1000000,
+           BLOCK = (PJTEST_TARGET_RAM_KB >= 16 * 1024) ? MILLION : 1000 };
     int k;
     pj_sha1_context context;
     pj_uint8_t digest[20];
@@ -99,8 +100,8 @@ static int sha1_test1(void)
         return -20;
     }
 
-    /* million 'a' test, using a block fed a thousand times: a small board
-     * has no room for a million-byte one
+    /* million 'a' test, using block: the whole million at once, or where
+     * the RAM has no room for that, a smaller block fed many times
      */
     pool = pj_pool_create(mem, "sha1test", BLOCK + 256, 512, NULL);
     block = (pj_uint8_t*)pj_pool_alloc(pool, BLOCK);

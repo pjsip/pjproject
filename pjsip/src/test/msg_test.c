@@ -2093,6 +2093,12 @@ static int hdr_test(void)
             PJ_LOG(3,(THIS_FILE, "    error parsing header %s: %s", test->hname, test->hcontent));
             return -500;
         }
+        if (test->flags & HDR_FLAG_PARSE_FAIL) {
+            PJ_LOG(3,(THIS_FILE, "    header %s should not parse: %s",
+                      test->hname, test->hcontent));
+            pj_pool_release(pool);
+            return -501;
+        }
 
         /* Test the parsing result */
         if (test->test && (rc=test->test(parsed_hdr1)) != 0) {

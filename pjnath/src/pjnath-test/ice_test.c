@@ -177,9 +177,11 @@ static void set_stun_turn_cfg(struct ice_ept *ept,
 
         ice_cfg->stun_tp[stun_idx].af = GET_AF(use_ipv6);
         /* Host candidates come from this entry when it is set, so the
-         * loopback setting below must be mirrored here.
+         * host settings below must be mirrored here.
          */
         ice_cfg->stun_tp[stun_idx].loop_addr = (ept->cfg.enable_host != 0);
+        if (ept->cfg.enable_host == 0)
+            ice_cfg->stun_tp[stun_idx].max_host_cands = 0;
     }
     ice_cfg->stun.af = GET_AF(use_ipv6);
     if (ept->cfg.enable_host == 0) {    

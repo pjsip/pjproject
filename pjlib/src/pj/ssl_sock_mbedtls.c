@@ -770,6 +770,10 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
 #if MBEDTLS_VERSION_MAJOR < 4
     const char *pers = "ssl_client";
 #endif
+#if defined(MBEDTLS_VERSION_C) && MBEDTLS_VERSION_MAJOR < 4
+    /* version.h: 18 bytes at most, including the terminating null */
+    char version[24];
+#endif
 
     /* Suppress warnings */
     PJ_UNUSED_ARG(circ_reset);
@@ -789,7 +793,18 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
         return status;
     }
 
+    /* The library's version where it is built with the function, else the
+     * headers'
+     */
+#if !defined(MBEDTLS_VERSION_C)
     PJ_LOG(4, (THIS_FILE, "Mbed TLS version %s", MBEDTLS_VERSION_STRING_FULL));
+#elif MBEDTLS_VERSION_MAJOR >= 4
+    PJ_LOG(4, (THIS_FILE, "Mbed TLS version %s",
+               mbedtls_version_get_string_full()));
+#else
+    mbedtls_version_get_string_full(version);
+    PJ_LOG(4, (THIS_FILE, "Mbed TLS version %s", version));
+#endif
 
 #ifdef MBEDTLS_PSA_CRYPTO_C
     status = psa_init();
