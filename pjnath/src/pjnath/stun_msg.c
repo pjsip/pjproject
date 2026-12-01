@@ -2551,8 +2551,7 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             } else {
                 if (has_fingerprint) {
                     /* Another attribute is found which is not FINGERPRINT
-                     * after FINGERPRINT. Note that non-FINGERPRINT is
-                     * allowed to appear after M-I
+                     * after FINGERPRINT.
                      */
                     if (p_response) {
                         pj_stun_msg_create_response(pool, msg,

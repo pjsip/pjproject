@@ -989,19 +989,102 @@ static int decode_short_pdu_test(void)
 }
 
 
-/* Attributes appended after MESSAGE-INTEGRITY must be ignored */
+#define TAMPER_BUF_LEN  500
+
+/* Build an authenticated Binding request, then append an attribute right
+ * after MESSAGE-INTEGRITY and grow the message length by those four bytes.
+ * The HMAC still matches, since it only covers the message up to the end of
+ * MESSAGE-INTEGRITY. That is both what an on-path attacker can do without
+ * holding the key and what a sender ignoring RFC 5389 section 15.4 emits.
+ * An attr_type of zero appends nothing.
+ */
+static int append_after_msgint(pj_pool_t *pool, unsigned attr_type,
+                               pj_bool_t fingerprint, pj_uint8_t *packet,
+                               pj_size_t *p_len, unsigned *p_attr_cnt)
+{
+    pj_stun_msg *msg;
+    pj_uint8_t *pos;
+    pj_size_t len;
+    unsigned body_len;
+    pj_uint32_t crc;
+    pj_status_t rc;
+
+    rc = pj_stun_msg_create(pool, PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
+                            NULL, &msg);
+    rc += pj_stun_msg_add_string_attr(pool, msg, PJ_STUN_ATTR_USERNAME,
+                                      &USERNAME);
+    rc += pj_stun_msg_add_uint_attr(pool, msg, PJ_STUN_ATTR_PRIORITY, 1);
+    rc += pj_stun_msg_add_msgint_attr(pool, msg);
+    if (fingerprint) {
+        rc += pj_stun_msg_add_uint_attr(pool, msg,
+                                        PJ_STUN_ATTR_FINGERPRINT, 0);
+    }
+    rc += pj_stun_msg_encode(msg, packet, TAMPER_BUF_LEN, 0, &PASSWORD, &len);
+    if (rc != PJ_SUCCESS)
+        return -1;
+
+    *p_attr_cnt = msg->attr_count;
+    *p_len = len;
+
+    if (attr_type == 0)
+        return 0;
+
+    /* FINGERPRINT, when present, has to stay last */
+    pos = packet + len - (fingerprint ? 8 : 0);
+    if (fingerprint)
+        pj_memmove(pos + 4, pos, 8);
+    pos[0] = (pj_uint8_t)(attr_type >> 8);
+    pos[1] = (pj_uint8_t)(attr_type & 0xFF);
+    pos[2] = 0;
+    pos[3] = 0;
+    len += 4;
+
+    body_len = ((packet[2] << 8) | packet[3]) + 4;
+    packet[2] = (pj_uint8_t)(body_len >> 8);
+    packet[3] = (pj_uint8_t)(body_len & 0xFF);
+
+    if (fingerprint) {
+        /* CRC32 is not keyed, so FINGERPRINT can be recalculated */
+        crc = pj_crc32_calc(packet, len - 8) ^ 0x5354554eL;
+        packet[len-4] = (pj_uint8_t)(crc >> 24);
+        packet[len-3] = (pj_uint8_t)((crc >> 16) & 0xFF);
+        packet[len-2] = (pj_uint8_t)((crc >> 8) & 0xFF);
+        packet[len-1] = (pj_uint8_t)(crc & 0xFF);
+    }
+
+    *p_len = len;
+    return 0;
+}
+
+
+/* An attribute after MESSAGE-INTEGRITY must be ignored, and ignoring it
+ * must not break authentication of the part the HMAC does cover.
+ */
 static int attr_after_msgint(void)
 {
-    pj_pool_t *pool = pj_pool_create(mem, NULL, 1000, 1000, NULL);
-    pj_stun_msg *msg0, *msg1;
-    pj_uint8_t packet[500];
+    struct {
+        const char *title;
+        unsigned    attr_type;
+        pj_bool_t   fingerprint;
+    } cases[] = {
+        { "nothing appended",                   0,      PJ_FALSE },
+        { "USE-CANDIDATE",                      0x0025, PJ_FALSE },
+        { "USE-CANDIDATE before FINGERPRINT",   0x0025, PJ_TRUE  },
+        { "unknown comprehension-required",     0x0040, PJ_FALSE },
+        { "unknown comprehension-optional",     0x8040, PJ_FALSE }
+    };
+    pj_pool_t *pool;
+    pj_stun_msg *msg;
     pj_stun_auth_cred cred;
-    unsigned attr_cnt, body_len;
+    pj_uint8_t packet[TAMPER_BUF_LEN];
+    unsigned i, attr_cnt;
     pj_size_t len;
     pj_status_t rc;
     int ret = 0;
 
     PJ_LOG(3,(THIS_FILE, "  attribute after MESSAGE-INTEGRITY"));
+
+    pool = pj_pool_create(mem, NULL, 1000, 1000, NULL);
 
     pj_bzero(&cred, sizeof(cred));
     cred.type = PJ_STUN_AUTH_CRED_STATIC;
@@ -1009,91 +1092,47 @@ static int attr_after_msgint(void)
     cred.data.static_cred.data_type = PJ_STUN_PASSWD_PLAIN;
     cred.data.static_cred.data = PASSWORD;
 
-    rc = pj_stun_msg_create(pool, PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
-                            NULL, &msg0);
-    rc += pj_stun_msg_add_string_attr(pool, msg0, PJ_STUN_ATTR_USERNAME,
-                                      &USERNAME);
-    rc += pj_stun_msg_add_uint_attr(pool, msg0, PJ_STUN_ATTR_PRIORITY, 1);
-    rc += pj_stun_msg_add_msgint_attr(pool, msg0);
-    rc += pj_stun_msg_encode(msg0, packet, sizeof(packet), 0, &PASSWORD, &len);
-    if (rc != PJ_SUCCESS) {
-        ret = -4420;
-        goto on_return;
-    }
-    attr_cnt = msg0->attr_count;
+    for (i=0; i<PJ_ARRAY_SIZE(cases); ++i) {
+        PJ_LOG(3,(THIS_FILE, "    %s", cases[i].title));
 
-    /* The untampered message authenticates */
-    rc = pj_stun_msg_decode(pool, packet, len,
-                            PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
-                            &msg1, NULL, NULL);
-    if (rc != PJ_SUCCESS || msg1->attr_count != attr_cnt) {
-        ret = -4430;
-        goto on_return;
-    }
-    rc = pj_stun_authenticate_request(packet, (unsigned)len, msg1, &cred,
-                                      pool, NULL, NULL);
-    if (rc != PJ_SUCCESS) {
-        ret = -4440;
-        goto on_return;
-    }
+        if (append_after_msgint(pool, cases[i].attr_type,
+                                cases[i].fingerprint, packet, &len,
+                                &attr_cnt) != 0)
+        {
+            ret = -4420;
+            goto on_return;
+        }
 
-    /* Append an empty USE-CANDIDATE after MESSAGE-INTEGRITY and grow the
-     * message length by those four bytes, the way an attacker without the
-     * key would.
-     */
-    packet[len+0] = (pj_uint8_t)(PJ_STUN_ATTR_USE_CANDIDATE >> 8);
-    packet[len+1] = (pj_uint8_t)(PJ_STUN_ATTR_USE_CANDIDATE & 0xFF);
-    packet[len+2] = 0;
-    packet[len+3] = 0;
-    len += 4;
-    body_len = ((packet[2] << 8) | packet[3]) + 4;
-    packet[2] = (pj_uint8_t)(body_len >> 8);
-    packet[3] = (pj_uint8_t)(body_len & 0xFF);
+        rc = pj_stun_msg_decode(pool, packet, len,
+                                PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
+                                &msg, NULL, NULL);
+        if (rc != PJ_SUCCESS) {
+            PJ_LOG(1,(THIS_FILE, "      error: decode failed"));
+            ret = -4430;
+            goto on_return;
+        }
 
-    rc = pj_stun_msg_decode(pool, packet, len,
-                            PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
-                            &msg1, NULL, NULL);
-    if (rc != PJ_SUCCESS) {
-        ret = -4450;
-        goto on_return;
-    }
-    if (msg1->attr_count != attr_cnt ||
-        pj_stun_msg_find_attr(msg1, PJ_STUN_ATTR_USE_CANDIDATE, 0) != NULL)
-    {
-        PJ_LOG(3,(THIS_FILE, "    error: attribute after MESSAGE-INTEGRITY "
-                             "was not ignored"));
-        ret = -4460;
-        goto on_return;
-    }
-    rc = pj_stun_authenticate_request(packet, (unsigned)len, msg1, &cred,
-                                      pool, NULL, NULL);
-    if (rc == PJ_SUCCESS) {
-        PJ_LOG(3,(THIS_FILE, "    error: tampered message authenticated"));
-        ret = -4470;
-        goto on_return;
-    }
+        /* The appended attribute must not reach the application */
+        if (msg->attr_count != attr_cnt ||
+            (cases[i].attr_type &&
+             pj_stun_msg_find_attr(msg, cases[i].attr_type, 0) != NULL))
+        {
+            PJ_LOG(1,(THIS_FILE, "      error: attribute not ignored"));
+            ret = -4440;
+            goto on_return;
+        }
 
-    /* FINGERPRINT is the one attribute allowed after MESSAGE-INTEGRITY */
-    rc = pj_stun_msg_create(pool, PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
-                            NULL, &msg0);
-    rc += pj_stun_msg_add_string_attr(pool, msg0, PJ_STUN_ATTR_USERNAME,
-                                      &USERNAME);
-    rc += pj_stun_msg_add_msgint_attr(pool, msg0);
-    rc += pj_stun_msg_add_uint_attr(pool, msg0, PJ_STUN_ATTR_FINGERPRINT, 0);
-    rc += pj_stun_msg_encode(msg0, packet, sizeof(packet), 0, &PASSWORD, &len);
-    rc += pj_stun_msg_decode(pool, packet, len,
-                             PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
-                             &msg1, NULL, NULL);
-    if (rc != PJ_SUCCESS || msg1->attr_count != msg0->attr_count ||
-        pj_stun_msg_find_attr(msg1, PJ_STUN_ATTR_FINGERPRINT, 0) == NULL)
-    {
-        ret = -4480;
-        goto on_return;
+        /* The appended bytes lie outside the HMAC, so what the sender did
+         * authenticate still has to verify
+         */
+        rc = pj_stun_authenticate_request(packet, (unsigned)len, msg, &cred,
+                                          pool, NULL, NULL);
+        if (rc != PJ_SUCCESS) {
+            PJ_LOG(1,(THIS_FILE, "      error: authentication failed"));
+            ret = -4450;
+            goto on_return;
+        }
     }
-    rc = pj_stun_authenticate_request(packet, (unsigned)len, msg1, &cred,
-                                      pool, NULL, NULL);
-    if (rc != PJ_SUCCESS)
-        ret = -4490;
 
 on_return:
     pj_pool_release(pool);
