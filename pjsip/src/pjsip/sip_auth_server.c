@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -103,28 +103,35 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
          * we check anyway in case a client responds with a bad
          * one.
          */
-        PJ_ASSERT_RETURN(response_algorithm
-                && pjsip_auth_is_algorithm_supported(response_algorithm->algorithm_type),
-                PJSIP_EINVALIDALGORITHM);
+        if (!response_algorithm ||
+            !pjsip_auth_is_algorithm_supported(
+                                        response_algorithm->algorithm_type))
+        {
+            return PJSIP_EINVALIDALGORITHM;
+        }
 
         /*
          * Cred info type must be plain password or digest and if it's digest,
          * the algorithm must match the algorithm in the header.
          * We don't support the AKAv1-MD5 algorithm as a server.
          */
-        PJ_ASSERT_RETURN(PJSIP_CRED_DATA_IS_PASSWD(cred_info)
-                || (PJSIP_CRED_DATA_IS_DIGEST(cred_info)
-                && cred_info->algorithm_type == response_algorithm->algorithm_type),
-                PJSIP_EINVALIDALGORITHM);
+        if (!(PJSIP_CRED_DATA_IS_PASSWD(cred_info) ||
+              (PJSIP_CRED_DATA_IS_DIGEST(cred_info) &&
+               cred_info->algorithm_type ==
+                                        response_algorithm->algorithm_type)))
+        {
+            return PJSIP_EINVALIDALGORITHM;
+        }
 
-        /* Check that username and realm match. 
-         * These checks should have been performed before entering this
-         * function.
+        /* Check that username and realm match. The client controls the
+         * case of both, so a mismatch is an authentication failure and
+         * not a programming error.
          */
-        PJ_ASSERT_RETURN(pj_strcmp(&dig->username, &cred_info->username) == 0,
-                         PJ_EINVALIDOP);
-        PJ_ASSERT_RETURN(pj_strcmp(&dig->realm, &cred_info->realm) == 0,
-                         PJ_EINVALIDOP);
+        if (pj_strcmp(&dig->username, &cred_info->username) != 0 ||
+            pj_strcmp(&dig->realm, &cred_info->realm) != 0)
+        {
+            return PJ_EINVALIDOP;
+        }
 
         /* Prepare for our digest calculation. */
         digest.ptr = digest_buf;
@@ -155,7 +162,6 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
                PJ_SUCCESS : PJSIP_EAUTHINVALIDDIGEST;
 
     } else {
-        pj_assert(!"Unsupported authentication scheme");
         return PJSIP_EINVALIDAUTHSCHEME;
     }
 }
@@ -220,6 +226,7 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
 
     /* Check that algorithm is supported. */
     if (!algorithm || !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type)) {
+        *status_code = auth_srv->is_proxy ? 407 : 401;
         return PJSIP_EINVALIDALGORITHM;
     }
 

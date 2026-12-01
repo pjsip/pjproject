@@ -125,6 +125,7 @@ extern pj_caching_pool caching_pool;
 #define INCLUDE_PJSUA_PRES_TEST (INCLUDE_REGC_GROUP && PJSIP_TEST_HAS_PJSUA)
 #define INCLUDE_PJSUA_DNS_TEST  (INCLUDE_TRANSPORT_GROUP && PJSIP_TEST_HAS_PJSUA)
 #define INCLUDE_DLG_CORE_TEST   INCLUDE_MESSAGING_GROUP
+#define INCLUDE_AUTH_SRV_TEST   INCLUDE_MESSAGING_GROUP
 
 
 /* The tests */
@@ -147,6 +148,7 @@ int resolve_test(void);
 int srv_failover_test(void);
 int regc_test(void);
 int auth_async_test(void);
+int auth_srv_test(void);
 int pjsua_auth_test(void);
 int pjsua_call_test(void);
 int pjsua_late_sdp_offer_test(void);
