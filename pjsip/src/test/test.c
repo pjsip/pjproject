@@ -397,6 +397,10 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, txdata_test, 0);
 #endif
 
+#if INCLUDE_AUTH_SRV_TEST
+    UT_ADD_TEST(&test_app.ut_app, auth_srv_test, 0);
+#endif
+
 #if INCLUDE_DLG_CORE_TEST
     UT_ADD_TEST(&test_app.ut_app, dlg_core_test, 0);
     /* Exclusive, as it changes the resolver */

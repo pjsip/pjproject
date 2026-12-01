@@ -885,6 +885,7 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_init2(
  *                      following error codes:
  *                      - PJSIP_EAUTHNOAUTH
  *                      - PJSIP_EINVALIDAUTHSCHEME
+ *                      - PJSIP_EINVALIDALGORITHM
  *                      - PJSIP_EAUTHACCNOTFOUND
  *                      - PJSIP_EAUTHACCDISABLED
  *                      - PJSIP_EAUTHINVALIDREALM
