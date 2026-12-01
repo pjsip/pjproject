@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
  */
 #include <pjlib-util/resolver.h>
+#include "resolver_internal.h"
 #include <pjlib-util/errno.h>
 #include <pjlib-util/hmac_sha1.h>
 #include <pj/compat/socket.h>
@@ -154,7 +155,11 @@ struct pj_dns_async_query
 {
     PJ_DECL_LIST_MEMBER(pj_dns_async_query);    /**< List member.           */
 
+    /* Kept when the node is recycled, see alloc_qnode() */
     pj_dns_resolver     *resolver;      /**< The resolver instance.         */
+    pj_timer_entry       timer_entry;   /**< Timer to manage timeouts       */
+
+    /* Cleared when the node is recycled, from here on */
     pj_uint16_t          id;            /**< Transaction ID.                */
 
     unsigned             transmit_cnt;  /**< Number of transmissions.       */
@@ -162,11 +167,12 @@ struct pj_dns_async_query
     struct res_key       key;           /**< Key to index this query.       */
     pj_hash_entry_buf    hbufid;        /**< Hash buffer 1                  */
     pj_hash_entry_buf    hbufkey;       /**< Hash buffer 2                  */
-    pj_timer_entry       timer_entry;   /**< Timer to manage timeouts       */
     struct sys_fallback_state sys;      /**< System resolver fallback.      */
     unsigned             options;       /**< Query options.                 */
     void                *user_data;     /**< Application data.              */
     pj_dns_callback     *cb;            /**< Callback to be called.         */
+    pj_bool_t            cb_dropped;    /**< Callback is cleared without
+                                             anyone going to call it.       */
     struct query_head    child_head;    /**< Child queries list head.       */
     unsigned             cache_gen;     /**< cache_gen of the resolver when
                                              the query started.             */
@@ -376,6 +382,14 @@ static pj_status_t init_sock(pj_dns_resolver *resv)
     if (status != PJ_SUCCESS)
         return status;
 
+    /* Answers are delivered with the lock released, see on_read_complete().
+     * Without concurrency, the ioqueue may hold the key lock, which is that
+     * lock, around the callback.
+     */
+    status = pj_ioqueue_set_concurrency(resv->udp_key, PJ_TRUE);
+    if (status != PJ_SUCCESS)
+        return status;
+
     pj_ioqueue_op_key_init(&resv->udp_op_rx_key, sizeof(resv->udp_op_rx_key));
     pj_ioqueue_op_key_init(&resv->udp_op_tx_key, sizeof(resv->udp_op_tx_key));
 
@@ -420,6 +434,10 @@ static pj_status_t init_sock(pj_dns_resolver *resv)
     status = pj_ioqueue_register_sock2(resv->pool, resv->ioqueue,
                                        resv->udp6_sock, resv->grp_lock,
                                        resv, &socket_cb, &resv->udp6_key);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pj_ioqueue_set_concurrency(resv->udp6_key, PJ_TRUE);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -542,10 +560,21 @@ PJ_DEF(pj_status_t) pj_dns_resolver_create( pj_pool_factory *pf,
 
     /* Create the timer heap if one is not specified */
     if (resv->timer == NULL) {
+        pj_lock_t *timer_lock;
+
         resv->own_timer = PJ_TRUE;
         status = pj_timer_heap_create(pool, TIMER_SIZE, &resv->timer);
         if (status != PJ_SUCCESS)
             goto on_error;
+
+        /* Give the owned timer heap its own lock, so that
+         * pj_dns_resolver_handle_events() can poll it without holding the
+         * resolver group lock (see there).
+         */
+        status = pj_lock_create_simple_mutex(pool, name, &timer_lock);
+        if (status != PJ_SUCCESS)
+            goto on_error;
+        pj_timer_heap_set_lock(resv->timer, timer_lock, PJ_TRUE);
     }
 
     /* Create the ioqueue if one is not specified */
@@ -685,6 +714,8 @@ PJ_DEF(pj_status_t) pj_dns_resolver_destroy( pj_dns_resolver *resolver,
         pj_grp_lock_acquire(resolver->grp_lock);
         cb = q->cb;
         q->cb = NULL;
+        if (cb && !notify)
+            q->cb_dropped = PJ_TRUE;
         pj_grp_lock_release(resolver->grp_lock);
 
         if (notify && cb)
@@ -698,6 +729,8 @@ PJ_DEF(pj_status_t) pj_dns_resolver_destroy( pj_dns_resolver *resolver,
             pj_grp_lock_acquire(resolver->grp_lock);
             ccb = cq->cb;
             cq->cb = NULL;
+            if (ccb && !notify)
+                cq->cb_dropped = PJ_TRUE;
             pj_grp_lock_release(resolver->grp_lock);
 
             if (notify && ccb)
@@ -858,9 +891,19 @@ PJ_DEF(void) pj_dns_resolver_handle_events(pj_dns_resolver *resolver,
 {
     PJ_ASSERT_ON_FAIL(resolver, return);
 
-    pj_grp_lock_acquire(resolver->grp_lock);
-    pj_timer_heap_poll(resolver->timer, NULL);
-    pj_grp_lock_release(resolver->grp_lock);
+    /* The owned timer heap has its own lock (see create), so poll it
+     * without the resolver group lock: a timer callback may take a
+     * downstream lock (e.g. the TURN session lock) that a thread starting
+     * or cancelling a query holds. An external heap may have no lock, so
+     * keep serializing its poll with the resolver's timer operations.
+     */
+    if (resolver->own_timer) {
+        pj_timer_heap_poll(resolver->timer, NULL);
+    } else {
+        pj_grp_lock_acquire(resolver->grp_lock);
+        pj_timer_heap_poll(resolver->timer, NULL);
+        pj_grp_lock_release(resolver->grp_lock);
+    }
 
     pj_ioqueue_poll(resolver->ioqueue, timeout);
 }
@@ -880,18 +923,30 @@ static pj_dns_async_query *alloc_qnode(pj_dns_resolver *resolver,
     options |= resolver->settings.options;
 
     if (!pj_list_empty(&resolver->query_free_nodes)) {
+        pj_size_t kept;
+
         q = resolver->query_free_nodes.next;
         pj_list_erase(q);
-        pj_bzero(q, sizeof(*q));
+
+        /* A timeout callback of its previous query may still read the
+         * resolver and the timer entry's data without the lock (see
+         * on_timeout()), so only the fields from id on are cleared. The
+         * others never change: pj_timer_entry_init() below writes back the
+         * same callback and data.
+         */
+        kept = (pj_size_t)((char*)&q->id - (char*)q);
+        pj_bzero((char*)q + kept, sizeof(*q) - kept);
     } else {
         q = PJ_POOL_ZALLOC_T(resolver->pool, pj_dns_async_query);
+        q->resolver = resolver;
     }
+    pj_timer_entry_init(&q->timer_entry, 0, q, &on_timeout);
 
     /* Init query */
-    q->resolver = resolver;
     q->options = options;
     q->user_data = user_data;
     q->cb = cb;
+    q->cb_dropped = (cb == NULL);
     q->cache_gen = resolver->cache_gen;
     pj_list_init(&q->child_head);
 
@@ -1010,8 +1065,6 @@ static pj_status_t transmit_query(pj_dns_resolver *resolver,
     /* Start retransmit/timeout timer for the query */
     pj_assert(q->timer_entry.id == 0);
     q->timer_entry.id = 1;
-    q->timer_entry.user_data = q;
-    q->timer_entry.cb = &on_timeout;
 
     delay.sec = 0;
     delay.msec = resolver->settings.qretr_delay;
@@ -1879,11 +1932,24 @@ on_return:
 PJ_DEF(pj_status_t) pj_dns_resolver_cancel_query(pj_dns_async_query *query,
                                                  pj_bool_t notify)
 {
+    pj_dns_cancel_query_param prm;
+
+    pj_bzero(&prm, sizeof(prm));
+    prm.notify = notify;
+    return pj_dns_resolver_cancel_query2(query, &prm);
+}
+
+PJ_DEF(pj_status_t) pj_dns_resolver_cancel_query2(
+                                        pj_dns_async_query *query,
+                                        pj_dns_cancel_query_param *prm)
+{
     pj_grp_lock_t *grp_lock;
     pj_dns_callback *cb;
     void *user_data;
 
-    PJ_ASSERT_RETURN(query, PJ_EINVAL);
+    PJ_ASSERT_RETURN(query && prm, PJ_EINVAL);
+
+    prm->cb_busy = PJ_FALSE;
 
     grp_lock = query->resolver->grp_lock;
     pj_grp_lock_acquire(grp_lock);
@@ -1898,17 +1964,34 @@ PJ_DEF(pj_status_t) pj_dns_resolver_cancel_query(pj_dns_async_query *query,
     user_data = query->user_data;
     query->cb = NULL;
 
+    /* A callback which is neither pending nor dropped has been taken by a
+     * delivery site, which calls it without holding the lock.
+     */
+    if (cb)
+        query->cb_dropped = !prm->notify;
+    else if (!query->cb_dropped)
+        prm->cb_busy = PJ_TRUE;
+
     pj_grp_lock_release(grp_lock);
 
     /* Invoke the callback unlocked, as the other delivery sites do. */
-    if (notify && cb)
+    if (prm->notify && cb)
         (*cb)(user_data, PJ_ECANCELLED, NULL);
 
     return PJ_SUCCESS;
 }
 
 
-/* 
+/*
+ * Get the group lock.
+ */
+PJ_DEF(pj_grp_lock_t*) pj_dns_resolver_get_grp_lock(pj_dns_resolver *resolver)
+{
+    PJ_ASSERT_RETURN(resolver, NULL);
+    return resolver->grp_lock;
+}
+
+/*
  * DNS response containing A packet. 
  */
 PJ_DEF(pj_status_t) pj_dns_parse_a_response(const pj_dns_parsed_packet *pkt,
@@ -2445,6 +2528,7 @@ static void on_timeout( pj_timer_heap_t *timer_heap,
 
     PJ_UNUSED_ARG(timer_heap);
 
+    /* Unlocked: the node may have been recycled, but these never change */
     q = (pj_dns_async_query *) entry->user_data;
     resolver = q->resolver;
 
@@ -2452,9 +2536,12 @@ static void on_timeout( pj_timer_heap_t *timer_heap,
 
     /* Recheck that this query is still pending, since there is a slight
      * possibility of race condition (timer elapsed while at the same time
-     * response arrives)
+     * response arrives). The id may since belong to another query, or the
+     * node to a new query, which has scheduled this timer entry again.
      */
-    if (pj_hash_get(resolver->hquerybyid, &q->id, sizeof(q->id), NULL)==NULL) {
+    if (pj_hash_get(resolver->hquerybyid, &q->id, sizeof(q->id), NULL) != q ||
+        pj_timer_entry_running(&q->timer_entry))
+    {
         /* Yeah, this query is done. */
         pj_grp_lock_release(resolver->grp_lock);
         return;
