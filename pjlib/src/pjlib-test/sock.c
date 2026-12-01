@@ -878,7 +878,38 @@ static const char *type2str(int type)
     return "?";
 }
 
-static int do_sockpair_tst(int family, int type, int proto)
+/* The OS does not have this family/type of socket pair (Zephyr: AF_UNIX
+ * stream only, and no AF_INET6 when built without IPv6).
+ */
+static pj_bool_t sockpair_unsupported(pj_status_t rc)
+{
+    char errmsg[PJ_ERR_MSG_SIZE];
+
+    if (rc == PJ_EAFNOTSUP ||
+#if defined(EPROTOTYPE)
+        rc == PJ_STATUS_FROM_OS(EPROTOTYPE) ||
+#endif
+#if defined(EPROTONOSUPPORT)
+        rc == PJ_STATUS_FROM_OS(EPROTONOSUPPORT) ||
+#endif
+#if defined(EOPNOTSUPP)
+        rc == PJ_STATUS_FROM_OS(EOPNOTSUPP) ||
+#endif
+#if defined(EPFNOSUPPORT)
+        rc == PJ_STATUS_FROM_OS(EPFNOSUPPORT) ||
+#endif
+        0)
+    {
+        PJ_LOG(2, ("test", "....skipped: %s",
+                   pj_strerror(rc, errmsg, sizeof(errmsg)).ptr));
+        return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+/* An optional pair is skipped where the OS cannot create it */
+static int do_sockpair_tst(int family, int type, int proto,
+                           pj_bool_t optional)
 {
     pj_status_t rc;
     pj_sock_t sv[2] = {-1, -1};
@@ -889,6 +920,8 @@ static int do_sockpair_tst(int family, int type, int proto)
                family2str(family), type2str(type)));
 
     rc = pj_sock_socketpair(family, type, proto, sv);
+    if (rc != PJ_SUCCESS && optional && sockpair_unsupported(rc))
+        return PJ_SUCCESS;
     if (rc != PJ_SUCCESS)
         goto on_error;
 
@@ -941,11 +974,11 @@ static int socketpair_test()
 
     /* AF_UNIX */
 #if (defined(PJ_SOCK_HAS_SOCKETPAIR) && PJ_SOCK_HAS_SOCKETPAIR)
-    rc = do_sockpair_tst(pj_AF_UNIX(), pj_SOCK_DGRAM(), 0);
+    rc = do_sockpair_tst(pj_AF_UNIX(), pj_SOCK_DGRAM(), 0, PJ_TRUE);
     if (rc != PJ_SUCCESS)
         return rc;
 
-    rc = do_sockpair_tst(pj_AF_UNIX(), pj_SOCK_STREAM(), 0);
+    rc = do_sockpair_tst(pj_AF_UNIX(), pj_SOCK_STREAM(), 0, PJ_FALSE);
     if (rc != PJ_SUCCESS)
         return rc;
 #else
@@ -953,21 +986,21 @@ static int socketpair_test()
 #endif
 
     /* AF_INET */
-    rc = do_sockpair_tst(pj_AF_INET(), pj_SOCK_DGRAM(), 0);
+    rc = do_sockpair_tst(pj_AF_INET(), pj_SOCK_DGRAM(), 0, PJ_FALSE);
     if (rc != PJ_SUCCESS)
         return rc;
 #if PJ_HAS_TCP
-    rc = do_sockpair_tst(pj_AF_INET(), pj_SOCK_STREAM(), 0);
+    rc = do_sockpair_tst(pj_AF_INET(), pj_SOCK_STREAM(), 0, PJ_FALSE);
     if (rc != PJ_SUCCESS)
         return rc;
 #endif
 
     /* AF_INET6 */
-    rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_DGRAM(), 0);
+    rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_DGRAM(), 0, PJ_TRUE);
     if (rc != PJ_SUCCESS)
         return rc;
 #if PJ_HAS_TCP
-    rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_STREAM(), 0);
+    rc = do_sockpair_tst(pj_AF_INET6(), pj_SOCK_STREAM(), 0, PJ_TRUE);
     if (rc != PJ_SUCCESS)
         return rc;
 #endif
