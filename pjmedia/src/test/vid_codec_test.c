@@ -605,6 +605,50 @@ static int h264_default_profile_test(void)
     return 0;
 }
 
+/* "sprop-parameter-sets" that does not fit in the parameter set buffer
+ * must be rejected.
+ */
+static int h264_sprop_size_test(void)
+{
+    /* Decodes to 253 bytes, filling the buffer with the 3-byte start code */
+    enum { FULL_LEN = 338 };
+    pjmedia_codec_fmtp fmtp;
+    pjmedia_vid_codec_h264_fmtp parsed;
+    char val[FULL_LEN + 5];
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  H264 sprop-parameter-sets size test"));
+
+    pj_memset(val, 'A', sizeof(val));
+    pj_bzero(&fmtp, sizeof(fmtp));
+    fmtp.cnt = 1;
+    fmtp.param[0].name = pj_str("sprop-parameter-sets");
+    fmtp.param[0].val.ptr = val;
+
+    /* Fills the buffer exactly */
+    fmtp.param[0].val.slen = FULL_LEN;
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJ_SUCCESS)
+        return -600;
+    if (parsed.sprop_param_sets_len != sizeof(parsed.sprop_param_sets))
+        return -610;
+
+    /* One byte too long */
+    fmtp.param[0].val.slen = FULL_LEN + 1;
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJMEDIA_SDP_EINFMTP)
+        return -620;
+
+    /* Another parameter set after a full buffer */
+    val[FULL_LEN] = ',';
+    fmtp.param[0].val.slen = FULL_LEN + 5;
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJMEDIA_SDP_EINFMTP)
+        return -630;
+
+    return 0;
+}
+
 #if PJMEDIA_HAS_VPX_CODEC && PJMEDIA_HAS_VPX_CODEC_VP8
 typedef struct vp8_loss_test_data
 {
@@ -894,6 +938,10 @@ int vid_codec_test(void)
         goto on_return;
 
     rc = h264_default_profile_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = h264_sprop_size_test();
     if (rc != 0)
         goto on_return;
 
