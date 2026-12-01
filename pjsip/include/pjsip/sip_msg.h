@@ -997,7 +997,9 @@ PJ_INLINE(void) pjsip_msg_insert_first_hdr( pjsip_msg *msg, pjsip_hdr *hdr )
 }
 
 /** 
- * Print the message to the specified buffer. 
+ * Print the message to the specified buffer. The printed text is
+ * NUL-terminated, so the buffer must be at least one byte larger than
+ * the printed length.
  *
  * @param msg   The message to print.
  * @param buf   The buffer

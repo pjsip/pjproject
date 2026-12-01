@@ -2479,6 +2479,156 @@ static int hdr_print_bound_test(void)
 }
 
 
+/*
+ * Printing a message into a buffer that is too small must fail without
+ * writing past the end of the buffer, including the NUL terminator.
+ */
+static int msg_print_bound_test(void)
+{
+    enum { LONG_LEN = 300, TEXT_LEN = 1024, GUARD = LONG_LEN + 64 };
+    pj_pool_t *pool;
+    pj_str_t str_text = { "text", 4 }, str_plain = { "plain", 5 };
+    pj_str_t str_hello = { "hello", 5 }, boundary = { "abcd", 4 };
+    pjsip_msg *msgs[6];
+    pjsip_msg_body *body;
+    pjsip_multipart_part *part;
+    pjsip_param *param;
+    char *pad, *text, *mp_text, *buf;
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, "  testing message print bounds.."));
+
+    pool = pjsip_endpt_create_pool(endpt, NULL, 4000, 4000);
+    pad = (char*)pj_pool_alloc(pool, LONG_LEN + 1);
+    pj_memset(pad, 'x', LONG_LEN);
+    pad[LONG_LEN] = '\0';
+    buf = (char*)pj_pool_alloc(pool, TEXT_LEN + GUARD);
+
+    /* Long method */
+    text = (char*)pj_pool_alloc(pool, TEXT_LEN);
+    pj_ansi_snprintf(text, TEXT_LEN,
+                     "%s sip:b@example.com SIP/2.0\r\n"
+                     "Via: SIP/2.0/UDP 192.168.0.1;branch=z9hG4bK1\r\n"
+                     "Call-ID: 1234@example.com\r\n"
+                     "CSeq: 1 FOO\r\n"
+                     "Content-Length: 0\r\n\r\n", pad);
+    msgs[0] = pjsip_parse_msg(pool, text, pj_ansi_strlen(text), NULL);
+
+    /* Long reason phrase */
+    text = (char*)pj_pool_alloc(pool, TEXT_LEN);
+    pj_ansi_snprintf(text, TEXT_LEN,
+                     "SIP/2.0 486 %s\r\n"
+                     "Via: SIP/2.0/UDP 192.168.0.1;branch=z9hG4bK1\r\n"
+                     "Call-ID: 1234@example.com\r\n"
+                     "CSeq: 1 INVITE\r\n"
+                     "Content-Length: 0\r\n\r\n", pad);
+    msgs[1] = pjsip_parse_msg(pool, text, pj_ansi_strlen(text), NULL);
+
+    /* Body with long Content-Type parameters */
+    text = (char*)pj_pool_alloc(pool, TEXT_LEN);
+    pj_ansi_snprintf(text, TEXT_LEN,
+                     "MESSAGE sip:b@example.com SIP/2.0\r\n"
+                     "Via: SIP/2.0/UDP 192.168.0.1;branch=z9hG4bK1\r\n"
+                     "Call-ID: 1234@example.com\r\n"
+                     "CSeq: 1 MESSAGE\r\n"
+                     "Content-Type: text/plain;x=%s\r\n"
+                     "Content-Length: 5\r\n\r\n"
+                     "hello", pad);
+    msgs[2] = pjsip_parse_msg(pool, text, pj_ansi_strlen(text), NULL);
+
+    /* Long reason phrase, no header, body without Content-Type */
+    msgs[3] = pjsip_msg_create(pool, PJSIP_RESPONSE_MSG);
+    msgs[3]->line.status.code = 486;
+    msgs[3]->line.status.reason = pj_str(pad);
+    body = PJ_POOL_ZALLOC_T(pool, pjsip_msg_body);
+    body->data = (void*)"x";
+    body->len = 1;
+    body->print_body = &pjsip_print_text_body;
+    msgs[3]->body = body;
+
+    /* Multipart body, the parser keeps the part's headers */
+    mp_text = (char*)pj_pool_alloc(pool, TEXT_LEN);
+    pj_ansi_snprintf(mp_text, TEXT_LEN,
+                     "--abcd\r\n"
+                     "X-Foo: bar\r\n"
+                     "Content-Type: text/plain;x=%.100s\r\n"
+                     "\r\n"
+                     "hello\r\n"
+                     "--abcd--\r\n", pad);
+    text = (char*)pj_pool_alloc(pool, TEXT_LEN);
+    pj_ansi_snprintf(text, TEXT_LEN,
+                     "MESSAGE sip:b@example.com SIP/2.0\r\n"
+                     "Via: SIP/2.0/UDP 192.168.0.1;branch=z9hG4bK1\r\n"
+                     "Call-ID: 1234@example.com\r\n"
+                     "CSeq: 1 MESSAGE\r\n"
+                     "Content-Type: multipart/mixed;boundary=abcd\r\n"
+                     "Content-Length: %d\r\n\r\n"
+                     "%s", (int)pj_ansi_strlen(mp_text), mp_text);
+    msgs[4] = pjsip_parse_msg(pool, text, pj_ansi_strlen(text), NULL);
+
+    /* Multipart part without headers, its Content-Type is generated */
+    msgs[5] = pjsip_msg_create(pool, PJSIP_RESPONSE_MSG);
+    msgs[5]->line.status.code = 200;
+    msgs[5]->line.status.reason = pj_str("OK");
+    msgs[5]->body = pjsip_multipart_create(pool, NULL, &boundary);
+    part = pjsip_multipart_create_part(pool);
+    part->body = pjsip_msg_body_create(pool, &str_text, &str_plain,
+                                       &str_hello);
+    param = PJ_POOL_ALLOC_T(pool, pjsip_param);
+    param->name = pj_str("x");
+    param->value = pj_str(pad);
+    pj_list_push_back(&part->body->content_type.param, param);
+    if (pjsip_multipart_add_part(pool, msgs[5]->body, part) != PJ_SUCCESS)
+        msgs[5] = NULL;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(msgs); ++i) {
+        pj_ssize_t full_len, len = -1;
+        pj_size_t size, j;
+
+        if (!msgs[i]) {
+            pj_pool_release(pool);
+            return -930;
+        }
+
+        full_len = pjsip_msg_print(msgs[i], buf, TEXT_LEN);
+        if (full_len <= 0) {
+            pj_pool_release(pool);
+            return -940;
+        }
+
+        /* The text and the NUL need exactly full_len + 1 bytes */
+        for (size = 256; size <= (pj_size_t)full_len + 1; ++size) {
+            pj_memset(buf, 0x5A, size + GUARD);
+            len = pjsip_msg_print(msgs[i], buf, size);
+            for (j = size; j < size + GUARD; ++j) {
+                if (buf[j] != 0x5A) {
+                    PJ_LOG(3,(THIS_FILE, "    error: message %u printed "
+                              "past %d byte buffer", i, (int)size));
+                    pj_pool_release(pool);
+                    return -950;
+                }
+            }
+            if (size <= (pj_size_t)full_len && len >= 0) {
+                PJ_LOG(3,(THIS_FILE, "    error: message %u printed into "
+                          "%d byte buffer", i, (int)size));
+                pj_pool_release(pool);
+                return -960;
+            }
+        }
+
+        if (len != full_len) {
+            PJ_LOG(3,(THIS_FILE, "    error: message %u does not fit in "
+                      "%d bytes", i, (int)full_len + 1));
+            pj_pool_release(pool);
+            return -970;
+        }
+    }
+
+    pj_pool_release(pool);
+    return PJ_SUCCESS;
+}
+
+
 /*****************************************************************************/
 
 /* A generic array header continued on a later line is merged into the one
@@ -2603,6 +2753,10 @@ int msg_test(void)
         return status;
 
     status = hdr_print_bound_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = msg_print_bound_test();
     if (status != PJ_SUCCESS)
         return status;
 
