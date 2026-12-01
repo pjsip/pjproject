@@ -454,11 +454,14 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_parse_fmtp(
                 }
 
                 /* Decode field and build NAL unit for this param */
-                nal = &h264_fmtp->sprop_param_sets[
-                                          h264_fmtp->sprop_param_sets_len];
                 tmp_len = PJ_ARRAY_SIZE(h264_fmtp->sprop_param_sets) -
                           (int)h264_fmtp->sprop_param_sets_len -
                           PJ_ARRAY_SIZE(start_code);
+                if (tmp_len < PJ_BASE64_TO_BASE256_LEN(tmp_st.slen))
+                    return PJMEDIA_SDP_EINFMTP;
+
+                nal = &h264_fmtp->sprop_param_sets[
+                                          h264_fmtp->sprop_param_sets_len];
                 status = pj_base64_decode(&tmp_st,
                                           nal + PJ_ARRAY_SIZE(start_code),
                                           &tmp_len);
