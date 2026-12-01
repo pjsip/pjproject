@@ -355,6 +355,7 @@ if(BUILD_TESTING)
     src/test/uri_test.c
     src/test/inv_offer_answer_test.c
     src/test/auth_async_test.c
+    src/test/auth_srv_test.c
     src/test/pjsua_auth_test.c
     src/test/pjsua_call_test.c
     src/test/pjsua_acc_test.c
