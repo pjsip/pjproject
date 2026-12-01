@@ -12,6 +12,10 @@ export _CXXFLAGS:= $(PJ_CXXFLAGS) $(CFLAGS) $(PJ_VIDEO_CFLAGS)
 export _LDFLAGS := $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS)
 export _LDXXFLAGS := $(PJ_LDXXFLAGS) $(PJ_LDXXLIBS) $(LDFLAGS)
 
+# Relink a sample when a library it links against is rebuilt
+export SAMPLE_EXTRA_DEP := $(APP_LIB_FILES)
+export PJSUA2_SAMPLE_EXTRA_DEP := $(APP_LIBXX_FILES)
+
 SRCDIR := ../src/samples
 OBJDIR := ./output/samples-$(TARGET_NAME)
 BINDIR := ../bin/samples/$(TARGET_NAME)

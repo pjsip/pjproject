@@ -590,6 +590,7 @@ static unsigned ioqueue_dispatch_write_event_no_lock(pj_ioqueue_key_t* h,
 }
 #endif
 
+#if PJ_IOQUEUE_HAS_SAFE_UNREG
 /*
  * Drain pending write callbacks during key unregistration.
  *
@@ -690,6 +691,7 @@ static void ioqueue_drain_pending_writes(pj_ioqueue_key_t *key)
             pj_grp_lock_dec_ref(key->grp_lock);
     }
 }
+#endif  /* PJ_IOQUEUE_HAS_SAFE_UNREG */
 
 static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
                                               pj_ioqueue_key_t *h )
