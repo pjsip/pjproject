@@ -3,14 +3,16 @@ on:
   push:
     branches:
       - 'master'
+      - '[0-9]+.[0-9]+.x'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
-# Cancel superseded runs on the same ref (e.g. a force-push to a PR) so they
-# stop holding CI runner slots.
+# Cancel superseded PR and master runs on the same ref (e.g. a force-push to
+# a PR) so they stop holding CI runner slots. Other runs, e.g. on release
+# branches, get a group of their own so every push there gets a full result.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -1468,9 +1470,9 @@ jobs:
           done
         done
 
-  # Short pjsua-stress runs under ASan/TSan on every PR / push to master.
-  # The full weekly run (larger fleet, longer duration) lives in
-  # .github/workflows/stress-test.yml.
+  # Short pjsua-stress runs under ASan/TSan on every PR and on every push to
+  # master or a release branch. The full weekly run (larger fleet, longer
+  # duration) lives in .github/workflows/stress-test.yml.
   stress-asan:
     needs: [detect-changes]
     if: github.event_name != 'pull_request' || needs.detect-changes.outputs.any_src == 'true'
