@@ -769,6 +769,8 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
     int endpoint;
 #if MBEDTLS_VERSION_MAJOR < 4
     const char *pers = "ssl_client";
+#endif
+#if defined(MBEDTLS_VERSION_C) && MBEDTLS_VERSION_MAJOR < 4
     /* version.h: 18 bytes at most, including the terminating null */
     char version[24];
 #endif
@@ -791,7 +793,12 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
         return status;
     }
 
-#if MBEDTLS_VERSION_MAJOR >= 4
+    /* The library's version where it is built with the function, else the
+     * headers'
+     */
+#if !defined(MBEDTLS_VERSION_C)
+    PJ_LOG(4, (THIS_FILE, "Mbed TLS version %s", MBEDTLS_VERSION_STRING_FULL));
+#elif MBEDTLS_VERSION_MAJOR >= 4
     PJ_LOG(4, (THIS_FILE, "Mbed TLS version %s",
                mbedtls_version_get_string_full()));
 #else

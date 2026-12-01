@@ -3,14 +3,16 @@ on:
   push:
     branches:
       - 'master'
+      - '[0-9]+.[0-9]+.x'
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
 
-# Cancel superseded runs on the same ref (e.g. a force-push to a PR) so they
-# stop holding CI runner slots.
+# Cancel superseded PR and master runs on the same ref (e.g. a force-push to
+# a PR) so they stop holding CI runner slots. Other runs, e.g. on release
+# branches, get a group of their own so every push there gets a full result.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:

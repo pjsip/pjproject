@@ -35,15 +35,6 @@
 
 #define THIS_FILE       "sock_bsd.c"
 
-/* The handle the socket API takes: a Winsock SOCKET is as wide as a
- * pointer, a descriptor elsewhere is an int.
- */
-#if defined(PJ_WIN32) && PJ_WIN32!=0
-#   define OS_SOCK(s)   (s)
-#else
-#   define OS_SOCK(s)   ((int)(s))
-#endif
-
 /*
  * Address families conversion.
  * The values here are indexed based on pj_addr_family.
@@ -326,7 +317,12 @@ PJ_DEF(int) pj_inet_aton(const pj_str_t *cp, pj_in_addr *inp)
 #   if !defined(PJ_SOCK_HAS_INET_PTON) || PJ_SOCK_HAS_INET_PTON == 0
 #       error "PJ_SOCK_HAS_INET_ADDR=0 requires PJ_SOCK_HAS_INET_PTON"
 #   endif
-    return inet_pton(AF_INET, tempaddr, inp) == 1;
+    /* Zephyr's inet_pton() zeroes the output before it fails on a name */
+    if (inet_pton(AF_INET, tempaddr, inp) != 1) {
+        inp->s_addr = PJ_INADDR_NONE;
+        return 0;
+    }
+    return 1;
 #else
     inp->s_addr = inet_addr(tempaddr);
     return inp->s_addr == PJ_INADDR_NONE ? 0 : 1;
@@ -628,7 +624,8 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 #endif
 
     *sock = socket(af, type, proto);
-    TRACE_((THIS_FILE, "Created new socket of type %d: %ld", type, *sock));
+    TRACE_((THIS_FILE, "Created new socket of type %d: %ld", type,
+            (long)*sock));
     if (*sock == PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
@@ -667,13 +664,24 @@ PJ_DEF(pj_status_t) pj_sock_bind( pj_sock_t sock,
                                   const pj_sockaddr_t *addr,
                                   int len)
 {
+    const struct sockaddr *sa = (const struct sockaddr*)addr;
+    pj_sockaddr copy;
+
     PJ_CHECK_STACK();
 
     PJ_ASSERT_RETURN(addr && len >= (int)sizeof(struct sockaddr_in), PJ_EINVAL);
 
     CHECK_ADDR_LEN(addr, len);
 
-    if (bind(OS_SOCK(sock), (struct sockaddr*)addr, len) != 0)
+    /* Zephyr's bind() writes the port it picks for port 0 back into the
+     * address, so give it a copy to keep ours const. Larger addresses,
+     * such as a Unix-domain one, are passed through as before.
+     */
+    if (len <= (int)sizeof(copy)) {
+        pj_memcpy(&copy, addr, len);
+        sa = (const struct sockaddr*)&copy;
+    }
+    if (bind(sock, (struct sockaddr*)sa, len) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -714,7 +722,7 @@ PJ_DEF(pj_status_t) pj_sock_close(pj_sock_t sock)
     defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0
     rc = closesocket(sock);
 #else
-    rc = close((int)sock);
+    rc = close(sock);
 #endif
 
     if (rc != 0)
@@ -731,8 +739,7 @@ PJ_DEF(pj_status_t) pj_sock_getpeername( pj_sock_t sock,
                                          int *namelen)
 {
     PJ_CHECK_STACK();
-    if (getpeername(OS_SOCK(sock), (struct sockaddr*)addr,
-                    (socklen_t*)namelen) != 0)
+    if (getpeername(sock, (struct sockaddr*)addr, (socklen_t*)namelen) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
         PJ_SOCKADDR_RESET_LEN(addr);
@@ -748,8 +755,7 @@ PJ_DEF(pj_status_t) pj_sock_getsockname( pj_sock_t sock,
                                          int *namelen)
 {
     PJ_CHECK_STACK();
-    if (getsockname(OS_SOCK(sock), (struct sockaddr*)addr,
-                    (socklen_t*)namelen) != 0)
+    if (getsockname(sock, (struct sockaddr*)addr, (socklen_t*)namelen) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
         PJ_SOCKADDR_RESET_LEN(addr);
@@ -773,7 +779,7 @@ PJ_DEF(pj_status_t) pj_sock_send(pj_sock_t sock,
     flags |= MSG_NOSIGNAL;
 #endif
 
-    *len = send(OS_SOCK(sock), (const char*)buf, (int)(*len), flags);
+    *len = send(sock, (const char*)buf, (int)(*len), flags);
 
     if (*len < 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
@@ -802,7 +808,7 @@ PJ_DEF(pj_status_t) pj_sock_sendto(pj_sock_t sock,
     flags |= MSG_NOSIGNAL;
 #endif
 
-    *len = sendto(OS_SOCK(sock), (const char*)buf, (int)(*len), flags, 
+    *len = sendto(sock, (const char*)buf, (int)(*len), flags, 
                   (const struct sockaddr*)to, tolen);
 
     if (*len < 0) 
@@ -822,7 +828,7 @@ PJ_DEF(pj_status_t) pj_sock_recv(pj_sock_t sock,
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(buf && len, PJ_EINVAL);
 
-    *len = recv(OS_SOCK(sock), (char*)buf, (int)(*len), flags);
+    *len = recv(sock, (char*)buf, (int)(*len), flags);
 
     if (*len < 0) 
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
@@ -843,7 +849,7 @@ PJ_DEF(pj_status_t) pj_sock_recvfrom(pj_sock_t sock,
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(buf && len, PJ_EINVAL);
 
-    *len = recvfrom(OS_SOCK(sock), (char*)buf, (int)(*len), flags, 
+    *len = recvfrom(sock, (char*)buf, (int)(*len), flags, 
                     (struct sockaddr*)from, (socklen_t*)fromlen);
 
     if (*len < 0) 
@@ -868,8 +874,7 @@ PJ_DEF(pj_status_t) pj_sock_getsockopt( pj_sock_t sock,
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(optval && optlen, PJ_EINVAL);
 
-    if (getsockopt(OS_SOCK(sock), level, optname, (char*)optval,
-                   (socklen_t*)optlen) != 0)
+    if (getsockopt(sock, level, optname, (char*)optval, (socklen_t*)optlen)!=0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -894,10 +899,10 @@ PJ_DEF(pj_status_t) pj_sock_setsockopt( pj_sock_t sock,
                      ((optname&0xff00)==0xff00)?(int)optname|0xffff0000:optname,                     
                      (const char*)optval, optlen);
 #else
-    status = setsockopt(OS_SOCK(sock), level, optname, (const char*)optval,
-                        optlen);
-    TRACE_((THIS_FILE, "setsockopt %ld level:%d name:%d val:%d(%d)->%d", sock,
-            level, optname, *((const char *)optval), optlen, status));
+    status = setsockopt(sock, level, optname, (const char*)optval, optlen);
+    TRACE_((THIS_FILE, "setsockopt %ld level:%d name:%d val:%d(%d)->%d",
+            (long)sock, level, optname, *((const char *)optval), optlen,
+            status));
 #endif
 
     if (status != 0)
@@ -942,7 +947,7 @@ PJ_DEF(pj_status_t) pj_sock_connect( pj_sock_t sock,
                                      int namelen)
 {
     PJ_CHECK_STACK();
-    if (connect(OS_SOCK(sock), (struct sockaddr*)addr, namelen) != 0)
+    if (connect(sock, (struct sockaddr*)addr, namelen) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -957,7 +962,7 @@ PJ_DEF(pj_status_t) pj_sock_shutdown( pj_sock_t sock,
                                       int how)
 {
     PJ_CHECK_STACK();
-    if (shutdown(OS_SOCK(sock), how) != 0)
+    if (shutdown(sock, how) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -970,7 +975,7 @@ PJ_DEF(pj_status_t) pj_sock_listen( pj_sock_t sock,
                                     int backlog)
 {
     PJ_CHECK_STACK();
-    if (listen(OS_SOCK(sock), backlog) != 0)
+    if (listen(sock, backlog) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -993,8 +998,7 @@ PJ_DEF(pj_status_t) pj_sock_accept( pj_sock_t serverfd,
     }
 #endif
     
-    *newsock = accept(OS_SOCK(serverfd), (struct sockaddr*)addr,
-                      (socklen_t*)addrlen);
+    *newsock = accept(serverfd, (struct sockaddr*)addr, (socklen_t*)addrlen);
     if (*newsock==PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {

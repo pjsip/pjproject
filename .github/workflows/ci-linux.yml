@@ -3,14 +3,16 @@ on:
   push:
     branches:
       - 'master'
+      - '[0-9]+.[0-9]+.x'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
-# Cancel superseded runs on the same ref (e.g. a force-push to a PR) so they
-# stop holding CI runner slots.
+# Cancel superseded PR and master runs on the same ref (e.g. a force-push to
+# a PR) so they stop holding CI runner slots. Other runs, e.g. on release
+# branches, get a group of their own so every push there gets a full result.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -105,6 +107,8 @@ jobs:
         fi
     - name: make
       run: $MAKE_FAST
+    - name: pcaputil test
+      run: python3 tests/pcaputil/pcaputil_test.py
     - name: get SSL info
       run: pjlib/bin/pjlib-test-`make infotarget` --config --list | grep SSL
     - name: verify oepnssl is used
@@ -799,7 +803,7 @@ jobs:
     - name: pjlib-test
       run: cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS udp_ioqueue_test tcp_ioqueue_test ioqueue_stress_test udp_ioqueue_unreg_test ioqueue_perf_test0 ioqueue_perf_test1 activesock_test ssl_sock_test iocp_unregister_test
     - name: pjsip-test
-      run: cd pjsip/build && ../bin/pjsip-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS resolve_test inv_offer_answer_test transport_udp_test transport_tcp_test regc_test tsx_destroy_test
+      run: cd pjsip/build && ../bin/pjsip-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS resolve_test inv_offer_answer_test transport_udp_test transport_udp_restart_test transport_tcp_test regc_test tsx_destroy_test
     - name: set up Python 3.10 for pjsua test
       uses: actions/setup-python@v6
       with:
@@ -1466,9 +1470,9 @@ jobs:
           done
         done
 
-  # Short pjsua-stress runs under ASan/TSan on every PR / push to master.
-  # The full weekly run (larger fleet, longer duration) lives in
-  # .github/workflows/stress-test.yml.
+  # Short pjsua-stress runs under ASan/TSan on every PR and on every push to
+  # master or a release branch. The full weekly run (larger fleet, longer
+  # duration) lives in .github/workflows/stress-test.yml.
   stress-asan:
     needs: [detect-changes]
     if: github.event_name != 'pull_request' || needs.detect-changes.outputs.any_src == 'true'
