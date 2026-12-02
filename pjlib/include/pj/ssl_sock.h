@@ -593,9 +593,10 @@ typedef enum pj_ssl_cert_name_match_flag
 /**
  * Verify that a certificate identifies the specified name, e.g: to check
  * the identity of a server against the name used to connect to it. The SSL
- * socket does not perform this check, application may use this function
- * and set PJ_SSL_CERT_EIDENTITY_NOT_MATCH to the verification status when
- * it fails.
+ * socket does not perform this check unless
+ * pj_ssl_sock_param.verify_server_name is set, application may use this
+ * function and set PJ_SSL_CERT_EIDENTITY_NOT_MATCH to the verification
+ * status when it fails.
  *
  * Without any flag, the matching follows RFC 9525: the name is matched
  * case-insensitively against the DNS entries of the SubjectAltName
@@ -1408,6 +1409,9 @@ typedef struct pj_ssl_sock_param
      * it is contacting. This must be set to hostname and literal IP addresses
      * are not allowed.
      *
+     * The server certificate is verified against this name only when
+     * \a verify_server_name is set.
+     *
      * Default value is zero/not-set.
      */
     pj_str_t server_name;
@@ -1514,6 +1518,22 @@ typedef struct pj_ssl_sock_param
      * Default: PJ_FALSE
      */
     pj_bool_t enable_session_reuse;
+
+    /**
+     * Specify whether a client socket verifies that the server certificate
+     * identifies \a server_name, using pj_ssl_cert_verify_name() with no
+     * flag, i.e: the RFC 9525 rules. Here \a server_name may also be a
+     * literal IP address. On a mismatch, or when \a server_name is not set,
+     * PJ_SSL_CERT_EIDENTITY_NOT_MATCH is set in the verification status,
+     * and the handshake fails when \a verify_peer is set.
+     *
+     * When this is disabled, the server certificate is not checked against
+     * any name, whichever the backend, so the protocol layer can do its own
+     * check, e.g: with pj_ssl_cert_verify_name() and the flags it needs.
+     *
+     * Default: PJ_FALSE
+     */
+    pj_bool_t verify_server_name;
 
 } pj_ssl_sock_param;
 

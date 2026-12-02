@@ -277,6 +277,30 @@ static void ssl_close_sockets(pj_ssl_sock_t *ssock)
 }
 #endif
 
+/* Verify the server certificate against the server name, if requested.
+ * Returns non-success only if peer verification is mandatory and it failed.
+ */
+static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
+{
+    const pj_ssl_cert_info *ci = &ssock->remote_cert_info;
+    const pj_str_t *name = &ssock->param.server_name;
+
+    if (ssock->is_server || !ssock->param.verify_server_name)
+        return PJ_SUCCESS;
+
+    if (ci->version && name->slen &&
+        pj_ssl_cert_verify_name(ci, name, 0) == PJ_SUCCESS)
+    {
+        return PJ_SUCCESS;
+    }
+
+    ssock->verify_status |= PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
+    PJ_LOG(3, (ssock->pool->obj_name, "Server certificate does not match "
+               "server name \"%.*s\"", (int)name->slen, name->ptr));
+
+    return ssock->param.verify_peer? PJ_EINVAL : PJ_SUCCESS;
+}
+
 /* When handshake completed:
  * - notify application
  * - if handshake failed, reset SSL state
@@ -300,8 +324,16 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
     }
 
     /* Update certificates info on successful handshake */
-    if (status == PJ_SUCCESS)
+    if (status == PJ_SUCCESS) {
         ssl_update_certs_info(ssock);
+
+        status = verify_server_name(ssock);
+        if (status != PJ_SUCCESS) {
+            pj_lock_acquire(ssock->write_mutex);
+            ssock->handshake_status = status;
+            pj_lock_release(ssock->write_mutex);
+        }
+    }
 
     /* Accepting */
     if (ssock->is_server) {
@@ -999,6 +1031,10 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
 
                     /* Update certificates */
                     ssl_update_certs_info(ssock);
+
+                    status = verify_server_name(ssock);
+                    if (status != PJ_SUCCESS)
+                        goto on_error;
 
                     // Ticket #1573: Don't hold mutex while calling
                     //               PJLIB socket send().

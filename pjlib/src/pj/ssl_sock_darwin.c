@@ -529,8 +529,11 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
             return pj_status_from_err(dssock, "SetVersionMax", err);
     }
 
-    /* SSL verification options */
-    if (!ssock->is_server && !ssock->param.verify_peer) {
+    /* SSL verification options. The server certificate is always verified
+     * by verify_cert(), as the automatic verification also checks the
+     * server name, which is verified by the common code, if requested.
+     */
+    if (!ssock->is_server) {
         err = SSLSetSessionOption(ssl_ctx, kSSLSessionOptionBreakOnServerAuth,
                                   true);
         if (err != noErr)
@@ -995,10 +998,14 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
     }
 }
 
+/* Evaluate the peer certificate. Returns non-success if it is not trusted.
+ */
 static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
+    dispatch_semaphore_t sem;
+    __block pj_bool_t trusted = PJ_FALSE;
     pj_status_t status;
     OSStatus err;
 
@@ -1054,6 +1061,24 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
         }
     }
 
+    /* The server name is verified by the common code, if requested */
+    if (!dssock->base.is_server) {
+        SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
+
+        if (policy) {
+            err = SecTrustSetPolicies(trust, policy);
+            CFRelease(policy);
+            if (err != noErr)
+                pj_status_from_err(dssock, "SetPolicies", err);
+        }
+    }
+
+    sem = dispatch_semaphore_create(0);
+    if (!sem) {
+        CFRelease(trust);
+        return PJ_ENOMEM;
+    }
+
     err = SecTrustEvaluateAsync(trust,
               dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
               ^(SecTrustRef trust, SecTrustResultType trust_result)
@@ -1102,14 +1127,25 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                        /* The doc says that if the trust result is proceed or
                         * unspecified, it means that the evaluation succeeded.
                         */
+                       trusted = PJ_TRUE;
                        break;
                    }
+                   dispatch_semaphore_signal(sem);
               });
-    
+
+    /* Wait for the result, as the handshake must not go on without it */
+    if (err == noErr)
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    dispatch_release(sem);
+
     CFRelease(trust);
     
     if (err != noErr)
         return pj_status_from_err(dssock, "SecTrustEvaluateAsync", err);
+
+    if (!trusted)
+        return pj_status_from_err(dssock, "SecTrustEvaluateAsync",
+                                  errSSLXCertChainInvalid);
 
     return PJ_SUCCESS;
 }
@@ -1134,10 +1170,16 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
          * complete to allow application to perform its own
          * certificate verification.
          */
-        verify_cert(dssock, ssock->cert);
+        status = verify_cert(dssock, ssock->cert);
+        if (status != PJ_SUCCESS && !ssock->is_server &&
+            ssock->param.verify_peer)
+        {
+            pj_lock_release(ssock->write_mutex);
+            return status;
+        }
 
-        /* Here we just continue the handshake and let the application
-         * verify the certificate later.
+        /* Otherwise, continue the handshake and let the application
+         * check the verification status later.
          */
         ret = SSLHandshake(dssock->ssl_ctx);
     }

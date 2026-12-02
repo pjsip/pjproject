@@ -1043,8 +1043,11 @@ static pj_status_t init_creds(pj_ssl_sock_t* ssock)
         creds.paCred = &sch_ssock->cert_ctx;
     }
 
-    /* Verification */
+    /* Verification. The server name is verified by the common code, if
+     * requested.
+     */
     if (!ssock->is_server) {
+        creds.dwFlags |= SCH_CRED_NO_SERVERNAME_CHECK;
         if (ssock->param.verify_peer)
             creds.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION |
                              SCH_CRED_REVOCATION_CHECK_CHAIN;
@@ -1139,8 +1142,11 @@ static pj_status_t init_creds_old(pj_ssl_sock_t* ssock)
         creds.paCred = &sch_ssock->cert_ctx;
     }
 
-    /* Verification */
+    /* Verification. The server name is verified by the common code, if
+     * requested.
+     */
     if (!ssock->is_server) {
+        creds.dwFlags |= SCH_CRED_NO_SERVERNAME_CHECK;
         if (ssock->param.verify_peer)
             creds.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION |
                              SCH_CRED_REVOCATION_CHECK_CHAIN;

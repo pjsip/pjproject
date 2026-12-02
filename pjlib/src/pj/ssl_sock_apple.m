@@ -617,6 +617,18 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             pj_status_from_err(assock, "SetAnchorCertsOnly", err);
     }
 
+    /* The server name is verified by the common code, if requested */
+    if (trust && !assock->base.is_server) {
+        SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
+
+        if (policy) {
+            err = SecTrustSetPolicies(trust, policy);
+            CFRelease(policy);
+            if (err != noErr)
+                pj_status_from_err(assock, "SetPolicies", err);
+        }
+    }
+
     result = SecTrustEvaluateWithError(trust, &error);
     if (!result) {
         pj_ssl_sock_t *ssock = &assock->base;
