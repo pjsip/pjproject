@@ -33,6 +33,15 @@
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 #define SSL_SOCK_IMP_USE_OWN_NETWORK
 
+#include "TargetConditionals.h"
+
+/* On iOS, the certificate info has no SubjectAltName to match the server
+ * name against, so the backend keeps verifying it.
+ */
+#if TARGET_OS_IPHONE
+#   define SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+#endif
+
 #include "ssl_sock_imp_common.h"
 #include "ssl_sock_imp_common.c"
 
@@ -617,6 +626,7 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             pj_status_from_err(assock, "SetAnchorCertsOnly", err);
     }
 
+#ifndef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
     /* The server name is verified by the common code, if requested */
     if (trust && !assock->base.is_server) {
         SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
@@ -628,6 +638,7 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
                 pj_status_from_err(assock, "SetPolicies", err);
         }
     }
+#endif
 
     result = SecTrustEvaluateWithError(trust, &error);
     if (!result) {

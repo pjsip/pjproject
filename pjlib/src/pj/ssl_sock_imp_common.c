@@ -282,17 +282,23 @@ static void ssl_close_sockets(pj_ssl_sock_t *ssock)
  */
 static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
 {
-    const pj_ssl_cert_info *ci = &ssock->remote_cert_info;
     const pj_str_t *name = &ssock->param.server_name;
 
     if (ssock->is_server || !ssock->param.verify_server_name)
         return PJ_SUCCESS;
 
-    if (ci->version && name->slen &&
-        pj_ssl_cert_verify_name(ci, name, 0) == PJ_SUCCESS)
+#ifdef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+    /* The backend verifies a server name that is set */
+    if (name->slen)
+        return PJ_SUCCESS;
+#else
+    if (ssock->remote_cert_info.version && name->slen &&
+        pj_ssl_cert_verify_name(&ssock->remote_cert_info, name, 0)
+                                                        == PJ_SUCCESS)
     {
         return PJ_SUCCESS;
     }
+#endif
 
     ssock->verify_status |= PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
     PJ_LOG(3, (ssock->pool->obj_name, "Server certificate does not match "
@@ -1031,10 +1037,6 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
 
                     /* Update certificates */
                     ssl_update_certs_info(ssock);
-
-                    status = verify_server_name(ssock);
-                    if (status != PJ_SUCCESS)
-                        goto on_error;
 
                     // Ticket #1573: Don't hold mutex while calling
                     //               PJLIB socket send().

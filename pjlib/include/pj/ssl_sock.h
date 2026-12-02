@@ -1525,11 +1525,17 @@ typedef struct pj_ssl_sock_param
      * flag, i.e: the RFC 9525 rules. Here \a server_name may also be a
      * literal IP address. On a mismatch, or when \a server_name is not set,
      * PJ_SSL_CERT_EIDENTITY_NOT_MATCH is set in the verification status,
-     * and the handshake fails when \a verify_peer is set.
+     * and the handshake fails when \a verify_peer is set. The certificate
+     * of the initial handshake is verified, not that of a renegotiation.
      *
      * When this is disabled, the server certificate is not checked against
      * any name, whichever the backend, so the protocol layer can do its own
      * check, e.g: with pj_ssl_cert_verify_name() and the flags it needs.
+     *
+     * The exception is iOS with the Darwin or Apple backend, where the
+     * certificate info has no SubjectAltName: there the backend verifies
+     * the server certificate against \a server_name whenever it is set,
+     * with the system rules, and a mismatch is a certificate trust failure.
      *
      * Default: PJ_FALSE
      */

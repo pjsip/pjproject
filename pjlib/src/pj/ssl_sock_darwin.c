@@ -46,6 +46,13 @@
 
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 
+/* On iOS, the certificate info has no SubjectAltName to match the server
+ * name against, so the backend keeps verifying it.
+ */
+#if TARGET_OS_IPHONE
+#   define SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+#endif
+
 #include "ssl_sock_imp_common.h"
 #include "ssl_sock_imp_common.c"
 
@@ -998,13 +1005,17 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
     }
 }
 
-/* Evaluate the peer certificate. Returns non-success if it is not trusted.
+/* Evaluate the peer certificate. A client with verify_peer waits for the
+ * result and gets non-success if it is not trusted, otherwise the result
+ * is only reported in the verification status.
  */
 static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
-    dispatch_semaphore_t sem;
+    pj_bool_t wait = !dssock->base.is_server &&
+                     dssock->base.param.verify_peer;
+    dispatch_semaphore_t sem = NULL;
     __block pj_bool_t trusted = PJ_FALSE;
     pj_status_t status;
     OSStatus err;
@@ -1061,6 +1072,7 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
         }
     }
 
+#ifndef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
     /* The server name is verified by the common code, if requested */
     if (!dssock->base.is_server) {
         SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
@@ -1072,11 +1084,14 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                 pj_status_from_err(dssock, "SetPolicies", err);
         }
     }
+#endif
 
-    sem = dispatch_semaphore_create(0);
-    if (!sem) {
-        CFRelease(trust);
-        return PJ_ENOMEM;
+    if (wait) {
+        sem = dispatch_semaphore_create(0);
+        if (!sem) {
+            CFRelease(trust);
+            return PJ_ENOMEM;
+        }
     }
 
     err = SecTrustEvaluateAsync(trust,
@@ -1130,20 +1145,23 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                        trusted = PJ_TRUE;
                        break;
                    }
-                   dispatch_semaphore_signal(sem);
+                   if (sem)
+                       dispatch_semaphore_signal(sem);
               });
 
-    /* Wait for the result, as the handshake must not go on without it */
-    if (err == noErr)
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-    dispatch_release(sem);
+    /* The handshake must not go on without the result */
+    if (sem) {
+        if (err == noErr)
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        dispatch_release(sem);
+    }
 
     CFRelease(trust);
     
     if (err != noErr)
         return pj_status_from_err(dssock, "SecTrustEvaluateAsync", err);
 
-    if (!trusted)
+    if (wait && !trusted)
         return pj_status_from_err(dssock, "SecTrustEvaluateAsync",
                                   errSSLXCertChainInvalid);
 

@@ -584,6 +584,15 @@ static pj_bool_t ssl_on_connect_complete(pj_ssl_sock_t *ssock,
                                          pj_status_t status)
 {
     pj_websock *ws = (pj_websock*)pj_ssl_sock_get_user_data(ssock);
+
+    /* Close the failed socket, so a new connect does not leak it */
+    if (status != PJ_SUCCESS) {
+        pj_grp_lock_acquire(ws->grp_lock);
+        pj_ssl_sock_close(ssock);
+        ws->ssl_sock = NULL;
+        pj_grp_lock_release(ws->grp_lock);
+    }
+
     on_transport_connected(ws, status);
     return (status == PJ_SUCCESS) ? PJ_TRUE : PJ_FALSE;
 }
