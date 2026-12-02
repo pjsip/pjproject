@@ -1072,19 +1072,35 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
         }
     }
 
-#ifndef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
-    /* The server name is verified by the common code, if requested */
+    /* The server name is verified by the common code, if requested. On
+     * iOS, it is verified here instead, whenever it is set: an IP address
+     * is not given to the backend, so set it in the policy explicitly.
+     */
     if (!dssock->base.is_server) {
-        SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
+        CFStringRef name = NULL;
 
-        if (policy) {
-            err = SecTrustSetPolicies(trust, policy);
-            CFRelease(policy);
-            if (err != noErr)
-                pj_status_from_err(dssock, "SetPolicies", err);
+#ifdef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+        if (dssock->base.param.server_name.slen) {
+            name = CFStringCreateWithBytes(NULL,
+                        (const UInt8 *)dssock->base.param.server_name.ptr,
+                        dssock->base.param.server_name.slen,
+                        kCFStringEncodingUTF8, false);
         }
-    }
+        if (!dssock->base.param.server_name.slen || name)
 #endif
+        {
+            SecPolicyRef policy = SecPolicyCreateSSL(true, name);
+
+            if (policy) {
+                err = SecTrustSetPolicies(trust, policy);
+                CFRelease(policy);
+                if (err != noErr)
+                    pj_status_from_err(dssock, "SetPolicies", err);
+            }
+        }
+        if (name)
+            CFRelease(name);
+    }
 
     if (wait) {
         sem = dispatch_semaphore_create(0);

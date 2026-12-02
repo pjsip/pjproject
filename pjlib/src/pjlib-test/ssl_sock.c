@@ -3679,6 +3679,19 @@ on_return:
  * hold the test certificate.
  */
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
+
+/* On iOS, the Darwin and Apple backends verify a server name that is set,
+ * whatever verify_server_name, and report a mismatch as a trust failure.
+ */
+#if ((PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_DARWIN) || \
+     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)) && \
+    defined(PJ_DARWINOS) && PJ_DARWINOS != 0
+#   include <TargetConditionals.h>
+#   define BACKEND_VERIFIES_NAME    TARGET_OS_IPHONE
+#else
+#   define BACKEND_VERIFIES_NAME    0
+#endif
+
 struct name_state
 {
     pj_bool_t       done;
@@ -4102,7 +4115,7 @@ int ssl_sock_test(void)
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
     PJ_LOG(3,("", "..server name verification test"));
     ret = server_name_test("other.pjsip.lab", PJ_FALSE, PJ_TRUE,
-                           PJ_TRUE, PJ_FALSE);
+                           !BACKEND_VERIFIES_NAME, PJ_FALSE);
     if (ret == 0)
         ret = server_name_test("pjsip.lab", PJ_TRUE, PJ_TRUE,
                                PJ_TRUE, PJ_FALSE);
@@ -4111,10 +4124,10 @@ int ssl_sock_test(void)
                                PJ_TRUE, PJ_FALSE);
     if (ret == 0)
         ret = server_name_test("other.pjsip.lab", PJ_TRUE, PJ_TRUE,
-                               PJ_FALSE, PJ_TRUE);
+                               PJ_FALSE, !BACKEND_VERIFIES_NAME);
     if (ret == 0)
         ret = server_name_test("other.pjsip.lab", PJ_TRUE, PJ_FALSE,
-                               PJ_TRUE, PJ_TRUE);
+                               PJ_TRUE, !BACKEND_VERIFIES_NAME);
     if (ret != 0)
         return ret;
 #endif
