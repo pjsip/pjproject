@@ -35,8 +35,10 @@
 
 /* Encoded size of a 10 ms frame of the 64 kbit/s codecs below */
 #define FRAME_BYTES     80
-#define MAX_FRAMES      ((PJMEDIA_MAX_MTU - PJMEDIA_STREAM_RESV_PAYLOAD_LEN - \
+#define MTU_FRAMES      ((PJMEDIA_MAX_MTU - PJMEDIA_STREAM_RESV_PAYLOAD_LEN - \
                           sizeof(pjmedia_rtp_hdr)) / FRAME_BYTES)
+#define DUR_FRAMES      PJ_MAX(PJMEDIA_MAX_FRAME_DURATION_MS / 10, 1)
+#define MAX_FRAMES      PJ_MIN(MTU_FRAMES, DUR_FRAMES)
 
 static int run_test(pjmedia_endpt *endpt, unsigned pt, const char *rtpmap,
                     unsigned ptime, unsigned exp_frames)
