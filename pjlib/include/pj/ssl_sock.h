@@ -1406,11 +1406,12 @@ typedef struct pj_ssl_sock_param
      * (perform outgoing connection) and the server may host multiple
      * 'virtual' servers at a single underlying network address, setting
      * this will allow client to tell the server a name of the server
-     * it is contacting. This must be set to hostname and literal IP addresses
-     * are not allowed.
+     * it is contacting. For server name indication, this must be set to a
+     * hostname, literal IP addresses are not allowed.
      *
      * The server certificate is verified against this name only when
-     * \a verify_server_name is set.
+     * \a verify_server_name is set, and for that check this may also be a
+     * literal IP address.
      *
      * Default value is zero/not-set.
      */
