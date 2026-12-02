@@ -1136,9 +1136,7 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
     if (status != PJ_SUCCESS)
         goto on_error;
 
-    /* Start capturer if it is not running. The window may be reused from
-     * a previous failed attempt where the capturer could not be started.
-     */
+    /* The window may be reused from a previous failed attempt. */
     if (!pjmedia_vid_port_is_running(w->vp_cap)) {
         status = pjmedia_vid_port_start(w->vp_cap);
         if (status != PJ_SUCCESS)
@@ -1158,16 +1156,13 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
 
 on_error:
     if (w) {
+        /* Undo the capture->encoder connection if it was queued. */
+        pjsua_vid_conf_disconnect(w->cap_slot,
+                                  call_med->strm.v.strm_enc_slot);
 #if ENABLE_EVENT
         media_event_unsubscribe(NULL, &call_media_on_event, call_med,
                                 w->vp_cap);
 #endif
-        /* Undo the capture->encoder connection if it was queued or
-         * established, so that a retry or a capture device change does
-         * not see stale state (the call never acquired the window).
-         */
-        pjsua_vid_conf_disconnect(w->cap_slot,
-                                  call_med->strm.v.strm_enc_slot);
     }
     PJSUA_UNLOCK();
     return status;
