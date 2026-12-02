@@ -1309,8 +1309,14 @@ static pj_status_t init_openssl(void)
     pj_status_t status = PJ_SUCCESS;
 
     pj_enter_critical_section();
-    if (openssl_init_count != 1)
+    if (openssl_init_count == -1) {
+        /* Re-entered by this thread during initialization, e.g. from a
+         * log writer.
+         */
+        status = PJ_EBUSY;
+    } else if (openssl_init_count != 1) {
         status = init_openssl_locked();
+    }
     pj_leave_critical_section();
 
     return status;

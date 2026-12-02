@@ -214,6 +214,9 @@ static pj_status_t tls_init_locked(void)
     pj_status_t status;
     int ret;
 
+    /* State: 0=not started, -1=in progress, 1=done */
+    tls_init_count = -1;
+
     /* Register error subsystem */
     status = pj_register_strerror(PJ_ERRNO_START_USER +
                                               PJ_ERRNO_SPACE_SIZE * 6,
@@ -276,8 +279,14 @@ static pj_status_t tls_init(void)
     pj_status_t status = PJ_SUCCESS;
 
     pj_enter_critical_section();
-    if (tls_init_count != 1)
+    if (tls_init_count == -1) {
+        /* Re-entered by this thread during initialization, e.g. from a
+         * log writer.
+         */
+        status = PJ_EBUSY;
+    } else if (tls_init_count != 1) {
         status = tls_init_locked();
+    }
     pj_leave_critical_section();
 
     return status;
