@@ -1005,16 +1005,18 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
     }
 }
 
-/* Evaluate the peer certificate. A client with verify_peer waits for the
- * result and gets non-success if it is not trusted, otherwise the result
- * is only reported in the verification status.
+/* Evaluate the peer certificate. A client that verifies the peer or the
+ * server name waits for the result, so that the verification status is
+ * complete, and not updated concurrently, when the handshake completes.
+ * Returns non-success if the waited result is not trusted.
  */
 static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
     pj_bool_t wait = !dssock->base.is_server &&
-                     dssock->base.param.verify_peer;
+                     (dssock->base.param.verify_peer ||
+                      dssock->base.param.verify_server_name);
     dispatch_semaphore_t sem = NULL;
     __block pj_bool_t trusted = PJ_FALSE;
     pj_status_t status;
