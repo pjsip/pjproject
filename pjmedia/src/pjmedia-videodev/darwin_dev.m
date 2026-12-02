@@ -150,6 +150,7 @@ struct darwin_stream
     
     pj_bool_t            is_running;
     pj_bool_t            err_reported;
+    pj_bool_t            is_interrupted;
 #if TARGET_OS_IPHONE
     pj_bool_t            is_rendering;
     void                *render_buf;
@@ -647,6 +648,7 @@ static void publish_capture_error(pjmedia_event *e)
          * interruption ends.
          */
         if (notif_stream && notif_stream->is_running &&
+            !notif_stream->is_interrupted &&
             ![notif_stream->cap_session isRunning]
 #if TARGET_OS_IPHONE
             && !notif_stream->cap_session.interrupted
@@ -667,13 +669,18 @@ static void publish_capture_error(pjmedia_event *e)
 {
 #if TARGET_OS_IPHONE
     NSNumber *reason;
+#endif
 
     register_notif_thread();
+    @synchronized(self) {
+        if (notif_stream)
+            notif_stream->is_interrupted = PJ_TRUE;
+    }
+#if TARGET_OS_IPHONE
     reason = notification.userInfo[AVCaptureSessionInterruptionReasonKey];
     PJ_LOG(3, (THIS_FILE, "Capture session interrupted, reason=%d",
                reason ? [reason intValue] : -1));
 #else
-    register_notif_thread();
     PJ_LOG(3, (THIS_FILE, "Capture session interrupted"));
 #endif
 }
@@ -681,6 +688,10 @@ static void publish_capture_error(pjmedia_event *e)
 - (void)session_interruption_ended:(NSNotification *)notification
 {
     register_notif_thread();
+    @synchronized(self) {
+        if (notif_stream)
+            notif_stream->is_interrupted = PJ_FALSE;
+    }
     PJ_LOG(3, (THIS_FILE, "Capture session interruption ended"));
 }
 
@@ -1670,17 +1681,22 @@ static pj_status_t darwin_stream_start(pjmedia_vid_dev_stream *strm)
 
     PJ_LOG(4, (THIS_FILE, "Starting Darwin video stream"));
 
-    /* Serialized with the notification handlers (no-op if nil) */
+    /* Serialized with the notification handlers (no-op if nil). Errors
+     * are not reported until the session runs: a late DidStopRunning of
+     * an earlier stop would look like a failure, and a failure to start
+     * is returned below.
+     */
     @synchronized(stream->vout_delegate) {
         stream->is_running = PJ_TRUE;
-        stream->err_reported = PJ_FALSE;
+        stream->err_reported = PJ_TRUE;
+        stream->is_interrupted = PJ_FALSE;
     }
 
     if (stream->cap_session) {
         [stream->cap_session
             performSelectorOnMainThread:@selector(startRunning)
             withObject:nil waitUntilDone:YES];
-    
+
         if (![stream->cap_session isRunning]) {
             /* More info about the error should be reported in
              * VOutDelegate::session_runtime_error()
@@ -1690,7 +1706,11 @@ static pj_status_t darwin_stream_start(pjmedia_vid_dev_stream *strm)
             return PJ_EUNKNOWN;
         }
     }
-    
+
+    @synchronized(stream->vout_delegate) {
+        stream->err_reported = PJ_FALSE;
+    }
+
     return PJ_SUCCESS;
 }
 
