@@ -208,29 +208,11 @@ static void tls_print_logs(int level, const char* msg)
 static int tls_init_count;
 static void tls_deinit(void);
 
-static pj_status_t tls_init(void)
+/* Called by tls_init() in the critical section */
+static pj_status_t tls_init_locked(void)
 {
     pj_status_t status;
     int ret;
-
-    if (tls_init_count == 1)
-        return PJ_SUCCESS;
-
-    /* The 0 -> -1 transition must be atomic, or two threads may both run
-     * the initialization.
-     */
-    pj_enter_critical_section();
-    if (tls_init_count != 0) {
-        /* Another thread is initializing. Spin briefly. */
-        int retry;
-
-        pj_leave_critical_section();
-        for (retry = 0; retry < 100 && tls_init_count == -1; ++retry)
-            pj_thread_sleep(10);
-        return (tls_init_count == 1) ? PJ_SUCCESS : PJ_EBUSY;
-    }
-    tls_init_count = -1;
-    pj_leave_critical_section();
 
     /* Register error subsystem */
     status = pj_register_strerror(PJ_ERRNO_START_USER +
@@ -283,6 +265,22 @@ static pj_status_t tls_init(void)
 
     tls_init_count = 1;
     return PJ_SUCCESS;
+}
+
+/* The init state and the data it guards are only accessed in the critical
+ * section, so concurrent first calls neither run the initialization twice
+ * nor see it half done.
+ */
+static pj_status_t tls_init(void)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    pj_enter_critical_section();
+    if (tls_init_count != 1)
+        status = tls_init_locked();
+    pj_leave_critical_section();
+
+    return status;
 }
 
 
@@ -871,14 +869,12 @@ static void ssl_reset_sock_state(pj_ssl_sock_t *ssock)
 
 static void ssl_ciphers_populate(void)
 {
-     if (!ssl_cipher_num) {
-         pj_status_t status = tls_init();
-         if (status != PJ_SUCCESS) {
-             PJ_PERROR(1, ("gtls", status, "Failed to initialize GnuTLS"));
-             return;
-         }
-         /* GnuTLS stays initialized — no tls_deinit() here */
-     }
+    pj_status_t status = tls_init();
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(1, ("gtls", status, "Failed to initialize GnuTLS"));
+        return;
+    }
+    /* GnuTLS stays initialized — no tls_deinit() here */
 }
 
 

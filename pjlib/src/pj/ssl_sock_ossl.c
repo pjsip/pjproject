@@ -1043,31 +1043,13 @@ static pj_status_t init_ossl_lock()
 
 #endif
 
-/* Initialize OpenSSL */
-static pj_status_t init_openssl(void)
+/* Initialize OpenSSL, called by init_openssl() in the critical section */
+static pj_status_t init_openssl_locked(void)
 {
     pj_status_t status;
 
-    if (openssl_init_count == 1)
-        return PJ_SUCCESS;
-
-    /* Use count as a simple state: 0=not started, -1=in progress, 1=done.
-     * This prevents a race where a concurrent caller sees count=1 (done)
-     * while initialization is still in progress. The 0 -> -1 transition
-     * must be atomic, or two threads may both run the initialization.
-     */
-    pj_enter_critical_section();
-    if (openssl_init_count != 0) {
-        /* Another thread is initializing. Spin briefly. */
-        int retry;
-
-        pj_leave_critical_section();
-        for (retry = 0; retry < 100 && openssl_init_count == -1; ++retry)
-            pj_thread_sleep(10);
-        return (openssl_init_count == 1) ? PJ_SUCCESS : PJ_EBUSY;
-    }
+    /* State: 0=not started, -1=in progress, 1=done */
     openssl_init_count = -1;
-    pj_leave_critical_section();
 
     PJ_LOG(4, (THIS_FILE, "OpenSSL version : %ld", OPENSSL_VERSION_NUMBER));
     /* Register error subsystem */
@@ -1315,6 +1297,22 @@ static pj_status_t init_openssl(void)
 #endif
 
     openssl_init_count = 1;
+    return status;
+}
+
+/* Initialize OpenSSL. The init state and the data it guards are only
+ * accessed in the critical section, so concurrent first calls neither run
+ * the initialization twice nor see it half done.
+ */
+static pj_status_t init_openssl(void)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    pj_enter_critical_section();
+    if (openssl_init_count != 1)
+        status = init_openssl_locked();
+    pj_leave_critical_section();
+
     return status;
 }
 
@@ -2479,14 +2477,12 @@ static void ssl_reset_sock_state(pj_ssl_sock_t *ssock)
 
 static void ssl_ciphers_populate()
 {
-    if (ssl_cipher_num == 0 || ssl_curves_num == 0) {
-        pj_status_t status = init_openssl();
-        if (status != PJ_SUCCESS) {
-            PJ_PERROR(1, ("ossl", status, "Failed to initialize OpenSSL"));
-            return;
-        }
-        shutdown_openssl();
+    pj_status_t status = init_openssl();
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(1, ("ossl", status, "Failed to initialize OpenSSL"));
+        return;
     }
+    shutdown_openssl();
 }
 
 static pj_ssl_cipher ssl_get_cipher(pj_ssl_sock_t *ssock)

@@ -1275,6 +1275,7 @@ struct mt_state
     pj_pool_t          *pool;
     pj_lock_t          *lock;
     pj_ssl_sock_t     **accepted_arr;
+    pj_pool_t         **accepted_pools;
     int                 accepted_cnt;
     pj_bool_t           is_server;
     pj_bool_t           echo;
@@ -1367,6 +1368,9 @@ static pj_bool_t mt_on_accept_complete(pj_ssl_sock_t *ssock,
     if (idx < 0)
         return PJ_FALSE;
 
+    /* Track accepted socket for cleanup */
+    parent_st->accepted_arr[idx] = newsock;
+
     /* Each accepted socket gets its own pool, the test's pool is not
      * thread safe.
      */
@@ -1374,18 +1378,13 @@ static pj_bool_t mt_on_accept_complete(pj_ssl_sock_t *ssock,
                           1024, NULL);
     if (!pool)
         return PJ_FALSE;
+    parent_st->accepted_pools[idx] = pool;
 
     st = (struct mt_state *)pj_pool_zalloc(pool, sizeof(struct mt_state));
-    *st = *parent_st;
     st->pool = pool;
-    st->sent = 0;
-    st->recv = 0;
-    st->done = PJ_FALSE;
-    st->err = PJ_SUCCESS;
+    st->is_server = parent_st->is_server;
+    st->echo = parent_st->echo;
     pj_ssl_sock_set_user_data(newsock, st);
-
-    /* Track accepted socket for cleanup */
-    parent_st->accepted_arr[idx] = newsock;
 
     read_buf[0] = st->read_buf;
     status = pj_ssl_sock_start_read2(newsock, st->pool,
@@ -1543,6 +1542,7 @@ static int mt_send_load_test(void)
     state_serv.echo = PJ_TRUE;
     state_serv.is_server = PJ_TRUE;
     state_serv.accepted_arr = ssock_accepted;
+    state_serv.accepted_pools = accepted_pools;
     state_serv.accepted_cnt = 0;
     param.user_data = &state_serv;
     param.require_client_cert = PJ_FALSE;
@@ -1701,12 +1701,8 @@ on_return:
             pj_ssl_sock_close(ssock_cli[i]);
     }
     for (i = 0; i < state_serv.accepted_cnt; i++) {
-        if (ssock_accepted[i]) {
-            struct mt_state *st = (struct mt_state *)
-                                  pj_ssl_sock_get_user_data(ssock_accepted[i]);
-            accepted_pools[i] = st->pool;
+        if (ssock_accepted[i])
             pj_ssl_sock_close(ssock_accepted[i]);
-        }
     }
     if (ssock_serv)
         pj_ssl_sock_close(ssock_serv);
