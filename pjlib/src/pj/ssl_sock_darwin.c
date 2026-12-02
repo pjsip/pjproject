@@ -1204,6 +1204,7 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
 {
     darwinssl_sock_t *dssock = (darwinssl_sock_t *)ssock;
     OSStatus ret;
+    pj_status_t status;
 
     /* Perform SSL handshake */
     pj_lock_acquire(ssock->write_mutex);
