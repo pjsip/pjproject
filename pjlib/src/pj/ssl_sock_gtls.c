@@ -216,15 +216,21 @@ static pj_status_t tls_init(void)
     if (tls_init_count == 1)
         return PJ_SUCCESS;
 
-    if (tls_init_count == -1) {
+    /* The 0 -> -1 transition must be atomic, or two threads may both run
+     * the initialization.
+     */
+    pj_enter_critical_section();
+    if (tls_init_count != 0) {
         /* Another thread is initializing. Spin briefly. */
         int retry;
+
+        pj_leave_critical_section();
         for (retry = 0; retry < 100 && tls_init_count == -1; ++retry)
             pj_thread_sleep(10);
         return (tls_init_count == 1) ? PJ_SUCCESS : PJ_EBUSY;
     }
-
     tls_init_count = -1;
+    pj_leave_critical_section();
 
     /* Register error subsystem */
     status = pj_register_strerror(PJ_ERRNO_START_USER +

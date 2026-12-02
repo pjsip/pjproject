@@ -1053,17 +1053,21 @@ static pj_status_t init_openssl(void)
 
     /* Use count as a simple state: 0=not started, -1=in progress, 1=done.
      * This prevents a race where a concurrent caller sees count=1 (done)
-     * while initialization is still in progress.
+     * while initialization is still in progress. The 0 -> -1 transition
+     * must be atomic, or two threads may both run the initialization.
      */
-    if (openssl_init_count == -1) {
+    pj_enter_critical_section();
+    if (openssl_init_count != 0) {
         /* Another thread is initializing. Spin briefly. */
         int retry;
+
+        pj_leave_critical_section();
         for (retry = 0; retry < 100 && openssl_init_count == -1; ++retry)
             pj_thread_sleep(10);
         return (openssl_init_count == 1) ? PJ_SUCCESS : PJ_EBUSY;
     }
-
     openssl_init_count = -1;
+    pj_leave_critical_section();
 
     PJ_LOG(4, (THIS_FILE, "OpenSSL version : %ld", OPENSSL_VERSION_NUMBER));
     /* Register error subsystem */

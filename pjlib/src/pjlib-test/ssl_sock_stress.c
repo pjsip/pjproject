@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1273,6 +1273,7 @@ on_return:
 struct mt_state
 {
     pj_pool_t          *pool;
+    pj_lock_t          *lock;
     pj_ssl_sock_t     **accepted_arr;
     int                 accepted_cnt;
     pj_bool_t           is_server;
@@ -1347,8 +1348,10 @@ static pj_bool_t mt_on_accept_complete(pj_ssl_sock_t *ssock,
     struct mt_state *parent_st = (struct mt_state *)
                                  pj_ssl_sock_get_user_data(ssock);
     struct mt_state *st;
+    pj_pool_t *pool;
     void *read_buf[1];
     pj_status_t status;
+    int idx;
 
     PJ_UNUSED_ARG(src_addr);
     PJ_UNUSED_ARG(src_addr_len);
@@ -1356,9 +1359,25 @@ static pj_bool_t mt_on_accept_complete(pj_ssl_sock_t *ssock,
     if (accept_status != PJ_SUCCESS)
         return PJ_FALSE;
 
-    st = (struct mt_state *)pj_pool_zalloc(parent_st->pool,
-                                           sizeof(struct mt_state));
+    /* Accept callbacks run concurrently on the worker threads */
+    pj_lock_acquire(parent_st->lock);
+    idx = parent_st->accepted_cnt < MT_CLIENTS ?
+          parent_st->accepted_cnt++ : -1;
+    pj_lock_release(parent_st->lock);
+    if (idx < 0)
+        return PJ_FALSE;
+
+    /* Each accepted socket gets its own pool, the test's pool is not
+     * thread safe.
+     */
+    pool = pj_pool_create(mem, "ssl_mt_acc", sizeof(struct mt_state) + 1024,
+                          1024, NULL);
+    if (!pool)
+        return PJ_FALSE;
+
+    st = (struct mt_state *)pj_pool_zalloc(pool, sizeof(struct mt_state));
     *st = *parent_st;
+    st->pool = pool;
     st->sent = 0;
     st->recv = 0;
     st->done = PJ_FALSE;
@@ -1366,11 +1385,7 @@ static pj_bool_t mt_on_accept_complete(pj_ssl_sock_t *ssock,
     pj_ssl_sock_set_user_data(newsock, st);
 
     /* Track accepted socket for cleanup */
-    if (parent_st->accepted_arr &&
-        parent_st->accepted_cnt < MT_CLIENTS)
-    {
-        parent_st->accepted_arr[parent_st->accepted_cnt++] = newsock;
-    }
+    parent_st->accepted_arr[idx] = newsock;
 
     read_buf[0] = st->read_buf;
     status = pj_ssl_sock_start_read2(newsock, st->pool,
@@ -1469,6 +1484,7 @@ static int mt_send_load_test(void)
     pj_ssl_sock_t *ssock_serv = NULL;
     pj_ssl_sock_t *ssock_cli[MT_CLIENTS];
     pj_ssl_sock_t *ssock_accepted[MT_CLIENTS];
+    pj_pool_t *accepted_pools[MT_CLIENTS];
     pj_thread_t *threads[MT_WORKER_THREADS];
     pj_ssl_sock_param param;
     struct mt_state state_serv;
@@ -1481,6 +1497,7 @@ static int mt_send_load_test(void)
 
     pj_bzero(ssock_cli, sizeof(ssock_cli));
     pj_bzero(ssock_accepted, sizeof(ssock_accepted));
+    pj_bzero(accepted_pools, sizeof(accepted_pools));
     pj_bzero(threads, sizeof(threads));
     pj_bzero(&ctx, sizeof(ctx));
 
@@ -1530,6 +1547,12 @@ static int mt_send_load_test(void)
     param.user_data = &state_serv;
     param.require_client_cert = PJ_FALSE;
 
+    status = pj_lock_create_simple_mutex(pool, "ssl_mt", &state_serv.lock);
+    if (status != PJ_SUCCESS) {
+        app_perror("...mt_send_load_test: lock create", status);
+        goto on_return;
+    }
+
     listen_addr = addr;
     status = ssl_test_create_server(pool, &param, "mt_send_load_test",
                                     &ssock_serv, &listen_addr);
@@ -1550,7 +1573,15 @@ static int mt_send_load_test(void)
     for (i = 0; i < MT_CLIENTS; i++) {
         int k;
 
-        state_cli[i].pool = pool;
+        /* The connect callback runs on a worker thread and allocates
+         * from this pool.
+         */
+        state_cli[i].pool = pj_pool_create(mem, "ssl_mt_cli", 1024, 1024,
+                                           NULL);
+        if (!state_cli[i].pool) {
+            status = PJ_ENOMEM;
+            goto on_return;
+        }
         state_cli[i].is_server = PJ_FALSE;
         for (k = 0; k < MT_SEND_PKT_LEN; k++)
             state_cli[i].send_data[k] = (char)((i + k) & 0xFF);
@@ -1670,8 +1701,12 @@ on_return:
             pj_ssl_sock_close(ssock_cli[i]);
     }
     for (i = 0; i < state_serv.accepted_cnt; i++) {
-        if (ssock_accepted[i])
+        if (ssock_accepted[i]) {
+            struct mt_state *st = (struct mt_state *)
+                                  pj_ssl_sock_get_user_data(ssock_accepted[i]);
+            accepted_pools[i] = st->pool;
             pj_ssl_sock_close(ssock_accepted[i]);
+        }
     }
     if (ssock_serv)
         pj_ssl_sock_close(ssock_serv);
@@ -1688,6 +1723,14 @@ on_return:
         pj_timer_heap_destroy(timer);
     if (ioqueue)
         pj_ioqueue_destroy(ioqueue);
+    for (i = 0; i < MT_CLIENTS; i++) {
+        if (accepted_pools[i])
+            pj_pool_release(accepted_pools[i]);
+        if (state_cli[i].pool)
+            pj_pool_release(state_cli[i].pool);
+    }
+    if (state_serv.lock)
+        pj_lock_destroy(state_serv.lock);
     if (pool)
         pj_pool_release(pool);
 
