@@ -874,6 +874,7 @@ with_ssl
 with_gnutls
 with_mbedtls
 enable_darwin_ssl
+enable_apple_ssl
 enable_ssl
 with_opencore_amrnb
 with_opencore_amr
@@ -1564,7 +1565,10 @@ Optional Features:
                           --with-ipp-samples options
   --disable-android-mediacodec
                           Exclude Android MediaCodec (default: autodetect)
-  --disable-darwin-ssl    Exclude Darwin SSL (default: autodetect)
+  --enable-darwin-ssl     Use the Darwin SSL backend (Secure Transport,
+                          deprecated by Apple) on macOS/iOS (default: no)
+  --enable-apple-ssl      Use the Apple SSL backend (Network framework) on
+                          macOS/iOS. Requires the select ioqueue (default: no)
   --disable-ssl           Exclude SSL support the build (default: autodetect)
   --disable-opencore-amr  Exclude OpenCORE AMR support from the build
                           (default: autodetect)
@@ -9876,81 +9880,136 @@ ac_ssl_has_aes_gcm=0
 if test ${enable_darwin_ssl+y}
 then :
   enableval=$enable_darwin_ssl;
-        if test "$enable_darwin_ssl" = "no"; then
-            { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL support is disabled... yes" >&5
-printf "%s\n" "Checking if Darwin SSL support is disabled... yes" >&6; }
-        fi
-
 else case e in #(
-  e)
-        case $target in
-            *darwin*)
-              if test "x$ac_ssl_disabled_by_user" = "xno"; then
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... skipped (--disable-ssl)" >&5
-printf "%s\n" "Checking if Darwin SSL is available... skipped (--disable-ssl)" >&6; }
-              elif test "x$with_gnutls" != "xno" -a "x$with_gnutls" != "x"; then
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... skipped (--with-gnutls)" >&5
-printf "%s\n" "Checking if Darwin SSL is available... skipped (--with-gnutls)" >&6; }
-              elif test "x$with_mbedtls" != "xno" -a "x$with_mbedtls" != "x"; then
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... skipped (--with-mbedtls)" >&5
-printf "%s\n" "Checking if Darwin SSL is available... skipped (--with-mbedtls)" >&6; }
-              else
-                SAVED_CFLAGS="$CFLAGS"
-                CFLAGS="-Werror"
-                SAVED_LIBS="$LIBS"
-
-                LIBS="-framework Security"
-                cat confdefs.h - <<_ACEOF >conftest.$ac_ext
-/* end confdefs.h.  */
-
-
-                            #include <Security/SecureTransport.h>
-int
-main (void)
-{
-if (__builtin_available(macOS 10.12, iOS 10.0, *)) {
-                                SSLContextRef ssl_ctx = NULL;
-                                SSLReHandshake(ssl_ctx);
-                            }
-  ;
-  return 0;
-}
-
-_ACEOF
-if ac_fn_c_try_compile "$LINENO"
-then :
-  ac_ssl_backend=darwin
-fi
-rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
-
-                CFLAGS="$SAVED_CFLAGS"
-                LIBS="$SAVED_LIBS"
-                    if test "x$ac_ssl_backend" = "xdarwin"; then
-                    printf "%s\n" "#define PJ_HAS_SSL_SOCK 1" >>confdefs.h
-
-                    printf "%s\n" "#define PJ_SSL_SOCK_IMP PJ_SSL_SOCK_IMP_DARWIN" >>confdefs.h
-
-                    LIBS="$LIBS -framework Security"
-                    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... yes" >&5
-printf "%s\n" "Checking if Darwin SSL is available... yes" >&6; }
-                    else
-                        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... no" >&5
-printf "%s\n" "Checking if Darwin SSL is available... no" >&6; }
-                fi
-              fi
-            ;;
-        esac
-
+  e) enable_darwin_ssl=no
  ;;
 esac
 fi
 
 
+# Check whether --enable-apple-ssl was given.
+if test ${enable_apple_ssl+y}
+then :
+  enableval=$enable_apple_ssl;
+else case e in #(
+  e) enable_apple_ssl=no
+ ;;
+esac
+fi
+
+
+ac_apple_ssl=
+if test "x$enable_darwin_ssl" != "xno"; then
+    ac_apple_ssl=darwin
+fi
+if test "x$enable_apple_ssl" != "xno"; then
+    if test "x$ac_apple_ssl" != "x"; then
+        as_fn_error $? "--enable-darwin-ssl and --enable-apple-ssl cannot be used together" "$LINENO" 5
+    fi
+    ac_apple_ssl=apple
+fi
+
+if test "x$ac_apple_ssl" != "x"; then
+    case $target in
+        *darwin*)
+        ;;
+        *)
+            as_fn_error $? "--enable-$ac_apple_ssl-ssl requires a macOS or iOS target" "$LINENO" 5
+        ;;
+    esac
+    if test "x$ac_ssl_disabled_by_user" = "xno"; then
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl cannot be used with --disable-ssl" "$LINENO" 5
+    fi
+    if test "x$with_gnutls" != "xno"; then
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl cannot be used with --with-gnutls" "$LINENO" 5
+    fi
+    if test "x$with_mbedtls" != "xno"; then
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl cannot be used with --with-mbedtls" "$LINENO" 5
+    fi
+    if test "$ac_apple_ssl" = "apple" -a "x$enable_kqueue" = "xyes"; then
+        as_fn_error $? "--enable-apple-ssl cannot be used with --enable-kqueue: only the select ioqueue polls the Network framework events" "$LINENO" 5
+    fi
+
+    SAVED_CFLAGS="$CFLAGS"
+    SAVED_LIBS="$LIBS"
+    CFLAGS="$CFLAGS -Wno-deprecated-declarations"
+    if test "$ac_apple_ssl" = "darwin"; then
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for the Darwin SSL backend (Secure Transport)" >&5
+printf %s "checking for the Darwin SSL backend (Secure Transport)... " >&6; }
+        ac_apple_ssl_libs="-framework Security"
+        LIBS="$LIBS $ac_apple_ssl_libs"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <Security/SecureTransport.h>
+int
+main (void)
+{
+SSLContextRef ctx = SSLCreateContext(NULL, kSSLClientSide,
+                                                       kSSLStreamType);
+                  (void)ctx;
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_ssl_backend=darwin
+
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+    else
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for the Apple SSL backend (Network framework)" >&5
+printf %s "checking for the Apple SSL backend (Network framework)... " >&6; }
+        ac_apple_ssl_libs="-framework Network -framework Security -framework Foundation"
+        LIBS="$LIBS $ac_apple_ssl_libs"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <Network/Network.h>
+int
+main (void)
+{
+nw_protocol_options_t opt = nw_tls_create_options();
+                  (void)opt;
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_ssl_backend=apple
+
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+    fi
+    CFLAGS="$SAVED_CFLAGS"
+    LIBS="$SAVED_LIBS"
+
+    if test "x$ac_ssl_backend" = "x"; then
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl was given, but the backend's framework could not be linked; see config.log" "$LINENO" 5
+    fi
+    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+    printf "%s\n" "#define PJ_HAS_SSL_SOCK 1" >>confdefs.h
+
+    if test "$ac_ssl_backend" = "darwin"; then
+        printf "%s\n" "#define PJ_SSL_SOCK_IMP PJ_SSL_SOCK_IMP_DARWIN" >>confdefs.h
+
+    else
+        printf "%s\n" "#define PJ_SSL_SOCK_IMP PJ_SSL_SOCK_IMP_APPLE" >>confdefs.h
+
+    fi
+    LIBS="$LIBS $ac_apple_ssl_libs"
+fi
+
 # Check whether --enable-ssl was given.
 if test ${enable_ssl+y}
 then :
   enableval=$enable_ssl;
-        if test "$enable_ssl" = "no"; then
+        if test "$enable_ssl" = "no" -a "x$ac_ssl_backend" = "x"; then
             ac_no_ssl=1
             { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if SSL support is disabled... yes" >&5
 printf "%s\n" "Checking if SSL support is disabled... yes" >&6; }
@@ -10428,6 +10487,15 @@ printf "%s\n" "** No MbedTLS libraries found, disabling SSL support **" >&6; }
 esac
 fi
 
+
+if test "x$ac_ssl_backend" = "x" -a "x$ac_ssl_disabled_by_user" != "xno"; then
+    case $target in
+        *darwin*)
+            { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: ** No SSL backend found. For native TLS on macOS/iOS, use --enable-apple-ssl or --enable-darwin-ssl **" >&5
+printf "%s\n" "** No SSL backend found. For native TLS on macOS/iOS, use --enable-apple-ssl or --enable-darwin-ssl **" >&6; }
+        ;;
+    esac
+fi
 
 
 # Check whether --with-opencore-amrnb was given.
