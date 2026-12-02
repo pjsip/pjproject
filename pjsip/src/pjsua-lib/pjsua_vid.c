@@ -1258,12 +1258,7 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
             status = pjmedia_vid_dev_get_info(call_med->strm.v.cap_dev,
                                               &dev_info);
             if (status != PJ_SUCCESS) {
-                /* The capture device may be (temporarily) unavailable.
-                 * This is only an optimization to match the encoder
-                 * format with the capture device, so don't fail the
-                 * media update; any real capture failure will be
-                 * reported when setting up the capture.
-                 */
+                /* Not fatal: format matching is best-effort only. */
                 PJ_PERROR(4,(THIS_FILE, status,
                              "Call %d media %d: cannot get info of video "
                              "capture device %d, format matching skipped",
@@ -1451,23 +1446,28 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
             PJ_LOG(4,(THIS_FILE, "Setting up TX.."));
             pj_log_push_indent();
 
-            if (!call->local_hold && acc->cfg.vid_out_auto_transmit) {
-                status = setup_vid_capture(call_med);
-                if (status != PJ_SUCCESS) {
-                    /* The capture device may be (temporarily) unavailable,
-                     * e.g. camera permission revoked or the app is in the
-                     * background on mobile. This should not fail the media
-                     * update: keep the stream up for receiving with the
-                     * encoding left paused. The application can retry
-                     * later with pjsua_call_set_vid_strm(
-                     * PJSUA_CALL_VID_STRM_START_TRANSMIT).
-                     */
-                    PJ_PERROR(3,(THIS_FILE, status,
-                                 "Call %d media %d: failed to setup video "
-                                 "capture, TX will remain paused",
-                                 call->index, call_med->idx));
-                    status = PJ_SUCCESS;
-                } else {
+            if (acc->cfg.vid_out_auto_transmit) {
+                pj_bool_t start_enc = PJ_TRUE;
+
+                if (!call->local_hold) {
+                    status = setup_vid_capture(call_med);
+                    if (status != PJ_SUCCESS) {
+                        /* Not fatal: keep the stream up for RX and
+                         * leave TX paused. The app can retry with
+                         * PJSUA_CALL_VID_STRM_START_TRANSMIT.
+                         */
+                        PJ_PERROR(3,(THIS_FILE, status,
+                                     "Call %d media %d: failed to setup "
+                                     "video capture on dev %d, TX will "
+                                     "remain paused",
+                                     call->index, call_med->idx,
+                                     call_med->strm.v.cap_dev));
+                        status = PJ_SUCCESS;
+                        start_enc = PJ_FALSE;
+                    }
+                }
+
+                if (start_enc) {
                     /* Schedule start stream encoding */
                     pjmedia_stream_common *c_strm =
                                         (pjmedia_stream_common*)
@@ -1480,9 +1480,9 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
                         != PJ_SUCCESS)
                     {
                         if (PJSUA_VIDEO_STREAM_DELAY_START_ENCODE) {
-                            PJ_LOG(4,(THIS_FILE, "Failed in scheduling video "
-                                             "stream encoding start, start "
-                                             "it now."));
+                            PJ_LOG(4,(THIS_FILE, "Failed in scheduling "
+                                             "video stream encoding "
+                                             "start, start it now."));
                         }
                         /* Just in case there is failure in scheduling */
                         timer_on_start_vid_stream_encoding(
