@@ -377,6 +377,42 @@ def opus_encoder(silk):
     return encode
 
 
+def ck_fifo(tool, tmp):
+    """A WAV on a pipe has unknown lengths, a file the real ones."""
+    if not hasattr(os, 'mkfifo'):
+        return 'skipped (no FIFO)'
+    pcap, wav, fifo = [os.path.join(tmp, 'fifo' + e)
+                       for e in ('.pcap', '.wav', '_out.wav')]
+    write_pcap(pcap, stream(100))
+    subprocess.run([tool, pcap, wav], check=True, capture_output=True)
+    os.mkfifo(fifo)
+    # Non-blocking, so that a pcaputil that never opens the FIFO fails
+    # the check instead of hanging it
+    pipe = b''
+    with os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), 'rb') as f:
+        p = subprocess.Popen([tool, pcap, fifo], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        while True:
+            done = p.poll() is not None
+            pipe += f.read() or b''
+            if done:
+                break
+            try:
+                p.wait(0.01)
+            except subprocess.TimeoutExpired:
+                pass
+    if p.returncode:
+        return 'FAIL: exit %d' % p.returncode
+    with open(wav, 'rb') as f:
+        data = f.read()
+    lens = lambda w: struct.unpack('<II', w[4:8] + w[40:44])
+    if lens(data) != (len(data) - 8, len(data) - 44):
+        return 'FAIL: file lengths %r' % (lens(data),)
+    if lens(pipe) != (0xffffffff, 0xffffffff):
+        return 'FAIL: pipe lengths %r' % (lens(pipe),)
+    return 'ok' if pipe[44:] == data[44:] else 'FAIL: pipe data differs'
+
+
 def run_codec(tool, tmp, name):
     pt, codec, segments, *silk = CODECS[name]
     if codec:
