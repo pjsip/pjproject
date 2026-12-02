@@ -2021,7 +2021,9 @@ static int concurrent_send_test(void)
         goto on_return;
     }
 
-    /* Poll until handshake completes (connect callback fires) */
+    /* Poll until both the connect and accept callbacks have run, as they
+     * allocate from the pool, which the poll thread must not touch.
+     */
     {
         pj_ssl_sock_info info;
         pj_timestamp t_start, t_now;
@@ -2040,8 +2042,11 @@ static int concurrent_send_test(void)
             }
 
             status = pj_ssl_sock_get_info(ssock_cli, &info);
-            if (status == PJ_SUCCESS && info.established)
+            if (status == PJ_SUCCESS && info.established &&
+                state_serv.accepted_ssock)
+            {
                 break;
+            }
 
             pj_get_timestamp(&t_now);
             if (pj_elapsed_msec(&t_start, &t_now) > 10000) {
