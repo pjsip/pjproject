@@ -1304,6 +1304,7 @@ endif()
 # (the Zephyr test app) compiles the same list.
 add_library(pjmedia-test-sources INTERFACE)
 target_sources(pjmedia-test-sources INTERFACE
+  src/test/audio_stream_test.c
   src/test/codec_vectors.c
   src/test/conf_test.c
   src/test/jbuf_test.c
