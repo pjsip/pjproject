@@ -43,7 +43,8 @@ static const char *USAGE =
 "  Convert captured RTP packets in PCAP file to WAV/AVI file or play it\n"
 "  to audio device.\n"
 "\n"
-"  INPUT  is the PCAP file name/path.\n"
+"  INPUT  is the PCAP file name/path, or \"-\" for stdin. Reading from a\n"
+"         pipe, such as /dev/stdin, is supported on POSIX only.\n"
 "  OUTPUT is the WAV/AVI file name/path to store the output, or set to \"-\",\n"
 "         to play the output to audio device. The program will decode\n"
 "         the RTP contents using codec that is available in PJMEDIA,\n"
@@ -1046,7 +1047,8 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    input = pj_str(argv[pj_optind]);
+    input = pj_str(pj_ansi_strcmp(argv[pj_optind], "-") ? argv[pj_optind] :
+                   "/dev/stdin");
     args.wav_filename = pj_str(argv[pj_optind+1]);
 
     T( pj_init() );

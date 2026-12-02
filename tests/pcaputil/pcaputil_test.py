@@ -43,17 +43,22 @@ def frame_id(samples):
 def write_pcap(path, pkts, pt=8, payload_of=None):
     """pkts: list of (arrival_sec, ssrc, seq, ts, marker, fid[, nfid]).
     A packet carries nfid (default 1) consecutive 20 ms frames, or
-    payload_of(fid) if given."""
+    payload_of(fid) if given. fid None makes a non-UDP packet."""
     with open(path, 'wb') as f:
         f.write(struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
         for t, ssrc, seq, ts, m, fid, *n in sorted(pkts, key=lambda p: p[0]):
-            rtp = struct.pack('>BBHII', 0x80, (m << 7) | pt, seq & 0xffff,
-                              ts & 0xffffffff, ssrc) + \
-                  (payload_of(fid) if payload_of else
-                   b''.join(payload(fid + k) for k in range(n[0] if n else 1)))
-            udp = struct.pack('>HHHH', 4000, 4002, 8 + len(rtp), 0) + rtp
+            if fid is None:
+                proto, udp = 1, b'\0' * 1500
+            else:
+                rtp = struct.pack('>BBHII', 0x80, (m << 7) | pt,
+                                  seq & 0xffff, ts & 0xffffffff, ssrc) + \
+                      (payload_of(fid) if payload_of else
+                       b''.join(payload(fid + k)
+                                for k in range(n[0] if n else 1)))
+                proto, udp = 17, struct.pack('>HHHH', 4000, 4002,
+                                             8 + len(rtp), 0) + rtp
             ip = struct.pack('>BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 0, 0,
-                             64, 17, 0, b'\x0a\0\0\x01', b'\x0a\0\0\x02')
+                             64, proto, 0, b'\x0a\0\0\x01', b'\x0a\0\0\x02')
             pkt = b'\0' * 12 + b'\x08\x00' + ip + udp
             us = int(round(t * 1e6)) + 1700000000 * 1000000
             f.write(struct.pack('<IIII', us // 1000000, us % 1000000,
@@ -468,6 +473,41 @@ def run_codec(tool, tmp, name):
 
 
 # Other checks, each returns its result line
+def ck_stdin(tool, tmp):
+    """A pipe reads like the file, also past skipped packets."""
+    if os.name == 'nt':
+        return 'skipped (POSIX only)'
+    pcap = os.path.join(tmp, 'stdin.pcap')
+    wav = [os.path.join(tmp, 'stdin%d.wav' % i) for i in range(2)]
+    write_pcap(pcap, stream(100) + [[1.001 + i * PTIME, 0, 0, 0, 0, None]
+                                    for i in range(5, 100, 10)])
+    subprocess.run([tool, pcap, wav[0]], check=True, capture_output=True)
+    with open(pcap, 'rb') as f:
+        r = subprocess.run([tool, '-', wav[1]], input=f.read(),
+                           capture_output=True)
+    if r.returncode:
+        return 'FAIL: exit %d' % r.returncode
+    out = []
+    for w in wav:
+        with open(w, 'rb') as f:
+            out.append(f.read())
+    return 'ok' if out[0] == out[1] else 'FAIL: output differs from file input'
+
+
+def ck_cut_trailer(tool, tmp):
+    """A capture cut inside the last record's trailer keeps that packet."""
+    pcap = os.path.join(tmp, 'cut.pcap')
+    write_pcap(pcap, stream(1))
+    with open(pcap, 'r+b') as f:
+        f.seek(24 + 8)
+        incl = struct.unpack('<I', f.read(4))[0]
+        f.seek(24 + 8)
+        f.write(struct.pack('<I', incl + 4))
+    r = subprocess.run([tool, pcap, os.path.join(tmp, 'cut.wav')],
+                       capture_output=True)
+    return 'ok' if r.returncode == 0 else 'FAIL: exit %d' % r.returncode
+
+
 def ck_no_rtp(tool, tmp):
     pcap = os.path.join(tmp, 'no_rtp.pcap')
     write_pcap(pcap, [])
