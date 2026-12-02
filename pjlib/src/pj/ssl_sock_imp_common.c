@@ -277,6 +277,14 @@ static void ssl_close_sockets(pj_ssl_sock_t *ssock)
 }
 #endif
 
+/* A backend that may update the verification status from another thread
+ * defines this to merge the bits atomically.
+ */
+#ifndef SSL_SOCK_IMP_VERIFY_STATUS_OR
+#   define SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, bits) \
+            ((ssock)->verify_status |= (bits))
+#endif
+
 /* Verify the server certificate against the server name, if requested.
  * Returns non-success only if peer verification is mandatory and it failed.
  */
@@ -300,7 +308,7 @@ static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
     }
 #endif
 
-    ssock->verify_status |= PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
+    SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EIDENTITY_NOT_MATCH);
     PJ_LOG(3, (ssock->pool->obj_name, "Server certificate does not match "
                "server name \"%.*s\"", (int)name->slen, name->ptr));
 

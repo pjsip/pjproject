@@ -46,6 +46,13 @@
 
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 
+/* The trust evaluation that is not waited for updates the verification
+ * status from another thread, so merge the bits atomically.
+ */
+#define SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, bits) \
+            (void)__atomic_fetch_or(&(ssock)->verify_status, \
+                                    (pj_status_t)(bits), __ATOMIC_SEQ_CST)
+
 /* On iOS, the certificate info has no SubjectAltName to match the server
  * name against, so the backend keeps verifying it.
  */
@@ -977,21 +984,21 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
     case errSSLPeerBadCert:
     case errSSLBadCertificateStatusResponse:
     case errSSLPeerUnsupportedCert:
-        ssock->verify_status |= PJ_SSL_CERT_EINVALID_FORMAT;
+        SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EINVALID_FORMAT);
         break;
 
     case errSSLCertNotYetValid:
     case errSSLCertExpired:
     case errSSLPeerCertExpired:
-        ssock->verify_status |= PJ_SSL_CERT_EVALIDITY_PERIOD;
+        SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EVALIDITY_PERIOD);
         break;
 
     case errSSLPeerCertRevoked:
-        ssock->verify_status |= PJ_SSL_CERT_EREVOKED;
+        SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EREVOKED);
         break;  
 
     case errSSLHostNameMismatch:
-        ssock->verify_status |= PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
+        SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EIDENTITY_NOT_MATCH);
         break;
 
     case errSSLPeerCertUnknown:
@@ -1000,23 +1007,21 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
     case errSSLPeerUnknownCA:
     case errSSLXCertChainInvalid:
     case errSSLUnrecognizedName:
-        ssock->verify_status |= PJ_SSL_CERT_EUNTRUSTED;
+        SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EUNTRUSTED);
         break;
     }
 }
 
-/* Evaluate the peer certificate. A client that verifies the peer or the
- * server name waits for the result, so that the verification status is
- * complete, and not updated concurrently, when the handshake completes.
- * Returns non-success if the waited result is not trusted.
+/* Evaluate the peer certificate. A client with verify_peer waits for the
+ * result and gets non-success if it is not trusted, otherwise the result
+ * is only reported in the verification status.
  */
 static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
     pj_bool_t wait = !dssock->base.is_server &&
-                     (dssock->base.param.verify_peer ||
-                      dssock->base.param.verify_server_name);
+                     dssock->base.param.verify_peer;
     dispatch_semaphore_t sem = NULL;
     __block pj_bool_t trusted = PJ_FALSE;
     pj_status_t status;
@@ -1133,12 +1138,14 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 
                    switch (trust_result) {
                    case kSecTrustResultInvalid:
-                       ssock->verify_status |= PJ_SSL_CERT_EINVALID_FORMAT;
+                       SSL_SOCK_IMP_VERIFY_STATUS_OR(
+                           ssock, PJ_SSL_CERT_EINVALID_FORMAT);
                        break;
 
                    case kSecTrustResultDeny:
                    case kSecTrustResultFatalTrustFailure:
-                       ssock->verify_status |= PJ_SSL_CERT_EUNTRUSTED;
+                       SSL_SOCK_IMP_VERIFY_STATUS_OR(
+                           ssock, PJ_SSL_CERT_EUNTRUSTED);
                        break;
 
                    case kSecTrustResultRecoverableTrustFailure:
@@ -1148,11 +1155,13 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                         * But this error can also mean another (recoverable)
                         * failure, though.
                         */
-                       ssock->verify_status |= PJ_SSL_CERT_EVALIDITY_PERIOD;
+                       SSL_SOCK_IMP_VERIFY_STATUS_OR(
+                           ssock, PJ_SSL_CERT_EVALIDITY_PERIOD);
                        break;
         
                    case kSecTrustResultOtherError:
-                       ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
+                       SSL_SOCK_IMP_VERIFY_STATUS_OR(
+                           ssock, PJ_SSL_CERT_EUNKNOWN);
                        break;
 
                    case kSecTrustResultUnspecified:
