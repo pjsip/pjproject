@@ -483,6 +483,10 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
     OSStatus err;
     pj_status_t status;
 
+    /* Suppress warnings */
+    PJ_UNUSED_ARG(circ_reset);
+    PJ_UNUSED_ARG(circ_read_cancel);
+
    /* Initialize input circular buffer */
     status = circ_init(ssock->pool->factory, &ssock->ssl_read_buf, 8192);
     if (status != PJ_SUCCESS)
@@ -1119,7 +1123,6 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
 {
     darwinssl_sock_t *dssock = (darwinssl_sock_t *)ssock;
     OSStatus ret;
-    pj_status_t status;
 
     /* Perform SSL handshake */
     pj_lock_acquire(ssock->write_mutex);
