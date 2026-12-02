@@ -155,7 +155,7 @@ export PJMEDIA_CODEC_LDFLAGS += $(PJMEDIA_LDLIB) \
 # Defines for building test application
 #
 export PJMEDIA_TEST_SRCDIR = ../src/test
-export PJMEDIA_TEST_OBJS += codec_vectors.o conf_test.o jbuf_test.o main.o mips_test.o \
+export PJMEDIA_TEST_OBJS += audio_stream_test.o codec_vectors.o conf_test.o jbuf_test.o main.o mips_test.o \
 			    vid_codec_test.o vid_conf_test.o vid_dev_test.o vid_port_test.o \
 			    rtp_test.o test.o tone_detector_test.o txt_stream_test.o
 export PJMEDIA_TEST_OBJS += sdp_neg_test.o sdp_attr_test.o transport_srtp_test.o

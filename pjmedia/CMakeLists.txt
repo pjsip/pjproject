@@ -1299,6 +1299,7 @@ endif()
 
 if(BUILD_TESTING)
   add_executable(pjmedia-test
+    src/test/audio_stream_test.c
     src/test/codec_vectors.c
     src/test/conf_test.c
     src/test/jbuf_test.c
