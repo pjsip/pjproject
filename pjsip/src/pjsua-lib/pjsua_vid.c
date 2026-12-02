@@ -1124,6 +1124,7 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
     }
 
     w = &pjsua_var.win[wid];
+    inc_vid_win(wid);
 #if ENABLE_EVENT
     pjmedia_event_subscribe(NULL, &call_media_on_event,
                             call_med, w->vp_cap);
@@ -1144,7 +1145,6 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
     }
 
     /* Done */
-    inc_vid_win(wid);
     call_med->strm.v.cap_win_id = wid;
     PJ_LOG(4,(THIS_FILE, "Call %d media %d: video capture set up with "
                          "dev %d, wid=%d", call_med->call->index,
@@ -1163,6 +1163,7 @@ on_error:
         media_event_unsubscribe(NULL, &call_media_on_event, call_med,
                                 w->vp_cap);
 #endif
+        dec_vid_win(wid);
     }
     PJSUA_UNLOCK();
     return status;
