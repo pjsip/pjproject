@@ -109,6 +109,8 @@ struct darwin_factory
 {
 @public
     struct darwin_stream *stream;
+    /* Stream for the notification handlers, guarded by @synchronized */
+    struct darwin_stream *notif_stream;
 }
 @end
 
@@ -530,7 +532,8 @@ static void register_notif_thread(void)
 {
     if (!pj_thread_is_registered()) {
         pj_thread_t *thread;
-        static pj_thread_desc thread_desc;
+        /* pjlib keeps a pointer to the descriptor, so one per thread */
+        static PJ_THREAD_LOCAL pj_thread_desc thread_desc;
         pj_bzero(thread_desc, sizeof(pj_thread_desc));
         pj_thread_register("NSNotificationCenter", thread_desc, &thread);
     }
@@ -540,17 +543,25 @@ static void report_capture_error(struct darwin_stream *strm,
                                  pj_status_t status)
 {
     pjmedia_event e;
+    pjmedia_vid_dev_index id;
 
     if (strm->err_reported)
         return;
     strm->err_reported = PJ_TRUE;
+
+    if (pjmedia_vid_dev_get_global_index(&strm->factory->base,
+                                         strm->param.cap_id,
+                                         &id) != PJ_SUCCESS)
+    {
+        id = PJMEDIA_VID_INVALID_DEV;
+    }
 
     /* Post the event: darwin_stream_stop() waits on the main thread, so
      * delivering it synchronously from here may deadlock.
      */
     pjmedia_event_init(&e, PJMEDIA_EVENT_VID_DEV_ERROR, NULL, &strm->base);
     e.data.vid_dev_err.dir = PJMEDIA_DIR_CAPTURE;
-    e.data.vid_dev_err.id = strm->param.cap_id;
+    e.data.vid_dev_err.id = id;
     e.data.vid_dev_err.status = status;
     pjmedia_event_publish(NULL, &strm->base, &e,
                           PJMEDIA_EVENT_PUBLISH_POST_EVENT);
@@ -602,26 +613,30 @@ static void report_capture_error(struct darwin_stream *strm,
     PJ_LOG(2, (THIS_FILE, "Capture session runtime error: %s, %s",
                [error.localizedDescription UTF8String],
                [error.localizedFailureReason UTF8String]));
-    if (stream)
-        report_capture_error(stream, PJMEDIA_EVID_SYSERR);
+    @synchronized(self) {
+        if (notif_stream)
+            report_capture_error(notif_stream, PJMEDIA_EVID_SYSERR);
+    }
 }
 
 - (void)session_did_stop:(NSNotification *)notification
 {
     register_notif_thread();
 
-    /* Ignore our own stopRunning, and interruptions: the session resumes
-     * by itself when an interruption ends.
-     */
-    if (!stream || !stream->is_running)
-        return;
+    @synchronized(self) {
+        /* Ignore our own stopRunning, and interruptions: the session
+         * resumes by itself when an interruption ends.
+         */
+        if (!notif_stream || !notif_stream->is_running)
+            return;
 #if TARGET_OS_IPHONE
-    if (stream->cap_session.interrupted)
-        return;
+        if (notif_stream->cap_session.interrupted)
+            return;
 #endif
 
-    PJ_LOG(2, (THIS_FILE, "Capture session stopped unexpectedly"));
-    report_capture_error(stream, PJMEDIA_EVID_SYSERR);
+        PJ_LOG(2, (THIS_FILE, "Capture session stopped unexpectedly"));
+        report_capture_error(notif_stream, PJMEDIA_EVID_SYSERR);
+    }
 }
 
 - (void)session_interrupted:(NSNotification *)notification
@@ -1069,6 +1084,7 @@ static pj_status_t darwin_factory_create_stream(
         /* Observe the capture session failing, stopping, or being
          * interrupted.
          */
+        strm->vout_delegate->notif_stream = strm;
         [[NSNotificationCenter defaultCenter] addObserver:strm->vout_delegate
             selector:@selector(session_runtime_error:)
             name:AVCaptureSessionRuntimeErrorNotification
@@ -1727,6 +1743,10 @@ static pj_status_t darwin_stream_destroy(pjmedia_vid_dev_stream *strm)
     if (stream->vout_delegate) {
         [[NSNotificationCenter defaultCenter]
             removeObserver:stream->vout_delegate];
+        /* Wait for a handler already running on another thread */
+        @synchronized(stream->vout_delegate) {
+            stream->vout_delegate->notif_stream = NULL;
+        }
     }
 
     darwin_stream_stop(strm);
