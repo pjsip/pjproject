@@ -33,6 +33,15 @@
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 #define SSL_SOCK_IMP_USE_OWN_NETWORK
 
+#include "TargetConditionals.h"
+
+/* On iOS, the certificate info has no SubjectAltName to match the server
+ * name against, so the backend keeps verifying it.
+ */
+#if TARGET_OS_IPHONE
+#   define SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+#endif
+
 #include "ssl_sock_imp_common.h"
 #include "ssl_sock_imp_common.c"
 
@@ -615,6 +624,36 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
         err = SecTrustSetAnchorCertificatesOnly(trust, true);
         if (err != noErr)
             pj_status_from_err(assock, "SetAnchorCertsOnly", err);
+    }
+
+    /* The server name is verified by the common code, if requested. On
+     * iOS, it is verified here instead, whenever it is set: an IP address
+     * is not given to the backend, so set it in the policy explicitly.
+     */
+    if (trust && !assock->base.is_server) {
+        CFStringRef name = NULL;
+
+#ifdef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+        if (assock->base.param.server_name.slen) {
+            name = CFStringCreateWithBytes(NULL,
+                        (const UInt8 *)assock->base.param.server_name.ptr,
+                        assock->base.param.server_name.slen,
+                        kCFStringEncodingUTF8, false);
+        }
+        if (!assock->base.param.server_name.slen || name)
+#endif
+        {
+            SecPolicyRef policy = SecPolicyCreateSSL(true, name);
+
+            if (policy) {
+                err = SecTrustSetPolicies(trust, policy);
+                CFRelease(policy);
+                if (err != noErr)
+                    pj_status_from_err(assock, "SetPolicies", err);
+            }
+        }
+        if (name)
+            CFRelease(name);
     }
 
     result = SecTrustEvaluateWithError(trust, &error);
