@@ -2717,7 +2717,9 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
             pj_assert(cand != NULL);
             cand->status = status;
             if (!ice_st->cfg.stun_tp[tp_idx].ignore_stun_error) {
-                sess_fail(ice_st, PJ_ICE_STRANS_OP_INIT,
+                sess_fail(ice_st, (ice_st->cb_called?
+                                   PJ_ICE_STRANS_OP_KEEP_ALIVE :
+                                   PJ_ICE_STRANS_OP_INIT),
                           "STUN keep-alive failed", status);
             } else {
                 PJ_LOG(4,(ice_st->obj_name, "STUN error is ignored"));
