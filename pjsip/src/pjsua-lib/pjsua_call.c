@@ -8562,11 +8562,60 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
                tsx->state==PJSIP_TSX_STATE_TRYING &&
                pjsip_method_cmp(&tsx->method, &pjsip_info_method)==0)
     {
+        const pj_str_t STR_INFO_PKG = { "Info-Package", 12 };
+        const pj_str_t STR_TRICKLE_ICE = { "trickle-ice", 11 };
         pjsip_rx_data *rdata = e->body.tsx_state.src.rdata;
         pjsip_msg_body *body = rdata->msg_info.msg->body;
+        pjsip_generic_string_hdr *pkg_hdr;
+        pj_str_t pkg = {NULL, 0};
+
+        pkg_hdr = (pjsip_generic_string_hdr*)
+                  pjsip_msg_find_hdr_by_name(rdata->msg_info.msg,
+                                             &STR_INFO_PKG, NULL);
+        if (pkg_hdr) {
+            char *semi;
+
+            pkg = pkg_hdr->hvalue;
+            semi = (char*)pj_memchr(pkg.ptr, ';', pkg.slen);
+            if (semi)
+                pkg.slen = semi - pkg.ptr;
+            pj_strtrim(&pkg);
+        }
+
+        /* RFC 6086 section 4.2.2: reject an unsupported Info Package with
+         * 469, listing the supported ones in Recv-Info.
+         */
+        if (pkg_hdr && (!call->trickle_ice.enabled ||
+                        pj_stricmp(&pkg, &STR_TRICKLE_ICE) != 0))
+        {
+            const pj_str_t STR_RECV_INFO = { "Recv-Info", 9 };
+            pj_str_t recv_info = {NULL, 0};
+            pjsip_tx_data *tdata;
+            pj_status_t status;
+
+            PJ_LOG(4,(THIS_FILE, "Call %d: rejecting INFO with unsupported "
+                      "Info-Package '%.*s'", call->index,
+                      (int)pkg.slen, pkg.ptr));
+
+            if (call->trickle_ice.enabled)
+                recv_info = STR_TRICKLE_ICE;
+
+            status = pjsip_endpt_create_response(tsx->endpt, rdata,
+                                                 PJSIP_SC_BAD_INFO_PACKAGE,
+                                                 NULL, &tdata);
+            if (status == PJ_SUCCESS) {
+                pjsip_generic_string_hdr *h;
+
+                h = pjsip_generic_string_hdr_create(tdata->pool,
+                                                    &STR_RECV_INFO,
+                                                    &recv_info);
+                pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)h);
+                status = pjsip_tsx_send_msg(tsx, tdata);
+            }
+        }
 
         /* Check Media Control content in the INFO message */
-        if (body && body->len &&
+        else if (body && body->len &&
             pj_stricmp(&body->content_type.type, &STR_APPLICATION)==0 &&
             pj_stricmp(&body->content_type.subtype, &STR_MEDIA_CONTROL_XML)==0)
         {
