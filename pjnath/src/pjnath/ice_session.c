@@ -1609,7 +1609,7 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             /* In regular nomination, only nominated pairs are scheduled */
             if (regular_nom && c->state < PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS
                 && !(c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
-                     c->nominated))
+                     c->nominating))
             {
                 continue;
             }
@@ -2081,6 +2081,7 @@ static pj_status_t add_rcand_and_update_checklist(
             chk->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
             chk->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
             chk->tdata = NULL;
+            chk->nominating = PJ_FALSE;
             chk->foundation_idx = get_check_foundation_idx(ice, lcand, rcand,
                                                            PJ_TRUE);
 
@@ -2409,6 +2410,7 @@ static pj_status_t perform_check(pj_ice_sess *ice,
                                    PJ_FALSE, 0);
         check->tdata = NULL;
     }
+    check->nominating = PJ_FALSE;
 
     /* Create request */
     status = pj_stun_session_create_req(comp->stun_sess, 
@@ -2533,7 +2535,9 @@ static pj_status_t start_periodic_check(pj_timer_heap_t *th,
          */
         for (i=0; i<clist->count; ++i) {
             pj_ice_sess_check *c = &clist->checks[i];
-            if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING && c->nominated) {
+            if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
+                c->nominating)
+            {
                 check = c;
                 check_idx = i;
                 break;
@@ -2641,7 +2645,7 @@ static void start_nominated_check(pj_ice_sess *ice)
             {
                 pj_assert(c->err_code == PJ_SUCCESS);
                 c->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
-                c->nominated = PJ_TRUE;
+                c->nominating = PJ_TRUE;
                 check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_WAITING, 
                                 PJ_SUCCESS);
                 break;
@@ -3684,6 +3688,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         c->nominated = rcheck->use_candidate;
         c->err_code = PJ_SUCCESS;
         c->tdata = NULL;
+        c->nominating = PJ_FALSE;
         ++ice->clist.count;
 
         LOG4((ice->obj_name, "New triggered check added: %d", check_id));
