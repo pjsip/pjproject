@@ -723,6 +723,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
     split_fields(pool, Data + 1, Size - 1, &remote_uri, &target,
                  &sdp_ptr, &sdp_len);
 
+    /* pjsip_dlg_create_uac() requires a remote URI */
+    if (remote_uri.slen == 0) {
+        pjsip_endpt_release_pool(endpt, pool);
+        return 0;
+    }
+
     local_uri = pj_str("sip:inv-fuzzer@127.0.0.1");
     contact = pj_str("sip:inv-fuzzer@127.0.0.1:5060");
 
