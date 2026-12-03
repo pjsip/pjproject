@@ -437,10 +437,6 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
                 pjsip_inv_send_msg(inv, res);
             }
             pjsip_inv_terminate(inv, PJSIP_SC_INTERNAL_SERVER_ERROR, PJ_FALSE);
-            pj_mutex_lock(g_lock);
-            if (g_uas == inv)
-                g_uas = NULL;
-            pj_mutex_unlock(g_lock);
         }
     } else {
         status = pjsip_inv_initial_answer(inv, rdata, answer_code, NULL,
@@ -461,10 +457,6 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
                 pjsip_inv_send_msg(inv, res);
             }
             pjsip_inv_terminate(inv, PJSIP_SC_INTERNAL_SERVER_ERROR, PJ_FALSE);
-            pj_mutex_lock(g_lock);
-            if (g_uas == inv)
-                g_uas = NULL;
-            pj_mutex_unlock(g_lock);
         }
     }
 
@@ -782,10 +774,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
             if (status != PJ_SUCCESS) {
                 pjsip_inv_terminate(inv, PJSIP_SC_INTERNAL_SERVER_ERROR,
                                     PJ_FALSE);
-                pj_mutex_lock(g_lock);
-                if (g_uac == inv)
-                    g_uac = NULL;
-                pj_mutex_unlock(g_lock);
             } else if (tdata) {
                 pjsip_inv_send_msg(inv, tdata);
                 pump_events(MAX_PUMPS);
