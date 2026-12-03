@@ -2898,3 +2898,145 @@ on_return:
 
     return rc;
 }
+
+
+/*
+ * A STUN keep-alive failure after initialization must be reported as
+ * PJ_ICE_STRANS_OP_KEEP_ALIVE (#5334).
+ */
+struct ka_fail_ept
+{
+    unsigned     init_cnt;
+    pj_status_t  init_status;
+    unsigned     ka_cnt;
+    pj_status_t  ka_status;
+};
+
+static void ka_fail_on_ice_complete(pj_ice_strans *ice_st,
+                                    pj_ice_strans_op op,
+                                    pj_status_t status)
+{
+    struct ka_fail_ept *e;
+
+    e = (struct ka_fail_ept*) pj_ice_strans_get_user_data(ice_st);
+    if (op == PJ_ICE_STRANS_OP_INIT) {
+        ++e->init_cnt;
+        e->init_status = status;
+    } else if (op == PJ_ICE_STRANS_OP_KEEP_ALIVE) {
+        ++e->ka_cnt;
+        e->ka_status = status;
+    }
+}
+
+int ice_stun_ka_fail_test(void)
+{
+    enum { KA_INTERVAL = 1, WAIT_SEC = KA_INTERVAL + 15 };
+    app_sess_t app_sess;
+    test_server *srv = NULL;
+    pj_ice_strans *ice = NULL;
+    pj_ice_strans_cb cb;
+    pj_ice_strans_cfg cfg;
+    struct ka_fail_ept e;
+    pj_ice_sess_cand def_cand;
+    pj_time_val now, deadline;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "ICE STUN keep-alive failure (#5334)"));
+    pj_log_push_indent();
+
+    status = create_stun_config(&app_sess);
+    if (status != PJ_SUCCESS) {
+        pj_log_pop_indent();
+        return -10;
+    }
+
+    status = create_test_server(&app_sess.stun_cfg,
+                                CREATE_STUN_SERVER | SERVER_IPV4,
+                                SRV_DOMAIN, &srv);
+    if (status != PJ_SUCCESS) { rc = -20; goto on_return; }
+
+    pj_bzero(&e, sizeof(e));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_ice_complete = &ka_fail_on_ice_complete;
+
+    /* The srflx address is loopback, so it is not a duplicate of a host
+     * candidate.
+     */
+    pj_ice_strans_cfg_default(&cfg);
+    pj_memcpy(&cfg.stun_cfg, &app_sess.stun_cfg, sizeof(pj_stun_config));
+    cfg.stun_tp_cnt = 1;
+    pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
+    cfg.stun_tp[0].server = pj_str((char*)"127.0.0.1");
+    cfg.stun_tp[0].port = srv->stun_server_port;
+    cfg.stun_tp[0].cfg.ka_interval = KA_INTERVAL;
+
+    status = pj_ice_strans_create(NULL, &cfg, 1, &e, &cb, &ice);
+    if (status != PJ_SUCCESS) { rc = -30; goto on_return; }
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 5;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_gettimeofday(&now);
+    } while (e.init_cnt == 0 && PJ_TIME_VAL_LT(now, deadline));
+
+    if (e.init_cnt != 1 || e.init_status != PJ_SUCCESS) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: init_cnt=%d init_status=%d",
+                  e.init_cnt, e.init_status));
+        rc = -40; goto on_return;
+    }
+
+    /* Let a keep-alive succeed, then stop answering */
+    poll_events(&app_sess.stun_cfg, (KA_INTERVAL * 1000) + 500, PJ_FALSE);
+    srv->stun_no_respond = PJ_TRUE;
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += WAIT_SEC;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_gettimeofday(&now);
+    } while (e.ka_cnt == 0 && PJ_TIME_VAL_LT(now, deadline));
+
+    if (e.ka_cnt == 0 || e.ka_status == PJ_SUCCESS) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: keep-alive failure not reported "
+                  "(ka_cnt=%d)", e.ka_cnt));
+        rc = -50; goto on_return;
+    }
+    if (e.init_cnt != 1) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: init reported %d times",
+                  e.init_cnt));
+        rc = -60; goto on_return;
+    }
+
+    /* The srflx candidate is usable again once the server answers */
+    srv->stun_no_respond = PJ_FALSE;
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += WAIT_SEC;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_ice_strans_get_def_cand(ice, 1, &def_cand);
+        pj_gettimeofday(&now);
+    } while (def_cand.status != PJ_SUCCESS && PJ_TIME_VAL_LT(now, deadline));
+
+    if (def_cand.type != PJ_ICE_CAND_TYPE_SRFLX ||
+        def_cand.status != PJ_SUCCESS)
+    {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: srflx not restored (type=%s "
+                  "status=%d)", pj_ice_get_cand_type_name(def_cand.type),
+                  def_cand.status));
+        rc = -70; goto on_return;
+    }
+
+on_return:
+    if (ice)
+        pj_ice_strans_destroy(ice);
+    poll_events(&app_sess.stun_cfg, 200, PJ_FALSE);
+    if (srv)
+        destroy_test_server(srv);
+    destroy_stun_config(&app_sess);
+    pj_log_pop_indent();
+
+    return rc;
+}

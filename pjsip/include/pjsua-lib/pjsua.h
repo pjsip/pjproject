@@ -2301,10 +2301,10 @@ typedef struct pjsua_callback
     pjsua_med_tp_state_cb on_call_media_transport_state;
 
     /**
-     * This callback is called to report error in ICE media transport.
-     * Currently it is used to report TURN Refresh error.
+     * This callback is called to report error in ICE media transport,
+     * i.e: TURN Refresh failure or STUN keep-alive failure.
      *
-     * @param index     Transport index.
+     * @param index     The call ID.
      * @param op        Operation which trigger the failure.
      * @param status    Error status.
      * @param param     Additional info about the event. Currently this will

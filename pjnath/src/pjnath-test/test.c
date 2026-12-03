@@ -264,6 +264,7 @@ static int test_inner(int argc, char *argv[])
 #endif
     UT_ADD_TEST(&test_app.ut_app, ice_shared_tp_nom_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_rx_data_stop_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, ice_stun_ka_fail_test, 0);
 #endif
 
 #if INCLUDE_TURN_SOCK_TEST
