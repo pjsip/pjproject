@@ -77,6 +77,10 @@
   </send>
 
   <recv response="400">
+    <action>
+      <ereg regexp="^SIP/2.0 400 Missing Refer-To\r" search_in="msg" check_it="true"
+            assign_to="dummy"/>
+    </action>
   </recv>
 
   <!-- Empty Refer-To, compact form -->
@@ -98,6 +102,10 @@
   </send>
 
   <recv response="400">
+    <action>
+      <ereg regexp="^SIP/2.0 400 Missing Refer-To\r" search_in="msg" check_it="true"
+            assign_to="dummy"/>
+    </action>
   </recv>
 
   <send retrans="500">

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="ISO-8859-1" ?>
 <!DOCTYPE scenario SYSTEM "sipp.dtd">
 
-<!-- Audio call, then in-dialog REFERs with more than one Refer-To header -->
-<!-- field, which pjsua must reject with 400 (RFC 3515 section 2.4.2),    -->
-<!-- then a BYE.                                                          -->
+<!-- Audio call, then in-dialog REFERs with more than one Refer-To header  -->
+<!-- field, which pjsua must reject with 400 (RFC 3515 section 2.4.2), and -->
+<!-- one with a single compact form Refer-To, which it must accept, then a -->
+<!-- BYE.                                                                  -->
 
 <scenario name="UAC REFER with multiple Refer-To">
 
@@ -79,6 +80,10 @@
   </send>
 
   <recv response="400">
+    <action>
+      <ereg regexp="^SIP/2.0 400 Multiple Refer-To\r" search_in="msg" check_it="true"
+            assign_to="dummy"/>
+    </action>
   </recv>
 
   <!-- Refer-To plus its compact form -->
@@ -101,7 +106,71 @@
   </send>
 
   <recv response="400">
+    <action>
+      <ereg regexp="^SIP/2.0 400 Multiple Refer-To\r" search_in="msg" check_it="true"
+            assign_to="dummy"/>
+    </action>
   </recv>
+
+  <!-- A single compact form Refer-To is accepted. The transfer fails at
+       once (max-calls is 1), which pjsua reports in the second NOTIFY. -->
+  <send retrans="500">
+    <![CDATA[
+
+      REFER sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
+      Call-ID: [call_id]
+      CSeq: 4 REFER
+      Contact: <sip:sipp@[local_ip]:[local_port]>
+      Max-Forwards: 70
+      r: <sip:bob@[local_ip]:[local_port]>
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv response="202">
+  </recv>
+
+  <recv request="NOTIFY">
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv request="NOTIFY">
+    <action>
+      <ereg regexp="terminated" search_in="hdr" header="Subscription-State:"
+            check_it="true" assign_to="dummy"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
 
   <send retrans="500">
     <![CDATA[
@@ -111,7 +180,7 @@
       From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
       To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
       Call-ID: [call_id]
-      CSeq: 4 BYE
+      CSeq: 5 BYE
       Contact: <sip:sipp@[local_ip]:[local_port]>
       Max-Forwards: 70
       Content-Length: 0

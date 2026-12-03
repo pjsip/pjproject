@@ -8120,6 +8120,8 @@ static void on_call_transferred( pjsip_inv_session *inv,
     int new_call;
     const pj_str_t str_refer_to = { "Refer-To", 8};
     const pj_str_t str_refer_to_s = { "r", 1 };
+    const pj_str_t str_no_refer_to = { "Missing Refer-To", 16 };
+    const pj_str_t str_multi_refer_to = { "Multiple Refer-To", 17 };
     const pj_str_t str_refer_sub = { "Refer-Sub", 9 };
     const pj_str_t str_ref_by = { "Referred-By", 11 };
     pjsip_generic_string_hdr *refer_to;
@@ -8151,7 +8153,8 @@ static void on_call_transferred( pjsip_inv_session *inv,
          * No Refer-To header!
          */
         PJ_LOG(4,(THIS_FILE, "Received REFER without Refer-To URI!"));
-        pjsip_dlg_respond( inv->dlg, rdata, 400, NULL, NULL, NULL);
+        pjsip_dlg_respond( inv->dlg, rdata, 400, &str_no_refer_to, NULL,
+                           NULL);
         goto on_return;
     }
 
@@ -8161,7 +8164,8 @@ static void on_call_transferred( pjsip_inv_session *inv,
     {
         PJ_LOG(4,(THIS_FILE, "Received REFER with multiple Refer-To "
                              "headers"));
-        pjsip_dlg_respond( inv->dlg, rdata, 400, NULL, NULL, NULL);
+        pjsip_dlg_respond( inv->dlg, rdata, 400, &str_multi_refer_to, NULL,
+                           NULL);
         goto on_return;
     }
 
