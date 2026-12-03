@@ -2724,6 +2724,10 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
             } else {
                 PJ_LOG(4,(ice_st->obj_name, "STUN error is ignored"));
             }
+        } else if (cand->status != PJ_SUCCESS) {
+            PJ_LOG(4,(ice_st->obj_name, "Comp %d: STUN keep-alive recovered",
+                      comp->comp_id));
+            cand->status = PJ_SUCCESS;
         }
         break;
     }

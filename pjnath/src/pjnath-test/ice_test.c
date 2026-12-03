@@ -2580,6 +2580,7 @@ int ice_stun_ka_fail_test(void)
     pj_ice_strans_cb cb;
     pj_ice_strans_cfg cfg;
     struct ka_fail_ept e;
+    pj_ice_sess_cand def_cand;
     pj_time_val now, deadline;
     pj_status_t status;
     int rc = 0;
@@ -2649,6 +2650,26 @@ int ice_stun_ka_fail_test(void)
         PJ_LOG(1,(THIS_FILE, INDENT "err: init reported %d times",
                   e.init_cnt));
         rc = -60; goto on_return;
+    }
+
+    /* The srflx candidate is usable again once the server answers */
+    srv->stun_no_respond = PJ_FALSE;
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += WAIT_SEC;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_ice_strans_get_def_cand(ice, 1, &def_cand);
+        pj_gettimeofday(&now);
+    } while (def_cand.status != PJ_SUCCESS && PJ_TIME_VAL_LT(now, deadline));
+
+    if (def_cand.type != PJ_ICE_CAND_TYPE_SRFLX ||
+        def_cand.status != PJ_SUCCESS)
+    {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: srflx not restored (type=%s "
+                  "status=%d)", pj_ice_get_cand_type_name(def_cand.type),
+                  def_cand.status));
+        rc = -70; goto on_return;
     }
 
 on_return:
