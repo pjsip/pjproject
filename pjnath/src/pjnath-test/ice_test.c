@@ -2600,7 +2600,6 @@ int ice_stun_ka_fail_test(void)
 
     pj_bzero(&e, sizeof(e));
     pj_bzero(&cb, sizeof(cb));
-    cb.on_rx_data = &ice_on_rx_data;
     cb.on_ice_complete = &ka_fail_on_ice_complete;
 
     /* The srflx address is loopback, so it is not a duplicate of a host
