@@ -8567,12 +8567,12 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
         pjsip_rx_data *rdata = e->body.tsx_state.src.rdata;
         pjsip_msg_body *body = rdata->msg_info.msg->body;
         pjsip_generic_string_hdr *pkg_hdr;
-        pj_str_t pkg = {NULL, 0};
+        pj_str_t pkg = {"", 0};
 
         pkg_hdr = (pjsip_generic_string_hdr*)
                   pjsip_msg_find_hdr_by_name(rdata->msg_info.msg,
                                              &STR_INFO_PKG, NULL);
-        if (pkg_hdr) {
+        if (pkg_hdr && pkg_hdr->hvalue.slen) {
             char *semi;
 
             pkg = pkg_hdr->hvalue;
