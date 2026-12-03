@@ -8611,6 +8611,8 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
                                                     &recv_info);
                 pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)h);
                 status = pjsip_tsx_send_msg(tsx, tdata);
+                if (status != PJ_SUCCESS)
+                    pjsip_tx_data_dec_ref(tdata);
             }
         }
 
