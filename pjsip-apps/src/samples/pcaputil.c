@@ -21,6 +21,9 @@
 #include <pjmedia.h>
 #include <pjmedia-codec.h>
 
+/* Last static payload type, above it the codec must be given by ID */
+#define LAST_STATIC_PT PJMEDIA_RTP_PT_H263
+
 /* Do not fill a gap >30s when the RTP stream restarts across it, or
  * when its RTP timestamps do not show it (capture clock step)
  */
@@ -66,8 +69,9 @@ static const char *USAGE =
 "  --video                Video mode\n"
 #endif
 "  --codec=codec_id       The codec ID formatted \"name/clock-rate/channel-count\"\n"
-"                         must be specified for codec with dynamic PT,\n"
-"                         e.g: \"Speex/8000\"\n"
+"                         must be specified for payload type 35 and up,\n"
+"                         e.g: \"Speex/8000\". Payload types 72-76 are\n"
+"                         RTCP (RFC 5761) and always skipped.\n"
 "  --srtp-crypto=TAG, -c  Set crypto to be used to decrypt SRTP packets. Valid\n"
 "                         tags are: \n"
 "                           AES_CM_128_HMAC_SHA1_80 \n"
@@ -279,6 +283,12 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
             char errmsg[PJ_ERR_MSG_SIZE];
             pj_strerror(status, errmsg, sizeof(errmsg));
             fprintf(stderr, "Not RTP packet, skipping packet: %s\n", errmsg);
+            continue;
+        }
+
+        /* RTCP SR/RR/SDES/BYE/APP parse as RTP PT 72-76 (RFC 5761) */
+        if (r->pt >= 72 && r->pt <= 76) {
+            fprintf(stderr, "Skipping RTCP packet\n");
             continue;
         }
 
@@ -647,7 +657,7 @@ static void pcap2wav(const struct args *args)
 
     /* Get codec info and param for the specified payload type */
     app.pt = pkt.rtp->pt;
-    if (app.pt < 96) {
+    if (app.pt <= LAST_STATIC_PT) {
         T( pjmedia_codec_mgr_get_codec_info(cmgr, pkt.rtp->pt, &ci) );
     } else {
         unsigned cnt = 2;
@@ -828,7 +838,7 @@ static void pcap2avi(const struct args *args)
 
     /* Get codec info and param for the specified payload type */
     app.pt = pkt0.rtp->pt;
-    if (app.pt < 96) {
+    if (app.pt <= LAST_STATIC_PT) {
         T( pjmedia_vid_codec_mgr_get_codec_info(NULL, pkt0.rtp->pt, &ci) );
     } else {
         unsigned cnt = 2;
