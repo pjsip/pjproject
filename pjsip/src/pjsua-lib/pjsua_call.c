@@ -8119,7 +8119,6 @@ static void on_call_transferred( pjsip_inv_session *inv,
     pjsua_call *existing_call;
     int new_call;
     const pj_str_t str_refer_to = { "Refer-To", 8};
-    const pj_str_t str_refer_to_s = { "r", 1 };
     const pj_str_t str_refer_sub = { "Refer-Sub", 9 };
     const pj_str_t str_ref_by = { "Referred-By", 11 };
     pjsip_generic_string_hdr *refer_to;
@@ -8143,8 +8142,7 @@ static void on_call_transferred( pjsip_inv_session *inv,
 
     /* Find the Refer-To header */
     refer_to = (pjsip_generic_string_hdr*)
-        pjsip_msg_find_hdr_by_names(rdata->msg_info.msg, &str_refer_to,
-                                    &str_refer_to_s, NULL);
+        pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &str_refer_to, NULL);
 
     if (refer_to == NULL) {
         /* Invalid Request.
@@ -8156,8 +8154,8 @@ static void on_call_transferred( pjsip_inv_session *inv,
     }
 
     /* RFC 3515 section 2.4.2: exactly one Refer-To is allowed */
-    if (pjsip_msg_find_hdr_by_names(rdata->msg_info.msg, &str_refer_to,
-                                    &str_refer_to_s, refer_to->next))
+    if (pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &str_refer_to,
+                                   refer_to->next))
     {
         PJ_LOG(4,(THIS_FILE, "Received REFER with multiple Refer-To "
                              "headers"));

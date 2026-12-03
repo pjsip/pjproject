@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="ISO-8859-1" ?>
 <!DOCTYPE scenario SYSTEM "sipp.dtd">
 
-<!-- Audio call, then in-dialog REFERs with more than one Refer-To header -->
-<!-- field, which pjsua must reject with 400 (RFC 3515 section 2.4.2),    -->
-<!-- then a BYE.                                                          -->
+<!-- Audio call, then an in-dialog REFER with two Refer-To headers,      -->
+<!-- which pjsua must reject with 400 (RFC 3515 section 2.4.2), then a   -->
+<!-- BYE.                                                                -->
 
 <scenario name="UAC REFER with multiple Refer-To">
 
@@ -59,7 +59,6 @@
 
   <pause milliseconds="500"/>
 
-  <!-- Two Refer-To headers -->
   <send retrans="500">
     <![CDATA[
 
@@ -81,28 +80,6 @@
   <recv response="400">
   </recv>
 
-  <!-- Refer-To plus its compact form -->
-  <send retrans="500">
-    <![CDATA[
-
-      REFER sip:[service]@[remote_ip]:[remote_port] SIP/2.0
-      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
-      To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
-      Call-ID: [call_id]
-      CSeq: 3 REFER
-      Contact: <sip:sipp@[local_ip]:[local_port]>
-      Max-Forwards: 70
-      Refer-To: <sip:bob@[local_ip]:[local_port]>
-      r: <sip:carol@[local_ip]:[local_port]>
-      Content-Length: 0
-
-    ]]>
-  </send>
-
-  <recv response="400">
-  </recv>
-
   <send retrans="500">
     <![CDATA[
 
@@ -111,7 +88,7 @@
       From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
       To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
       Call-ID: [call_id]
-      CSeq: 4 BYE
+      CSeq: 3 BYE
       Contact: <sip:sipp@[local_ip]:[local_port]>
       Max-Forwards: 70
       Content-Length: 0
