@@ -32,10 +32,10 @@
 
 /* Constant of Session Timers */
 #define ABS_MIN_SE                  90  /* Absolute Min-SE, in seconds      */
-/* Maximum accepted session interval: keeps timer delays, added to the
- * current tick count, within a 32-bit signed long.
+/* Maximum timer delay: keeps it, added to the current tick count, within
+ * a 32-bit signed long.
  */
-#define ABS_MAX_SE                  0x3FFFFFFF
+#define MAX_TIMER_DELAY             0x3FFFFFFF
 #define REFRESHER_EXPIRE_TIMER_ID   2   /* Refresher expire timer id        */ 
 
 /* String definitions */
@@ -499,6 +499,7 @@ static void start_timer(pjsip_inv_session *inv)
     const pj_str_t UPDATE = { "UPDATE", 6 };
     pjsip_timer *timer = inv->timer;
     pj_time_val delay = {0};
+    unsigned se = PJ_MIN(timer->setting.sess_expires, MAX_TIMER_DELAY);
 
     pj_assert(inv->timer->active == PJ_TRUE);
 
@@ -527,21 +528,20 @@ static void start_timer(pjsip_inv_session *inv)
                             inv,                            /* user data */
                             timer_cb);                      /* callback */
 
-        delay.sec = timer->setting.sess_expires;
+        delay.sec = se;
         /* Schedule the timer */
         pjsip_endpt_schedule_timer(inv->dlg->endpt, &timer->expire_timer, 
                                    &delay);
 
         /* Next refresh, the delay is half of session expire */
-        delay.sec = timer->setting.sess_expires / 2;
+        delay.sec = se / 2;
     } else {
         /* Send BYE if no refresh received until this timer fired, delay
          * is the minimum of 32 seconds and one third of the session interval
          * before session expiration.
          */
-        delay.sec = timer->setting.sess_expires - 
-                    timer->setting.sess_expires/3;
-        delay.sec = PJ_MAX((long)timer->setting.sess_expires-32, delay.sec);
+        delay.sec = se - se/3;
+        delay.sec = PJ_MAX((long)se-32, delay.sec);
     }
 
     /* Schedule the timer */
@@ -830,8 +830,6 @@ PJ_DEF(pj_status_t) pjsip_timer_process_resp(pjsip_inv_session *inv,
         /* Update Min-SE */
         inv->timer->setting.min_se = PJ_MAX(min_se_hdr->min_se, 
                                             inv->timer->setting.min_se);
-        inv->timer->setting.min_se = PJ_MIN(inv->timer->setting.min_se,
-                                            ABS_MAX_SE);
 
         /* Update Session Timers setting */
         if (inv->timer->setting.sess_expires < inv->timer->setting.min_se)
@@ -1119,14 +1117,13 @@ PJ_DEF(pj_status_t) pjsip_timer_process_req(pjsip_inv_session *inv,
      */
     if (se_hdr) {
         /* Update SE as specified by peer. */
-        inv->timer->setting.sess_expires = PJ_MIN(se_hdr->sess_expires,
-                                                  ABS_MAX_SE);
+        inv->timer->setting.sess_expires = se_hdr->sess_expires;
     } else if (inv->timer->setting.sess_expires < min_se) {
         /* There is no SE in the request (remote support Session Timers but
          * doesn't want to use it, it just specify Min-SE) and local SE is 
          * lower than Min-SE specified by remote.
          */
-        inv->timer->setting.sess_expires = PJ_MIN(min_se, ABS_MAX_SE);
+        inv->timer->setting.sess_expires = min_se;
     }
 
     /* If incoming request has no SE header, it means remote doesn't

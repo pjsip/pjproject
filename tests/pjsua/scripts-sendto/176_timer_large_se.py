@@ -16,9 +16,9 @@ a=fmtp:101 0-15
 """
 
 pjsua_args = "--null-audio --auto-answer 200"
-extra_headers = "Supported: timer\nSession-Expires: 2147483647\n"
-include = [r"Session-Expires:\s*1073741823"]
+extra_headers = "Supported: timer\nSession-Expires: 2147483647\nMin-SE: 2147483647\n"
+include = [r"Session-Expires:\s*2147483647"]
 exclude = []
-sendto_cfg = sip.SendtoCfg("Session Timer SE is capped", pjsua_args, sdp, 200,
+sendto_cfg = sip.SendtoCfg("Session Timer large SE", pjsua_args, sdp, 200,
                            extra_headers=extra_headers,
                            resp_inc=include, resp_exc=exclude)
