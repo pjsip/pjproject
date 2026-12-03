@@ -2419,7 +2419,8 @@ on_return:
  * with USE-CANDIDATE, and ICE must complete with it.
  * Scenario 1: nomination starts at the first valid pair and the nominated
  * check gets no response. ICE must fail even though the other pair is
- * never checked.
+ * never checked. If a slow runner sends the other pair before nomination
+ * starts, the run is inconclusive and is repeated.
  */
 struct stnom_test
 {
@@ -2434,6 +2435,7 @@ struct stnom_test
     unsigned         nom_cnt;
     unsigned         wrong_nom_cnt;
     unsigned         unchecked_cnt;
+    pj_bool_t        raced;
     pj_bool_t        completed;
     pj_status_t      ice_status;
     pj_bool_t        shim_err;
@@ -2519,8 +2521,11 @@ static pj_status_t stnom_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
                 if (t->drop_nom)
                     return PJ_SUCCESS;
             }
-            if (c->lcand == &ice->lcand[t->drop_lcand])
+            if (c->lcand == &ice->lcand[t->drop_lcand]) {
+                if (t->nom_cnt == 0)
+                    t->raced = PJ_TRUE;
                 return PJ_SUCCESS;
+            }
             break;
         }
     }
@@ -2711,11 +2716,18 @@ static int stnom_run(unsigned scenario)
             rc = -34; goto on_return;
         }
     } else {
-        if (t.ice_status != PJNATH_EICEFAILED || t.unchecked_cnt == 0) {
-            PJ_LOG(1,(THIS_FILE, INDENT "err: expecting EICEFAILED with "
-                      "an unchecked pair, got status=%d unchecked=%d",
-                      t.ice_status, t.unchecked_cnt));
+        if (t.ice_status != PJNATH_EICEFAILED) {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expecting EICEFAILED, got %d",
+                      t.ice_status));
             rc = -35; goto on_return;
+        }
+        if (t.unchecked_cnt == 0) {
+            if (t.raced) {
+                /* Inconclusive, the caller retries */
+                rc = 1; goto on_return;
+            }
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expecting an unchecked pair"));
+            rc = -36; goto on_return;
         }
     }
 
@@ -2738,7 +2750,16 @@ int ice_shared_tp_nom_test(void)
     pj_log_push_indent();
 
     for (i=0; i<2 && rc==0; ++i) {
-        rc = stnom_run(i);
+        unsigned retry = 0;
+
+        while ((rc = stnom_run(i)) == 1 && ++retry < 5) {
+            PJ_LOG(3,(THIS_FILE, INDENT "scenario %d: other pair checked "
+                      "before nomination, retrying", i));
+        }
+        if (rc == 1) {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: scenario %d inconclusive", i));
+            rc = -40;
+        }
         if (rc)
             rc = rc*10 - (int)i;
     }
