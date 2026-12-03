@@ -20,6 +20,7 @@
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_event.h>
 #include <pjsip/sip_transaction.h>
+#include <pj/except.h>
 #include <pj/log.h>
 #include <pj/math.h>
 #include <pj/os.h>
@@ -232,16 +233,32 @@ static pjsip_min_se_hdr* min_se_hdr_shallow_clone(
 
 
 /*
+ * Parse a delta-seconds value, rejecting values that do not fit in 32 bits.
+ */
+static unsigned parse_delta_seconds(pj_scanner *scanner)
+{
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_str_t token;
+    unsigned long value;
+
+    pj_scan_get(scanner, &pc->pjsip_DIGIT_SPEC, &token);
+    if (pj_strtoul3(&token, &value, 10) != PJ_SUCCESS ||
+        value > 0xFFFFFFFFUL)
+    {
+        PJ_THROW(PJSIP_EINVAL_ERR_EXCEPTION);
+    }
+
+    return (unsigned)value;
+}
+
+/*
  * Parse Session-Expires header.
  */
 static pjsip_hdr *parse_hdr_se(pjsip_parse_ctx *ctx)
 {
     pjsip_sess_expires_hdr *hdr = pjsip_sess_expires_hdr_create(ctx->pool);
-    const pjsip_parser_const_t *pc = pjsip_parser_const();
-    pj_str_t token;
 
-    pj_scan_get(ctx->scanner, &pc->pjsip_DIGIT_SPEC, &token);
-    hdr->sess_expires = (unsigned)pj_strtoul(&token);
+    hdr->sess_expires = parse_delta_seconds(ctx->scanner);
 
     while (*ctx->scanner->curptr == ';') {
         pj_str_t pname, pvalue;
@@ -268,11 +285,8 @@ static pjsip_hdr *parse_hdr_se(pjsip_parse_ctx *ctx)
 static pjsip_hdr *parse_hdr_min_se(pjsip_parse_ctx *ctx)
 {
     pjsip_min_se_hdr *hdr = pjsip_min_se_hdr_create(ctx->pool);
-    const pjsip_parser_const_t *pc = pjsip_parser_const();
-    pj_str_t token;
 
-    pj_scan_get(ctx->scanner, &pc->pjsip_DIGIT_SPEC, &token);
-    hdr->min_se = (unsigned)pj_strtoul(&token);
+    hdr->min_se = parse_delta_seconds(ctx->scanner);
 
     while (*ctx->scanner->curptr == ';') {
         pj_str_t pname, pvalue;
@@ -1078,6 +1092,13 @@ PJ_DEF(pj_status_t) pjsip_timer_process_req(pjsip_inv_session *inv,
     /* Find Min-SE header */
     min_se_hdr = (pjsip_min_se_hdr*) pjsip_msg_find_hdr_by_name(msg, 
                                                             &STR_MIN_SE, NULL);
+    /* Min-SE value MUST NOT be less than 90 seconds (RFC 4028 Section 5) */
+    if (min_se_hdr && min_se_hdr->min_se < ABS_MIN_SE) {
+        if (st_code)
+            *st_code = PJSIP_SC_BAD_REQUEST;
+        return PJSIP_ERRNO_FROM_SIP_STATUS(PJSIP_SC_BAD_REQUEST);
+    }
+
     /* Update Min-SE */
     min_se = inv->timer->setting.min_se;
     if (min_se_hdr)
