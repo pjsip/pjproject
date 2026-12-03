@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="ISO-8859-1" ?>
 <!DOCTYPE scenario SYSTEM "sipp.dtd">
 
-<!-- Audio call, then an in-dialog REFER with an empty Refer-To header,  -->
-<!-- which pjsua must reject with 400, then a BYE.                        -->
+<!-- Audio call, then in-dialog REFERs with an empty Refer-To header, in  -->
+<!-- full and compact form, which pjsua must reject with 400, then a BYE. -->
 
 <scenario name="UAC REFER with empty Refer-To">
 
@@ -58,6 +58,7 @@
 
   <pause milliseconds="500"/>
 
+  <!-- Empty Refer-To -->
   <send retrans="500">
     <![CDATA[
 
@@ -76,6 +77,35 @@
   </send>
 
   <recv response="400">
+    <action>
+      <ereg regexp="^SIP/2.0 400 Missing Refer-To\r" search_in="msg" check_it="true"
+            assign_to="dummy"/>
+    </action>
+  </recv>
+
+  <!-- Empty Refer-To, compact form -->
+  <send retrans="500">
+    <![CDATA[
+
+      REFER sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
+      Call-ID: [call_id]
+      CSeq: 3 REFER
+      Contact: <sip:sipp@[local_ip]:[local_port]>
+      Max-Forwards: 70
+      r:
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv response="400">
+    <action>
+      <ereg regexp="^SIP/2.0 400 Missing Refer-To\r" search_in="msg" check_it="true"
+            assign_to="dummy"/>
+    </action>
   </recv>
 
   <send retrans="500">
@@ -86,7 +116,7 @@
       From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
       To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
       Call-ID: [call_id]
-      CSeq: 3 BYE
+      CSeq: 4 BYE
       Contact: <sip:sipp@[local_ip]:[local_port]>
       Max-Forwards: 70
       Content-Length: 0
