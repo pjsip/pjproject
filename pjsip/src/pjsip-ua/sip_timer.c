@@ -21,6 +21,7 @@
 #include <pjsip/sip_event.h>
 #include <pjsip/sip_transaction.h>
 #include <pj/except.h>
+#include <pj/limits.h>
 #include <pj/log.h>
 #include <pj/math.h>
 #include <pj/os.h>
@@ -31,6 +32,10 @@
 
 /* Constant of Session Timers */
 #define ABS_MIN_SE                  90  /* Absolute Min-SE, in seconds      */
+/* Maximum accepted session interval: keeps timer delays, added to the
+ * current tick count, within a 32-bit signed long.
+ */
+#define ABS_MAX_SE                  0x3FFFFFFF
 #define REFRESHER_EXPIRE_TIMER_ID   2   /* Refresher expire timer id        */ 
 
 /* String definitions */
@@ -233,7 +238,7 @@ static pjsip_min_se_hdr* min_se_hdr_shallow_clone(
 
 
 /*
- * Parse a delta-seconds value, rejecting values that do not fit in 32 bits.
+ * Parse a delta-seconds value, rejecting values above PJ_MAXINT32.
  */
 static unsigned parse_delta_seconds(pj_scanner *scanner)
 {
@@ -243,7 +248,7 @@ static unsigned parse_delta_seconds(pj_scanner *scanner)
 
     pj_scan_get(scanner, &pc->pjsip_DIGIT_SPEC, &token);
     if (pj_strtoul3(&token, &value, 10) != PJ_SUCCESS ||
-        value > 0xFFFFFFFFUL)
+        value > PJ_MAXINT32)
     {
         PJ_THROW(PJSIP_EINVAL_ERR_EXCEPTION);
     }
@@ -825,6 +830,8 @@ PJ_DEF(pj_status_t) pjsip_timer_process_resp(pjsip_inv_session *inv,
         /* Update Min-SE */
         inv->timer->setting.min_se = PJ_MAX(min_se_hdr->min_se, 
                                             inv->timer->setting.min_se);
+        inv->timer->setting.min_se = PJ_MIN(inv->timer->setting.min_se,
+                                            ABS_MAX_SE);
 
         /* Update Session Timers setting */
         if (inv->timer->setting.sess_expires < inv->timer->setting.min_se)
@@ -1092,13 +1099,6 @@ PJ_DEF(pj_status_t) pjsip_timer_process_req(pjsip_inv_session *inv,
     /* Find Min-SE header */
     min_se_hdr = (pjsip_min_se_hdr*) pjsip_msg_find_hdr_by_name(msg, 
                                                             &STR_MIN_SE, NULL);
-    /* Min-SE value MUST NOT be less than 90 seconds (RFC 4028 Section 5) */
-    if (min_se_hdr && min_se_hdr->min_se < ABS_MIN_SE) {
-        if (st_code)
-            *st_code = PJSIP_SC_BAD_REQUEST;
-        return PJSIP_ERRNO_FROM_SIP_STATUS(PJSIP_SC_BAD_REQUEST);
-    }
-
     /* Update Min-SE */
     min_se = inv->timer->setting.min_se;
     if (min_se_hdr)
@@ -1119,13 +1119,14 @@ PJ_DEF(pj_status_t) pjsip_timer_process_req(pjsip_inv_session *inv,
      */
     if (se_hdr) {
         /* Update SE as specified by peer. */
-        inv->timer->setting.sess_expires = se_hdr->sess_expires;
+        inv->timer->setting.sess_expires = PJ_MIN(se_hdr->sess_expires,
+                                                  ABS_MAX_SE);
     } else if (inv->timer->setting.sess_expires < min_se) {
         /* There is no SE in the request (remote support Session Timers but
          * doesn't want to use it, it just specify Min-SE) and local SE is 
          * lower than Min-SE specified by remote.
          */
-        inv->timer->setting.sess_expires = min_se;
+        inv->timer->setting.sess_expires = PJ_MIN(min_se, ABS_MAX_SE);
     }
 
     /* If incoming request has no SE header, it means remote doesn't

@@ -37,8 +37,8 @@
  *   6. An offer staged by the application is kept when a request without
  *      SDP is challenged, or when an UPDATE has been answered, also when
  *      an earlier UPDATE rejected with 422 ends.
- *   7. Session-Expires and Min-SE values that do not fit in 32 bits fail
- *      to parse instead of being truncated. The parsers are registered by
+ *   7. Session-Expires and Min-SE values above PJ_MAXINT32 fail to parse
+ *      instead of being truncated. The parsers are registered by
  *      the Session Timers module, which pjsua initializes.
  */
 
@@ -1691,9 +1691,6 @@ on_return:
 }
 
 
-/*****************************************************************************
- * Main entry point
- *****************************************************************************/
 /* Scenario 7: Session-Expires and Min-SE value range. */
 static int sess_timer_hdr_test(void)
 {
@@ -1702,13 +1699,13 @@ static int sess_timer_hdr_test(void)
         const char *hvalue;
         pj_bool_t   ok;
     } cases[] = {
-        { "Session-Expires", "4294967295", PJ_TRUE },
-        { "Session-Expires", "4294967296", PJ_FALSE },
+        { "Session-Expires", "2147483647", PJ_TRUE },
+        { "Session-Expires", "2147483648", PJ_FALSE },
         { "Session-Expires", "4294967346", PJ_FALSE },
-        { "x",               "4294967295", PJ_TRUE },
-        { "x",               "4294967296", PJ_FALSE },
-        { "Min-SE",          "4294967295", PJ_TRUE },
-        { "Min-SE",          "4294967296", PJ_FALSE },
+        { "x",               "2147483647", PJ_TRUE },
+        { "x",               "2147483648", PJ_FALSE },
+        { "Min-SE",          "2147483647", PJ_TRUE },
+        { "Min-SE",          "2147483648", PJ_FALSE },
         { "Min-SE",          "4294967346", PJ_FALSE },
     };
     pj_pool_t *pool;
@@ -1753,7 +1750,7 @@ static int sess_timer_hdr_test(void)
         else
             value = ((pjsip_sess_expires_hdr*)hdr)->sess_expires;
 
-        if (value != 0xFFFFFFFFU) {
+        if (value != PJ_MAXINT32) {
             PJ_LOG(1, (THIS_FILE, "    %s: %s parsed as %u",
                        cases[i].hname, cases[i].hvalue, value));
             rc = -1903;
@@ -1764,6 +1761,9 @@ static int sess_timer_hdr_test(void)
     return rc;
 }
 
+/*****************************************************************************
+ * Main entry point
+ *****************************************************************************/
 int pjsua_auth_test(void)
 {
     pjsua_config      ua_cfg;

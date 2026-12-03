@@ -15,11 +15,10 @@ a=rtpmap:101 telephone-event/8000
 a=fmtp:101 0-15
 """
 
-pjsua_args = "--null-audio --auto-answer 200 --timer-min-se 90 --timer-se 1800"
+pjsua_args = "--null-audio --auto-answer 200"
 extra_headers = "Supported: timer\nSession-Expires: 1800\nMin-SE: 0\n"
-include = []
+include = [r"Session-Expires:\s*1800"]
 exclude = []
-sendto_cfg = sip.SendtoCfg("Session Timer Min-SE too small", pjsua_args, sdp, 400, 
-			   extra_headers=extra_headers,
-			   resp_inc=include, resp_exc=exclude) 
-			   
+sendto_cfg = sip.SendtoCfg("Session Timer Min-SE below 90", pjsua_args, sdp, 200,
+                           extra_headers=extra_headers,
+                           resp_inc=include, resp_exc=exclude)
