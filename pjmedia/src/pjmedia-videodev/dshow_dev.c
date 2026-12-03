@@ -491,7 +491,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
 
                     ddi = &df->dev_info[df->dev_count++];
                     pj_bzero(ddi, sizeof(*ddi));
-                    pj_unicode_to_ansi(var_name.bstrVal,
+                    pj_unicode_to_ansi_trunc(var_name.bstrVal,
                                        wcslen(var_name.bstrVal),
                                        ddi->info.name,
                                        sizeof(ddi->info.name));
