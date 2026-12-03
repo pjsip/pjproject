@@ -8144,11 +8144,11 @@ static void on_call_transferred( pjsip_inv_session *inv,
     refer_to = (pjsip_generic_string_hdr*)
         pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &str_refer_to, NULL);
 
-    if (refer_to == NULL) {
+    if (refer_to == NULL || refer_to->hvalue.slen == 0) {
         /* Invalid Request.
          * No Refer-To header!
          */
-        PJ_LOG(4,(THIS_FILE, "Received REFER without Refer-To header!"));
+        PJ_LOG(4,(THIS_FILE, "Received REFER without Refer-To URI!"));
         pjsip_dlg_respond( inv->dlg, rdata, 400, NULL, NULL, NULL);
         goto on_return;
     }

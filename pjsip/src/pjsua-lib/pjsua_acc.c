@@ -2813,12 +2813,17 @@ static void update_service_route(pjsua_acc *acc, pjsip_rx_data *rdata)
         /* Parse as Route header since the syntax is similar. This may
          * return more than one headers.
          */
-        saved = hsr->hvalue.ptr[hsr->hvalue.slen];
-        hsr->hvalue.ptr[hsr->hvalue.slen] = '\0';
-        hr = (pjsip_route_hdr*)
-             pjsip_parse_hdr(rdata->tp_info.pool, &HROUTE, hsr->hvalue.ptr,
-                             hsr->hvalue.slen, &parsed_len);
-        hsr->hvalue.ptr[hsr->hvalue.slen] = saved;
+        if (hsr->hvalue.slen == 0) {
+            hr = NULL;
+        } else {
+            saved = hsr->hvalue.ptr[hsr->hvalue.slen];
+            hsr->hvalue.ptr[hsr->hvalue.slen] = '\0';
+            hr = (pjsip_route_hdr*)
+                 pjsip_parse_hdr(rdata->tp_info.pool, &HROUTE,
+                                 hsr->hvalue.ptr, hsr->hvalue.slen,
+                                 &parsed_len);
+            hsr->hvalue.ptr[hsr->hvalue.slen] = saved;
+        }
 
         if (hr == NULL) {
             /* Error */
