@@ -202,6 +202,11 @@ static pjmedia_sdp_session *parse_sdp(pj_pool_t *pool, const char *text,
     if (pjmedia_sdp_parse(pool, dup.ptr, dup.slen, &sdp) != PJ_SUCCESS)
         return NULL;
 
+    /* pjsip_inv_create_uac() asserts that a local offer is valid, so drop
+     * invalid ones and let create_uac run offerless instead. */
+    if (pjmedia_sdp_validate(sdp) != PJ_SUCCESS)
+        return NULL;
+
     return sdp;
 }
 
@@ -352,7 +357,8 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
     pj_mutex_lock(g_lock);
     uac = g_uac;
     known_call = uac != NULL &&
-                 pj_strcmp(&rdata->msg_info.call_id->id,
+                 rdata->msg_info.cid != NULL &&
+                 pj_strcmp(&rdata->msg_info.cid->id,
                            &uac->dlg->call_id->id) == 0;
     options = known_call ? uac->options : 0;
     answer_code = g_answer_code;
@@ -595,6 +601,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 {
     pj_status_t status;
     pjsip_inv_callback inv_cb;
+    pj_pool_t *lock_pool;
 
     PJ_UNUSED_ARG(argc);
     PJ_UNUSED_ARG(argv);
@@ -660,8 +667,10 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 
     /* With the receive delay, deliveries (and hence the callbacks) come from
      * the worker thread, so all shared harness state is guarded by g_lock. */
-    status = pj_mutex_create_simple(&caching_pool.factory, "inv-fuzz-lock",
-                                    &g_lock);
+    lock_pool = pjsip_endpt_create_pool(endpt, "inv-fuzz-lock", 256, 256);
+    if (!lock_pool)
+        return 1;
+    status = pj_mutex_create_simple(lock_pool, "inv-fuzz-lock", &g_lock);
     if (status != PJ_SUCCESS)
         return 1;
 
