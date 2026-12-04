@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2016 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2016-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -1018,7 +1018,7 @@ PJ_DEF(pj_status_t) pj_inet_pton(int af, const pj_str_t *src, void *dst)
 
         sock_addr.addr.sa_family = (pj_uint16_t)af;
         rc = WSAStringToAddress(
-            PJ_STRING_TO_NATIVE(tempaddr, wtempaddr, sizeof(wtempaddr)),
+            PJ_STRING_TO_NATIVE(tempaddr, wtempaddr, PJ_ARRAY_SIZE(wtempaddr)),
             af, NULL, (LPSOCKADDR)&sock_addr, &addr_len);
         if (rc != 0) {
             /* If you get rc 130022 Invalid argument (WSAEINVAL) with IPv6,
