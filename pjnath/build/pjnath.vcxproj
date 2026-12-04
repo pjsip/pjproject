@@ -737,9 +737,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\docs\doc_ice.h" />
-    <ClInclude Include="..\docs\doc_mainpage.h" />
-    <ClInclude Include="..\docs\doc_nat.h" />
-    <ClInclude Include="..\docs\doc_samples.h" />
     <ClInclude Include="..\docs\doc_stun.h" />
     <ClInclude Include="..\docs\doc_turn.h" />
     <ClInclude Include="..\include\pjnath.h" />

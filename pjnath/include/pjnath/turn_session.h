@@ -53,7 +53,7 @@ These steps describes how to use the TURN session:
 
  - <b>Configuring credential</b>:\n
    all TURN operations requires the use of authentication (it uses STUN 
-   long term autentication method). Use #pj_turn_session_set_credential()
+   long term authentication method). Use #pj_turn_session_set_credential()
    to configure the TURN credential to be used by the session.
 
  - <b>Configuring server</b>:\n
@@ -62,7 +62,7 @@ These steps describes how to use the TURN session:
    resolve the TURN server using DNS SRV resolution if the \a resolver
    is set. The server resolution process will complete asynchronously,
    and application will be notified in \a on_state() callback of the 
-   #pj_turn_session_cb structurewith the session state set to 
+   #pj_turn_session_cb structure with the session state set to 
    PJ_TURN_STATE_RESOLVED.
 
  - <b>Creating allocation</b>:\n
@@ -184,7 +184,7 @@ typedef enum pj_turn_state_t
     PJ_TURN_STATE_ALLOCATING,
 
     /**
-     * TURN session has successfully allocated relay resoruce and now is
+     * TURN session has successfully allocated relay resource and now is
      * ready to be used.
      */
     PJ_TURN_STATE_READY,
@@ -221,8 +221,10 @@ typedef struct pj_turn_channel_data
     pj_uint16_t length;         /**< Payload length.    */
 } pj_turn_channel_data;
 
+/** @cond */
 PJ_STATIC_ASSERT(sizeof(pj_turn_channel_data) == 4,
                  pj_turn_channel_data_must_be_4_bytes);
+/** @endcond */
 
 
 #pragma pack()

@@ -65,7 +65,7 @@
 
 /**
  * The default initial STUN round-trip time estimation (the RTO value
- * in RFC 3489-bis), in miliseconds. 
+ * in RFC 3489-bis), in milliseconds. 
  * This value is used to control the STUN request 
  * retransmit time. The initial value of retransmission interval 
  * would be set to this value, and will be doubled after each
@@ -77,7 +77,7 @@
 
 
 /**
- * The STUN transaction timeout value, in miliseconds.
+ * The STUN transaction timeout value, in milliseconds.
  * After the last retransmission is sent and if no response is received 
  * after this time, the STUN transaction will be considered to have failed.
  *
@@ -344,7 +344,7 @@
 
 
 /**
- * Default timer interval (in miliseconds) for starting ICE periodic checks.
+ * Default timer interval (in milliseconds) for starting ICE periodic checks.
  *
  * Default: 20
  */
@@ -453,7 +453,7 @@
   * configuration to specify the time to wait before setting the remote
   * address to a fix address.
   *
-  * Defalut: 1000ms 
+  * Default: 1000ms 
   */
 #ifndef PJ_ICE_SESS_SET_RADDR_DELAY
 #   define PJ_ICE_SESS_SET_RADDR_DELAY             1000

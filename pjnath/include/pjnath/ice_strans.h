@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -105,7 +105,7 @@ PJ_BEGIN_DECL
  *  - at this point, application may destroy the ICE stream transport itself,
  *    or let it run so that it can be reused to create other ICE session.
  *    The benefit of letting the ICE stream transport alive (without any
- *    session active) is to avoid delay with the initialization, howerver
+ *    session active) is to avoid delay with the initialization, however
  *    keeping the transport alive means the transport needs to keep the
  *    STUN binding open by using keep-alive and also TURN allocation alive,
  *    and this will consume power which is an important issue for mobile

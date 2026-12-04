@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -48,10 +48,10 @@ session.
 
 \section turnsock_samples_sec Samples
 
-The \ref turn_client_sample is a sample application to use the
-\ref PJNATH_TURN_SOCK.
+The TURN client sample, \srcdir{pjnath/src/pjturn-client}, is a sample
+application to use the \ref PJNATH_TURN_SOCK.
 
-Also see <b>\ref samples_page</b> for other samples.
+Also see the <A HREF="https://docs.pjsip.org/en/latest/api/pjnath/samples.html">PJNATH samples</A>.
 
  */
 
@@ -87,7 +87,7 @@ typedef struct pj_turn_sock_cb
                        unsigned addr_len);
 
     /**
-     * Notifification when asynchronous send operation has completed.
+     * Notification when asynchronous send operation has completed.
      *
      * @param turn_sock     The TURN transport.
      * @param sent          If value is positive non-zero it indicates the

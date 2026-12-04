@@ -10,7 +10,7 @@ undocumented public API, fixes spelling, and removes Doxygen pages that the site
 shows; their content moves to the site's hand-written pages. Part of
 pjsip/pjproject_docs#82.
 
-Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL.
+Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH.
 
 ## Changes
 
@@ -70,6 +70,23 @@ undocumented internals of the test sources.
 
 Doxygen warnings for PJLIB-UTIL: 92 before, 0 after.
 
+### PJNATH
+
+- **Doxygen pages removed** from `pjnath/docs/`, and from the Visual Studio project:
+  `doc_mainpage.h` (the main page, which still cited TURN and ICE drafts, and an empty
+  samples group), `doc_samples.h` (sample pages with Windows XP screenshots) and
+  `doc_nat.h` (the NAT introduction, already a page on docs.pjsip.org). What is still
+  accurate is on the site's PJNATH pages. The ICE, STUN and TURN introductions stay.
+- **Unused images removed:** the two screenshots, `ice-arch.jpg`, `stun-arch.jpg` and
+  `UML-class-diagram.png` with its `.dia` source; nothing refers to them.
+- **Errors:** four `PJ_STATIC_ASSERT`s documented as functions, a broken `\ref` in
+  `doc_stun.h`, and references to the removed sample pages, which now point to the
+  samples' source and to docs.pjsip.org.
+- **Spelling:** 35 fixes in the comments. Only comment text changes.
+- **`doxygen.cfg`:** the same cleanup as PJLIB.
+
+Doxygen warnings for PJNATH: 38 before, 0 after.
+
 ## Remaining
 
 - PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
@@ -80,7 +97,7 @@ Doxygen warnings for PJLIB-UTIL: 92 before, 0 after.
 
 - Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
   after.
-- PJLIB and PJLIB-UTIL build with no warnings (GNU build, Linux); the changed headers
-  compile as C and C++.
+- PJLIB, PJLIB-UTIL and PJNATH build with no new warnings (GNU build, Linux); the changed
+  headers compile as C and C++.
 - docs.pjsip.org built against this branch: no new warnings, and the API reference shows
   the added API.

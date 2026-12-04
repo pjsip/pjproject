@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -100,7 +100,7 @@ protocol such as <b>SIP</b>. It provides  interactive user interface
 to create and manage the ICE sessions as well as to exchange SDP 
 with another ice_demo instance.
 
-Also see <b>\ref samples_page</b> for other samples.
+Also see the <A HREF="https://docs.pjsip.org/en/latest/api/pjnath/samples.html">PJNATH samples</A>.
  */
 
 
