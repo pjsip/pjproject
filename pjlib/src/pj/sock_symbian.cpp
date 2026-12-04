@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -323,7 +323,7 @@ PJ_DEF(int) pj_inet_aton(const pj_str_t *cp, pj_in_addr *inp)
 
     wchar_t tempaddr16[MAXIPLEN];
     pj_ansi_to_unicode(tempaddr8, pj_ansi_strlen(tempaddr8),
-                       tempaddr16, sizeof(tempaddr16));
+                       tempaddr16, PJ_ARRAY_SIZE(tempaddr16));
 
     TBuf<MAXIPLEN> ip_addr((const TText*)tempaddr16);
 
@@ -370,7 +370,7 @@ PJ_DEF(pj_status_t) pj_inet_pton(int af, const pj_str_t *src, void *dst)
 
     wchar_t tempaddr16[PJ_INET6_ADDRSTRLEN];
     pj_ansi_to_unicode(tempaddr, pj_ansi_strlen(tempaddr),
-                       tempaddr16, sizeof(tempaddr16));
+                       tempaddr16, PJ_ARRAY_SIZE(tempaddr16));
 
     TBuf<PJ_INET6_ADDRSTRLEN> ip_addr((const TText*)tempaddr16);
 
