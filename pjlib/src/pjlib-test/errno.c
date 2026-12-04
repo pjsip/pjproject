@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -67,6 +67,50 @@ const char *my_stristr(const char *whole, const char *part)
     }
     return NULL;
 }
+
+#if (defined(PJ_WIN32) && PJ_WIN32 != 0) || \
+    (defined(PJ_WIN64) && PJ_WIN64 != 0)
+/*
+ * Win32 system messages can be longer than the caller's buffer. Check that
+ * pj_strerror() stays inside the buffer and returns a consistent string.
+ * The guard is filled with newlines because a wrong trailing newline
+ * strip would write over them. The overrun only occurs in builds that
+ * define UNICODE.
+ */
+static int win32_long_msg_test(void)
+{
+    struct {
+        char buf[PJ_ERR_MSG_SIZE];
+        char guard[64];
+    } s;
+    unsigned code;
+
+    for (code = 1; code < 1000; ++code) {
+        pj_str_t msg;
+        unsigned i;
+
+        pj_memset(&s, '\n', sizeof(s));
+        msg = pj_strerror(PJ_STATUS_FROM_OS(code), s.buf, sizeof(s.buf));
+
+        for (i = 0; i < sizeof(s.guard); ++i) {
+            if (s.guard[i] != '\n') {
+                PJ_LOG(3,(THIS_FILE, "...error: buffer overrun, os error %u",
+                          code));
+                return -50;
+            }
+        }
+        if (msg.slen < 1 || msg.slen >= (pj_ssize_t)sizeof(s.buf) ||
+            msg.slen != (pj_ssize_t)strlen(s.buf) ||
+            s.buf[msg.slen-1] == '\n' || s.buf[msg.slen-1] == '\r')
+        {
+            PJ_LOG(3,(THIS_FILE, "...error: bad message, os error %u",
+                      code));
+            return -60;
+        }
+    }
+    return 0;
+}
+#endif
 
 int errno_test(void)
 {
@@ -157,6 +201,13 @@ int errno_test(void)
     pj_strerror(rc, errbuf, CUT);
     PJ_LOG(3,(THIS_FILE, "...msg for rc=WSAEINVAL (cut): '%s'", errbuf));
 #   endif
+
+#if (defined(PJ_WIN32) && PJ_WIN32 != 0) || \
+    (defined(PJ_WIN64) && PJ_WIN64 != 0)
+    rc = win32_long_msg_test();
+    if (rc != 0)
+        return (int)rc;
+#endif
 
     pj_strerror(PJ_EBUG, errbuf, sizeof(errbuf));
     PJ_LOG(3,(THIS_FILE, "...msg for rc=PJ_EBUG: '%s'", errbuf));
