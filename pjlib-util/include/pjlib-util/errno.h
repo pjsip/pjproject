@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -90,7 +90,7 @@
 #define PJLIB_UTIL_ESTUNNOTRESPOND  (PJLIB_UTIL_ERRNO_START+10) /* 320010 */
 /**
  * @hideinitializer
- * Symetric NAT detected by STUN
+ * Symmetric NAT detected by STUN
  */
 #define PJLIB_UTIL_ESTUNSYMMETRIC   (PJLIB_UTIL_ERRNO_START+11) /* 320011 */
 /**
@@ -155,7 +155,7 @@
  * Invalid DNS name pointer.
  * This error occurs when parsing the compressed names inside DNS
  * response packet, when the name pointer points to an invalid address
- * or the parsing has triggerred too much recursion.
+ * or the parsing has triggered too much recursion.
  */
 #define PJLIB_UTIL_EDNSINNAMEPTR    (PJLIB_UTIL_ERRNO_START+43) /* 320043 */
 /**

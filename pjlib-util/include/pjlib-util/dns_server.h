@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -70,7 +70,7 @@ PJ_DECL(pj_status_t) pj_dns_server_create(pj_pool_factory *pf,
  * Get the DNS server address
  *
  * @param srv	    The DNS server instance.
- * @param addr      It will be filled with the server's bound address.
+ * @param bound_addr It will be filled with the server's bound address.
  *
  * @return	    PJ_SUCCESS on success or the appropriate error code.
  */

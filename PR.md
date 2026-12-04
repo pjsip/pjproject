@@ -10,7 +10,7 @@ undocumented public API, fixes spelling, and removes Doxygen pages that the site
 shows; their content moves to the site's hand-written pages. Part of
 pjsip/pjproject_docs#82.
 
-Library by library, from the bottom up. Done: PJLIB.
+Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL.
 
 ## Changes
 
@@ -51,6 +51,25 @@ Library by library, from the bottom up. Done: PJLIB.
 Doxygen warnings for PJLIB: 194 before, 130 after; nearly all that remain are
 undocumented internals of the test sources.
 
+### PJLIB-UTIL
+
+- **API that was missing from the reference:** the CLI console and telnet front ends
+  (`cli_console.h`, `cli_telnet.h` used `@ingroup` with `@{`, which adds no members to a
+  group; now `@addtogroup`), and the message types and functions of the simple STUN
+  helper, which were above the start of its group.
+- **Undocumented public API:** the getopt API (`pj_getopt()`, `pj_getopt_long()`,
+  `pj_getopt_long_only()`, `pj_optarg` and the others), the simple STUN helper's
+  structures and functions, `pj_dns_parsed_rr::rdata`, and a parameter of
+  `pj_dns_server_get_addr()`.
+- **Errors:** an unescaped `"` in `pj_scan_get_quotes()`'s documentation hid its
+  `end_quotes` parameter; a `PJ_STATIC_ASSERT` in `dns.h` was documented as a function.
+- **Spelling:** 22 fixes in the comments. Only comment text changes.
+- **The Doxygen main page** in `types.h` removed; its one sentence is on the site's
+  PJLIB-UTIL page.
+- **`doxygen.cfg`:** the same cleanup as PJLIB.
+
+Doxygen warnings for PJLIB-UTIL: 92 before, 0 after.
+
 ## Remaining
 
 - PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
@@ -61,6 +80,7 @@ undocumented internals of the test sources.
 
 - Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
   after.
-- PJLIB builds with no warnings (GNU build, Linux).
+- PJLIB and PJLIB-UTIL build with no warnings (GNU build, Linux); the changed headers
+  compile as C and C++.
 - docs.pjsip.org built against this branch: no new warnings, and the API reference shows
   the added API.

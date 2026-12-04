@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -25,7 +25,7 @@ PJ_BEGIN_DECL
 
 /**
  * This describes the type of individual character specification in
- * #pj_cis_buf_t. Basicly the number of bits here
+ * #pj_cis_buf_t. Basically the number of bits here
  */
 #ifndef PJ_CIS_ELEM_TYPE
 #   define PJ_CIS_ELEM_TYPE pj_uint32_t

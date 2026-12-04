@@ -177,7 +177,7 @@ typedef void pj_dns_srv_resolver_cb(void *user_data,
  *                      specifies PJ_TRUE as "fallback_a" value, it will
  *                      correspond to PJ_DNS_SRV_FALLBACK_A option.
  * @param token         Arbitrary data to be associated with this query when
- *                      the calback is called.
+ *                      the callback is called.
  * @param cb            Pointer to callback function to receive the
  *                      notification when the resolution process completes.
  * @param p_query       Optional pointer to receive the query object, if one

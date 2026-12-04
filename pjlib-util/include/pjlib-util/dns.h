@@ -101,7 +101,7 @@ typedef enum pj_dns_type
     PJ_DNS_TYPE_AAAA    = 28,   /**< IPv6 address.                          */
     PJ_DNS_TYPE_LOC     = 29,   /**< Location.                              */
     PJ_DNS_TYPE_NXT     = 30,   /**< Next valid name in the zone.           */
-    PJ_DNS_TYPE_EID     = 31,   /**< Endpoint idenfitier.                   */
+    PJ_DNS_TYPE_EID     = 31,   /**< Endpoint identifier.                   */
     PJ_DNS_TYPE_NIMLOC  = 32,   /**< Nimrod locator.                        */
     PJ_DNS_TYPE_SRV     = 33,   /**< Server selection (SRV) record.         */
     PJ_DNS_TYPE_ATMA    = 34,   /**< DNS ATM address record.                */
@@ -141,7 +141,9 @@ typedef struct pj_dns_hdr
     pj_uint16_t  arcount;   /**< Nb. of additional records  */
 } pj_dns_hdr;
 
+/** @cond */
 PJ_STATIC_ASSERT(sizeof(pj_dns_hdr) == 12, pj_dns_hdr_must_be_12_bytes);
+/** @endcond */
 
 /** Create RCODE flag */
 #define PJ_DNS_SET_RCODE(c)     ((pj_uint16_t)((c) & 0x0F))
@@ -272,13 +274,13 @@ typedef struct pj_dns_parsed_rr
             pj_in6_addr ip_addr;/**< IPv6 address in network byte order.    */
         } aaaa; /**< AAAA Resource Data (PJ_DNS_TYPE_AAAA, 28) */
 
-    } rdata;
+    } rdata;    /**< The parsed resource data, for the known types.     */
 
 } pj_dns_parsed_rr;
 
 
 /**
- * This structure describes the parsed repersentation of the raw DNS packet.
+ * This structure describes the parsed representation of the raw DNS packet.
  * Note that all integral values in the parsed packet are represented in
  * host byte order.
  */
