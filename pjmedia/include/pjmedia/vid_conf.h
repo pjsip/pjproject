@@ -162,7 +162,7 @@ typedef struct pjmedia_vid_conf_op_info
   * The callback type to be called upon the successful completion
   * of a conference port operation.
   *
-  * @param param      The conference op callback param.
+  * @param info       The conference operation information.
   *
   */
 typedef void (*pjmedia_vid_conf_op_cb)(const pjmedia_vid_conf_op_info *info);
@@ -316,7 +316,7 @@ PJ_DECL(pj_status_t) pjmedia_vid_conf_set_op_cb(pjmedia_vid_conf *vid_conf,
  * #pjmedia_vid_conf_set_op_cb() to receive notification upon completion.
  * 
  * @param vid_conf      The video conference bridge.
- * @param pool          The memory pool, the brige will create new pool
+ * @param pool          The memory pool, the bridge will create new pool
  *                      based on this pool factory for this media port.
  * @param port          The media port to be added.
  * @param name          Name to be assigned to the slot. If not set, it will
@@ -485,7 +485,7 @@ PJ_DECL(pj_status_t) pjmedia_vid_conf_add_destroy_handler(
 /**
  * Remove previously registered destructor handler.
  *
- * @param conf              The video conference bridge.
+ * @param vid_conf          The video conference bridge.
  * @param slot              The port slot index.
  * @param member            A pointer to be passed to the handler.
  * @param handler           The destroy handler.

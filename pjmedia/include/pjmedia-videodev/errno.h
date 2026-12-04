@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -27,7 +27,7 @@
 #include <pj/errno.h>
 
 /**
- * @defgroup error_codes Error Codes
+ * @defgroup video_device_error_codes Error Codes
  * @ingroup video_device_api
  * @brief Video device library specific error codes.
  * @{
@@ -43,6 +43,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_VIDEODEV_ERRNO_START \
             (PJ_ERRNO_START_USER + PJ_ERRNO_SPACE_SIZE*7)
+/** End of the video device error code range. */
 #define PJMEDIA_VIDEODEV_ERRNO_END   \
             (PJMEDIA_VIDEODEV_ERRNO_START + PJ_ERRNO_SPACE_SIZE - 1)
 

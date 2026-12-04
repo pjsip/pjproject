@@ -139,8 +139,8 @@ PJ_BEGIN_DECL
  * takes #pjmedia_codec_param as the argument, which contains the
  * settings for the codec.
  *
- * Application shoud use #pjmedia_codec_mgr_get_default_param() function
- * to initiaize #pjmedia_codec_param. The <tt>setting</tt> part of
+ * Application should use #pjmedia_codec_mgr_get_default_param() function
+ * to initialize #pjmedia_codec_param. The <tt>setting</tt> part of
  * #pjmedia_codec_param then can be tuned to suit the application's
  * requirements.
  *
@@ -177,7 +177,7 @@ PJ_BEGIN_DECL
  *
  * If the codec's algorithm supports PLC, the <tt>recover</tt> function
  * will use the codec's PLC. Otherwise for codecs that don't have
- * intrinsic PLC, PJMEDIA will suply the PLC implementation from the
+ * intrinsic PLC, PJMEDIA will supply the PLC implementation from the
  * @ref PJMED_PLC implementation.
  *
  * @subsection close_codec Closing and Releasing the Codec
@@ -209,7 +209,7 @@ enum pjmedia_rtp_pt
     PJMEDIA_RTP_PT_L16_1 = 11,      /**< audio 16bit linear 44.1KHz mono    */
     PJMEDIA_RTP_PT_QCELP = 12,      /**< audio QCELP                        */
     PJMEDIA_RTP_PT_CN = 13,         /**< audio Comfort Noise                */
-    PJMEDIA_RTP_PT_MPA = 14,        /**< audio MPEG1/MPEG2 elemetr. streams */
+    PJMEDIA_RTP_PT_MPA = 14,        /**< audio MPEG1/MPEG2 elementary streams */
     PJMEDIA_RTP_PT_G728 = 15,       /**< audio G728                         */
     PJMEDIA_RTP_PT_DVI4_11K = 16,   /**< audio DVI4 11.025KHz mono          */
     PJMEDIA_RTP_PT_DVI4_22K = 17,   /**< audio DVI4 22.050KHz mono          */
@@ -249,6 +249,7 @@ typedef struct pjmedia_codec_info
 typedef struct pjmedia_codec_fmtp
 {
     pj_uint8_t      cnt;            /**< Number of parameters.          */
+    /** A name=value parameter. */
     struct param {
         pj_str_t    name;           /**< Parameter name.                */
         pj_str_t    val;            /**< Parameter value.               */
@@ -271,7 +272,7 @@ typedef struct pjmedia_codec_param
      * The "info" part of codec param describes the capability of the codec,
      * and is recommended not to be modified unless necessary.
      * Note that application must be ready to handle cases when ptime
-     * denumerators are zero, since most codecs that only support integer
+     * denominators are zero, since most codecs that only support integer
      * ptime will leave these fields untouched.
      */
     struct {
@@ -1183,6 +1184,7 @@ pj_status_t pjmedia_codec_mgr_get_dyn_codecs(pjmedia_codec_mgr* mgr,
                                              pj_int8_t *count,
                                              pj_str_t dyn_codecs[]);
 
+/** @cond */
 /* Internal: Find a certain codec string in the dynamic codecs array.
  * Return the index of the array if the string is found and set
  * *found == PJ_TRUE. If the string is not found, returns -1 if found
@@ -1200,6 +1202,7 @@ int pjmedia_codec_mgr_find_codec(const pj_str_t dyn_codecs[],
  */
 void pjmedia_codec_mgr_insert_codec(pj_pool_t *pool, pj_str_t dyn_codecs[],
                                     unsigned *count, const pj_str_t *codec);
+/** @endcond */
 
 PJ_END_DECL
 

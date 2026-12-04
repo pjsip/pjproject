@@ -38,12 +38,13 @@
  *
  * Some more information about the media flow when conference bridge is
  * used is described in
- * https://docs.pjsip.org/en/latest/specific-guides/media/audio_flow.html .
+ * https://docs.pjsip.org/en/latest/guides/audio/audio-media-flow.html .
  */
 
 PJ_BEGIN_DECL
 
-/* Since 1.3 pjmedia_conf_add_passive_port() has been deprecated
+/**
+ * Since 1.3 pjmedia_conf_add_passive_port() has been deprecated
  * and replaced by splitcomb.
  * See also https://github.com/pjsip/pjproject/issues/2234.
  */
@@ -543,7 +544,7 @@ PJ_DECL(pj_status_t) pjmedia_conf_set_op_cb(pjmedia_conf *conf,
 
 /**
  * Get the master port interface of the conference bridge. The master port
- * corresponds to the port zero of the bridge. This is only usefull when 
+ * corresponds to the port zero of the bridge. This is only useful when 
  * application wants to manage the sound device by itself, instead of 
  * allowing the bridge to automatically create a sound device implicitly.
  *
@@ -583,7 +584,7 @@ PJ_DECL(pj_status_t) pjmedia_conf_set_port0_name(pjmedia_conf *conf,
  * to/from this port.
  *
  * Once the media port is connected to other port(s) in the bridge,
- * the bridge will continuosly call get_frame() and put_frame() to the
+ * the bridge will continuously call get_frame() and put_frame() to the
  * port, allowing media to flow to/from the port.
  * 
  * This operation executes asynchronously, use the callback set from
@@ -622,7 +623,7 @@ PJ_DECL(pj_status_t) pjmedia_conf_add_port( pjmedia_conf *conf,
  * Create and add a passive media port to the conference bridge. Unlike
  * "normal" media port that is added with #pjmedia_conf_add_port(), media
  * port created with this function will not have its get_frame() and
- * put_frame() called by the bridge; instead, application MUST continuosly
+ * put_frame() called by the bridge; instead, application MUST continuously
  * call these functions to the port, to allow media to flow from/to the
  * port.
  *

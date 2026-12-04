@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -66,9 +66,9 @@ typedef struct pjmedia_avi_streams pjmedia_avi_streams;
 
 struct pjmedia_avi_streams
 {
-    pj_pool_t       *pool;
-    unsigned         num_streams;
-    pjmedia_port   **streams;
+    pj_pool_t       *pool;          /**< Pool of the streams.           */
+    unsigned         num_streams;   /**< Number of streams.             */
+    pjmedia_port   **streams;       /**< The streams, as media ports.   */
 };
 
 /**
@@ -273,6 +273,9 @@ pjmedia_avi_streams_set_cb(pjmedia_avi_streams *streams,
                            void (*cb)(pjmedia_avi_streams *streams,
                                       void *usr_data));
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

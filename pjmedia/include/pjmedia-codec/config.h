@@ -196,8 +196,8 @@
  * codecs such as G.729, G.723.1, G.726, G.728, G.722.1, and AMR.
  *
  * By default this is disabled. Please follow the instructions in
- * http://trac.pjsip.org/repos/wiki/Intel_IPP_Codecs on how to setup
- * Intel IPP with PJMEDIA.
+ * https://docs.pjsip.org/en/latest/guides/third-party/intel-ipp.html
+ * on how to setup Intel IPP with PJMEDIA.
  */
 #ifndef PJMEDIA_HAS_INTEL_IPP
 #   define PJMEDIA_HAS_INTEL_IPP                0
@@ -702,7 +702,10 @@
 #endif
 
 /**
- * Enable FFMPEG VPX codec (requires libvpx)
+ * Enable FFMPEG VP8 codec (requires libvpx).
+ *
+ * Default: disabled when the libvpx codec (PJMEDIA_HAS_VPX_CODEC) is used,
+ * otherwise enabled.
  */
 #ifndef PJMEDIA_HAS_FFMPEG_CODEC_VP8
 #   if defined(PJMEDIA_HAS_VPX_CODEC) && PJMEDIA_HAS_VPX_CODEC != 0
@@ -712,6 +715,12 @@
 #   endif
 #endif
 
+/**
+ * Enable FFMPEG VP9 codec (requires libvpx).
+ *
+ * Default: disabled when the libvpx codec (PJMEDIA_HAS_VPX_CODEC) is used,
+ * otherwise enabled.
+ */
 #ifndef PJMEDIA_HAS_FFMPEG_CODEC_VP9
 #   if defined(PJMEDIA_HAS_VPX_CODEC) && PJMEDIA_HAS_VPX_CODEC != 0
 #       define PJMEDIA_HAS_FFMPEG_CODEC_VP9             0

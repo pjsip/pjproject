@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,7 +19,7 @@
 #define __PJMEDIA_CODEC_LYRA_H__
 
  /**
-  * @file pjmedia-codec/lyra.hpp
+  * @file lyra.h
   * @brief lyra codec.
   */
 

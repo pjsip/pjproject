@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -30,6 +30,11 @@
 PJ_BEGIN_DECL
 
 /**
+ * @addtogroup PJMED_G7221_CODEC
+ * @{
+ */
+
+/**
  * Match G.722.1 format in the SDP media offer and answer. This function
  * will match G.722.1 bitrate setting in the SDP format parameter of
  * offer and answer.
@@ -51,6 +56,9 @@ PJ_DECL(pj_status_t) pjmedia_codec_g7221_match_sdp( pj_pool_t *pool,
                                                     unsigned a_fmt_idx,
                                                     unsigned option);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

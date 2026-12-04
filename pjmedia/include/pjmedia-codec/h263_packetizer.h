@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -28,6 +28,14 @@
 #include <pj/types.h>
 
 PJ_BEGIN_DECL
+
+/**
+ * @defgroup PJMEDIA_H263_PACKETIZER H.263 Packetizer
+ * @ingroup PJMEDIA_VID_CODEC
+ * @brief Packetizes and unpacketizes an H.263 bitstream into and from RTP
+ * payloads (RFC 4629), for implementing H.263 codecs.
+ * @{
+ */
 
 
 /**
@@ -138,6 +146,9 @@ PJ_DECL(pj_status_t) pjmedia_h263_unpacketize(pjmedia_h263_packetizer *pktz,
                                               pj_size_t bits_size,
                                               unsigned *bits_pos);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

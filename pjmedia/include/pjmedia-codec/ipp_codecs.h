@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -191,7 +191,7 @@
  *
  * By default, encoding bitrate is 7400bps. This default setting can be 
  * modified using #pjmedia_codec_mgr_set_default_param() by specifying 
- * prefered AMR bitrate in field <tt>info::avg_bps</tt> of 
+ * preferred AMR bitrate in field <tt>info::avg_bps</tt> of 
  * #pjmedia_codec_param. Valid bitrates could be seen in 
  * #pjmedia_codec_amrnb_bitrates.
  *
@@ -261,7 +261,7 @@
  *
  * By default, encoding bitrate is 15850bps. This default setting can be 
  * modified using #pjmedia_codec_mgr_set_default_param() by specifying 
- * prefered AMR bitrate in field <tt>info::avg_bps</tt> of 
+ * preferred AMR bitrate in field <tt>info::avg_bps</tt> of 
  * #pjmedia_codec_param.
  *
  * \subsubsection ipp_amrwb_payload_format Payload Format

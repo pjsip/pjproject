@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -374,7 +374,7 @@ PJ_DECL(pjmedia_sdp_attr*) pjmedia_sdp_attr_create_ssrc(pj_pool_t *pool,
  * Create a=label attribute.
  *
  * @param pool          Pool to create the attribute.
- * @param attr          Attribute to create.
+ * @param label_str     The label.
  *
  * @return              SDP label attribute.
  */
@@ -514,7 +514,7 @@ PJ_DECL(int) pjmedia_sdp_media_print(const pjmedia_sdp_media *media, char *buf, 
  * Clone SDP media description. 
  *
  * @param pool      Pool to allocate memory for the new media description.
- * @param rhs       The media descriptin to clone.
+ * @param rhs       The media description to clone.
  *
  * @return          New media description.
  */
@@ -535,7 +535,7 @@ pjmedia_sdp_media_clone( pj_pool_t *pool,
 PJ_DECL(int) pjmedia_sdp_attr_print(const pjmedia_sdp_attr *attr, char *buf, pj_size_t size);
 
 /**
- * Find the first occurence of the specified attribute name in the media 
+ * Find the first occurrence of the specified attribute name in the media 
  * descriptor. Optionally the format may be specified.
  *
  * @param m             The SDP media description.
@@ -553,7 +553,7 @@ pjmedia_sdp_media_find_attr(const pjmedia_sdp_media *m,
 
 
 /**
- * Find the first occurence of the specified attribute name in the SDP media 
+ * Find the first occurrence of the specified attribute name in the SDP media 
  * descriptor. Optionally the format may be specified.
  *
  * @param m             The SDP media description.
@@ -595,7 +595,7 @@ pjmedia_sdp_media_remove_all_attr(pjmedia_sdp_media *m,
 
 
 /**
- * Remove the occurence of the specified attribute from the SDP media
+ * Remove the occurrence of the specified attribute from the SDP media
  * descriptor.
  *
  * @param m             The SDP media descriptor.
@@ -669,7 +669,7 @@ PJ_DECL(pj_status_t) pjmedia_sdp_media_deactivate(pj_pool_t *pool,
  * @param pool      Memory pool to allocate memory for the clone.
  * @param rhs       The SDP media to clone.
  *
- * @return          New media descrption with deactivated indication.
+ * @return          New media description with deactivated indication.
  */
 PJ_DECL(pjmedia_sdp_media*) pjmedia_sdp_media_clone_deactivate(
                                                 pj_pool_t *pool,

@@ -138,7 +138,7 @@ PJ_BEGIN_DECL
  * - \b PJMEDIA: #pjmedia_stream_modify_codec_param() accepts a new
  *   #pjmedia_codec_param and applies whatever the codec supports
  *   changing at run-time.
- * - \b PJSUA-LIB: #pjsua_call_aud_stream_modify_codec_param() wraps the
+ * - \b PJSUA-LIB: pjsua_call_aud_stream_modify_codec_param() wraps the
  *   above for a given call and media index.
  * - \b PJSUA2: \a Call::audStreamModifyCodecParam() is the C++ binding
  *   of the PJSUA-LIB function.
@@ -263,7 +263,7 @@ typedef struct pjmedia_codec_opus_config
     unsigned   sample_rate; /**< Sample rate in Hz.                     */
     unsigned   channel_cnt; /**< Number of channels.                    */
     unsigned   frm_ptime;   /**< Frame ptime in msec.                   */
-    unsigned   frm_ptime_denum;/**< Frame ptime denumerator, can be zero*/
+    unsigned   frm_ptime_denum;/**< Frame ptime denominator, can be zero*/
     unsigned   bit_rate;    /**< Encoder bit rate in bps.               */
     unsigned   packet_loss; /**< Encoder's expected packet loss pct.    */
     unsigned   complexity;  /**< Encoder complexity, 0-10(10 is highest)*/

@@ -74,7 +74,8 @@ PJ_BEGIN_DECL
 #endif
 
 
-#if defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)
+#if (defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)) || \
+    defined(DOXYGEN)
 
 /**
  * This setting controls whether OpenGL for iOS should be included.
@@ -302,16 +303,21 @@ PJMEDIA Video Device API is a cross-platform video API appropriate for use with
 VoIP applications and many other types of video streaming applications. 
 
 The API abstracts many different video API's on various platforms, such as:
- - native Direct Show video for Win32 and Windows Mobile devices
- - null-video implementation
- - and more to be implemented in the future
+ - Video4Linux2 capture for Linux
+ - AVFoundation capture for macOS and iOS, and a UIView renderer for iOS
+ - Metal renderer for macOS and iOS
+ - DirectShow capture for Windows
+ - Android Camera2 capture
+ - OpenGL ES renderer for Android and iOS
+ - SDL renderer for desktops
+ - FFmpeg capture
+ - AVI file, colorbar and null virtual devices
 
-The Video Device API/library is an evolution from PJMEDIA @ref PJMED_SND and 
-contains many enhancements:
+It follows the design of the @ref audio_device_api :
 
  - Forward compatibility:
 \n
-   The new API has been designed to be extensible, it will support new API's as 
+   The API has been designed to be extensible, it will support new API's as 
    well as new features that may be introduced in the future without breaking 
    compatibility with applications that use this API as well as compatibility 
    with existing device implementations. 
@@ -327,18 +333,17 @@ contains many enhancements:
 \n
    The device capabilities framework enables applications to use and control 
    video features built-in in the device, such as:
-    - built-in formats, 
-    - etc.
-
- - Codec support:
-\n
-   Some video devices support built-in hardware video codecs, and application
-   can use the video device in encoded mode to make use of these hardware 
-   codecs. 
+    - video formats,
+    - scaling of the captured video,
+    - the renderer's window, its size, position, visibility and full screen
+      mode,
+    - capture preview,
+    - orientation,
+    - switching to another device while the stream is running.
 
  - Multiple backends:
 \n
-   The new API supports multiple video backends (called factories or drivers in 
+   The API supports multiple video backends (called factories or drivers in 
    the code) to be active simultaneously, and video backends may be added or 
    removed during run-time. 
 

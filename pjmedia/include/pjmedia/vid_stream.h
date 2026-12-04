@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -223,7 +223,7 @@ PJ_DECL(void)
 pjmedia_vid_stream_sk_config_default(pjmedia_vid_stream_sk_config *cfg);
 
 
-/*
+/**
  * Opaque declaration for video stream.
  */
 typedef struct pjmedia_vid_stream pjmedia_vid_stream;

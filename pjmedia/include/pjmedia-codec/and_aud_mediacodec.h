@@ -1,5 +1,5 @@
 /*
- * Copyright (C)2020 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C)2020-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -33,7 +33,7 @@
  *
  * Audio MediaCodec codec wrapper for Android.
  *
- * This codec wrapper contains varius codecs: i.e: AMR and AMR-WB.
+ * This codec wrapper contains various codecs: i.e: AMR and AMR-WB.
  *
  * \section pjmedia_codec_mediacodec_AMR MediaCodec AMRNB/AMR-WB
  *
@@ -52,7 +52,7 @@
  *
  * By default, encoding bitrate is 7400bps. This default setting can be
  * modified using #pjmedia_codec_mgr_set_default_param() by specifying
- * prefered AMR bitrate in field <tt>info::avg_bps</tt> of
+ * preferred AMR bitrate in field <tt>info::avg_bps</tt> of
  * #pjmedia_codec_param. Valid bitrates could be seen in
  * #pjmedia_codec_amrnb_bitrates.
  *

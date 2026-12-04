@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -229,7 +229,7 @@ typedef struct pjmedia_rtcp_xr_pkt
 #endif
         unsigned         length:16;     /**< packet length          */
         pj_uint32_t      ssrc;          /**< SSRC identification    */
-    } common;
+    } common;                           /**< Common header.         */
 
     pj_int8_t            buf[PJMEDIA_RTCP_XR_BUF_SIZE];
                                         /**< Content buffer   */
@@ -239,7 +239,7 @@ typedef struct pjmedia_rtcp_xr_pkt
 
 
 /**
- * This structure describes RTCP XR statitic.
+ * This structure describes RTCP XR statistic.
  */
 typedef struct pjmedia_rtcp_xr_stream_stat
 {
@@ -263,7 +263,7 @@ typedef struct pjmedia_rtcp_xr_stream_stat
         unsigned            dup;        /**< Number of duplicated packets   */
         pj_math_stat        jitter;     /**< Jitter statistics (in usec)    */
         pj_math_stat        toh;        /**< TTL of hop limit statistics.   */
-    } stat_sum;
+    } stat_sum;                         /**< Statistics Summary Report.     */
 
     struct {
         pj_time_val         update;         /**< Time of last update.       */
@@ -295,10 +295,13 @@ typedef struct pjmedia_rtcp_xr_stream_stat
                                                  buffer                     */
         pj_uint16_t         jb_abs_max;     /**< Maximum possible delay by
                                                  jitter buffer              */
-    } voip_mtc;
+    } voip_mtc;                             /**< VoIP Metrics Report.       */
 
 } pjmedia_rtcp_xr_stream_stat;
 
+/**
+ * RTCP XR statistics of both directions.
+ */
 typedef struct pjmedia_rtcp_xr_stat
 {
     pjmedia_rtcp_xr_stream_stat  rx;  /**< Decoding direction statistics.   */
@@ -329,15 +332,17 @@ struct pjmedia_rtcp_xr_session
 
     pjmedia_rtcp_xr_stat    stat;       /**< RTCP XR statistics.            */
 
-    /* The reference sequence number is an extended sequence number
+    /** The reference sequence number is an extended sequence number
      * that serves as the basis for determining whether a new 16 bit
      * sequence number comes earlier or later in the 32 bit sequence
      * space.
      */
     pj_uint32_t             src_ref_seq;
     pj_bool_t               uninitialized_src_ref_seq;
+                                        /**< Whether src_ref_seq is not
+                                             initialized yet.               */
 
-    /* This structure contains variables needed for calculating 
+    /** This structure contains variables needed for calculating 
      * burst metrics.
      */
     struct {
@@ -434,7 +439,7 @@ void pjmedia_rtcp_xr_rx_rtcp_xr( pjmedia_rtcp_xr_session *session,
 /**
  * This function is called internally by RTCP session whenever an RTP packet
  * is received or lost to let the RTCP XR session update its statistics.
- * Data passed to this function is a result of analyzation by RTCP and the
+ * Data passed to this function is a result of analysis by RTCP and the
  * jitter buffer. Whenever some info is available, the value should be zero
  * or more (no negative info), otherwise if info is not available the info
  * should be -1 so no update will be done for this info in the RTCP XR session.

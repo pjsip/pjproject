@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -272,8 +272,8 @@ PJ_DECL(void) pjmedia_echo_stat_default(pjmedia_echo_stat *stat);
  * @param pool              Pool to allocate memory.
  * @param clock_rate        Media clock rate/sampling rate.
  * @param samples_per_frame Number of samples per frame.
- * @param tail_ms           Tail length, miliseconds.
- * @param latency_ms        Total lacency introduced by playback and 
+ * @param tail_ms           Tail length, milliseconds.
+ * @param latency_ms        Total latency introduced by playback and 
  *                          recording device. Set to zero if the latency
  *                          is not known.
  * @param options           Options. If PJMEDIA_ECHO_SIMPLE is specified,
@@ -300,8 +300,8 @@ PJ_DECL(pj_status_t) pjmedia_echo_create(pj_pool_t *pool,
  * @param clock_rate        Media clock rate/sampling rate.
  * @param channel_count     Number of channels.
  * @param samples_per_frame Number of samples per frame.
- * @param tail_ms           Tail length, miliseconds.
- * @param latency_ms        Total lacency introduced by playback and 
+ * @param tail_ms           Tail length, milliseconds.
+ * @param latency_ms        Total latency introduced by playback and 
  *                          recording device. Set to zero if the latency
  *                          is not known.
  * @param options           Options. If PJMEDIA_ECHO_SIMPLE is specified,

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -102,6 +102,8 @@ pjmedia_session_info_from_sdp( pj_pool_t *pool,
                                const pjmedia_sdp_session *remote);
 
 
+/* Also declared and documented in stream.h. */
+/** @cond */
 /**
  * This function will initialize the stream info based on information
  * in both SDP session descriptors for the specified stream index. 
@@ -125,6 +127,7 @@ pjmedia_stream_info_from_sdp( pjmedia_stream_info *si,
                               const pjmedia_sdp_session *local,
                               const pjmedia_sdp_session *remote,
                               unsigned stream_idx);
+/** @endcond */
 
 /**
  * Create media session based on the local and remote SDP. After the session
@@ -313,7 +316,8 @@ PJ_DECL(pj_status_t) pjmedia_session_reset_stream_stat(pjmedia_session *session,
                                                        unsigned index);
 
 
-#if defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)
+#if (defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)) || \
+    defined(DOXYGEN)
 /**
  * Get extended session statistics. The extended statistic shows reports
  * from RTCP XR, such as per interval statistics summary (packet count, 
@@ -352,7 +356,8 @@ PJ_DECL(pj_status_t) pjmedia_session_get_stream_stat_jbuf(
  *
  * @param session       The media session.
  * @param index         The stream index.
- * @param ascii_digits  String of ASCII digits (i.e. 0-9*##A-B).
+ * @param ascii_digits  String of ASCII digits: 0-9, *, \#, A-D, and R
+ *                      (flash) when PJMEDIA_HAS_DTMF_FLASH is enabled.
  *
  * @return              PJ_SUCCESS on success.
  */

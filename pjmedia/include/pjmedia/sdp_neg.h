@@ -45,8 +45,7 @@
  * The following diagram describes the state transition diagram of the
  * SDP negotiator.
  * 
- * <pre>
- *                                              
+ * \verbatim
  *                                              modify_local_offer()
  *     create_w_local_offer()  +-------------+  send_local_offer()
  *     ----------------------->| LOCAL_OFFER |<-----------------------
@@ -63,8 +62,7 @@
  *    |                        +--------------+   set_remote_offer()  |
  *     ----------------------->| REMOTE_OFFER |<----------------------
  *     create_w_remote_offer() +--------------+
- *
- * </pre>
+ * \endverbatim
  *
  *
  *
@@ -72,7 +70,7 @@
  *
  * \subsection sdpneg_create_offer Creating Initial Offer
  *
- * Application creates an offer by manualy building the SDP session descriptor
+ * Application creates an offer by manually building the SDP session descriptor
  * (pjmedia_sdp_session), or request PJMEDIA endpoint (pjmedia_endpt) to 
  * create SDP session descriptor based on capabilities that present in the
  * endpoint by calling #pjmedia_endpt_create_sdp().
@@ -92,7 +90,7 @@
  * the negotiation process of previous offer/answer session (i.e. the
  * negotiator state is PJMEDIA_SDP_NEG_STATE_DONE).
  *
- * If any previous negotiation process was successfull (i.e. the return 
+ * If any previous negotiation process was successful (i.e. the return 
  * value of #pjmedia_sdp_neg_negotiate() was PJ_SUCCESS), the negotiator
  * keeps both active local and active remote SDP.
  *
@@ -267,7 +265,7 @@ PJ_BEGIN_DECL
 enum pjmedia_sdp_neg_state
 {
     /** 
-     * This is the state of SDP negoator before it is initialized. 
+     * This is the state of SDP negotiator before it is initialized. 
      */
     PJMEDIA_SDP_NEG_STATE_NULL,
 
@@ -713,7 +711,7 @@ PJ_DECL(pj_status_t) pjmedia_sdp_neg_cancel_offer(pjmedia_sdp_neg *neg);
  * SDP negotiator must be in PJMEDIA_SDP_NEG_STATE_WAIT_NEGO state.
  * After calling this function, the negotiator state will move to
  * PJMEDIA_SDP_NEG_STATE_DONE regardless whether the negotiation has
- * been successfull or not.
+ * been successful or not.
  *
  * If the negotiation succeeds (i.e. the return value is PJ_SUCCESS),
  * the active local and remote SDP will be replaced with the new SDP
@@ -728,7 +726,7 @@ PJ_DECL(pj_status_t) pjmedia_sdp_neg_cancel_offer(pjmedia_sdp_neg *neg);
  * @param allow_asym    Should be zero.
  *
  * @return              PJ_SUCCESS when there is at least one media
- *                      is actuve common in both offer and answer, or 
+ *                      is active common in both offer and answer, or 
  *                      failure code when negotiation has failed.
  */
 PJ_DECL(pj_status_t) pjmedia_sdp_neg_negotiate( pj_pool_t *pool,

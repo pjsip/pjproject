@@ -52,7 +52,7 @@ typedef enum pjmedia_jb_frame_type
     PJMEDIA_JB_MISSING_FRAME       = 0, /**< No frame because it's missing  */
     PJMEDIA_JB_NORMAL_FRAME        = 1, /**< Normal frame is being returned */
     PJMEDIA_JB_ZERO_PREFETCH_FRAME = 2, /**< Zero frame is being returned  
-                                             because JB is bufferring.      */
+                                             because JB is buffering.      */
     PJMEDIA_JB_ZERO_EMPTY_FRAME    = 3  /**< Zero frame is being returned
                                              because JB is empty.           */
 } pjmedia_jb_frame_type;
@@ -185,7 +185,7 @@ PJ_DECL(pj_status_t) pjmedia_jbuf_set_ptime( pjmedia_jbuf *jb,
  *
  * @param jb            The jitter buffer.
  * @param ptime         Frame ptime.
- * @param ptime_denum   Frame ptime denumerator.
+ * @param ptime_denum   Frame ptime denominator.
  *
  * @return              PJ_SUCCESS on success.
  */
@@ -351,7 +351,7 @@ PJ_DECL(void) pjmedia_jbuf_put_frame3( pjmedia_jbuf *jb,
  *                      buffer when the frame type returned by this function
  *                      is PJMEDIA_JB_NORMAL_FRAME.
  * @param p_frm_type    Pointer to receive frame type. If jitter buffer is
- *                      currently empty or bufferring, the frame type will
+ *                      currently empty or buffering, the frame type will
  *                      be set to PJMEDIA_JB_ZERO_FRAME, and no frame will
  *                      be copied. If the jitter buffer detects that frame is
  *                      missing with current sequence number, the frame type

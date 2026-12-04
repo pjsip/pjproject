@@ -466,7 +466,7 @@ pjmedia_event_unsubscribe(pjmedia_event_mgr *mgr,
 
 /**
  * Publish the specified event to all subscribers of the specified event
- * publisher. By default, the function will call all the subcribers'
+ * publisher. By default, the function will call all the subscribers'
  * callbacks immediately. If the publisher uses the flag
  * PJMEDIA_EVENT_PUBLISH_POST_EVENT, publisher will only post the event
  * to the event manager and return immediately. It is the event manager

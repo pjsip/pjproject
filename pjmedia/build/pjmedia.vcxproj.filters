@@ -292,9 +292,6 @@
     <ClInclude Include="..\include\pjmedia\delaybuf.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="..\include\pjmedia\doxygen.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="..\include\pjmedia\echo.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -32,8 +32,8 @@
  * @brief Implementation of G.722.1 codec
  * @{
  *
- * <b>G.722.1 licensed from Polycom�</b><br />
- * <b>G.722.1 Annex C licensed from Polycom�</b>
+ * <b>G.722.1 licensed from Polycom&reg;</b><br />
+ * <b>G.722.1 Annex C licensed from Polycom&reg;</b>
  *
  * This section describes functions to initialize and register G.722.1 codec
  * factory to the codec manager. After the codec factory has been registered,

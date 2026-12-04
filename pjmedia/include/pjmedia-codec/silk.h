@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2012-2012 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2012-2026 Teluu Inc. (http://www.teluu.com)
  * Contributed by Regis Montoya (aka r3gis - www.r3gis.fr)
  *
  * This program is free software; you can redistribute it and/or modify
@@ -65,6 +65,9 @@
 
 PJ_BEGIN_DECL
 
+/**
+ * SILK codec settings, see pjmedia_codec_silk_set_config().
+ */
 typedef struct pjmedia_codec_silk_setting
 {
     pj_bool_t   enabled;    /**< Enable/disable.                            */

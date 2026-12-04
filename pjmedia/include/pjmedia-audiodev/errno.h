@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -29,7 +29,7 @@
 /**
  * @defgroup error_codes Error Codes
  * @ingroup audio_device_api
- * @brief Audio devive library specific error codes.
+ * @brief Audio device library specific error codes.
  * @{
  */
 
@@ -43,6 +43,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_AUDIODEV_ERRNO_START \
             (PJ_ERRNO_START_USER + PJ_ERRNO_SPACE_SIZE*5)
+/** End of the audio device error code range. */
 #define PJMEDIA_AUDIODEV_ERRNO_END   \
             (PJMEDIA_AUDIODEV_ERRNO_START + PJ_ERRNO_SPACE_SIZE - 1)
 
@@ -52,6 +53,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_AUDIODEV_PORTAUDIO_ERRNO_START \
             (PJMEDIA_AUDIODEV_ERRNO_END-10000)
+/** End of the PortAudio error code range. */
 #define PJMEDIA_AUDIODEV_PORTAUDIO_ERRNO_END   \
             (PJMEDIA_AUDIODEV_PORTAUDIO_ERRNO_START + 10000 -1)
 /**
@@ -66,6 +68,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_AUDIODEV_WMME_IN_ERROR_START    \
             (PJMEDIA_AUDIODEV_ERRNO_START + 30000)
+/** End of the WaveIn error code range. */
 #define PJMEDIA_AUDIODEV_WMME_IN_ERROR_END      \
             (PJMEDIA_AUDIODEV_WMME_IN_ERROR_START + 1000 - 1)
 /**
@@ -80,6 +83,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_AUDIODEV_WMME_OUT_ERROR_START   \
             (PJMEDIA_AUDIODEV_WMME_IN_ERROR_END + 1000)
+/** End of the WaveOut error code range. */
 #define PJMEDIA_AUDIODEV_WMME_OUT_ERROR_END     \
             (PJMEDIA_AUDIODEV_WMME_OUT_ERROR_START + 1000)
 /**
@@ -94,6 +98,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_AUDIODEV_COREAUDIO_ERRNO_START \
             (PJMEDIA_AUDIODEV_ERRNO_START+20000)
+/** End of the CoreAudio error code range. */
 #define PJMEDIA_AUDIODEV_COREAUDIO_ERRNO_END   \
             (PJMEDIA_AUDIODEV_COREAUDIO_ERRNO_START + 20000 -1)
 /**
@@ -108,6 +113,7 @@ PJ_BEGIN_DECL
  */
 #define PJMEDIA_AUDIODEV_BDIMAD_ERROR_START     \
             (PJMEDIA_AUDIODEV_ERRNO_START + 40000)
+/** End of the bdIMAD error code range. */
 #define PJMEDIA_AUDIODEV_BDIMAD_ERROR_END       \
             (PJMEDIA_AUDIODEV_BDIMAD_ERROR_START + 2000 - 1)
 /**

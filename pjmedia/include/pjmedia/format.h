@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -72,7 +72,7 @@ typedef enum pjmedia_format_id
     /** G.711 ULAW */
     PJMEDIA_FORMAT_PCMU     = PJMEDIA_FORMAT_PACK('u', 'L', 'A', 'W'),
 
-    /** Aliaw for PJMEDIA_FORMAT_PCMU */
+    /** Alias for PJMEDIA_FORMAT_PCMU */
     PJMEDIA_FORMAT_ULAW     = PJMEDIA_FORMAT_PCMU,
 
     /** AMR narrowband */
@@ -410,7 +410,7 @@ typedef struct pjmedia_video_apply_fmt_param
 /**
  * This structure holds information to describe a video format. Application
  * can retrieve this structure by calling #pjmedia_get_video_format_info()
- * funcion.
+ * function.
  */
 typedef struct pjmedia_video_format_info
 {
@@ -640,9 +640,9 @@ PJ_INLINE(void) pjmedia_format_init_audio(pjmedia_format *fmt,
  * @param fmt           The format to be initialised.
  * @param fmt_id        Format ID. See #pjmedia_format_id
  * @param width         Image width.
- * @param height        Image heigth.
+ * @param height        Image height.
  * @param fps_num       FPS numerator.
- * @param fps_denum     FPS denumerator.
+ * @param fps_denum     FPS denominator.
  */
 PJ_DECL(void) pjmedia_format_init_video(pjmedia_format *fmt,
                                         pj_uint32_t fmt_id,
@@ -718,7 +718,7 @@ typedef struct pjmedia_video_format_mgr pjmedia_video_format_mgr;
  * @param options       Option flags. Must be zero for now.
  * @param p_mgr         Pointer to hold the created instance.
  *
- * @return              PJ_SUCCESS on success, or the appripriate error value.
+ * @return              PJ_SUCCESS on success, or the appropriate error value.
  */
 PJ_DECL(pj_status_t)
 pjmedia_video_format_mgr_create(pj_pool_t *pool,
@@ -778,7 +778,7 @@ pjmedia_get_video_format_info(pjmedia_video_format_mgr *mgr,
  *                      structure must remain valid until the format
  *                      manager is destroyed.
  *
- * @return              PJ_SUCCESS on success, or the appripriate error value.
+ * @return              PJ_SUCCESS on success, or the appropriate error value.
  */
 PJ_DECL(pj_status_t)
 pjmedia_register_video_format_info(pjmedia_video_format_mgr *mgr,
@@ -807,7 +807,7 @@ PJ_DECL(void) pjmedia_video_format_mgr_destroy(pjmedia_video_format_mgr *mgr);
  * @param buf           The frame buffer.
  * @param buf_size      The frame buffer size.
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjmedia_video_format_fill_black(const pjmedia_format *fmt,
                                                      void *buf,

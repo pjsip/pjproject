@@ -48,12 +48,13 @@ PJ_BEGIN_DECL
  * target served by wasapi_dev.cpp is a compile error rather than a link one.
  * Keep in step with the guard at the top of that file.
  */
-#if defined(PJMEDIA_AUDIO_DEV_HAS_WASAPI) && \
-    PJMEDIA_AUDIO_DEV_HAS_WASAPI != 0 && \
-    defined(PJ_WIN32) && PJ_WIN32 != 0 && \
-    !(defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE != 0) && \
-    !(defined(PJ_WIN32_UWP) && PJ_WIN32_UWP != 0) && \
-    !(defined(PJ_WIN32_WINPHONE8) && PJ_WIN32_WINPHONE8 != 0)
+#if (defined(PJMEDIA_AUDIO_DEV_HAS_WASAPI) && \
+     PJMEDIA_AUDIO_DEV_HAS_WASAPI != 0 && \
+     defined(PJ_WIN32) && PJ_WIN32 != 0 && \
+     !(defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE != 0) && \
+     !(defined(PJ_WIN32_UWP) && PJ_WIN32_UWP != 0) && \
+     !(defined(PJ_WIN32_WINPHONE8) && PJ_WIN32_WINPHONE8 != 0)) || \
+    defined(DOXYGEN)
 
 /**
  * Get the WASAPI endpoint ID of a device of this backend, so that an

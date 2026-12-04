@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -45,8 +45,8 @@ PJ_BEGIN_DECL
  *
  * @param pool          Pool to allocate memory.
  * @param dn_port       Downstream port.
- * @param tail_ms       Tail length in miliseconds.
- * @param latency_ms    Total lacency introduced by playback and 
+ * @param tail_ms       Tail length in milliseconds.
+ * @param latency_ms    Total latency introduced by playback and 
  *                      recording device. Set to zero if the latency
  *                      is not known.
  * @param options       Options, as in #pjmedia_echo_create().

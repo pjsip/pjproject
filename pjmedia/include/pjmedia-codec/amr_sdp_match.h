@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -21,7 +21,7 @@
 
 
 /**
- * @file g7221_sdp_match.h
+ * @file amr_sdp_match.h
  * @brief Special SDP format match for AMR-NB and AMR-WB.
  */
 
@@ -29,8 +29,14 @@
 
 PJ_BEGIN_DECL
 
+/**
+ * @addtogroup PJMED_AMR_CODEC_HELPER
+ * @{
+ */
 
-/* Match AMR-NB and AMR-WB format in the SDP media offer and answer. This
+
+/**
+ * Match AMR-NB and AMR-WB format in the SDP media offer and answer. This
  * function will match some AMR settings in the SDP format parameters, i.e:
  * octet-align, crc, robust-sorting, interleaving. Note that, for answerer,
  * if octet-align mode needs to be adaptable to offerer setting, application
@@ -53,6 +59,9 @@ PJ_DECL(pj_status_t) pjmedia_codec_amr_match_sdp( pj_pool_t *pool,
                                                   unsigned a_fmt_idx,
                                                   unsigned option);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

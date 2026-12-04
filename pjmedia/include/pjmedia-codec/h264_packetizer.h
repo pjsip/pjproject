@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -26,6 +26,14 @@
 #include <pj/types.h>
 
 PJ_BEGIN_DECL
+
+/**
+ * @defgroup PJMEDIA_H264_PACKETIZER H.264 Packetizer
+ * @ingroup PJMEDIA_VID_CODEC
+ * @brief Packetizes and unpacketizes an H.264 bitstream into and from RTP
+ * payloads (RFC 6184), for implementing H.264 codecs.
+ * @{
+ */
 
 /**
  * Opaque declaration for H.264 packetizer.
@@ -157,6 +165,9 @@ PJ_DECL(pj_status_t) pjmedia_h264_unpacketize(pjmedia_h264_packetizer *pktz,
                                               pj_size_t   bits_len,
                                               unsigned   *bits_pos);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

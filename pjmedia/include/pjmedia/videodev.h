@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -363,6 +363,9 @@ typedef struct pjmedia_vid_dev_info
 /** Forward declaration for pjmedia_vid_dev_stream */
 typedef struct pjmedia_vid_dev_stream pjmedia_vid_dev_stream;
 
+/**
+ * Callbacks of a video device stream.
+ */
 typedef struct pjmedia_vid_dev_cb
 {
     /**
@@ -509,35 +512,35 @@ typedef struct pjmedia_vid_dev_param
 /** Forward declaration for video device factory */
 typedef struct pjmedia_vid_dev_factory pjmedia_vid_dev_factory;
 
-/* typedef for factory creation function */
+/** Type of the function that creates a video device factory. */
 typedef pjmedia_vid_dev_factory*
 (*pjmedia_vid_dev_factory_create_func_ptr)(pj_pool_factory*);
 
 
-/* Video driver structure */
+/** A video device driver (backend) registered in the video subsystem. */
 typedef struct pjmedia_vid_driver
 {
-    pjmedia_vid_dev_factory_create_func_ptr create; /* Creation function    */
-    pjmedia_vid_dev_factory *f;             /* Factory instance             */
-    char                     name[32];      /* Driver name                  */
-    unsigned                 dev_cnt;       /* Number of devices            */
-    unsigned                 start_idx;     /* Start index in global list   */
-    int                      cap_dev_idx;   /* Default capture device.      */
-    int                      rend_dev_idx;  /* Default render device        */
+    pjmedia_vid_dev_factory_create_func_ptr create; /**< Creation function    */
+    pjmedia_vid_dev_factory *f;             /**< Factory instance             */
+    char                     name[32];      /**< Driver name                  */
+    unsigned                 dev_cnt;       /**< Number of devices            */
+    unsigned                 start_idx;     /**< Start index in global list   */
+    int                      cap_dev_idx;   /**< Default capture device.      */
+    int                      rend_dev_idx;  /**< Default render device        */
 } pjmedia_vid_driver;
 
 
-/* The video device subsystem */
+/** The video device subsystem. */
 typedef struct pjmedia_vid_subsys
 {
-    unsigned            init_count;     /* How many times init() is called   */
-    pj_pool_factory    *pf;             /* The pool factory.                 */
+    unsigned            init_count;     /**< How many times init() is called   */
+    pj_pool_factory    *pf;             /**< The pool factory.                 */
 
-    unsigned            drv_cnt;        /* Number of drivers.                */
-    pjmedia_vid_driver  drv[PJMEDIA_VID_DEV_MAX_DRIVERS];/* Array of drivers.*/
+    unsigned            drv_cnt;        /**< Number of drivers.                */
+    pjmedia_vid_driver  drv[PJMEDIA_VID_DEV_MAX_DRIVERS];/**< Array of drivers.*/
 
-    unsigned            dev_cnt;        /* Total number of devices.          */
-    pj_uint32_t         dev_list[PJMEDIA_VID_DEV_MAX_DEVS];/* Array of devIDs*/
+    unsigned            dev_cnt;        /**< Total number of devices.          */
+    pj_uint32_t         dev_list[PJMEDIA_VID_DEV_MAX_DEVS];/**< Array of devIDs*/
 
 } pjmedia_vid_subsys;
 
@@ -635,7 +638,7 @@ pjmedia_vid_dev_param_get_cap(const pjmedia_vid_dev_param *param,
 
 /**
  * Refresh the list of video devices installed in the system. This function
- * will only refresh the list of videoo device so all active video streams will
+ * will only refresh the list of video device so all active video streams will
  * be unaffected. After refreshing the device list, application MUST make sure
  * to update all index references to video devices (i.e. all variables of type
  * pjmedia_vid_dev_index) before calling any function that accepts video device

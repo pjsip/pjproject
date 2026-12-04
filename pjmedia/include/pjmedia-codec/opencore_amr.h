@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2011-2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2011 Dan Arrhenius <dan@keystream.se>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -46,7 +46,7 @@ enum pjmedia_amr_options
 typedef struct pjmedia_codec_amr_config
 {
     /**
-     * Control whether to use octent align.
+     * Control whether to use octet align.
      */
     pj_bool_t octet_align;
 
@@ -57,7 +57,9 @@ typedef struct pjmedia_codec_amr_config
 
 } pjmedia_codec_amr_config;
 
+/** AMR-NB settings. */
 typedef pjmedia_codec_amr_config pjmedia_codec_amrnb_config;
+/** AMR-WB settings. */
 typedef pjmedia_codec_amr_config pjmedia_codec_amrwb_config;
 
 /**

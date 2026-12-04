@@ -40,7 +40,9 @@ PJ_BEGIN_DECL
  * @{
  */
 
+/** Maximum number of decoding formats in pjmedia_vid_codec_info. */
 #define PJMEDIA_VID_CODEC_MAX_DEC_FMT_CNT    8
+/** Maximum number of frame rates in pjmedia_vid_codec_info. */
 #define PJMEDIA_VID_CODEC_MAX_FPS_CNT        16
 
 /**
@@ -236,7 +238,7 @@ typedef struct pjmedia_vid_codec_op
                                pj_bool_t *has_more);
 
 
-    /*
+    /**
      * See #pjmedia_vid_codec_decode().
      */
     pj_status_t (*decode)(pjmedia_vid_codec *codec,

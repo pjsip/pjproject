@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -33,7 +33,7 @@
  * @{
  *
  * A master port has two media ports connected to it, and by convention
- * thay are called downstream and upstream ports. The media stream flowing to
+ * they are called downstream and upstream ports. The media stream flowing to
  * the downstream port is called encoding or send direction, and media stream 
  * flowing to the upstream port is called decoding or receive direction
  * (imagine the downstream as stream to remote endpoint, and upstream as
@@ -41,7 +41,7 @@
  * to be encoded before it is transmitted to remote endpoint).
  *
  * A master port internally has an instance of @ref PJMEDIA_CLOCK, which
- * provides the essensial timing for the master port. The @ref PJMEDIA_CLOCK
+ * provides the essential timing for the master port. The @ref PJMEDIA_CLOCK
  * runs asynchronously, and whenever a clock <b>tick</b> expires, a callback
  * will be called, and the master port performs the following tasks:
  *  - it calls <b><tt>get_frame()</tt></b> from the downstream port,

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -98,7 +98,7 @@ PJ_BEGIN_DECL
 #endif
 
 /**
- * Specify wheather LowLatency is used for Oboe as performance mode.
+ * Specify whether LowLatency is used for Oboe as performance mode.
  * Default: 1
  */
 #ifndef PJMEDIA_OBOE_USE_LOWLATENCY
@@ -259,7 +259,7 @@ PJ_BEGIN_DECL
 
 /**
  * This setting controls whether Symbian APS should perform codec
- * detection in its factory initalization. Note that codec detection 
+ * detection in its factory initialization. Note that codec detection 
  * may take few seconds and detecting more codecs will take more time.
  * Possible values are:
  * - 0: no codec detection, all APS codec (AMR-NB, G.711, G.729, and
@@ -329,8 +329,9 @@ PJ_BEGIN_DECL
  *  - you wish to be able to use your sound device implementation
  *    using the new Audio Device API.
  *
- * Please see http://trac.pjsip.org/repos/wiki/Audio_Dev_API for more
- * info.
+ * Please see
+ * https://docs.pjsip.org/en/latest/api/pjmedia/pjmedia-audiodev.html
+ * for more info.
  */
 #ifndef PJMEDIA_AUDIO_DEV_HAS_LEGACY_DEVICE
 #   define PJMEDIA_AUDIO_DEV_HAS_LEGACY_DEVICE  0
@@ -358,27 +359,22 @@ PJMEDIA Audio Device API is a cross-platform audio API appropriate for use with
 VoIP applications and many other types of audio streaming applications. 
 
 The API abstracts many different audio API's on various platforms, such as:
- - WMME audio for Windows and Windows Mobile devices
- - Windows Audio Session API (WASAPI)
- - CoreAudio for Mac and iPhone
+ - WMME for Windows
+ - Windows Audio Session API (WASAPI), for UWP, and experimental for
+   Windows desktop
+ - CoreAudio for macOS and iOS
  - ALSA for Linux
- - Android OpenSL
- - Android JNI
- - Android Oboe
- - PortAudio for Windows, Windows Mobile, Linux, Unix, dan MacOS X.
- - BDIMAP
- - Blackberry BB10
- - Symbian audio streaming/multimedia framework (MMF) implementation
- - Nokia Audio Proxy Server (APS) implementation
- - null-audio implementation
- - and more to be implemented in the future
+ - Android JNI, Oboe and OpenSL ES
+ - PortAudio
+ - bdIMAD by bdSound
+ - a null device, which does nothing
 
 The Audio Device API/library is an evolution from PJMEDIA @ref PJMED_SND and 
 contains many enhancements:
 
  - Forward compatibility:
 \n
-   The new API has been designed to be extensible, it will support new API's as 
+   The API has been designed to be extensible, it will support new API's as 
    well as new features that may be introduced in the future without breaking 
    compatibility with applications that use this API as well as compatibility 
    with existing device implementations. 
@@ -394,22 +390,21 @@ contains many enhancements:
 \n
    The device capabilities framework enables applications to use and control 
    audio features built-in in the device, such as:
-    - echo cancellation, 
-    - built-in codecs, 
+    - echo cancellation,
+    - encoded audio formats,
     - audio routing (e.g. to earpiece or loudspeaker),
     - volume control,
-    - etc.
+    - latency control.
 
  - Codec support:
 \n
-   Some audio devices such as Nokia/Symbian Audio Proxy Server (APS) and Nokia 
-   VoIP Audio Services (VAS) support built-in hardware audio codecs (e.g. G.729,
-   iLBC, and AMR), and application can use the sound device in encoded mode to
-   make use of these hardware codecs. 
+   Audio devices that take and deliver encoded audio, such as G.711 on WMME,
+   can be used in encoded mode (#PJMEDIA_AUD_DEV_CAP_EXT_FORMAT), together
+   with the passthrough codecs, so that the device does the encoding.
 
  - Multiple backends:
 \n
-   The new API supports multiple audio backends (called factories or drivers in 
+   The API supports multiple audio backends (called factories or drivers in 
    the code) to be active simultaneously, and audio backends may be added or 
    removed during run-time. 
 
@@ -449,7 +444,7 @@ contains many enhancements:
     dev_count = pjmedia_aud_dev_count();
     printf("Got %d audio devices\n", dev_count);
 
-    for (dev_idx=0; dev_idx<dev_count; ++i) {
+    for (dev_idx=0; dev_idx<dev_count; ++dev_idx) {
         pjmedia_aud_dev_info info;
 
         status = pjmedia_aud_dev_get_info(dev_idx, &info);
@@ -462,7 +457,7 @@ contains many enhancements:
     constants are used to denote default capture and playback devices
     respectively.
  -# Info: You may save the device and driver's name in your application
-    setting, for example to specify the prefered devices to be
+    setting, for example to specify the preferred devices to be
     used by your application. You can then retrieve the device index
     for the device by calling:
     \code

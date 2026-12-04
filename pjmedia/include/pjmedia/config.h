@@ -88,7 +88,7 @@
  * bridge, but not really the subset of conference bridge. It has 
  * stricter rules on audio routing among the pjmedia ports and has
  * no audio mixing capability. The power of it is it could work with
- * encoded audio frames where conference brigde couldn't.
+ * encoded audio frames where conference bridge couldn't.
  *
  * Default: 0
  */
@@ -193,16 +193,18 @@
  */
 
 /**
- * This macro has been deprecated in releasee 1.1. Please see
- * http://trac.pjsip.org/repos/wiki/Audio_Dev_API for more information.
+ * This macro has been deprecated in release 1.1. Please see
+ * https://docs.pjsip.org/en/latest/api/pjmedia/pjmedia-audiodev.html
+ * for more information.
  */
 #if defined(PJMEDIA_SOUND_IMPLEMENTATION)
 #   error PJMEDIA_SOUND_IMPLEMENTATION has been deprecated
 #endif
 
 /**
- * This macro has been deprecated in releasee 1.1. Please see
- * http://trac.pjsip.org/repos/wiki/Audio_Dev_API for more information.
+ * This macro has been deprecated in release 1.1. Please see
+ * https://docs.pjsip.org/en/latest/api/pjmedia/pjmedia-audiodev.html
+ * for more information.
  */
 #if defined(PJMEDIA_PREFER_DIRECT_SOUND)
 #   error PJMEDIA_PREFER_DIRECT_SOUND has been deprecated
@@ -216,22 +218,23 @@
  * implementation of old sound device (sound.h) using the new Audio
  * Device API.
  *
- * Please see http://trac.pjsip.org/repos/wiki/Audio_Dev_API for more
- * info.
+ * Please see
+ * https://docs.pjsip.org/en/latest/api/pjmedia/pjmedia-audiodev.html
+ * for more info.
  */
 #ifndef PJMEDIA_HAS_LEGACY_SOUND_API
 #   define PJMEDIA_HAS_LEGACY_SOUND_API     1
 #endif
 
 /**
- * Specify default sound device latency, in milisecond.
+ * Specify default sound device latency, in millisecond.
  */
 #ifndef PJMEDIA_SND_DEFAULT_REC_LATENCY
 #   define PJMEDIA_SND_DEFAULT_REC_LATENCY  100
 #endif
 
 /**
- * Specify default sound device latency, in milisecond. 
+ * Specify default sound device latency, in millisecond. 
  *
  * Default is 160ms for Windows Mobile and 140ms for other platforms.
  */
@@ -320,7 +323,7 @@
  * used to merge synthetic samples with real samples in the transition
  * between real to synthetic and vice versa. The longer the delay, the 
  * smoother signal to be generated, at the expense of longer latency and
- * a slighty more computation.
+ * a slightly more computation.
  *
  * Default: 5
  */
@@ -607,7 +610,7 @@
 /**
  * Specify whether RTCP statistics includes raw jitter statistics.
  * Raw jitter is defined as absolute value of network transit time
- * difference of two consecutive packets; refering to "difference D"
+ * difference of two consecutive packets; referring to "difference D"
  * term in interarrival jitter calculation in RFC 3550 section 6.4.1.
  *
  * Default: 0 (no).
@@ -617,7 +620,7 @@
 #endif
 
 /**
- * Specify the factor with wich RTCP RTT statistics should be normalized 
+ * Specify the factor with which RTCP RTT statistics should be normalized 
  * if exceptionally high. For e.g. mobile networks with potentially large
  * fluctuations, this might be unwanted.
  *
@@ -633,7 +636,7 @@
 /**
  * Specify whether RTCP statistics includes IP Delay Variation statistics.
  * IPDV is defined as network transit time difference of two consecutive
- * packets. The IPDV statistic can be useful to inspect clock skew existance
+ * packets. The IPDV statistic can be useful to inspect clock skew existence
  * and level, e.g: when the IPDV mean values were stable in positive numbers,
  * then the remote clock (used in sending RTP packets) is faster than local
  * system clock. Ideally, the IPDV mean values are always equal to 0.
@@ -694,7 +697,7 @@
 
 
 /**
- * Specify how long (in miliseconds) the stream should suspend the
+ * Specify how long (in milliseconds) the stream should suspend the
  * silence detector/voice activity detector (VAD) during the initial
  * period of the session. This feature is useful to open bindings in
  * all NAT routers between local and remote endpoint since most NATs
@@ -1106,8 +1109,8 @@
 
 /**
  * Specify the tone generator algorithm to be used. Please see 
- * https://docs.pjsip.org/en/latest/specific-guides/media/tonegen.html for
- * the performance analysis results of the various tone generator algorithms.
+ * https://docs.pjsip.org/en/latest/guides/performance/tone-generator-performance.html
+ * for the performance analysis results of the various tone generator algorithms.
  *
  * Default value:
  *  - PJMEDIA_TONEGEN_FLOATING_POINT when PJ_HAS_FLOATING_POINT is set
@@ -1376,7 +1379,7 @@
 
 /**
  * Specify whether SRTP needs to handle condition that old packets with
- * incorect RTP seq are still coming when SRTP is restarted.
+ * incorrect RTP seq are still coming when SRTP is restarted.
  *
  * Default: enabled.
  */
@@ -1581,7 +1584,7 @@
  * If PJ_ESOCKETSTOP is raised, then transport will be restarted regardless
  * of this setting.
  * 
- * To always ignore the error when receving RTP/RTCP, set this to 0.
+ * To always ignore the error when receiving RTP/RTCP, set this to 0.
  *
  * Default : 20
  */
@@ -1772,7 +1775,7 @@
 
 
 /**
- * Duration for progressive discard algotithm in jitter buffer to discard
+ * Duration for progressive discard algorithm in jitter buffer to discard
  * an excessive frame when burst is equal to or lower than
  * PJMEDIA_JBUF_PRO_DISC_MIN_BURST, in milliseconds.
  *
@@ -1784,7 +1787,7 @@
 
 
 /**
- * Duration for progressive discard algotithm in jitter buffer to discard
+ * Duration for progressive discard algorithm in jitter buffer to discard
  * an excessive frame when burst is equal to or greater than
  * PJMEDIA_JBUF_PRO_DISC_MAX_BURST, in milliseconds.
  *

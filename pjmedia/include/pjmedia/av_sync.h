@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2025-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -82,7 +82,7 @@ typedef struct pjmedia_av_sync_media pjmedia_av_sync_media;
  */
 typedef struct {
     /**
-     * Name of the syncrhonizer
+     * Name of the synchronizer
      */
     char                       *name;
 
@@ -138,7 +138,7 @@ PJ_DECL(void) pjmedia_av_sync_media_setting_default(
  * Create media synchronizer.
  *
  * @param pool              The memory pool.
- * @param option            The synchronizer settings.
+ * @param setting           The synchronizer settings.
  * @param av_sync           The pointer to receive the media synchronizer.
  *
  * @return                  PJ_SUCCESS on success.
@@ -217,7 +217,7 @@ PJ_DECL(pj_status_t) pjmedia_av_sync_del_media(
  *                          synchronized to the fastest media.
  *                          Possible output values are:
  *                          0 when no action is needed,
- *                          possitive value when increasing delay is needed,
+ *                          positive value when increasing delay is needed,
  *                          or negative value when decreasing delay is needed.
  *
  * @return                  PJ_SUCCESS on success.

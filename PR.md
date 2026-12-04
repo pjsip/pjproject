@@ -10,7 +10,7 @@ undocumented public API, fixes spelling, and removes Doxygen pages that the site
 shows; their content moves to the site's hand-written pages. Part of
 pjsip/pjproject_docs#82.
 
-Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH.
+Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA.
 
 ## Changes
 
@@ -87,6 +87,44 @@ Doxygen warnings for PJLIB-UTIL: 92 before, 0 after.
 
 Doxygen warnings for PJNATH: 38 before, 0 after.
 
+### PJMEDIA
+
+- **API that was missing from the reference:**
+  - RTCP XR, stream keep-alive, the SRTP error codes, the extra RTCP statistics,
+    `pjmedia_wasapi_get_endpoint()` and the video device settings were inside `#if`
+    blocks that Doxygen saw as false; they now use `|| defined(DOXYGEN)`. `doxygen.cfg`
+    predefines `DOXYGEN` and no longer `PJMEDIA_HAS_SRTP` and
+    `PJMEDIA_STREAM_ENABLE_KA`, which hid their own documentation.
+  - The members that `pjmedia_stream_info`, `pjmedia_vid_stream_info` and
+    `pjmedia_txt_stream_info` declare through a macro were dropped; `doxygen.cfg` now
+    sets `INCLUDE_PATH` so that the macro expands.
+- **API in no group:** `stream_common.h` gets a group under Streams; the A-law and U-law
+  conversion, the H.263, H.264 and VP8/VP9 packetizers and the video codec utilities
+  get groups; the AMR and G.722.1 SDP matching join their codec groups. The audio and
+  video subsystem groups now have a parent group, and the video device error codes no
+  longer share their group name with the audio ones.
+- **Errors:** wrong `@param` names, a wrong `@file` name in `lyra.h` and
+  `amr_sdp_match.h`, an unclosed group in `avi_stream.h`, links that did not resolve, a
+  diagram in `sdp_neg.h` taken for commands, a broken character in `g7221.h`, a
+  function documented in both `session.h` and `stream.h`, and wrong field descriptions
+  in `pjmedia_rtcp_session_setting`.
+- **Undocumented public API:** about 130 items, among them the audio and video
+  subsystem structures, the error code ranges, `pjmedia_clock_param`, the loopback
+  transport settings and the RTCP XR statistics. The internal identifiers of
+  `signatures.h`, `avi.h` and `amr_helper.h` are left undocumented.
+- **Outdated text:** the audio and video device overviews listed backends long gone
+  (Symbian, BB10) and missed current ones; links to the old Trac wiki and to moved
+  docs.pjsip.org pages now point to the current pages.
+- **Spelling:** 110 fixes in the comments. Only comment text changes.
+- **`include/pjmedia/doxygen.h` removed**, and from CMake and the Visual Studio project.
+  Its main page (a footprint table from 1.8.2) and samples page are not shown on
+  docs.pjsip.org; what is still accurate is on the site's PJMEDIA pages. Doxygen no
+  longer reads the samples, which were there only for those pages, and five images
+  that nothing else used are removed.
+- **`doxygen.cfg`:** the same cleanup as PJLIB.
+
+Doxygen warnings for PJMEDIA: 39 before, 0 after.
+
 ## Remaining
 
 - PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
@@ -97,7 +135,7 @@ Doxygen warnings for PJNATH: 38 before, 0 after.
 
 - Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
   after.
-- PJLIB, PJLIB-UTIL and PJNATH build with no new warnings (GNU build, Linux); the changed
-  headers compile as C and C++.
+- PJLIB, PJLIB-UTIL, PJNATH and PJMEDIA build with no new warnings (GNU build, Linux);
+  the changed headers compile as C and C++.
 - docs.pjsip.org built against this branch: no new warnings, and the API reference shows
   the added API.

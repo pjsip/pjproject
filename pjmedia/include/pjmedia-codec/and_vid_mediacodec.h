@@ -1,5 +1,5 @@
 /*
- * Copyright (C)2020 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C)2020-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -37,7 +37,7 @@ PJ_BEGIN_DECL
  *
  * Video MediaCodec codec wrapper for Android.
  *
- * This codec wrapper contains varius codecs: i.e: H.264/AVC, VP8 and VP9.
+ * This codec wrapper contains various codecs: i.e: H.264/AVC, VP8 and VP9.
  * The H.264 codec wrapper only supports non-interleaved packetization
  * mode. If remote uses a different mode (e.g: single-nal), this will cause
  * unpacketization issue and affect decoding process.

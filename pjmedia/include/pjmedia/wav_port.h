@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -70,7 +70,7 @@ typedef struct pjmedia_wav_player_info
 
     /**
      * The number of bits per sample of the file payload. For example,
-     * the value is 16 for PCM WAV and 8 for Alaw/Ulas WAV files.
+     * the value is 16 for PCM WAV and 8 for Alaw/Ulaw WAV files.
      */
     unsigned            payload_bits_per_sample;
 
@@ -101,7 +101,7 @@ typedef struct pjmedia_wav_player_info
  *
  * @param pool          Pool to create memory buffers for this port.
  * @param filename      File name to open.
- * @param ptime         The duration (in miliseconds) of each frame read
+ * @param ptime         The duration (in milliseconds) of each frame read
  *                      from this port. If the value is zero, the default
  *                      duration (20ms) will be used.
  * @param flags         Port creation flags.
