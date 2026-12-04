@@ -782,6 +782,12 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_apply_fmtp(
 }
 
 
+/* Largest "max-fs" accepted from an fmtp. The callers derive the resolution
+ * from it as pj_isqrt(max-fs * 8) * 16, which is 16384 here, the VP8/VP9
+ * frame dimension limit. Larger values only make max-fs * 8 wrap.
+ */
+#define VPX_MAX_FS                  131072
+
 /* VPX fmtp parser */
 PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
                                     const pjmedia_codec_fmtp *fmtp,
@@ -800,6 +806,8 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
 
         if (pj_stricmp(&fmtp->param[i].name, &MAX_FS) == 0) {
             tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
+            if (tmp > VPX_MAX_FS)
+                tmp = VPX_MAX_FS;
             vpx_fmtp->max_fs = PJ_MAX(tmp, vpx_fmtp->max_fs);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_FR) == 0) {
             tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
