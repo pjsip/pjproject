@@ -211,7 +211,7 @@ typedef struct pj_ssl_cert_lookup_criteria
      */
     pj_ssl_cert_lookup_type type;
 
-    /*
+    /**
      * Keyword to match on the field specified in \a type.
      */
     pj_str_t                keyword;
@@ -329,9 +329,12 @@ typedef struct pj_ssl_cert_info {
     pj_str_t raw;                   /**< Raw certificate in PEM format, only
                                          available for remote certificate. */
 
+    /**
+     * Raw certificate chain of the remote peer, in PEM format.
+     */
     struct {
         unsigned        cnt;        /**< # of entry     */
-        pj_str_t       *cert_raw;
+        pj_str_t       *cert_raw;   /**< The certificates, cnt entries */
     } raw_chain;
 
 } pj_ssl_cert_info;
@@ -447,7 +450,7 @@ PJ_DECL(pj_status_t) pj_ssl_cert_set_ocsp_resp(
 
 /**
  * Create credential from OS certificate store, this function will lookup
- * certificate using the specified criterias.
+ * certificate using the specified criteria.
  *
  * Currently this is used by Windows Schannel backend only, it will lookup
  * in the Current User store first, if no certificate with the specified
@@ -1231,7 +1234,7 @@ typedef struct pj_ssl_sock_param
 
     /**
      * Specify the timer heap to use. Secure socket uses the timer to provide
-     * auto cancelation on asynchronous operation when it takes longer time 
+     * auto cancellation on asynchronous operation when it takes longer time 
      * than specified timeout period, e.g: security negotiation timeout.
      */
     pj_timer_heap_t *timer_heap;
@@ -1686,7 +1689,7 @@ PJ_DECL(pj_status_t) pj_ssl_sock_start_read(pj_ssl_sock_t *ssock,
 
 /**
  * Same as #pj_ssl_sock_start_read(), except that the application
- * supplies the buffers for the read operation so that the acive socket
+ * supplies the buffers for the read operation so that the active socket
  * does not have to allocate the buffers.
  *
  * @param ssock         The secure socket.

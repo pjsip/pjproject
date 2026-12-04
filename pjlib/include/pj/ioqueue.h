@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -80,7 +80,7 @@ PJ_BEGIN_DECL
  *
  * The I/O queue provides more than just unified abstraction. It also:
  *  - makes sure that the operation uses the most effective way to utilize
- *    the underlying mechanism, to achieve the maximum theoritical
+ *    the underlying mechanism, to achieve the maximum theoretical
  *    throughput possible on a given platform.
  *  - choose the most efficient mechanism for event polling on a given
  *    platform.
@@ -128,8 +128,8 @@ PJ_BEGIN_DECL
  *
  * Note that this key concurrency setting only controls whether multiple
  * threads are allowed to operate <b>on the same key</b> at the same time.
- * The ioqueue itself always allows multiple threads to enter the ioqeuue at
- * the same time, and also simultaneous callback calls to <b>differrent
+ * The ioqueue itself always allows multiple threads to enter the ioqueue at
+ * the same time, and also simultaneous callback calls to <b>different
  * keys</b> is always allowed regardless to the key concurrency setting.
  *
  * \subsection pj_ioq_parallel Parallel Callback Executions for the Same Handle
@@ -145,7 +145,7 @@ PJ_BEGIN_DECL
  * same key but different operation key.
  *
  * When there is only one pending operation on the key (e.g. there is only one
- * #pj_ioqueue_recvfrom() invoked on the key), then events occuring to the
+ * #pj_ioqueue_recvfrom() invoked on the key), then events occurring to the
  * same key will be queued by the ioqueue, thus no simultaneous callback calls
  * will be performed.
  *
@@ -294,7 +294,7 @@ typedef enum pj_ioqueue_operation_e
 /**
  * This macro specifies the maximum number of events that can be
  * processed by the ioqueue on a single poll cycle, on implementation
- * that supports it. The value is only meaningfull when specified
+ * that supports it. The value is only meaningful when specified
  * during PJLIB build.
  */
 #ifndef PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL
@@ -313,7 +313,7 @@ typedef enum pj_ioqueue_operation_e
  * recommended value is (PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL *
  * number of polling threads).
  *
- * The value is only meaningfull when specified during PJLIB build and
+ * The value is only meaningful when specified during PJLIB build and
  * is only effective on multiple polling threads environment.
  */
 #if !defined(PJ_IOQUEUE_MAX_CAND_EVENTS) || \
@@ -625,7 +625,7 @@ PJ_DECL(pj_status_t) pj_ioqueue_unlock_key(pj_ioqueue_key_t *key);
 /**
  * Initialize operation key.
  *
- * @param op_key    The operation key to be initialied.
+ * @param op_key    The operation key to be initialized.
  * @param size      The size of the operation key.
  */
 PJ_DECL(void) pj_ioqueue_op_key_init( pj_ioqueue_op_key_t *op_key,
@@ -756,11 +756,11 @@ PJ_DECL(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
  *
  * @param ioque         the I/O Queue.
  * @param timeout       polling timeout, or NULL if the thread wishes to wait
- *                      indefinetely for the event.
+ *                      indefinitely for the event.
  *
  * @return
  *  - zero if timed out (no event).
- *  - (<0) if error occured during polling. Callback will NOT be called.
+ *  - (<0) if error occurred during polling. Callback will NOT be called.
  *  - (>1) to indicate numbers of events. Callbacks have been called.
  */
 PJ_DECL(int) pj_ioqueue_poll( pj_ioqueue_t *ioque,

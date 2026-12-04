@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -215,8 +215,6 @@ PJ_DECL(pj_str_t) pj_strerror( pj_status_t statcode,
  *                  indicates fatal error. Variable argument is not permitted, 
  *                  the argument may be a numeral constant or a numeral value 
  *                  macros.
- * @param arg       Enclosed 'printf' like arguments, with the following
- *                  arguments:
  * @param sender    the sender (NULL terminated string),
  * @param status    the error code (pj_status_t)
  * @param title_fmt the printf style format string, and optional variable 

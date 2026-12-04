@@ -21,6 +21,11 @@
 /**
  * @file atomic_queue.h
  * @brief Atomic Queue operations
+ */
+
+/**
+ * @defgroup PJ_ATOMIC_QUEUE Atomic Queue for Single Producer and Consumer
+ * @ingroup PJ_DS
  * @{
  *
  * Atomic queue for a single consumer and producer.
@@ -35,7 +40,7 @@
 
 #include <pj/types.h>
 
-#if PJ_HAS_ATOMIC_QUEUE
+#if PJ_HAS_ATOMIC_QUEUE || defined(DOXYGEN)
 
 PJ_BEGIN_DECL
 

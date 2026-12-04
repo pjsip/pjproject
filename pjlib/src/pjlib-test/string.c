@@ -32,7 +32,7 @@
  * This file provides implementation of \b string_test(). It tests the
  * functionality of the string API.
  *
- * \section sleep_test_sec Scope of the Test
+ * \section string_test_sec Scope of the Test
  *
  * API tested:
  *  - pj_str()

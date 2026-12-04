@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -280,7 +280,7 @@ PJ_DECL(pj_status_t) pj_grp_lock_acquire( pj_grp_lock_t *grp_lock);
 
 /**
  * Acquire lock on the specified group lock if it is available, otherwise
- * return immediately wihout waiting.
+ * return immediately without waiting.
  *
  * @param grp_lock      The group lock.
  *
@@ -330,7 +330,7 @@ PJ_DECL(pj_status_t) pj_grp_lock_del_handler(pj_grp_lock_t *grp_lock,
                                              pj_grp_lock_handler handler);
 
 /**
- * Increment reference counter to prevent the group lock grom being destroyed.
+ * Increment reference counter to prevent the group lock from being destroyed.
  *
  * @param grp_lock      The group lock.
  *

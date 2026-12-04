@@ -1,0 +1,66 @@
+# Doxygen documentation fixes for docs.pjsip.org
+
+> Working draft of this pull request's description. Delete before submitting.
+
+## Summary
+
+The API reference on https://docs.pjsip.org is generated from the Doxygen comments in
+these headers. This fixes errors that hide or misplace parts of the API, documents
+undocumented public API, fixes spelling, and removes Doxygen pages that the site never
+shows; their content moves to the site's hand-written pages. Part of
+pjsip/pjproject_docs#82.
+
+Library by library, from the bottom up. Done: PJLIB.
+
+## Changes
+
+### PJLIB
+
+- **API that was missing from the reference:** the atomic queue, `pj_term_get_color()`
+  and `pj_term_set_color()`, the stack check functions, and the public logging API were
+  inside `#if` blocks that Doxygen saw as false. `doxygen.cfg` now predefines `DOXYGEN`,
+  and these blocks use `|| defined(DOXYGEN)`, the convention pjlib already used
+  elsewhere. Predefining the feature macros instead would hide their own documentation.
+- **`doxygen.cfg` no longer predefines `PJ_LOG_MAX_LEVEL=4`,** which hid the macro's
+  documentation; the logging API is shown through the `DOXYGEN` guard above.
+- **`config.h`:** the `#ifdef DOXYGEN` block now undefines `PJ_HAS_IPV6` instead of
+  defining it, so the documented definition is the one shown.
+- **API in no group:** `pj_get_version()`, `pj_dump_config()` and the version macros join
+  Build Configuration; `pj_set_cloexec_flag()` joins Operating System Dependent
+  Functionality. The atomic queue gets its own group under Data Structure.
+- **Errors:** an `@{` without a group in `atomic_queue.h`, a wrong `@file` name in
+  `unittest.h`, a stray `@param` in `errno.h`, an unknown `\addr` command, links to macros
+  that are only defined in the excluded compat headers, `#include` and `#if` in comments
+  taken for links, a duplicate section label and a `///` comment in the test sources.
+- **Undocumented public API:** `PJ_FILE_IO` and its values, `PJ_JNI_HAS_JNI_ONLOAD`,
+  `PJ_ALIGNOF`, the atomic list alignment macros, `pj_ssl_cert_info::raw_chain`,
+  `pj_ssl_cert_lookup_criteria::keyword`, `pj_test_display_stat()`'s parameters, and the
+  stack check functions (no longer marked internal). The helper macros of
+  `PJ_STATIC_ASSERT` are hidden from the reference.
+- **Spelling:** 86 fixes in the comments of about 20 headers. Only comment text changes.
+- **`pool_alt.h` excluded from Doxygen:** it is the alternative pool API used for
+  debugging, and duplicates the declarations of `pool.h`.
+- **`include/pj/doxygen.h` removed**, and from CMake and the Visual Studio project. Its
+  pages (main page, coding convention, building, porting) are not shown on
+  docs.pjsip.org; what is still accurate is now on the site's PJLIB pages and in a new
+  guide to porting PJSIP.
+- **`doxygen.cfg`:** obsolete settings removed with their comments, `PAPER_TYPE` set to a
+  valid value, and the first line, `# Doxyfile 1.3-rc3`, replaced by one that names the
+  Doxygen version it is checked with (1.9.8).
+
+Doxygen warnings for PJLIB: 194 before, 130 after; nearly all that remain are
+undocumented internals of the test sources.
+
+## Remaining
+
+- PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
+  attach, because `doxygen.cfg` predefines them; `pool.h`'s include guard, below the
+  alternative pool include on purpose, is reported as an undocumented macro.
+
+## Testing
+
+- Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
+  after.
+- PJLIB builds with no warnings (GNU build, Linux).
+- docs.pjsip.org built against this branch: no new warnings, and the API reference shows
+  the added API.

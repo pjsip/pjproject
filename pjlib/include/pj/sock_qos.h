@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -164,7 +164,7 @@ PJ_BEGIN_DECL
     The API will set the traffic type according to the DSCP class, for both 
     Layer 2 and Layer 3 QoS settings, where it's available. If any of the 
     layer QoS setting is not settable, the API will silently ignore it. 
-    If both layers are not setable, the API will return error.
+    If both layers are not settable, the API will return error.
 
     The API above is the recommended use of QoS, since it is the most 
     portable across all platforms.

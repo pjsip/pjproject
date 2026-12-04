@@ -152,7 +152,6 @@ target_sources(pjlib
         include/pj/compat/time.h
         include/pj/config.h
         include/pj/ctype.h
-        include/pj/doxygen.h
         include/pj/errno.h
         include/pj/except.h
         include/pj/fifobuf.h

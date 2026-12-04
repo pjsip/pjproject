@@ -161,6 +161,7 @@
         /* At block scope the typedef is never referenced, which -Wall
          * reports as -Wunused-local-typedefs.
          */
+        /** @cond */
 #       if defined(__GNUC__) || defined(__clang__)
 #           define PJ_STATIC_ASSERT_UNUSED_ __attribute__((unused))
 #       else
@@ -172,6 +173,7 @@
             typedef char PJ_STATIC_ASSERT_CAT_(pj_static_assert_##msg##_line, \
                                                line)[(expr) ? 1 : -1] \
                                                PJ_STATIC_ASSERT_UNUSED_
+        /** @endcond */
 #       define PJ_STATIC_ASSERT(expr,msg) \
             PJ_STATIC_ASSERT_(expr, msg, __LINE__)
 #   endif

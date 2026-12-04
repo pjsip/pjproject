@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -52,7 +52,7 @@ PJ_BEGIN_DECL
  * There are some advantages of using this approach:
  *  - the string can point to arbitrary location in memory even
  *    if the string in that location is not null terminated. This is
- *    most usefull for text parsing, where the parsed text can just
+ *    most useful for text parsing, where the parsed text can just
  *    point to the original text in the input. If we use C string,
  *    then we will have to copy the text portion from the input
  *    to a string variable.
@@ -572,7 +572,7 @@ PJ_DECL(pj_ssize_t) pj_strtok2(const pj_str_t *str, const char *delim,
 
 
 /**
- * Find the occurence of a substring substr in string str.
+ * Find the occurrence of a substring substr in string str.
  *
  * @param str       The string to search.
  * @param substr    The string to search for.

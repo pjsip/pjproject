@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -458,11 +458,11 @@ PJ_DECL(pj_status_t) pj_thread_destroy(pj_thread_t *thread);
 
 
 /**
- * Put the current thread to sleep for the specified miliseconds.
+ * Put the current thread to sleep for the specified milliseconds.
  *
- * @param msec Miliseconds delay.
+ * @param msec Milliseconds delay.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_thread_sleep(unsigned msec);
 
@@ -472,22 +472,42 @@ PJ_DECL(pj_status_t) pj_thread_sleep(unsigned msec);
  * The OS implementation may check that no stack overflow occurs, and
  * it also may collect statistic about stack usage.
  */
-#if defined(PJ_OS_HAS_CHECK_STACK) && PJ_OS_HAS_CHECK_STACK!=0
+#if (defined(PJ_OS_HAS_CHECK_STACK) && PJ_OS_HAS_CHECK_STACK!=0) || defined(DOXYGEN)
 
 #  define PJ_CHECK_STACK() pj_thread_check_stack(__FILE__, __LINE__)
 
-/** @internal
- * The implementation of stack checking. 
+/**
+ * Check the stack of the calling thread: assert that it is not close to
+ * overflowing, and record its deepest use so far. Applications normally
+ * call PJ_CHECK_STACK() instead. Available when PJ_OS_HAS_CHECK_STACK is
+ * enabled.
+ *
+ * @param file      The source file of the caller.
+ * @param line      The line number of the caller.
  */
 PJ_DECL(void) pj_thread_check_stack(const char *file, int line);
 
-/** @internal
- * Get maximum stack usage statistic. 
+/**
+ * Get the deepest stack use of a thread that PJ_CHECK_STACK() recorded.
+ * Available when PJ_OS_HAS_CHECK_STACK is enabled; otherwise this is a
+ * macro that evaluates to 0.
+ *
+ * @param thread    The thread.
+ *
+ * @return          The maximum stack usage, in bytes.
  */
 PJ_DECL(pj_uint32_t) pj_thread_get_stack_max_usage(pj_thread_t *thread);
 
-/** @internal
- * Dump thread stack status. 
+/**
+ * Get where in the source the deepest stack use of a thread was recorded.
+ * Available when PJ_OS_HAS_CHECK_STACK is enabled.
+ *
+ * @param thread    The thread.
+ * @param file      Receives the source file of the caller of
+ *                  PJ_CHECK_STACK() at the deepest stack use.
+ * @param line      Receives its line number.
+ *
+ * @return          PJ_SUCCESS.
  */
 PJ_DECL(pj_status_t) pj_thread_get_stack_info(pj_thread_t *thread,
                                               const char **file,
@@ -586,7 +606,7 @@ PJ_DECL(void) pj_jni_detach_jvm(pj_bool_t attached);
  * and \a CActiveScheduler::RunIfReady(). If the timeout value is
  * specified, this function will schedule a timer entry to the timer
  * heap (which is an Active Object), to limit the wait time for event
- * occurences. Scheduling a timer entry is an expensive operation,
+ * occurrences. Scheduling a timer entry is an expensive operation,
  * therefore application should only specify a timeout value when it's
  * really necessary (for example, when it's not sure there are other
  * Active Objects currently running in the application).
@@ -1032,7 +1052,7 @@ PJ_DECL(pj_status_t) pj_rwmutex_destroy(pj_rwmutex_t *mutex);
  * entering any regions that are protected by critical section once a thread
  * is already in the section.
  *
- * Critial section is \a not recursive!
+ * Critical section is \a not recursive!
  *
  * Application <b>MUST NOT</b> call any functions that may cause current
  * thread to block (such as allocating memory, performing I/O, locking mutex,
@@ -1152,7 +1172,7 @@ PJ_DECL(pj_status_t) pj_event_create(pj_pool_t *pool, const char *name,
  *
  * @param event     The event object.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_event_wait(pj_event_t *event);
 
@@ -1160,7 +1180,7 @@ PJ_DECL(pj_status_t) pj_event_wait(pj_event_t *event);
  * Wait for event to be signaled, with timeout.
  *
  * @param event     The event object.
- * @param timeout   Timeout in miliseconds. Value zero makes this function
+ * @param timeout   Timeout in milliseconds. Value zero makes this function
  *                  return immediately, i.e. it only polls the event.
  *
  * @return PJ_SUCCESS if the event is signaled, PJ_ETIMEDOUT if the timeout
@@ -1174,7 +1194,7 @@ PJ_DECL(pj_status_t) pj_event_timedwait(pj_event_t *event, unsigned timeout);
  *
  * @param event The event object.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_event_trywait(pj_event_t *event);
 
@@ -1187,7 +1207,7 @@ PJ_DECL(pj_status_t) pj_event_trywait(pj_event_t *event);
  *
  * @param event     The event object.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_event_set(pj_event_t *event);
 
@@ -1199,7 +1219,7 @@ PJ_DECL(pj_status_t) pj_event_set(pj_event_t *event);
  *
  * @param event     The event object.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_event_pulse(pj_event_t *event);
 
@@ -1208,7 +1228,7 @@ PJ_DECL(pj_status_t) pj_event_pulse(pj_event_t *event);
  *
  * @param event     The event object.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_event_reset(pj_event_t *event);
 
@@ -1217,7 +1237,7 @@ PJ_DECL(pj_status_t) pj_event_reset(pj_event_t *event);
  *
  * @param event     The event object.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_event_destroy(pj_event_t *event);
 
@@ -1346,7 +1366,7 @@ PJ_DECL(pj_int32_t) pj_barrier_wait(pj_barrier_t *barrier, pj_uint32_t flags);
  *
  * @param tv    Variable to store the result.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_gettimeofday(pj_time_val *tv);
 
@@ -1357,7 +1377,7 @@ PJ_DECL(pj_status_t) pj_gettimeofday(pj_time_val *tv);
  * @param tv    The time.
  * @param pt    Variable to store the date time result.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_time_decode(const pj_time_val *tv, pj_parsed_time *pt);
 
@@ -1367,7 +1387,7 @@ PJ_DECL(pj_status_t) pj_time_decode(const pj_time_val *tv, pj_parsed_time *pt);
  * @param pt    The date/time.
  * @param tv    Variable to store time value result.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_time_encode(const pj_parsed_time *pt, pj_time_val *tv);
 
@@ -1376,7 +1396,7 @@ PJ_DECL(pj_status_t) pj_time_encode(const pj_parsed_time *pt, pj_time_val *tv);
  *
  * @param tv    Time to convert.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_time_local_to_gmt(pj_time_val *tv);
 
@@ -1385,7 +1405,7 @@ PJ_DECL(pj_status_t) pj_time_local_to_gmt(pj_time_val *tv);
  *
  * @param tv    Time to convert.
  *
- * @return zero if successfull.
+ * @return zero if successful.
  */
 PJ_DECL(pj_status_t) pj_time_gmt_to_local(pj_time_val *tv);
 
@@ -1394,7 +1414,7 @@ PJ_DECL(pj_status_t) pj_time_gmt_to_local(pj_time_val *tv);
  */
 
 /* **************************************************************************/
-#if defined(PJ_TERM_HAS_COLOR) && PJ_TERM_HAS_COLOR != 0
+#if (defined(PJ_TERM_HAS_COLOR) && PJ_TERM_HAS_COLOR != 0) || defined(DOXYGEN)
 
 /**
  * @defgroup PJ_TERM Terminal
@@ -1431,7 +1451,7 @@ PJ_DECL(pj_color_t) pj_term_get_color(void);
  * @{
  *
  * PJLIB provides <b>High Resolution Timestamp</b> API to access highest 
- * resolution timestamp value provided by the platform. The API is usefull
+ * resolution timestamp value provided by the platform. The API is useful
  * to measure precise elapsed time, and can be used in applications such
  * as profiling.
  *
@@ -1556,7 +1576,7 @@ PJ_INLINE(void) pj_add_timestamp32(pj_timestamp *t1, pj_uint32_t t2)
 }
 
 /**
- * Substract timestamp t2 from t1.
+ * Subtract timestamp t2 from t1.
  * @param t1        t1.
  * @param t2        t2.
  */
@@ -1576,7 +1596,7 @@ PJ_INLINE(void) pj_sub_timestamp(pj_timestamp *t1, const pj_timestamp *t2)
 }
 
 /**
- * Substract timestamp t2 from t1.
+ * Subtract timestamp t2 from t1.
  * @param t1        t1.
  * @param t2        t2.
  */
@@ -1631,7 +1651,7 @@ PJ_DECL(pj_time_val) pj_elapsed_time( const pj_timestamp *start,
                                       const pj_timestamp *stop );
 
 /**
- * Calculate the elapsed time as 32-bit miliseconds.
+ * Calculate the elapsed time as 32-bit milliseconds.
  * This function calculates the elapsed time using highest precision
  * calculation that is available for current platform, considering
  * whether floating point or 64-bit precision arithmetic is available. 
@@ -1641,7 +1661,7 @@ PJ_DECL(pj_time_val) pj_elapsed_time( const pj_timestamp *start,
  * @param start     The starting timestamp.
  * @param stop      The end timestamp.
  *
- * @return          Elapsed time in milisecond.
+ * @return          Elapsed time in millisecond.
  *
  * @see pj_elapsed_time(), pj_elapsed_cycle(), pj_elapsed_nanosec()
  */
@@ -1756,6 +1776,11 @@ pj_status_t pj_thread_init(void);
 
 /* **************************************************************************/
 /**
+ * @addtogroup PJ_OS
+ * @{
+ */
+
+/**
  * Set file descriptor close-on-exec flag
  *
  * @param fd    The file descriptor
@@ -1763,6 +1788,8 @@ pj_status_t pj_thread_init(void);
  *
  */
 PJ_DECL(pj_status_t) pj_set_cloexec_flag(int fd);
+
+/** @} */
 
 
 PJ_END_DECL

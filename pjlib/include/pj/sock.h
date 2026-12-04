@@ -38,7 +38,7 @@ PJ_BEGIN_DECL
  * The PJLIB socket abstraction layer is a thin and very portable abstraction
  * for socket API. It provides API similar to BSD socket API. The abstraction
  * is needed because BSD socket API is not always available on all platforms,
- * therefore it wouldn't be possible to create a trully portable network
+ * therefore it wouldn't be possible to create a truly portable network
  * programs unless we provide such abstraction.
  *
  * Applications can use this API directly in their application, just
@@ -245,7 +245,7 @@ extern const pj_uint16_t PJ_IPTOS_THROUGHPUT;
 /** Optimize for reliability. @see pj_IPTOS_RELIABILITY() */
 extern const pj_uint16_t PJ_IPTOS_RELIABILITY;
 
-/** "filler data" where slow transmission does't matter.
+/** "filler data" where slow transmission doesn't matter.
  *  @see pj_IPTOS_MINCOST() */
 extern const pj_uint16_t PJ_IPTOS_MINCOST;
 
@@ -1223,7 +1223,7 @@ PJ_DECL(pj_status_t) pj_sock_close(pj_sock_t sockfd);
  * a socket. When a socket is created with #pj_sock_socket(), it exists in a
  * name space (address family) but has no name assigned.
  *
- * @param sockfd    The socket desriptor.
+ * @param sockfd    The socket descriptor.
  * @param my_addr   The local address to bind the socket to.
  * @param addrlen   The length of the address.
  *
@@ -1250,7 +1250,7 @@ PJ_DECL(pj_status_t) pj_sock_bind_in( pj_sock_t sockfd,
  * Bind the IP socket sockfd to the given address and a random port in the
  * specified range.
  *
- * @param sockfd        The socket desriptor.
+ * @param sockfd        The socket descriptor.
  * @param addr          The local address and port to bind the socket to.
  * @param port_range    The port range, relative the to start port number
  *                      specified in port field in addr. Note that if the
@@ -1407,7 +1407,7 @@ PJ_DECL(pj_status_t) pj_sock_setsockopt_params( pj_sock_t sockfd,
  *                      and pj_SO_SNDBUF().
  * @param auto_retry    Option whether auto retry with lower value is
  *                      enabled.
- * @param buf_size      On input, specify the prefered buffer size setting,
+ * @param buf_size      On input, specify the preferred buffer size setting,
  *                      on output, the buffer size setting applied.
  *
  * @return              PJ_SUCCESS or the status code.
@@ -1504,7 +1504,7 @@ PJ_DECL(pj_status_t) pj_sock_sendto(pj_sock_t sockfd,
  * @param how           If how is PJ_SHUT_RD, further receptions will be 
  *                      disallowed. If how is PJ_SHUT_WR, further transmissions
  *                      will be disallowed. If how is PJ_SHUT_RDWR, further 
- *                      receptions andtransmissions will be disallowed.
+ *                      receptions and transmissions will be disallowed.
  *
  * @return              Zero on success.
  */

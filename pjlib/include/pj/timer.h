@@ -160,8 +160,8 @@ PJ_DECL(pj_size_t) pj_timer_heap_mem_size(pj_size_t count);
  * Create a timer heap.
  *
  * @param pool      The pool where allocations in the timer heap will be 
- *                  allocated. The timer heap will dynamicly allocate 
- *                  more storate from the pool if the number of timer 
+ *                  allocated. The timer heap will dynamically allocate 
+ *                  more storage from the pool if the number of timer 
  *                  entries registered is more than the size originally 
  *                  requested when calling this function.
  * @param count     The maximum number of timer entries to be supported 

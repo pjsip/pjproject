@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -86,7 +86,7 @@ PJ_BEGIN_DECL
  *    in that it will throw PJ_NO_MEMORY_EXCEPTION exception (see 
  *    @ref PJ_EXCEPT) when memory chunk allocation fails. This enables failure
  *    handling to be done on more high level function (instead of checking
- *    the result of pj_pool_alloc() everytime). If application doesn't like
+ *    the result of pj_pool_alloc() every time). If application doesn't like
  *    this, the default behavior can be changed on global basis by supplying 
  *    different policy to the pool factory.
  *  - any memory allocation backend allocator/deallocator may be used. By
@@ -160,7 +160,7 @@ PJ_BEGIN_DECL
  * to the operating system.
  *
  * \subsection PJ_POOL_USING_Dc Destroy the Pool Factory
- * And finally, before application quites, it should deinitialize the
+ * And finally, before application quits, it should deinitialize the
  * pool factory, to make sure that all memory blocks allocated by the
  * factory are released back to the operating system. After this, of 
  * course no more memory pool allocation can be requested.
@@ -259,7 +259,7 @@ PJ_BEGIN_DECL
  * blocks when it runs out of memory. 
  *
  * The pool doesn't keep track of individual memory allocations
- * by user, and the user doesn't have to free these indidual allocations. This
+ * by user, and the user doesn't have to free these individual allocations. This
  * makes memory allocation simple and very fast. All the memory allocated from
  * the pool will be destroyed when the pool itself is destroyed.
  *
@@ -325,7 +325,7 @@ struct pj_pool_t
     /** Size of memory block to be allocated when the pool runs out of memory */
     pj_size_t       increment_size;
 
-    /** List of memory blocks allcoated by the pool. */
+    /** List of memory blocks allocated by the pool. */
     pj_pool_block   block_list;
 
     /** The callback to be called when the pool is unable to allocate memory. */
@@ -582,7 +582,7 @@ PJ_IDECL(void*) pj_pool_aligned_zalloc(pj_pool_t *pool, pj_size_t alignment,
 
 /**
  * This macro allocates memory from the pool and returns the instance of
- * the specified type. It provides a stricker type safety than pj_pool_alloc()
+ * the specified type. It provides a stricter type safety than pj_pool_alloc()
  * since the return value of this macro will be type-casted to the specified
  * type.
  *
@@ -596,7 +596,7 @@ PJ_IDECL(void*) pj_pool_aligned_zalloc(pj_pool_t *pool, pj_size_t alignment,
 
 /**
  * This macro allocates memory from the pool, zeroes the buffer, and 
- * returns the instance of the specified type. It provides a stricker type 
+ * returns the instance of the specified type. It provides a stricter type 
  * safety than pj_pool_zalloc() since the return value of this macro will be 
  * type-casted to the specified type.
  *
@@ -943,7 +943,7 @@ struct pj_caching_pool
 
     /**
      * Number of pools currently held by applications. This number gets
-     * incremented everytime #pj_pool_create() is called, and gets
+     * incremented every time #pj_pool_create() is called, and gets
      * decremented when #pj_pool_release() is called.
      */
     pj_size_t       used_count;

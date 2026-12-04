@@ -456,7 +456,7 @@ typedef struct pj_time_val
     /** The seconds part of the time. */
     long    sec;
 
-    /** The miliseconds fraction of the time. */
+    /** The milliseconds fraction of the time. */
     long    msec;
 
 } pj_time_val;
@@ -468,12 +468,12 @@ typedef struct pj_time_val
 PJ_DECL(void) pj_time_val_normalize(pj_time_val *t);
 
 /**
- * Get the total time value in miliseconds. This is the same as
- * multiplying the second part with 1000 and then add the miliseconds
+ * Get the total time value in milliseconds. This is the same as
+ * multiplying the second part with 1000 and then add the milliseconds
  * part to the result.
  *
  * @param t     The time value.
- * @return      Total time in miliseconds.
+ * @return      Total time in milliseconds.
  * @hideinitializer
  */
 #define PJ_TIME_VAL_MSEC(t)     ((t).sec * 1000 + (t).msec)
@@ -546,11 +546,11 @@ PJ_DECL(void) pj_time_val_normalize(pj_time_val *t);
 
 
 /**
- * Substract \a t2 from \a t1 and store the result in \a t1. Effectively
+ * Subtract \a t2 from \a t1 and store the result in \a t1. Effectively
  * this macro will expand as (\a t1 -= \a t2).
  *
- * @param t1    The time value to subsctract.
- * @param t2    The time value to be substracted from \a t1.
+ * @param t1    The time value to subtract.
+ * @param t2    The time value to be subtracted from \a t1.
  * @hideinitializer
  */
 #define PJ_TIME_VAL_SUB(t1, t2)     do {                            \
@@ -594,7 +594,7 @@ typedef struct pj_parsed_time
     /** This represents the hour part, with the value is 0-23 */
     int hour;
 
-    /** This represents the milisecond part, with the value is 0-999 */
+    /** This represents the millisecond part, with the value is 0-999 */
     int msec;
 
 } pj_parsed_time;

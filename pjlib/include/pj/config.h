@@ -46,7 +46,7 @@
 #  error "Unknown compiler."
 #endif
 
-/* PJ_ALIGNOF is the alignment requirement of a type, in bytes. The last
+/** PJ_ALIGNOF is the alignment requirement of a type, in bytes. The last
  * resort works on any conforming C compiler: in "struct { char c; type t; }"
  * the offset of t is exactly the alignment of type, and since sizeof(type)
  * is a multiple of that alignment the struct has no trailing padding. That
@@ -384,8 +384,7 @@
 #   undef PJ_HAS_EVENT_OBJ
 #   undef PJ_EXCEPTION_USE_WIN32_SEH
 #   undef PJ_HAS_ERROR_STRING
-
-#   define PJ_HAS_IPV6  1
+#   undef PJ_HAS_IPV6
 #endif
 
 /**
@@ -393,7 +392,7 @@
  * @{
  *
  * This section contains macros that can set during PJLIB build process
- * to controll various aspects of the library.
+ * to control various aspects of the library.
  *
  * <b>Note</b>: the values in this page does NOT necessarily reflect to the
  * macro values during the build process.
@@ -554,7 +553,7 @@
 #endif
 
 /**
- * Colorfull terminal (for logging etc).
+ * Colorful terminal (for logging etc).
  *
  * Default: 1
  */
@@ -708,7 +707,7 @@
  * IMPORTANT: this is NOT a sentinel for "OS default" -- pass 0 (zero)
  * for that. To get the OS thread default stack size on every platform,
  * pass 0 as the stack_size argument to #pj_thread_create(); the OS
- * picks its default regardless of #PJ_THREAD_SET_STACK_SIZE.
+ * picks its default regardless of \c PJ_THREAD_SET_STACK_SIZE.
  *
  * Default: 8192.
  */
@@ -719,7 +718,7 @@
 
 /**
  * Keep pj_thread_local_set()/pj_thread_local_get() values in compiler
- * thread-local storage (#PJ_THREAD_LOCAL, i.e. __thread) rather than in
+ * thread-local storage (\c PJ_THREAD_LOCAL, i.e. __thread) rather than in
  * pthread keys. This applies to the POSIX implementation only (Windows
  * uses TlsAlloc() and is unaffected).
  *
@@ -903,7 +902,7 @@
 /**
  * Constants for declaring the maximum handles that can be supported by
  * a single IOQ framework. This constant might not be relevant to the 
- * underlying I/O queue impelementation, but still, developers should be 
+ * underlying I/O queue implementation, but still, developers should be 
  * aware of this constant, to make sure that the program will not break when
  * the underlying implementation changes.
  */
@@ -964,7 +963,7 @@
  * ioqueue, the PJ_IOQUEUE_KEY_FREE_DELAY macro specifies how long the
  * ioqueue key is kept in closing state before it can be reused.
  *
- * The value is in miliseconds.
+ * The value is in milliseconds.
  *
  * Default: 500 msec.
  */
@@ -1533,7 +1532,7 @@
 #endif
 
 
-/* Specify if JNI_OnLoad() will be defined in the library. If enabled,
+/** Specify if JNI_OnLoad() will be defined in the library. If enabled,
  * PJSIP will set the Java Virtual Machine (JVM) inside JNI_OnLoad().
  *
  * Since there can only be one JNI_OnLoad() in a library loaded from Java,
@@ -1583,9 +1582,15 @@
  * select ioqueue supports both backend under Windows, but IOCP
  * supports Win32 file I/O only.
  */
-#define PJ_FILE_IO_WIN32 0  /* Using Win32 file I/O  */
-#define PJ_FILE_IO_ANSI 1   /* Using ANSI C file I/O */
+#define PJ_FILE_IO_WIN32 0  /**< Using Win32 file I/O  */
+#define PJ_FILE_IO_ANSI 1   /**< Using ANSI C file I/O */
 
+/**
+ * Select the file I/O backend implementation: PJ_FILE_IO_WIN32 or
+ * PJ_FILE_IO_ANSI.
+ *
+ * Default: PJ_FILE_IO_WIN32 on Windows, otherwise PJ_FILE_IO_ANSI.
+ */
 #ifndef PJ_FILE_IO
 #   ifdef PJ_WIN32
 #       define PJ_FILE_IO   PJ_FILE_IO_WIN32
@@ -1911,6 +1916,11 @@
 
 PJ_BEGIN_DECL
 
+/**
+ * @addtogroup pj_config
+ * @{
+ */
+
 /** PJLIB version major number. */
 #define PJ_VERSION_NUM_MAJOR    2
 
@@ -1951,6 +1961,8 @@ PJ_DECL(const char*) pj_get_version(void);
  * Dump configuration to log with verbosity equal to info(3).
  */
 PJ_DECL(void) pj_dump_config(void);
+
+/** @} */
 
 PJ_END_DECL
 

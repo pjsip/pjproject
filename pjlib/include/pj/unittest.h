@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2024 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,7 +19,7 @@
 #define __PJ_UNITTEST_H__
 
 /**
- * @file testing.h
+ * @file unittest.h
  * @brief PJLIB unit testing framework
  */
 /**
@@ -348,6 +348,7 @@ typedef enum pj_test_case_flag
  */
 typedef struct pj_test_log_item
 {
+    /** List members. */
     PJ_DECL_LIST_MEMBER(struct pj_test_log_item);
 
     /** level */
@@ -388,6 +389,7 @@ typedef struct pj_test_case_param
  */
 typedef struct pj_test_case
 {
+    /** List members. */
     PJ_DECL_LIST_MEMBER(struct pj_test_case);
 
     /** Test name */
@@ -688,6 +690,8 @@ PJ_DECL(void) pj_test_get_stat(const pj_test_suite *suite, pj_test_stat *stat);
  * Display statistics to the log.
  * 
  * @param stat          The test statistics result.
+ * @param test_name     The name of the test, shown in the log.
+ * @param log_sender    The sender (THIS_FILE) of the log messages.
  */
 PJ_DECL(void) pj_test_display_stat(const pj_test_stat *stat, 
                                    const char *test_name,
@@ -695,7 +699,7 @@ PJ_DECL(void) pj_test_display_stat(const pj_test_stat *stat,
 
 /**
  * Display previously saved log messages in the test cases to logging.
- * Note that log messages emited during test case's run are only saved
+ * Note that log messages emitted during test case's run are only saved
  * when fifobuf of the test case is configured with a suitable buffer.
  * Also note that the test suite and test cases instances must be kept alive
  * in order to get and access the statistics or log messages.

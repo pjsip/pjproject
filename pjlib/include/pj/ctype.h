@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -134,7 +134,7 @@ PJ_INLINE(int) pj_toupper(unsigned char c) { return toupper(c); }
 PJ_INLINE(int) pj_isxdigit(unsigned char c){ return isxdigit(c); }
 
 /**
- * Array of hex digits, in lowerspace.
+ * Array of hex digits, in lowercase.
  */
 /*extern char pj_hex_digits[];*/
 #define pj_hex_digits   "0123456789abcdef"
