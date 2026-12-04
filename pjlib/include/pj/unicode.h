@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -62,6 +62,29 @@ PJ_DECL(wchar_t*) pj_ansi_to_unicode(const char *str, int len,
  */
 PJ_DECL(char*) pj_unicode_to_ansi(const wchar_t *wstr, pj_ssize_t len,
                                   char *buf, int buf_size);
+
+
+/**
+ * Convert Unicode string to ANSI string, shortening it to fit the buffer.
+ * Unlike #pj_unicode_to_ansi(), which returns an empty string when the
+ * result does not fit, this function cuts the result on a character
+ * boundary: the output is the longest prefix of the full conversion that
+ * ends on a code point boundary and fits in \a buf_size - 1 bytes. A
+ * surrogate pair is kept or dropped as a whole.
+ * The cost depends on \a buf_size, not on the input length.
+ *
+ * @param wstr              The Unicode string to be converted.
+ * @param len               The length of the input string, in elements.
+ *                          A negative value means up to the NUL
+ *                          terminator.
+ * @param buf               Buffer to hold the ANSI string output.
+ * @param buf_size          Size of the output buffer, must be at least 1.
+ *
+ * @return                  The ANSI string, NULL terminated, or NULL on
+ *                          invalid arguments.
+ */
+PJ_DECL(char*) pj_unicode_to_ansi_trunc(const wchar_t *wstr, pj_ssize_t len,
+                                        char *buf, int buf_size);
 
 
 #if defined(PJ_NATIVE_STRING_IS_UNICODE) && PJ_NATIVE_STRING_IS_UNICODE!=0

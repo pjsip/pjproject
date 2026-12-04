@@ -351,22 +351,8 @@ static void get_endpoint_name(IMMDevice *dev, char *buf, int size)
         SUCCEEDED(props->GetValue(wasapi_pkey_friendly_name, &v)) &&
         v.vt == VT_LPWSTR && v.pwszVal)
     {
-        int len = (int)wcslen(v.pwszVal);
-
-        /* The conversion yields nothing at all when the result does not fit,
-         * so trim the source to what does. Trim by one character at a time:
-         * dropping more than necessary can make two endpoints that share a
-         * prefix indistinguishable, and the name is what applications look
-         * devices up by.
-         */
-        while (len > 0 &&
-               WideCharToMultiByte(CP_ACP, 0, v.pwszVal, len, NULL, 0,
-                                   NULL, NULL) > size - 1)
-        {
-            --len;
-        }
-        if (len > 0)
-            pj_unicode_to_ansi(v.pwszVal, len, buf, size);
+        pj_unicode_to_ansi_trunc(v.pwszVal, (pj_ssize_t)wcslen(v.pwszVal),
+                                 buf, size);
     }
     PropVariantClear(&v);
     SAFE_RELEASE(props);

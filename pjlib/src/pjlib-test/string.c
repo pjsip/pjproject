@@ -24,6 +24,10 @@
 #include <pj/os.h>
 #include "test.h"
 
+#if defined(PJ_WIN32) && PJ_WIN32 != 0
+#   include <pj/unicode.h>
+#endif
+
 #define THIS_FILE       "string.c"
 
 /**
@@ -624,6 +628,93 @@ static int strxcat_test(void)
     return 0;
 }
 
+#if defined(PJ_WIN32) && PJ_WIN32 != 0
+/* Expected values come from the full conversion, so the test holds for
+ * any ANSI code page.
+ */
+#define FILL_OUT() (pj_memset(out, 'x', sizeof(out) - 1), \
+                    out[sizeof(out) - 1] = '\0')
+
+static int unicode_to_ansi_trunc_test(void)
+{
+    enum { SIZE = 16 };
+    static const wchar_t mixed[] = L"Ab\x00e9\x00fc \x3042\x30a2\x6f22"
+                                   L"\x5b57 \xd83c\xdfa7 z\x00df";
+    static const wchar_t emoji[] = L"\xd83c\xdfa7";
+    static const int ascii_len[] = { SIZE - 1, SIZE, SIZE + 1, 200 };
+    wchar_t ws[256];
+    char ascii[256], full[256], emoji_a[16], out[256], out2[256];
+    int i, n, size, full_len;
+
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ascii_len); ++i) {
+        for (n = 0; n < ascii_len[i]; ++n) {
+            ascii[n] = (char)('a' + n % 26);
+            ws[n] = (wchar_t)ascii[n];
+        }
+        ws[n] = 0;
+        FILL_OUT();
+        pj_unicode_to_ansi_trunc(ws, n, out, SIZE);
+        if (n > SIZE - 1)
+            n = SIZE - 1;
+        if ((int)strlen(out) != n || pj_memcmp(out, ascii, n) != 0)
+            return -400 - i;
+    }
+
+    pj_unicode_to_ansi(mixed, (pj_ssize_t)wcslen(mixed), full, sizeof(full));
+    full_len = (int)strlen(full);
+    for (size = 1; size <= 40; ++size) {
+        FILL_OUT();
+        pj_unicode_to_ansi_trunc(mixed, (pj_ssize_t)wcslen(mixed), out, size);
+        n = (int)strlen(out);
+        if (n > size - 1 || out[size] != 'x' || pj_memcmp(out, full, n) != 0)
+            return -410;
+        /* No code point needs more than 4 bytes in any ANSI code page */
+        if (n < full_len && size - 1 - n >= 4)
+            return -411;
+    }
+    if (n != full_len)
+        return -412;
+
+    for (i = 0; i < 2; ++i) {
+        size = i ? 8 : (int)sizeof(out);
+        FILL_OUT();
+        pj_unicode_to_ansi_trunc(mixed, (pj_ssize_t)wcslen(mixed), out,
+                                 size);
+        pj_memcpy(out2, out, sizeof(out));
+        FILL_OUT();
+        pj_unicode_to_ansi_trunc(mixed, -1, out, size);
+        if (strcmp(out, out2) != 0 || (i && (int)strlen(out) >= full_len))
+            return -440 - i;
+    }
+
+    pj_unicode_to_ansi(emoji, 2, emoji_a, sizeof(emoji_a));
+    for (n = 0; n < SIZE - 2; ++n)
+        ws[n] = L'a';
+    ws[n] = emoji[0];
+    ws[n + 1] = emoji[1];
+    FILL_OUT();
+    pj_unicode_to_ansi_trunc(ws, SIZE, out, SIZE);
+    n = (int)strlen(out);
+    if (n < SIZE - 2 || (int)strspn(out, "a") != SIZE - 2 ||
+        (n > SIZE - 2 && strcmp(out + SIZE - 2, emoji_a) != 0))
+    {
+        return -420;
+    }
+
+    FILL_OUT();
+    pj_unicode_to_ansi_trunc(L"", 0, out, SIZE);
+    if (out[0] != '\0')
+        return -430;
+    FILL_OUT();
+    pj_unicode_to_ansi_trunc(L"abc", 3, out, 1);
+    if (out[0] != '\0' || out[1] != 'x')
+        return -431;
+
+    return 0;
+}
+#undef FILL_OUT
+#endif
+
 int string_test(void)
 {
     const pj_str_t hello_world = { HELLO_WORLD, HELLO_WORLD_LEN };
@@ -774,6 +865,12 @@ int string_test(void)
     i = strxcat_test();
     if (i != 0)
         return i;
+
+#if defined(PJ_WIN32) && PJ_WIN32 != 0
+    i = unicode_to_ansi_trunc_test();
+    if (i != 0)
+        return i;
+#endif
 
     return 0;
 }
