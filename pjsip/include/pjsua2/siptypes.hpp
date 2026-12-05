@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2032 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2032-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -997,7 +997,7 @@ public:
     SipHeader();
 
     /**
-     * Initiaize from PJSIP header.
+     * Initialize from PJSIP header.
      */
     void fromPj(const pjsip_hdr *) PJSUA2_THROW(Error);
 
@@ -1007,7 +1007,7 @@ public:
     pjsip_generic_string_hdr &toPj() const;
 
 private:
-    /** Interal buffer for conversion to PJSIP header */
+    /** Internal buffer for conversion to PJSIP header */
     mutable pjsip_generic_string_hdr    pjHdr;
 };
 
@@ -1031,7 +1031,7 @@ struct SipMultipartPart
     SipMediaType        contentType;
 
     /**
-     * The body part of tthis multipart part.
+     * The body part of this multipart part.
      */
     string              body;
 
@@ -1039,7 +1039,7 @@ public:
     SipMultipartPart();
     
     /**
-     * Initiaize from PJSIP's pjsip_multipart_part.
+     * Initialize from PJSIP's pjsip_multipart_part.
      */
     void fromPj(const pjsip_multipart_part &prm) PJSUA2_THROW(Error);
 
@@ -1049,7 +1049,7 @@ public:
     pjsip_multipart_part& toPj() const;
 
 private:
-    /** Interal buffer for conversion to PJSIP pjsip_multipart_part */
+    /** Internal buffer for conversion to PJSIP pjsip_multipart_part */
     mutable pjsip_multipart_part        pjMpp;
     mutable pjsip_msg_body              pjMsgBody;
 };
@@ -1132,7 +1132,7 @@ public:
     bool isEmpty() const;
     
     /**
-     * Initiaize from PJSUA's pjsua_msg_data.
+     * Initialize from PJSUA's pjsua_msg_data.
      */
     void fromPj(const pjsua_msg_data &prm) PJSUA2_THROW(Error);
 

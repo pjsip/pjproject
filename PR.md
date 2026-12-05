@@ -10,7 +10,7 @@ undocumented public API, fixes spelling, and removes Doxygen pages that the site
 shows; their content moves to the site's hand-written pages. Part of
 pjsip/pjproject_docs#82.
 
-Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP, PJSUA-LIB.
+Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP, PJSUA-LIB, PJSUA2.
 
 ## Changes
 
@@ -190,6 +190,34 @@ Doxygen warnings for PJSIP: 259 before, 0 after.
 
 Doxygen warnings for PJSUA-LIB: 4 before, 0 after.
 
+### PJSUA2
+
+- **Deprecated API documented as available:** `DEPRECATED_FOR_TICKET_2232` (default 1)
+  compiles out `Endpoint::codecEnum()`, `videoCodecEnum()`, `mediaEnumPorts()`,
+  `AudDevManager::enumDev()`, `VidDevManager::enumDev()`, `Account::enumBuddies()`,
+  `findBuddy()` and their member lists, but Doxygen did not see the macro and documented
+  them next to their replacements. Those blocks now also test `!defined(DOXYGEN)`; the
+  build is unchanged, with the macro set either way.
+- **API that was missing from the reference:** the stream keep-alive members of
+  `StreamInfo` were inside an `#if` block that Doxygen saw as false; it now uses
+  `|| defined(DOXYGEN)`.
+- **Parameter documentation:** methods that take a parameter structure, such as
+  `Call::makeCall()`, `answer()`, `hangup()`, `sendInstantMessage()` and
+  `Account::sendRequest()`, documented its fields as `@param prm.field`, which Doxygen
+  rejects (about 75 warnings). Each now has one `@param prm` with the list of the fields
+  it uses, keeping the descriptions.
+- **Errors:** wrong parameter names in `VideoPlayer::createVideoPlayer()` and
+  `VideoRecorder::createVideoRecorder()`, whose file name was described as "the
+  filename to be played".
+- **Undocumented public API:** `fromPj()` and `toPj()` of four codec structures, and the
+  members of `ExtraAudioDevice`.
+- **`doxygen.hpp`:** the main page, which pointed to "The PJSIP Book", removed; the group
+  definitions stay.
+- **Spelling:** 32 fixes in the comments. Only comment text changes.
+
+Doxygen warnings for PJSUA2: 92 before, 0 after. With this, PJSIP's `doxygen.cfg`, which
+reads PJSIP, PJSUA-LIB and PJSUA2, gives no warnings.
+
 ## Remaining
 
 - PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
@@ -200,7 +228,8 @@ Doxygen warnings for PJSUA-LIB: 4 before, 0 after.
 
 - Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
   after.
-- PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP and PJSUA-LIB build with no new warnings (GNU build, Linux);
+- PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP, PJSUA-LIB and PJSUA2 build with no new
+  warnings (GNU build, Linux);
   the changed headers compile as C and C++.
 - docs.pjsip.org built against this branch: no new warnings, and the API reference shows
   the added API.

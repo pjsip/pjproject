@@ -117,7 +117,7 @@ struct OnTimerParam
     Token               userData;
 
     /**
-     * The interval of this timer, in miliseconds.
+     * The interval of this timer, in milliseconds.
      */
     unsigned            msecDelay;
 };
@@ -1367,7 +1367,7 @@ public:
     unsigned            ecOptions;
 
     /**
-     * Echo canceller tail length, in miliseconds. Setting this to zero
+     * Echo canceller tail length, in milliseconds. Setting this to zero
      * will disable echo cancellation.
      *
      * Default: PJSUA_DEFAULT_EC_TAIL_LEN
@@ -1412,7 +1412,7 @@ public:
     int                 jbMaxPre;
 
     /**
-     * Set maximum delay that can be accomodated by the jitter buffer msec.
+     * Set maximum delay that can be accommodated by the jitter buffer msec.
      *
      * Default: -1 (to use default stream settings, currently 500 msec)
      */
@@ -1602,7 +1602,7 @@ public:
 
     /**
      * Poll pjsua for events, and if necessary block the caller thread for
-     * the specified maximum interval (in miliseconds).
+     * the specified maximum interval (in milliseconds).
      *
      * Application doesn't normally need to call this function if it has
      * configured worker thread (\a thread_cnt field) in pjsua_config
@@ -1614,7 +1614,7 @@ public:
      * that calls libCreate()), this function will also scan and run any
      * pending jobs in the list.
      *
-     * @param msec_timeout Maximum time to wait, in miliseconds.
+     * @param msec_timeout Maximum time to wait, in milliseconds.
      *
      * @return          The number of events that have been handled during the
      *                  poll. Negative value indicates error, and application
@@ -1625,7 +1625,7 @@ public:
     /**
      * Destroy pjsua. Application is recommended to perform graceful shutdown
      * before calling this function (such as unregister the account from the
-     * SIP server, terminate presense subscription, and hangup active calls),
+     * SIP server, terminate presence subscription, and hangup active calls),
      * however, this function will do all of these if it finds there are
      * active sessions that need to be terminated. This function will
      * block for few seconds to wait for replies from remote. If another
@@ -1988,7 +1988,7 @@ public:
      */
     unsigned mediaActivePorts() const;
 
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use mediaEnumPorts2() instead. This function is
      * not safe in multithreaded environment.
@@ -2032,7 +2032,7 @@ public:
      * Codec management operations
      */
 
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use codecEnum2() instead. This function is not
      * safe in multithreaded environment.
@@ -2085,7 +2085,7 @@ public:
     void codecSetParam(const string &codec_id,
                        const CodecParam param) PJSUA2_THROW(Error);
 
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use videoCodecEnum2() instead. This function is
      * not safe in multithreaded environment.
@@ -2360,13 +2360,13 @@ private:
     LogWriter                   *writer;        // Custom writer, if any
     AudDevManager               *audioDevMgr;
     VidDevManager               *videoDevMgr;
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     CodecInfoVector              codecInfoList;
     CodecInfoVector              videoCodecInfoList;
 #endif
     std::map<pj_thread_t*, pj_thread_desc*> threadDescMap;
     pj_mutex_t                  *threadDescMutex;
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     AudioMediaVector             mediaList;
     pj_mutex_t                  *mediaListMutex;
 #endif

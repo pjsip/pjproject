@@ -234,7 +234,7 @@ public:
 
 
 /**
- * This structure describes media transport informations. It corresponds to the
+ * This structure describes media transport information. It corresponds to the
  * pjmedia_transport_info structure. The address name field can be empty string
  * if the address in the pjmedia_transport_info is invalid.
  */
@@ -262,7 +262,7 @@ struct MediaTransportInfo
 
     /**
      * Remote address where RTCP originated from. This can be empty string if 
-     * no data is recevied from the remote.
+     * no data is received from the remote.
      */
     SocketAddress   srcRtcpName;
     
@@ -689,7 +689,8 @@ struct StreamInfo
      */
     pjmedia_jb_discard_algo jbDiscardAlgo;
 
-#if defined(PJMEDIA_STREAM_ENABLE_KA) && PJMEDIA_STREAM_ENABLE_KA!=0
+#if (defined(PJMEDIA_STREAM_ENABLE_KA) && PJMEDIA_STREAM_ENABLE_KA!=0) || \
+    defined(DOXYGEN)
     /**
      * Stream keep-alive and NAT hole punch (see #PJMEDIA_STREAM_ENABLE_KA) is
      * enabled?
@@ -1766,9 +1767,10 @@ public:
      *
      * @param dst_uri       URI to be put in the To header (normally is the same
      *                      as the target URI).
-     * @param prm.opt       Optional call setting.
-     * @param prm.txOption  Optional headers etc to be added to outgoing INVITE
-     *                      request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a opt: Optional call setting.
+     *                      - \a txOption: Optional headers etc to be added to
+     *                        outgoing INVITE request.
      */
     void makeCall(const string &dst_uri, const CallOpParam &prm)
                   PJSUA2_THROW(Error);
@@ -1793,14 +1795,16 @@ public:
      *    has no SDP offer, the default call setting then becomes the applied
      *    one, and a call setting supplied later is ignored.
      *
-     * @param prm.opt       Optional call setting.
-     * @param prm.statusCode   Status code, (>= PJSIP_SC_TRYING (100)).
-     * @param prm.reason    Optional reason phrase. If empty, default text
-     *                      will be used.
-     * @param prm.txOption  Optional list of headers etc to be added to outgoing
-     *                      response message. Note that this message data will
-     *                      be persistent in all next answers/responses for this
-     *                      INVITE request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a opt: Optional call setting.
+     *                      - \a statusCode: Status code, (>= PJSIP_SC_TRYING
+     *                        (100)).
+     *                      - \a reason: Optional reason phrase. If empty,
+     *                        default text will be used.
+     *                      - \a txOption: Optional list of headers etc to be
+     *                        added to outgoing response message. Note that
+     *                        this message data will be persistent in all next
+     *                        answers/responses for this INVITE request.
      */
     void answer(const CallOpParam &prm) PJSUA2_THROW(Error);
     
@@ -1821,15 +1825,15 @@ public:
      * call not answered yet; another call's wait goes on, up to the STUN
      * timeout.
      *
-     * @param prm.statusCode
-     *                      Optional status code to be sent when we're rejecting
-     *                      incoming call. If the value is zero, "603/Decline"
-     *                      will be sent.
-     * @param prm.reason    Optional reason phrase to be sent when we're
-     *                      rejecting incoming call. If empty, default text
-     *                      will be used.
-     * @param prm.txOption  Optional list of headers etc to be added to outgoing
-     *                      request/response message.
+     * @param prm           The parameters; this function uses:
+     *                      - \a statusCode: Optional status code to be sent
+     *                        when we're rejecting incoming call. If the value
+     *                        is zero, "603/Decline" will be sent.
+     *                      - \a reason: Optional reason phrase to be sent
+     *                        when we're rejecting incoming call. If empty,
+     *                        default text will be used.
+     *                      - \a txOption: Optional list of headers etc to be
+     *                        added to outgoing request/response message.
      */
     void hangup(const CallOpParam &prm) PJSUA2_THROW(Error);
     
@@ -1861,10 +1865,12 @@ public:
      * \a onCallMediaState() callback, which inform the application that
      * the media state of the call has changed.
      *
-     * @param prm.options   Bitmask of pjsua_call_flag constants. Currently,
-     *                      only the flag PJSUA_CALL_UPDATE_CONTACT can be used.
-     * @param prm.txOption  Optional message components to be sent with
-     *                      the request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a options: Bitmask of pjsua_call_flag
+     *                        constants. Currently, only the flag
+     *                        PJSUA_CALL_UPDATE_CONTACT can be used.
+     *                      - \a txOption: Optional message components to be
+     *                        sent with the request.
      */
     void setHold(const CallOpParam &prm) PJSUA2_THROW(Error);
     
@@ -1874,22 +1880,25 @@ public:
      * \a onCallMediaState() callback, which inform the application that
      * the media state of the call has changed.
      *
-     * @param prm.opt       Optional call setting, if empty, the current call
-     *                      setting will remain unchanged.
-     * @param prm.opt.flag  Bitmask of pjsua_call_flag constants. Specifying
-     *                      PJSUA_CALL_UNHOLD here will release call hold.
-     * @param prm.txOption  Optional message components to be sent with
-     *                      the request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a opt: Optional call setting, if empty, the
+     *                        current call setting will remain unchanged.
+     *                      - \a opt.flag: Bitmask of pjsua_call_flag
+     *                        constants. Specifying PJSUA_CALL_UNHOLD here
+     *                        will release call hold.
+     *                      - \a txOption: Optional message components to be
+     *                        sent with the request.
      */
     void reinvite(const CallOpParam &prm) PJSUA2_THROW(Error);
     
     /**
      * Send UPDATE request.
      *
-     * @param prm.opt       Optional call setting, if empty, the current call
-     *                      setting will remain unchanged.
-     * @param prm.txOption  Optional message components to be sent with
-     *                      the request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a opt: Optional call setting, if empty, the
+     *                        current call setting will remain unchanged.
+     *                      - \a txOption: Optional message components to be
+     *                        sent with the request.
      */
     void update(const CallOpParam &prm) PJSUA2_THROW(Error);
     
@@ -1905,8 +1914,9 @@ public:
      *
      * @param dest          URI of new target to be contacted. The URI may be
      *                      in name address or addr-spec format.
-     * @param prm.txOption  Optional message components to be sent with
-     *                      the request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a txOption: Optional message components to be
+     *                        sent with the request.
      */
     void xfer(const string &dest, const CallOpParam &prm) PJSUA2_THROW(Error);
 
@@ -1917,13 +1927,13 @@ public:
      * the call with us with the new call from the REFER recipient.
      *
      * @param dest_call     The call to be replaced.
-     * @param prm.options   Application may specify
-     *                      PJSUA_XFER_NO_REQUIRE_REPLACES to suppress the 
-     *                      inclusion of "Require: replaces" in
-     *                      the outgoing INVITE request created by the REFER
-     *                      request.
-     * @param prm.txOption  Optional message components to be sent with
-     *                      the request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a options: Application may specify
+     *                        PJSUA_XFER_NO_REQUIRE_REPLACES to suppress the
+     *                        inclusion of "Require: replaces" in the outgoing
+     *                        INVITE request created by the REFER request.
+     *                      - \a txOption: Optional message components to be
+     *                        sent with the request.
      */
     void xferReplaces(const Call& dest_call,
                       const CallOpParam &prm) PJSUA2_THROW(Error);
@@ -1977,14 +1987,14 @@ public:
     /**
      * Send instant messaging inside INVITE session.
      *
-     * @param prm.contentType
-     *                      MIME type.
-     * @param prm.content   The message content.
-     * @param prm.txOption  Optional list of headers etc to be included in
-     *                      outgoing request. The body descriptor in the
-     *                      txOption is ignored.
-     * @param prm.userData  Optional user data, which will be given back when
-     *                      the IM callback is called.
+     * @param prm           The parameters; this function uses:
+     *                      - \a contentType: MIME type.
+     *                      - \a content: The message content.
+     *                      - \a txOption: Optional list of headers etc to be
+     *                        included in outgoing request. The body
+     *                        descriptor in the txOption is ignored.
+     *                      - \a userData: Optional user data, which will be
+     *                        given back when the IM callback is called.
      */
     void sendInstantMessage(const SendInstantMessageParam& prm)
                             PJSUA2_THROW(Error);
@@ -1992,10 +2002,11 @@ public:
     /**
      * Send IM typing indication inside INVITE session.
      *
-     * @param prm.isTyping  True to indicate to remote that local person is
-     *                      currently typing an IM.
-     * @param prm.txOption  Optional list of headers etc to be included in
-     *                      outgoing request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a isTyping: True to indicate to remote that
+     *                        local person is currently typing an IM.
+     *                      - \a txOption: Optional list of headers etc to be
+     *                        included in outgoing request.
      */
     void sendTypingIndication(const SendTypingIndicationParam &prm)
          PJSUA2_THROW(Error);
@@ -2006,9 +2017,10 @@ public:
      * requests which would change the invite session's state, such as
      * re-INVITE, UPDATE, PRACK, and BYE.
      *
-     * @param prm.method    SIP method of the request.
-     * @param prm.txOption  Optional message body and/or list of headers to be
-     *                      included in outgoing request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a method: SIP method of the request.
+     *                      - \a txOption: Optional message body and/or list
+     *                        of headers to be included in outgoing request.
      */
     void sendRequest(const CallSendRequestParam &prm) PJSUA2_THROW(Error);
     
@@ -2121,7 +2133,7 @@ public:
                                            PJSUA2_THROW(Error);
 
     /**
-     * Internal function (callled by Endpoint( to process update to call
+     * Internal function (called by Endpoint) to process update to call
      * medias when call media state changes.
      */
     void processMediaUpdate(OnCallMediaStateParam &prm);
