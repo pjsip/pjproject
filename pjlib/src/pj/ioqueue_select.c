@@ -972,7 +972,7 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
 #endif
     int nfds;
     int i, count, event_cnt, processed_cnt;
-    pj_ioqueue_key_t *h;
+    pj_ioqueue_key_t *h, *next_poll = NULL;
     enum { MAX_EVENTS = PJ_IOQUEUE_MAX_CAND_EVENTS };
     struct event
     {
@@ -1115,6 +1115,17 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
             ++event_cnt;
         }
 #endif
+
+        if (!next_poll && event_cnt >= PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL)
+            next_poll = h->next;
+    }
+
+    /* When the dispatch budget is full, start the next scan after this
+     * batch so continuously ready sockets cannot starve the rest.
+     */
+    if (next_poll && next_poll != &ioqueue->active_list) {
+        pj_list_erase(&ioqueue->active_list);
+        pj_list_insert_before(next_poll, &ioqueue->active_list);
     }
 
     for (i=0; i<event_cnt; ++i) {

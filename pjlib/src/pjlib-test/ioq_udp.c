@@ -1192,6 +1192,127 @@ on_error:
     return -1;
 }
 
+
+#if PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_SELECT && \
+    PJ_IOQUEUE_MAX_HANDLES > PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL
+
+typedef struct fair_poll_socket
+{
+    pj_ioqueue_key_t *key;
+    pj_ioqueue_op_key_t read_op;
+    pj_status_t rearm_status;
+    unsigned reads;
+    char data;
+} fair_poll_socket;
+
+static void fair_poll_read(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
+                           pj_ssize_t bytes_read)
+{
+    fair_poll_socket *socket = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
+    pj_ssize_t size = sizeof(socket->data);
+
+    if (bytes_read == sizeof(socket->data))
+        ++socket->reads;
+    socket->rearm_status = pj_ioqueue_recv(key, op_key, &socket->data, &size,
+                                          PJ_IOQUEUE_ALWAYS_ASYNC);
+}
+
+static int fair_poll_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { SOCKET_COUNT = PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL + 1 };
+    const pj_str_t loopback = pj_str("127.0.0.1");
+    const pj_time_val poll_timeout = {0, 100};
+    pj_pool_t *pool = pj_pool_create(mem, "fair_poll", 4096, 4096, NULL);
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_sock_t sender = PJ_INVALID_SOCKET;
+    pj_sock_t receiver = PJ_INVALID_SOCKET;
+    fair_poll_socket *sockets;
+    pj_ioqueue_callback callback;
+    int i, packet, result = -1;
+
+    if (!pool)
+        return result;
+
+    sockets = (fair_poll_socket*)pj_pool_calloc(pool, SOCKET_COUNT,
+                                               sizeof(*sockets));
+    if (!sockets || pj_ioqueue_create2(pool, SOCKET_COUNT, cfg, &ioqueue) !=
+                    PJ_SUCCESS)
+        goto cleanup;
+
+    if (pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sender) != PJ_SUCCESS)
+        goto cleanup;
+
+    pj_bzero(&callback, sizeof(callback));
+    callback.on_read_complete = &fair_poll_read;
+
+    for (i = 0; i < SOCKET_COUNT; ++i) {
+        pj_sockaddr_in address;
+        int address_size = sizeof(address);
+        fair_poll_socket *socket = &sockets[i];
+        pj_ssize_t size = sizeof(socket->data);
+
+        if (pj_sockaddr_in_init(&address, &loopback, 0) != PJ_SUCCESS ||
+            pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &receiver) !=
+            PJ_SUCCESS ||
+            pj_sock_bind(receiver, &address, address_size) != PJ_SUCCESS ||
+            pj_sock_getsockname(receiver, &address, &address_size) !=
+            PJ_SUCCESS ||
+            pj_ioqueue_register_sock(pool, ioqueue, receiver, socket, &callback,
+                                     &socket->key) != PJ_SUCCESS)
+        {
+            goto cleanup;
+        }
+
+        receiver = PJ_INVALID_SOCKET;
+        pj_ioqueue_op_key_init(&socket->read_op, sizeof(socket->read_op));
+        socket->rearm_status = pj_ioqueue_recv(socket->key, &socket->read_op,
+                                             &socket->data, &size,
+                                             PJ_IOQUEUE_ALWAYS_ASYNC);
+        if (socket->rearm_status != PJ_EPENDING)
+            goto cleanup;
+
+        /* Keep the same sockets ready even after the first poll. */
+        for (packet = 0; packet < 2; ++packet) {
+            size = sizeof(socket->data);
+            if (pj_sock_sendto(sender, &socket->data, &size, 0, &address,
+                               address_size) != PJ_SUCCESS)
+            {
+                goto cleanup;
+            }
+        }
+    }
+
+    pj_ioqueue_poll(ioqueue, &poll_timeout);
+    pj_ioqueue_poll(ioqueue, &poll_timeout);
+
+    for (i = 0; i < SOCKET_COUNT; ++i) {
+        if (sockets[i].reads == 0 || sockets[i].rearm_status != PJ_EPENDING) {
+            PJ_LOG(1, (THIS_FILE, "ready socket %d of %d was not serviced",
+                       i + 1, SOCKET_COUNT));
+            goto cleanup;
+        }
+    }
+    result = 0;
+
+cleanup:
+    if (receiver != PJ_INVALID_SOCKET)
+        pj_sock_close(receiver);
+    if (sender != PJ_INVALID_SOCKET)
+        pj_sock_close(sender);
+    if (sockets) {
+        for (i = 0; i < SOCKET_COUNT; ++i) {
+            if (sockets[i].key)
+                pj_ioqueue_unregister(sockets[i].key);
+        }
+    }
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return result;
+}
+
+#endif
+
 static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
 {
     int status;
@@ -1215,6 +1336,12 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
         return status;
     }
     PJ_LOG(3, (THIS_FILE, "....unregister test ok"));
+
+#if PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_SELECT && \
+    PJ_IOQUEUE_MAX_HANDLES > PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL
+    if ((status = fair_poll_test(cfg)) != 0)
+        return status;
+#endif
 
     if ((status=many_handles_test(cfg)) != 0) {
         return status;
