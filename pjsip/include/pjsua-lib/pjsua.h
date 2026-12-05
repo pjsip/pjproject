@@ -61,8 +61,6 @@ PJ_BEGIN_DECL
  * @brief Very high level API for constructing SIP UA applications.
  * @{
  *
- * @section pjsua_api_intro A SIP User Agent API for C/C++
- *
  * PJSUA API is very high level API for constructing SIP multimedia user agent
  * applications. It wraps together the signaling and media functionalities
  * into an easy to use call API, provides account management, buddy
@@ -70,41 +68,10 @@ PJ_BEGIN_DECL
  * features such as conferencing, file streaming, local playback,
  * voice recording, and so on.
  *
- * @subsection pjsua_for_c_cpp C/C++ Binding
- * Application must link with <b>pjsua-lib</b> to use this API. In addition,
- * this library depends on the following libraries:
- *  - <b>pjsip-ua</b>, 
- *  - <b>pjsip-simple</b>, 
- *  - <b>pjsip-core</b>, 
- *  - <b>pjmedia</b>,
- *  - <b>pjmedia-codec</b>, 
- *  - <b>pjlib-util</b>, and
- *  - <b>pjlib</b>, 
- *
- * so application must also link with these libraries as well. For more 
- * information, please refer to 
- * <A HREF="http://www.pjsip.org/using.htm">Getting Started with PJSIP</A>
- * page.
- *
- * @section pjsua_samples
- *
- * Few samples are provided:
- *
-  - Simple pjsua app: \src{pjsip-apps/src/samples/simple_pjsua.c} \n
-    Very simple SIP User Agent with registration, call, and media, using
-    PJSUA-API, all in under 200 lines of code.
-
-  - Pjsua app: \srcdir{pjsip-apps/src/pjsua/} \n
-    This is the reference implementation for PJSIP and PJMEDIA.
-    PJSUA is a console based application, designed to be simple enough
-    to be readble, but powerful enough to demonstrate all features
-    available in PJSIP and PJMEDIA.\n
-
- * @section root_using_pjsua_lib Using PJSUA API
- *
- * Please refer to @ref PJSUA_LIB_BASE on how to create and initialize the API.
- * And then see the Modules on the bottom of this page for more information
- * about specific subject.
+ * Application must link with <b>pjsua-lib</b> and the libraries it is built
+ * on. Please refer to @ref PJSUA_LIB_BASE on how to create and initialize
+ * the API. The key concepts, a complete program and the samples are in
+ * https://docs.pjsip.org/en/latest/api/pjsua-lib/index.html .
  */ 
 
 
@@ -141,57 +108,9 @@ PJ_BEGIN_DECL
  * #pjsua_init(). This function takes several optional configuration settings 
  * in the argument, if application wants to set them.
  *
- * @subsubsection init_pjsua_lib_c_cpp PJSUA-LIB Initialization (in C)
- * Sample code to initialize PJSUA in C code:
- \code
-
- #include <pjsua-lib/pjsua.h>
-
- #define THIS_FILE  __FILE__
-
- static pj_status_t app_init(void)
- {
-    pjsua_config         ua_cfg;
-    pjsua_logging_config log_cfg;
-    pjsua_media_config   media_cfg;
-    pj_status_t status;
-
-    // Must create pjsua before anything else!
-    status = pjsua_create();
-    if (status != PJ_SUCCESS) {
-        pjsua_perror(THIS_FILE, "Error initializing pjsua", status);
-        return status;
-    }
-
-    // Initialize configs with default settings.
-    pjsua_config_default(&ua_cfg);
-    pjsua_logging_config_default(&log_cfg);
-    pjsua_media_config_default(&media_cfg);
-
-    // At the very least, application would want to override
-    // the call callbacks in pjsua_config:
-    ua_cfg.cb.on_incoming_call = ...
-    ua_cfg.cb.on_call_state = ..
-    ...
-
-    // Customize other settings (or initialize them from application specific
-    // configuration file):
-    ...
-
-    // Initialize pjsua
-    status = pjsua_init(&ua_cfg, &log_cfg, &media_cfg);
-    if (status != PJ_SUCCESS) {
-          pjsua_perror(THIS_FILE, "Error initializing pjsua", status);
-          return status;
-    }
-    .
-    ...
- }
- \endcode
+ * A complete program is in
+ * https://docs.pjsip.org/en/latest/api/pjsua-lib/using.html .
  *
- *
-
-
  * @subsection other_init_pjsua_lib Other Initialization
  *
  * After PJSUA is initialized with #pjsua_init(), application will normally
@@ -220,33 +139,6 @@ PJ_BEGIN_DECL
  * Most settings can be changed during run-time. For example, application
  * may add, modify, or delete accounts, buddies, or change media settings
  * during run-time.
- *
- * @subsubsection starting_pjsua_lib_c C Example for Starting PJSUA
- * Sample code:
- \code
- static pj_status_t app_run(void)
- {
-    pj_status_t status;
-
-    // Start pjsua
-    status = pjsua_start();
-    if (status != PJ_SUCCESS) {
-        pjsua_destroy();
-        pjsua_perror(THIS_FILE, "Error starting pjsua", status);
-        return status;
-    }
-
-    // Run application loop
-    while (1) {
-        char choice[10];
-        
-        printf("Select menu: ");
-        fgets(choice, sizeof(choice), stdin);
-        ...
-    }
- }
- \endcode
-
  */
 
 /** Constant to identify invalid ID for all sorts of IDs. */
@@ -1681,7 +1573,7 @@ typedef struct pjsua_callback
      *                      this callback is the final status.
      * @param p_cont        Initially will be set to non-zero, application
      *                      can set this to FALSE if it no longer wants
-     *                      to receie further notification (for example,
+     *                      to receive further notification (for example,
      *                      after it hangs up the call).
      */
     void (*on_call_transfer_status)(pjsua_call_id call_id,
@@ -2087,7 +1979,7 @@ typedef struct pjsua_callback
      * See also \a on_pager2() callback for the version with \a pjsip_rx_data
      * passed as one of the argument.
      *
-     * @param call_id       Containts the ID of the call where the IM was
+     * @param call_id       Contains the ID of the call where the IM was
      *                      sent, or PJSUA_INVALID_ID if the IM was sent
      *                      outside call context.
      * @param from          URI of the sender.
@@ -2104,7 +1996,7 @@ typedef struct pjsua_callback
      * This is the alternative version of the \a on_pager() callback with
      * \a pjsip_rx_data argument.
      *
-     * @param call_id       Containts the ID of the call where the IM was
+     * @param call_id       Contains the ID of the call where the IM was
      *                      sent, or PJSUA_INVALID_ID if the IM was sent
      *                      outside call context.
      * @param from          URI of the sender.
@@ -2125,7 +2017,7 @@ typedef struct pjsua_callback
      * request. See also on_pager_status2() callback for the version with
      * \a pjsip_rx_data in the argument list.
      *
-     * @param call_id       Containts the ID of the call where the IM was
+     * @param call_id       Contains the ID of the call where the IM was
      *                      sent, or PJSUA_INVALID_ID if the IM was sent
      *                      outside call context.
      * @param to            Destination URI.
@@ -2146,7 +2038,7 @@ typedef struct pjsua_callback
      * Notify application about the delivery status of outgoing pager
      * request.
      *
-     * @param call_id       Containts the ID of the call where the IM was
+     * @param call_id       Contains the ID of the call where the IM was
      *                      sent, or PJSUA_INVALID_ID if the IM was sent
      *                      outside call context.
      * @param to            Destination URI.
@@ -2175,7 +2067,7 @@ typedef struct pjsua_callback
     /**
      * Notify application about typing indication.
      *
-     * @param call_id       Containts the ID of the call where the IM was
+     * @param call_id       Contains the ID of the call where the IM was
      *                      sent, or PJSUA_INVALID_ID if the IM was sent
      *                      outside call context.
      * @param from          URI of the sender.
@@ -2191,7 +2083,7 @@ typedef struct pjsua_callback
     /**
      * Notify application about typing indication.
      *
-     * @param call_id       Containts the ID of the call where the IM was
+     * @param call_id       Contains the ID of the call where the IM was
      *                      sent, or PJSUA_INVALID_ID if the IM was sent
      *                      outside call context.
      * @param from          URI of the sender.
@@ -2384,7 +2276,7 @@ typedef struct pjsua_callback
      * This callback is called before SRTP media transport is created.
      * Application can modify the SRTP setting \a srtp_opt to specify
      * the cryptos & keys and keying methods which are going to be used.
-     * Note that only some fields of pjmedia_srtp_setting can be overriden
+     * Note that only some fields of pjmedia_srtp_setting can be overridden
      * from this callback, i.e: "crypto_count", "crypto", "keying_count",
      * "keying", and "use" (only for initial INVITE), any modification in
      * other fields will be ignored.
@@ -2413,7 +2305,7 @@ typedef struct pjsua_callback
      *
      * @param rdata     The incoming message.
      * @param acc_id    On input, initial account ID calculated automatically
-     *                  by the library. On output, the account ID prefered
+     *                  by the library. On output, the account ID preferred
      *                  by application to handle the incoming message.
      */
     void (*on_acc_find_for_incoming)(const pjsip_rx_data *rdata,
@@ -2859,7 +2751,7 @@ typedef struct pjsua_config
      * Note: the callback will not be invoked and 481/"No account to handle" response
      * will be sent if this is enabled but no account is configured.
      * 
-     * See also \a mwi_enabled field #on pjsua_acc_config.
+     * See also the \a mwi_enabled field of #pjsua_acc_config.
      *
      * Default: PJ_TRUE
      *
@@ -3236,7 +3128,7 @@ PJ_DECL(pj_status_t) pjsua_start(void);
 /**
  * Destroy pjsua. Application is recommended to perform graceful shutdown
  * before calling this function (such as unregister the account from the SIP 
- * server, terminate presense subscription, and hangup active calls), however,
+ * server, terminate presence subscription, and hangup active calls), however,
  * this function will do all of these if it finds there are active sessions
  * that need to be terminated. This function will approximately block for
  * one second to wait for replies from remote. If another thread is creating
@@ -3273,13 +3165,13 @@ PJ_DECL(pj_status_t) pjsua_destroy2(unsigned flags);
 
 /**
  * Poll pjsua for events, and if necessary block the caller thread for
- * the specified maximum interval (in miliseconds).
+ * the specified maximum interval (in milliseconds).
  *
  * Application doesn't normally need to call this function if it has
  * configured worker thread (\a thread_cnt field) in pjsua_config structure,
  * because polling then will be done by these worker threads instead.
  *
- * @param msec_timeout  Maximum time to wait, in miliseconds.
+ * @param msec_timeout  Maximum time to wait, in milliseconds.
  *
  * @return  The number of events that have been handled during the
  *          poll. Negative value indicates error, and application
@@ -3433,7 +3325,7 @@ typedef struct pjsua_ip_change_acc_cfg
 {    
     /**
      * Shutdown the transport used for account registration. If this is set to
-     * PJ_TRUE, the transport will be shutdown altough it's used by multiple
+     * PJ_TRUE, the transport will be shutdown although it's used by multiple
      * account. Shutdown transport will be followed by re-Registration if
      * pjsua_acc_config.allow_contact_rewrite is enabled.
      *
@@ -4620,7 +4512,7 @@ typedef struct pjsua_acc_config
      * for this account. This will only affect REGISTER requests and
      * will be appended after \a contact_params;
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -4631,7 +4523,7 @@ typedef struct pjsua_acc_config
      * for this account. This will only affect REGISTER requests and
      * will be appended after \a contact_uri_params;
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -4710,7 +4602,7 @@ typedef struct pjsua_acc_config
      * messages sent on behalf of this account, including but not limited to
      * REGISTER, INVITE, and SUBCRIBE requests or responses.
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -4722,7 +4614,7 @@ typedef struct pjsua_acc_config
      * messages sent on behalf of this account, including but not limited to
      * REGISTER, INVITE, and SUBCRIBE requests or responses.
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -4948,7 +4840,7 @@ typedef struct pjsua_acc_config
      * Control the use of SIP outbound feature. SIP outbound is described in
      * RFC 5626 to enable proxies or registrar to send inbound requests back
      * to UA using the same connection initiated by the UA for its
-     * registration. This feature is highly useful in NAT-ed deployemtns,
+     * registration. This feature is highly useful in NAT-ed deployments,
      * hence it is enabled by default.
      *
      * Note: currently SIP outbound can only be used with TCP and TLS
@@ -5152,8 +5044,9 @@ typedef struct pjsua_acc_config
      * both outbound and account proxies) and UDP affinity is enabled,
      * the configured proxies may still appear in REGISTER routing
      * alongside the affinity pin, partially defeating the
-     * reg_use_proxy=0 intent. Use the default #PJSUA_REG_USE_ALL_PROXY
-     * with UDP affinity if this matters.
+     * reg_use_proxy=0 intent. Use the default reg_use_proxy, 3
+     * (#PJSUA_REG_USE_OUTBOUND_PROXY | #PJSUA_REG_USE_ACC_PROXY), with UDP
+     * affinity if this matters.
      *
      * See \issue{4964} for the design (motivation, trust model, lifecycle).
      *
@@ -5302,7 +5195,7 @@ typedef struct pjsua_acc_config
     unsigned         reg_first_retry_interval;
 
     /**
-     * This specifies maximum randomized value to be added/substracted
+     * This specifies maximum randomized value to be added/subtracted
      * to/from the registration retry interval specified in \a
      * reg_retry_interval and \a reg_first_retry_interval, in second.
      * This is useful to avoid all clients re-registering at the same time.
@@ -5339,7 +5232,8 @@ typedef struct pjsua_acc_config
      */
     unsigned         reg_use_proxy;
 
-#if defined(PJMEDIA_STREAM_ENABLE_KA) && (PJMEDIA_STREAM_ENABLE_KA != 0)
+#if (defined(PJMEDIA_STREAM_ENABLE_KA) && (PJMEDIA_STREAM_ENABLE_KA != 0)) || \
+    defined(DOXYGEN)
     /**
      * Specify whether stream keep-alive and NAT hole punching with
      * non-codec-VAD mechanism (see @ref PJMEDIA_STREAM_ENABLE_KA) is enabled
@@ -5450,7 +5344,7 @@ typedef struct pjsua_acc_config
     * will be responded to immediately with SIP 200 OK (legacy behavior).
     *
     * If set to PJ_FALSE, incoming MESSAGE requests will create UAS
-    * transactions supporting explicit responses and defering responses.
+    * transactions supporting explicit responses and deferring responses.
     *
     * The application may either respond immediately in the on_pager() or
     * on_pager2() callbacks by using pjsua_acc_send_response(), or defer the
@@ -5838,7 +5732,7 @@ PJ_DECL(pj_status_t) pjsua_acc_get_config(pjsua_acc_id acc_id,
 /**
  * Modify account configuration setting. This function may trigger
  * unregistration (of old account setting) and re-registration (of the new
- * account setting), e.g: changing account ID, credential, registar, or
+ * account setting), e.g: changing account ID, credential, registrar, or
  * proxy setting.
  *
  * Note:
@@ -6002,7 +5896,7 @@ PJ_DECL(pj_status_t) pjsua_enum_accs(pjsua_acc_id ids[],
 
 
 /**
- * Enumerate account informations.
+ * Enumerate account information.
  *
  * @param info          Array of account infos to be initialized.
  * @param count         In input, specifies the maximum number of elements.
@@ -8104,7 +7998,7 @@ PJ_DECL(pj_status_t) pjsua_buddy_set_user_data(pjsua_buddy_id buddy_id,
 
 
 /**
- * Get the user data associated with the budy object.
+ * Get the user data associated with the buddy object.
  *
  * @param buddy_id      The buddy identification.
  *
@@ -8350,23 +8244,8 @@ PJ_DECL(pj_status_t) pjsua_im_typing(pjsua_acc_id acc_id,
  * call to #pjsua_conf_connect(), this time inverting the source and 
  * destination slots in the parameter.
  *
- * For example, to stream a WAV file to remote call, application may use
- * the following steps:
- *
- \code
-  
-  pj_status_t stream_to_call( pjsua_call_id call_id )
-  {
-     pjsua_player_id player_id;
-     
-     status = pjsua_player_create("mysong.wav", 0, &player_id);
-     if (status != PJ_SUCCESS)
-        return status;
-
-     status = pjsua_conf_connect( pjsua_player_get_conf_port(),
-                                  pjsua_call_get_conf_port() );
-  }
- \endcode
+ * For an example, see
+ * https://docs.pjsip.org/en/latest/api/pjsua-lib/features.html .
  *
  *
  * Other features of PJSUA media:
@@ -8376,7 +8255,7 @@ PJ_DECL(pj_status_t) pjsua_im_typing(pjsua_acc_id acc_id,
  *  - the media termination may have different clock rates, and resampling
  *    will be done automatically by conference bridge.
  *  - media terminations may also have different frame time; the
- *    conference bridge will perform the necessary bufferring to adjust
+ *    conference bridge will perform the necessary buffering to adjust
  *    the difference between terminations.
  *  - interconnections are removed automatically when media termination
  *    is removed from the bridge.
@@ -8711,7 +8590,7 @@ struct pjsua_media_config
     unsigned            ec_options;
 
     /**
-     * Echo canceller tail length, in miliseconds.
+     * Echo canceller tail length, in milliseconds.
      *
      * Default: PJSUA_DEFAULT_EC_TAIL_LEN
      */
@@ -8755,7 +8634,7 @@ struct pjsua_media_config
     int                 jb_max_pre;
 
     /**
-     * Set maximum delay that can be accomodated by the jitter buffer msec.
+     * Set maximum delay that can be accommodated by the jitter buffer msec.
      *
      * Default: -1 (to use default stream settings, currently 500 msec)
      */
@@ -9093,7 +8972,7 @@ typedef struct pjsua_snd_dev_param
     /**
      * The library will maintain the global sound device settings set when
      * opening the sound device for the first time and later can be modified
-     * using #pjsua_snd_set_setting(). These setings are then applied to any
+     * using #pjsua_snd_set_setting(). These settings are then applied to any
      * sound device when opening. This might be undesirable,
      * e.g: output volume changes when switching sound device due to the
      * use of previously set volume settings.
@@ -9173,7 +9052,7 @@ PJ_DECL(void) pjsua_conf_connect_param_default(pjsua_conf_connect_param *prm);
 
 
 /**
- * Get maxinum number of conference ports.
+ * Get maximum number of conference ports.
  *
  * @return              Maximum number of ports in the conference bridge.
  */
@@ -9252,7 +9131,7 @@ PJ_DECL(pj_status_t) pjsua_conf_remove_port(pjsua_conf_port_id port_id);
 
 
 /**
- * Establish unidirectional media flow from souce to sink. One source
+ * Establish unidirectional media flow from source to sink. One source
  * may transmit to multiple destinations/sink. And if multiple
  * sources are transmitting to the same sink, the media will be mixed
  * together. Source and sink may refer to the same ID, effectively
@@ -9622,7 +9501,7 @@ PJ_DECL(pj_status_t) pjsua_recorder_destroy(pjsua_recorder_id id);
   *                      YUY2/I420/RGB24 (uncompressed) format and the audio
   *                      stream is using 16 bit PCM format.
   *                      Filename's length must be smaller than PJ_MAXPATH.
-  * @param p_id          Pointer to receive player ID.
+  * @param id            Pointer to receive player ID.
   *
   * @return              PJ_SUCCESS on success, or the appropriate error code.
   */
@@ -9926,7 +9805,7 @@ PJ_DECL(pjmedia_port*) pjsua_set_no_snd_dev(void);
  * default AEC settings and the setting will be applied next time the 
  * sound device is opened.
  *
- * @param tail_ms       The tail length, in miliseconds. Set to zero to
+ * @param tail_ms       The tail length, in milliseconds. Set to zero to
  *                      disable AEC.
  * @param options       Options to be passed to pjmedia_echo_create().
  *                      Normally the value should be zero.
@@ -9939,7 +9818,7 @@ PJ_DECL(pj_status_t) pjsua_set_ec(unsigned tail_ms, unsigned options);
 /**
  * Get current echo canceller tail length. 
  *
- * @param p_tail_ms     Pointer to receive the tail length, in miliseconds. 
+ * @param p_tail_ms     Pointer to receive the tail length, in milliseconds. 
  *                      If AEC is disabled, the value will be zero.
  *
  * @return              PJ_SUCCESS on success.
@@ -10367,7 +10246,7 @@ typedef struct pjsua_vid_preview_param
     
     /**
      * Media format. Initialize this with #pjmedia_format_init_video().
-     * If left unitialized, this parameter will not be used.
+     * If left uninitialized, this parameter will not be used.
      */
     pjmedia_format              format;
     
@@ -10781,7 +10660,7 @@ PJ_DECL(pj_status_t) pjsua_vid_conf_remove_port(pjsua_conf_port_id port_id);
 
 
 /**
- * Establish unidirectional video flow from souce to sink. One source
+ * Establish unidirectional video flow from source to sink. One source
  * may transmit to multiple destinations/sink. And if multiple
  * sources are transmitting to the same sink, the video will be mixed
  * together (currently, each source will be resized down so all sources will

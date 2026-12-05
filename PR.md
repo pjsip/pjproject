@@ -10,7 +10,7 @@ undocumented public API, fixes spelling, and removes Doxygen pages that the site
 shows; their content moves to the site's hand-written pages. Part of
 pjsip/pjproject_docs#82.
 
-Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP.
+Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP, PJSUA-LIB.
 
 ## Changes
 
@@ -168,6 +168,28 @@ left for their own sections. This covers `pjsip`, `pjsip-ua` and `pjsip-simple`.
 
 Doxygen warnings for PJSIP: 259 before, 0 after.
 
+### PJSUA-LIB
+
+- **API that was missing from the reference:** `pjsua_acc_config::use_stream_ka` and
+  `stream_ka_cfg` were inside an `#if` block that Doxygen saw as false; it now uses
+  `|| defined(DOXYGEN)`.
+- **Code samples moved to docs.pjsip.org:** the initialization and startup fragments in
+  the basic API group and the conference bridge fragment in the media group could not be
+  compiled (they had `...` placeholders), and the last one passed a C string to
+  `pjsua_player_create()` and called `pjsua_player_get_conf_port()` and
+  `pjsua_call_get_conf_port()` without their arguments. A complete, tested program and
+  a corrected conference bridge example are now on the site's PJSUA-LIB pages, and the
+  groups point to them. The text that says what to call in which order stays.
+- **Outdated text:** the top group's overview listed the libraries under old names, linked
+  to a page of the old site and had an empty samples section; it now points to
+  docs.pjsip.org.
+- **Errors:** a wrong `@param` name in `pjsua_avi_player_create()`, a link to
+  `PJSUA_REG_USE_ALL_PROXY`, which does not exist, and a stray `#` that made "on" a
+  link.
+- **Spelling:** 33 fixes in the comments. Only comment text changes.
+
+Doxygen warnings for PJSUA-LIB: 4 before, 0 after.
+
 ## Remaining
 
 - PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
@@ -178,7 +200,7 @@ Doxygen warnings for PJSIP: 259 before, 0 after.
 
 - Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
   after.
-- PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA and PJSIP build with no new warnings (GNU build, Linux);
+- PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP and PJSUA-LIB build with no new warnings (GNU build, Linux);
   the changed headers compile as C and C++.
 - docs.pjsip.org built against this branch: no new warnings, and the API reference shows
   the added API.
