@@ -845,6 +845,16 @@ jobs:
               #define PJ_RACE_ME(x) pj_thread_sleep(pj_rand() % (x))
             configure_args: ""
             install_deps: ""
+          - name: select+ossl-single-event
+            config_site: |
+              #define PJ_TODO(x)
+              #define PJ_IOQUEUE_FAST_TRACK 0
+              #define PJ_IOQUEUE_IMP PJ_IOQUEUE_IMP_SELECT
+              #define PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL 1
+              #define PJ_RACE_ME(x) pj_thread_sleep(pj_rand() % (x))
+            configure_args: ""
+            install_deps: ""
+            test_targets: udp_ioqueue_test
           - name: epoll+gtls
             config_site: |
               #define PJ_TODO(x)
@@ -874,7 +884,7 @@ jobs:
     - name: pjlib ioqueue, activesock, ssl_sock test
       run: |
         export LSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/tests/sanitizers/lsan.supp"
-        cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS udp_ioqueue_test tcp_ioqueue_test udp_ioqueue_unreg_test activesock_test ssl_sock_test ssl_sock_stress_test
+        cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS ${{ matrix.test_targets || 'udp_ioqueue_test tcp_ioqueue_test udp_ioqueue_unreg_test activesock_test ssl_sock_test ssl_sock_stress_test' }}
     - name: upload artifacts on failure
       if: ${{ failure() }}
       uses: actions/upload-artifact@v6
