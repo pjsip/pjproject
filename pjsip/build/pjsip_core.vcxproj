@@ -701,7 +701,6 @@
     <ClCompile Include="..\src\pjsip\sip_util_statefull.c" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\docs\doxygen.h" />
     <ClInclude Include="..\include\pjsip.h" />
     <ClInclude Include="..\include\pjsip\print_util.h" />
     <ClInclude Include="..\include\pjsip\sip_auth.h" />

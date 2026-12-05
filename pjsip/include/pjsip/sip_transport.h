@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -245,7 +245,7 @@ typedef enum pjsip_tpselector_ip_ver
  * network interface.
  *
  * The pjsip_tpselector structure is used for that purpose, i.e. to allow
- * application specificly request that a particular transport/listener
+ * application specifically request that a particular transport/listener
  * should be used to send request. This structure is used when calling
  * pjsip_tsx_set_transport() and pjsip_dlg_set_transport().
  *
@@ -705,7 +705,7 @@ PJ_DECL(void) pjsip_tx_data_add_ref( pjsip_tx_data *tdata );
  * caller is informed with PJSIP_EBUFDESTROYED return status.
  *
  * @param tdata     The transmit buffer data.
- * @return          This function will always succeeded eventhough the return
+ * @return          This function will always succeeded even though the return
  *                  status is non-zero. A status PJSIP_EBUFDESTROYED will be
  *                  returned to inform that buffer is destroyed.
  */
@@ -894,12 +894,12 @@ struct pjsip_transport
      *                      be called.
      *
      * @return              Should return PJ_SUCCESS only if data has been
-     *                      succesfully queued to operating system for 
+     *                      successfully queued to operating system for 
      *                      transmission. Otherwise it may return PJ_EPENDING
      *                      if the underlying transport can not send the
      *                      data immediately and will send it later, which in
      *                      this case caller doesn't have to do anything 
-     *                      except wait the calback to be called, if it 
+     *                      except wait the callback to be called, if it 
      *                      supplies one.
      *                      Other return values indicate the error code.
      */
@@ -1143,7 +1143,7 @@ PJ_DECL(pj_status_t) pjsip_tpmgr_register_tpfactory(pjsip_tpmgr *mgr,
  * @param mgr           The transport manager.
  * @param tpf           Transport factory.
  *
- * @return              PJ_SUCCESS is sucessfully unregistered.
+ * @return              PJ_SUCCESS is successfully unregistered.
  */
 PJ_DECL(pj_status_t) pjsip_tpmgr_unregister_tpfactory(pjsip_tpmgr *mgr,
                                                       pjsip_tpfactory *tpf);
@@ -1160,7 +1160,7 @@ PJ_DECL(pj_status_t) pjsip_tpmgr_unregister_tpfactory(pjsip_tpmgr *mgr,
  * SIP message.
  *
  * @param ep        Endpoint.
- * @param status    Receiption status.
+ * @param status    Reception status.
  * @param rd        Received packet.
  */
 typedef void (*pjsip_rx_callback)(pjsip_endpoint *ep, pj_status_t status, 
@@ -1210,7 +1210,7 @@ PJ_DECL(pj_status_t) pjsip_tpmgr_create( pj_pool_t *pool,
  * @param tpmgr     The transport manager.
  * @param pool      Pool to allocate memory for the IP address.
  * @param type      Destination address to contact.
- * @param sel       Optional pointer to prefered transport, if any.
+ * @param sel       Optional pointer to preferred transport, if any.
  * @param ip_addr   Pointer to receive the IP address.
  * @param port      Pointer to receive the port number.
  *

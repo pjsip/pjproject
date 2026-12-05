@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -128,7 +128,7 @@ PJ_DECL(void) pjsip_param_shallow_clone(pj_pool_t *pool,
  *                      automatically adjust the separator character to
  *                      '&' after the first parameter is printed.
  *
- * @return              The number of bytes printed, or -1 on errr.
+ * @return              The number of bytes printed, or -1 on error.
  */
 PJ_DECL(pj_ssize_t) pjsip_param_print_on(const pjsip_param *param_list,
                                          char *buf, pj_size_t size,
@@ -163,7 +163,7 @@ typedef enum pjsip_uri_context_e
  * URI 'virtual' function table.
  * All types of URI in this library (such as sip:, sips:, tel:, and name-addr) 
  * will have pointer to this table as their first struct member. This table
- * provides polimorphic behaviour to the URI.
+ * provides polymorphic behaviour to the URI.
  */
 typedef struct pjsip_uri_vptr
 {
@@ -339,7 +339,8 @@ typedef struct pjsip_sip_uri
     pjsip_uri_vptr *vptr;               /**< Pointer to virtual function table.*/
     pj_str_t        user;               /**< Optional user part. */
     pj_str_t        passwd;             /**< Optional password part. */
-#if defined (PJSIP_URI_USE_ORIG_USERPASS) && (PJSIP_URI_USE_ORIG_USERPASS)
+#if (defined(PJSIP_URI_USE_ORIG_USERPASS) && PJSIP_URI_USE_ORIG_USERPASS) || \
+    defined(DOXYGEN)
     pj_str_t        orig_userpass;      /**< Optional original user&pass. */
 #endif
     pj_str_t        host;               /**< Host part, always exists. */

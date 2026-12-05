@@ -113,11 +113,19 @@ typedef enum pjsip_cred_data_type
 
 } pjsip_cred_data_type;
 
+/** Mask of the password type bits in pjsip_cred_info::data_type. */
 #define PJSIP_CRED_DATA_PASSWD_MASK         0x000F
+
+/** Mask of the extended data bits in pjsip_cred_info::data_type. */
 #define PJSIP_CRED_DATA_EXT_MASK            0x00F0
 
+/** Check whether the credential has extended AKA information. */
 #define PJSIP_CRED_DATA_IS_AKA(cred) (((cred)->data_type & PJSIP_CRED_DATA_EXT_MASK) == PJSIP_CRED_DATA_EXT_AKA)
+
+/** Check whether the credential data is a plain text password. */
 #define PJSIP_CRED_DATA_IS_PASSWD(cred) (((cred)->data_type & PJSIP_CRED_DATA_PASSWD_MASK) == PJSIP_CRED_DATA_PLAIN_PASSWD)
+
+/** Check whether the credential data is a hashed digest. */
 #define PJSIP_CRED_DATA_IS_DIGEST(cred) (((cred)->data_type & PJSIP_CRED_DATA_PASSWD_MASK) == PJSIP_CRED_DATA_DIGEST)
 
 /** Authentication's quality of protection (qop) type. */
@@ -227,7 +235,7 @@ typedef struct pjsip_cached_auth_hdr
  * This structure describes authentication information for the specified
  * realm. Each instance of this structure describes authentication "session"
  * between this endpoint and remote server. This "session" information is
- * usefull to keep information that persists for more than one challenge,
+ * useful to keep information that persists for more than one challenge,
  * such as nonce-count and cnonce value.
  *
  * Other than that, this structure also keeps the last authorization headers
@@ -243,12 +251,12 @@ typedef struct pjsip_cached_auth
     pj_bool_t                    is_proxy;  /**< Server type (401/407)      */
     pjsip_auth_qop_type          qop_value; /**< qop required by server.    */
     unsigned                     stale_cnt; /**< Number of stale retry.     */
-#if PJSIP_AUTH_QOP_SUPPORT
+#if PJSIP_AUTH_QOP_SUPPORT || defined(DOXYGEN)
     pj_uint32_t                  nc;        /**< Nonce count.               */
     pj_str_t                     cnonce;    /**< Cnonce value.              */
 #endif
     pjsip_www_authenticate_hdr  *last_chal; /**< Last challenge seen.       */
-#if PJSIP_AUTH_HEADER_CACHING
+#if PJSIP_AUTH_HEADER_CACHING || defined(DOXYGEN)
     pjsip_cached_auth_hdr        cached_hdr;/**< List of cached header for
                                                  each method.               */
 #endif
@@ -571,7 +579,7 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_get_prefs(pjsip_auth_clt_sess *sess,
  * @param sess          The client authentication session.
  * @param tdata         The request message to be initialized.
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_auth_clt_init_req( pjsip_auth_clt_sess *sess,
                                               pjsip_tx_data *tdata );
@@ -1078,7 +1086,7 @@ PJ_DECL(pj_status_t) pjsip_auth_create_digestSHA256(pj_str_t* result,
  * pjsip_cred_info::data_type must be #PJSIP_CRED_DATA_PLAIN_PASSWD
  * or #PJSIP_CRED_DATA_DIGEST.
  *
- * If pjsip_cred_info::data_type is #PJSIP_CRED_DATA_PLAIN_PASSWORD,
+ * If pjsip_cred_info::data_type is #PJSIP_CRED_DATA_PLAIN_PASSWD,
  * pjsip_cred_info::username + ":" + realm + ":" + pjsip_cred_info::data
  * will be hashed using the algorithm_type specified by the last
  * parameter passed to this function to create the "ha1" hash.
@@ -1086,7 +1094,7 @@ PJ_DECL(pj_status_t) pjsip_auth_create_digestSHA256(pj_str_t* result,
  * If pjsip_cred_info::data_type is #PJSIP_CRED_DATA_DIGEST,
  * pjsip_cred_info::data must contain the value of
  * username + ":" + realm + ":" + password
- * pre-hashed with the algorithm specifed by pjsip_cred_info::algorithm_type
+ * pre-hashed with the algorithm specified by pjsip_cred_info::algorithm_type
  * and will be used as the "ha1" hash directly.  In this case
  * pjsip_cred_info::algorithm_type MUST match the algorithm_type
  * passed as the last parameter to this function.
@@ -1119,6 +1127,7 @@ PJ_DECL(pj_status_t) pjsip_auth_create_digest2(pj_str_t *result,
                                  const pjsip_auth_algorithm_type algorithm_type);
 
 
+/** @cond */
 /*
  **********************************************************************
  * Internal types and functions for asynchronous client authentication,
@@ -1222,6 +1231,7 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_async_impl_on_challenge(
                             pjsip_auth_clt_sess* sess,
                             pjsip_auth_clt_async_impl_token *token,
                             const pjsip_auth_clt_async_on_chal_param *param);
+/** @endcond */
 
 
 /**

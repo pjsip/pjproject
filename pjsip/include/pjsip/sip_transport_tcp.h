@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -114,7 +114,7 @@ typedef struct pjsip_tcp_transport_cfg
 
 
     /**
-     * Intial timeout interval to be applied to incoming transports 
+     * Initial timeout interval to be applied to incoming transports 
      * (i.e. server side) when no valid data received after a successful
      * connection.
      *
@@ -127,7 +127,7 @@ typedef struct pjsip_tcp_transport_cfg
 
 /**
  * Initialize pjsip_tcp_transport_cfg structure with default values for
- * the specifed address family.
+ * the specified address family.
  *
  * @param cfg           The structure to initialize.
  * @param af            Address family to be used.

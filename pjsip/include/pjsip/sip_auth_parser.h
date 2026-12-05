@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -28,10 +28,13 @@
 
 PJ_BEGIN_DECL
 
+/* Used internally by the SIP parser and the authentication modules. */
+/** @cond */
+
 /**
  * Initialize and register authorization parser module.
  * This will register parser handler for various Authorization related headers
- * such as Authorization, WWW-Authenticate, Proxy-Authorizization, and 
+ * such as Authorization, WWW-Authenticate, Proxy-Authorization, and 
  * Proxy-Authenticate headers.
  *
  * This function is called automatically by the main SIP parser.
@@ -67,6 +70,7 @@ extern const pj_str_t   pjsip_USERNAME_STR, /**< "username" string const.   */
                         pjsip_MD5_STR,      /**< "MD5" string const.        */
                         pjsip_SHA256_STR,   /**< "SHA-256" string const.    */
                         pjsip_AUTH_STR;     /**< "auth" string const.       */
+/** @endcond */
 
 PJ_END_DECL
 

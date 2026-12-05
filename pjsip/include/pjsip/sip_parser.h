@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -38,7 +38,7 @@ PJ_BEGIN_DECL
  */
 
 /**
- * Contants for limit checks
+ * Constants for limit checks
  */
 #define PJSIP_MIN_CONTENT_LENGTH    0           /**< For limit checks */
 #define PJSIP_MAX_CONTENT_LENGTH    PJ_MAXINT32 /**< For limit checks */
@@ -241,7 +241,7 @@ PJ_DECL(pjsip_msg *) pjsip_parse_msg( pj_pool_t *pool,
  * @param rdata         The receive data buffer to store the message and
  *                      its elements.
  *
- * @return              The message inside the rdata if successfull, or NULL.
+ * @return              The message inside the rdata if successful, or NULL.
  */
 PJ_DECL(pjsip_msg *) pjsip_parse_rdata( char *buf, pj_size_t size,
                                         pjsip_rx_data *rdata );
@@ -281,7 +281,7 @@ PJ_DECL(pj_status_t) pjsip_find_msg(const char *buf,
  *                      if any).
  * @param parsed_len    If the value is not NULL, then upon return the function
  *                      will fill the pointer with the length of the string
- *                      that has been parsed. This is usefull for two purposes,
+ *                      that has been parsed. This is useful for two purposes,
  *                      one is when the string may contain more than one header
  *                      lines, and two when an error happen the value can
  *                      pinpoint the location of the error in the buffer.
@@ -312,18 +312,13 @@ PJ_DECL(void*) pjsip_parse_hdr( pj_pool_t *pool, const pj_str_t *hname,
  *                      encountered when parsing the header. Otherwise the
  *                      error is silently ignored and parsing resumes to the
  *                      next line.
- * @return              zero if successfull, or -1 if error is encountered. 
+ * @return              zero if successful, or -1 if error is encountered. 
  *                      Upon error, the \a hlist argument MAY contain 
  *                      successfully parsed headers.
  */
 PJ_DECL(pj_status_t) pjsip_parse_headers( pj_pool_t *pool, char *input,
                                           pj_size_t size, pjsip_hdr *hlist,
                                           unsigned options);
-
-
-/**
- * @}
- */
 
 
 #ifdef _MSC_VER
@@ -368,7 +363,7 @@ typedef struct pjsip_parser_const_t
                                              when it's  not quoted.) in URI */
     pj_cis_t pjsip_PARAM_CHAR_SPEC_ESC; /**< Variant without the escape ('%')
                                              char                       */
-    pj_cis_t pjsip_HDR_CHAR_SPEC;       /**< Chars in hname/havalue in URL. */
+    pj_cis_t pjsip_HDR_CHAR_SPEC;       /**< Chars in hname/hvalue in URL. */
     pj_cis_t pjsip_HDR_CHAR_SPEC_ESC;   /**< Variant without the escape ('%')
                                              char                       */
     pj_cis_t pjsip_PROBE_USER_HOST_SPEC;/**< Hostname characters.       */
@@ -402,32 +397,45 @@ PJ_DECL(const pjsip_parser_const_t*) pjsip_parser_const(void);
 
 
 /*
- * Parser utilities.
+ * Parser utilities, used to write the parsers of new headers registered with
+ * pjsip_register_hdr_parser().
  */
+/** Options for pjsip_parse_param_imp() and pjsip_parse_uri_param_imp(). */
 enum
 {
+    /** Remove the quotes from a quoted parameter value. */
     PJSIP_PARSE_REMOVE_QUOTE = 1
 };
 
-/** Internal: parse parameter in header (matching the character as token) */
+/** Parse a parameter of a header: a name and an optional value. */
 PJ_DECL(void) pjsip_parse_param_imp(pj_scanner *scanner, pj_pool_t *pool,
                                     pj_str_t *pname, pj_str_t *pvalue,
                                     unsigned opt);
-/** Internal: parse parameter in URL (matching the character as paramchar) */
+/** Parse a parameter of a URI: a name and an optional value. */
 PJ_DECL(void) pjsip_parse_uri_param_imp(pj_scanner *scanner, pj_pool_t *pool,
                                         pj_str_t *pname, pj_str_t *pvalue,
                                         unsigned opt);
-/** Internal: concatenate parameter */
+/**
+ * Append a parameter to a string: the separator character, the name, and
+ * "=" and the value if the value is not empty.
+ */
 PJ_DECL(void) pjsip_concat_param_imp(pj_str_t *param, pj_pool_t *pool, 
                                      const pj_str_t *pname, 
                                      const pj_str_t *pvalue, 
                                      int sepchar);
-/** Internal */
+/**
+ * Parse the end of a header: the line end, or the "&" between the headers
+ * of a URI.
+ */
 PJ_DECL(void) pjsip_parse_end_hdr_imp ( pj_scanner *scanner );
 
-/** Parse generic array header */
+/** Parse the elements of a generic array header, separated by commas. */
 PJ_DECL(void) pjsip_parse_generic_array_hdr_imp(pjsip_generic_array_hdr *hdr,
                                                 pj_scanner *scanner);
+
+/**
+ * @}
+ */
 
 
 PJ_END_DECL

@@ -10,7 +10,7 @@ undocumented public API, fixes spelling, and removes Doxygen pages that the site
 shows; their content moves to the site's hand-written pages. Part of
 pjsip/pjproject_docs#82.
 
-Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA.
+Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP.
 
 ## Changes
 
@@ -125,6 +125,49 @@ Doxygen warnings for PJNATH: 38 before, 0 after.
 
 Doxygen warnings for PJMEDIA: 39 before, 0 after.
 
+### PJSIP
+
+PJSIP's `doxygen.cfg` also reads the PJSUA-LIB and PJSUA2 headers; their warnings are
+left for their own sections. This covers `pjsip`, `pjsip-ua` and `pjsip-simple`.
+
+- **API that was missing from the reference:**
+  - The PJSIP-SIMPLE error codes and `pjsipsimple_strerror()` had no group; they get
+    one under the event and presence framework.
+  - `pjsip_endpt_log_error()`, `pjsip_tsx_layer_dump()`, `pjsip_tsx_state_str()`,
+    `pjsip_role_name()`, `pjsip_parser_const()` and the utilities for writing header
+    parsers (`pjsip_parse_param_imp()` and the others) were below the end of their
+    groups.
+  - SIPREC was a top-level group; it moves under the User Agent Library, with the rest of
+    PJSIP-UA, and its title, which ran onto a second line, is fixed.
+  - `pjsip_cached_auth::nc`, `cnonce` and `cached_hdr`, and
+    `pjsip_sip_uri::orig_userpass` were inside `#if` blocks that Doxygen saw as false;
+    they now use `|| defined(DOXYGEN)`.
+- **Internals hidden from the reference:** `print_util.h`, `sip_auth_parser.h`, the
+  internal asynchronous authentication API in `sip_auth.h`, the dialog's
+  `pjsip_dlg_on_*()` callbacks, `pjsip_ua_register_dlg()` and
+  `pjsip_ua_unregister_dlg()`, and the failed-servers functions of the endpoint and the
+  resolver. All are marked internal in the headers or used only inside PJSIP, as are
+  the operation tables of `pidf.h` and `dialog_info.h`, which nothing uses.
+- **Errors:** an unclosed group in `dialog_info.h`, wrong `@param` names in
+  `dlg_event.h`, XML element names in `rpid.h` taken for HTML tags, and a link to
+  `PJSIP_CRED_DATA_PLAIN_PASSWORD`, which does not exist (`PJSIP_CRED_DATA_PLAIN_PASSWD`).
+- **Undocumented public API:** the 45 functions and 4 types of `dialog_info.h`, the 29
+  functions and 4 types of `pidf.h`, the credential data macros of `sip_auth.h`,
+  `pjsip_sip_cfg_var`, and three macros of `sip_config.h` that PJSIP does not use
+  (documented as such).
+- **Wrong text:** the endpoint overview said that the endpoint answers the requests no
+  module handles; it drops them.
+- **Spelling:** 78 fixes in the comments of 23 headers. Only comment text changes.
+- **`docs/doxygen.h` removed**, and from the Visual Studio project. Its main page (from
+  2008, with links to the old site and PDF) and its samples pages are not shown on
+  docs.pjsip.org; what is still accurate is on the site's PJSIP pages. Doxygen no longer
+  reads the samples, and the four images that only those pages used are removed.
+- **`doxygen.cfg`:** the same cleanup as PJLIB. `EXCLUDE` listed patterns, which it does
+  not take, so `pjsua_internal.h` was read; the patterns move to `EXCLUDE_PATTERNS`,
+  with the generated `sip_autoconf.h`.
+
+Doxygen warnings for PJSIP: 259 before, 0 after.
+
 ## Remaining
 
 - PJLIB: `PJ_DECL`, `PJ_DEF` and `PJ_DECL_DATA` have documentation that Doxygen cannot
@@ -135,7 +178,7 @@ Doxygen warnings for PJMEDIA: 39 before, 0 after.
 
 - Doxygen 1.9.8 (the version Read the Docs uses) on each changed library, before and
   after.
-- PJLIB, PJLIB-UTIL, PJNATH and PJMEDIA build with no new warnings (GNU build, Linux);
+- PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA and PJSIP build with no new warnings (GNU build, Linux);
   the changed headers compile as C and C++.
 - docs.pjsip.org built against this branch: no new warnings, and the API reference shows
   the added API.

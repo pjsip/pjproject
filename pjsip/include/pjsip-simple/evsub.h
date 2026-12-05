@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -55,7 +55,7 @@ typedef struct pjsip_evsub pjsip_evsub;
  * RFC 3265. The standard specifies that extensions may define additional 
  * states. In the case where the state is not known, the subscription state
  * will be set to PJSIP_EVSUB_STATE_UNKNOWN, and the token will be kept
- * in state_str member of the susbcription structure.
+ * in state_str member of the subscription structure.
  */
 typedef enum pjsip_evsub_state
 {
@@ -378,7 +378,7 @@ PJ_DECL(pj_uint32_t) pjsip_evsub_get_expires(const pjsip_evsub *sub);
 
 /**
  * Call this function to create request to initiate subscription, to 
- * refresh subcription, or to request subscription termination.
+ * refresh subscription, or to request subscription termination.
  *
  * @param sub           Client subscription instance.
  * @param method        The method that establishes the subscription, such as
@@ -455,7 +455,7 @@ PJ_DECL(pj_status_t) pjsip_evsub_notify( pjsip_evsub *sub,
  * status.
  *
  * @param sub           The server subscription instance.
- * @param p_tdata       Pointer to receive the request messge.
+ * @param p_tdata       Pointer to receive the request message.
  *
  * @return              PJ_SUCCESS on success.
  */

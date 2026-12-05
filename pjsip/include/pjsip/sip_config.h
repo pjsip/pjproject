@@ -31,9 +31,9 @@
  * 
  * The PJSIP Core library only provides transport framework, event
  * dispatching/module framework, and SIP message representation and
- * parsing. It doesn't do anything usefull in itself!
+ * parsing. It doesn't do anything useful in itself!
  *
- * If application wants the stack to do anything usefull at all,
+ * If application wants the stack to do anything useful at all,
  * it must registers @ref PJSIP_MOD to the core library. Examples
  * of modules are @ref PJSIP_TRANSACT and @ref PJSUA_UA.
  */
@@ -312,6 +312,7 @@ PJ_DECL(pjsip_cfg_t*) pjsip_cfg(void);
 
 #else   /* PJ_DLL */
 
+/** The configuration instance; use pjsip_cfg() to access it. */
 extern pjsip_cfg_t pjsip_sip_cfg_var;
 
 /**
@@ -827,7 +828,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * Set the interval to send keep-alive packet for TCP transports.
  * If the value is zero, keep-alive will be disabled for TCP.
  *
- * This option can be changed in run-time by settting
+ * This option can be changed in run-time by setting
  * \a tcp.keep_alive_interval field of pjsip_cfg().
  *
  * Default: 90 (seconds)
@@ -889,7 +890,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * Set the interval to send keep-alive packet for TLS transports.
  * If the value is zero, keep-alive will be disabled for TLS.
  *
- * This option can be changed in run-time by settting
+ * This option can be changed in run-time by setting
  * \a tls.keep_alive_interval field of pjsip_cfg().
  *
  * Default: 90 (seconds)
@@ -1238,13 +1239,14 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #   define PJSIP_TSX_UAS_CONTINUE_ON_TP_ERROR 1
 #endif
 
+/** Maximum length of a transaction key. Not used by PJSIP. */
 #define PJSIP_MAX_TSX_KEY_LEN           (PJSIP_MAX_URL_SIZE*2)
 
-/* User agent's pool setting. */
+/** User agent's initial pool size. Not used by PJSIP. */
 #ifndef PJSIP_POOL_LEN_USER_AGENT
 #   define PJSIP_POOL_LEN_USER_AGENT       1024
 #endif
-/* User agent's pool setting. */
+/** User agent's pool increment size. Not used by PJSIP. */
 #ifndef PJSIP_POOL_INC_USER_AGENT
 #   define PJSIP_POOL_INC_USER_AGENT       1024
 #endif
@@ -1274,7 +1276,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #define PJSIP_MAX_URI_TYPES             4
 
 /*****************************************************************************
- *  Default timeout settings, in miliseconds. 
+ *  Default timeout settings, in milliseconds. 
  */
 
 /** Transaction T1 timeout value. */
@@ -1314,7 +1316,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * required by server).
  *
  * Turning on this flag will make authorization process goes faster, but
- * will grow the memory usage undefinitely until the dialog/registration
+ * will grow the memory usage indefinitely until the dialog/registration
  * session is terminated.
  *
  * Default: 0
@@ -1398,7 +1400,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * whether registration has been successful. This setting may be disabled
  * if non-compliant registrar is unable to return correct Contact header.
  *
- * This setting can be changed in run-time by settting \a regc.check_contact
+ * This setting can be changed in run-time by setting \a regc.check_contact
  * field of pjsip_cfg().
  *
  * Default is 1
@@ -1476,7 +1478,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * for each realm containing a digest algorithm it supports.  Neither RFC
  * however, states whether the UAC should send multiple Authorization headers
  * for the same realm if it can support multiple digest algorithms.  Common
- * sense dicates though that the UAC should NOT send additional Authorization
+ * sense dictates though that the UAC should NOT send additional Authorization
  * headers for the same realm once it's already sent a more preferred one.
  * The reasoning is simple...  If a UAS sends two WWW-Authenticate headers,
  * the first for SHA-256 and the second for MD5, a UAC responding to both

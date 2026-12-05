@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -95,7 +95,7 @@ struct pjsip_pres_status
                                              client subscription. If the
                                              last received NOTIFY request
                                              does not contain any PIDF body,
-                                             this valud will be set to NULL */
+                                             this value will be set to NULL */
 
     } info[PJSIP_PRES_STATUS_MAX_INFO]; /**< Array of info.                 */
 };
@@ -164,7 +164,7 @@ PJ_DECL(pj_status_t) pjsip_pres_terminate( pjsip_evsub *sub,
 
 /**
  * Call this function to create request to initiate presence subscription, to 
- * refresh subcription, or to request subscription termination.
+ * refresh subscription, or to request subscription termination.
  *
  * @param sub           Client subscription instance.
  * @param expires       Subscription expiration. If the value is set to zero,

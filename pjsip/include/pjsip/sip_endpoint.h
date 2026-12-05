@@ -51,8 +51,7 @@ PJ_BEGIN_DECL
  *  - it manages modules, which is the primary means of extending the library.
  *  - it provides single polling function for all objects and distributes 
  *    events.
- *  - it automatically handles incoming requests which can not be handled by
- *    existing modules (such as when incoming request has unsupported method).
+ *  - it drops incoming messages that no module handles.
  *  - and so on..
  *
  * Application should only instantiate one SIP endpoint instance for every
@@ -148,7 +147,7 @@ PJ_DECL(pj_status_t) pjsip_endpt_handle_events2(pjsip_endpoint *endpt,
  * @param endpt     The endpoint.
  * @param entry     The timer entry.
  * @param delay     The relative delay of the timer.
- * @return          PJ_OK (zero) if successfull.
+ * @return          PJ_OK (zero) if successful.
  */
 #if PJ_TIMER_DEBUG
 #define pjsip_endpt_schedule_timer(ept,ent,d) \
@@ -180,7 +179,7 @@ PJ_DECL(pj_status_t) pjsip_endpt_schedule_timer( pjsip_endpoint *endpt,
  * @param id_val    The value to be set to the "id" field of the timer entry
  *                  once the timer is scheduled.
  * @param grp_lock  The group lock.
- * @return          PJ_OK (zero) if successfull.
+ * @return          PJ_OK (zero) if successful.
  */
 #if PJ_TIMER_DEBUG
 #define pjsip_endpt_schedule_timer_w_grp_lock(ept,ent,d,id,gl) \
@@ -695,11 +694,6 @@ PJ_DECL(pj_status_t) pjsip_endpt_atexit(pjsip_endpoint *endpt,
 
 
 /**
- * @}
- */
-
-
-/**
  * Log an error.
  */
 PJ_DECL(void) pjsip_endpt_log_error( pjsip_endpoint *endpt,
@@ -709,6 +703,11 @@ PJ_DECL(void) pjsip_endpt_log_error( pjsip_endpoint *endpt,
                                      ... )
                                      PJ_PRINT_FUNC_DECOR(4);
 
+/**
+ * @}
+ */
+
+/** @cond */
 /** Internal */
 #define PJSIP_ENDPT_LOG_ERROR(expr)   \
             pjsip_endpt_log_error expr
@@ -740,6 +739,7 @@ unsigned pjsip_endpt_failed_servers_gen(pjsip_endpoint *endpt);
 pj_status_t pjsip_endpt_set_server_failed_gen(pjsip_endpoint *endpt,
                                               const pj_sockaddr_t *addr,
                                               unsigned duration, unsigned gen);
+/** @endcond */
 
 PJ_END_DECL
 

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -96,12 +96,12 @@ PJ_DECL(pj_status_t) pjsip_loop_set_failure( pjsip_transport *tp,
 
 
 /**
- * Set delay (in miliseconds) before packet is received by the other end
+ * Set delay (in milliseconds) before packet is received by the other end
  * of the loop transport. This will also 
  * control the delay for error notification callback.
  *
  * @param tp            The loop transport.
- * @param delay         Delay, in miliseconds.
+ * @param delay         Delay, in milliseconds.
  * @param prev_value    Optional argument to receive previous value of the
  *                      delay.
  *
@@ -113,11 +113,11 @@ PJ_DECL(pj_status_t) pjsip_loop_set_recv_delay( pjsip_transport *tp,
 
 
 /**
- * Set delay (in miliseconds) before send notification is delivered to sender.
+ * Set delay (in milliseconds) before send notification is delivered to sender.
  * This will also control the delay for error notification callback.
  *
  * @param tp            The loop transport.
- * @param delay         Delay, in miliseconds.
+ * @param delay         Delay, in milliseconds.
  * @param prev_value    Optional argument to receive previous value of the
  *                      delay.
  *
@@ -132,7 +132,7 @@ PJ_DECL(pj_status_t) pjsip_loop_set_send_callback_delay( pjsip_transport *tp,
  * Set both receive and send notification delay.
  *
  * @param tp            The loop transport.
- * @param delay         Delay, in miliseconds.
+ * @param delay         Delay, in milliseconds.
  *
  * @return              PJ_SUCCESS on success.
  */

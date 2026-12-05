@@ -171,7 +171,7 @@ struct pjsip_inv_on_siprec_metadata_cb_param
 typedef struct pjsip_inv_callback
 {
     /**
-     * This callback is called when the invite sesion state has changed. 
+     * This callback is called when the invite session state has changed. 
      * Application should inspect the session state (inv_sess->state) to get 
      * the current state of the session.
      *
@@ -207,7 +207,7 @@ typedef struct pjsip_inv_callback
      *
      * @param inv       The invite session.
      * @param tsx       The transaction, which state has changed.
-     * @param e         The event which has caused the transation state's
+     * @param e         The event which has caused the transaction state's
      *                  to change.
      */
     void (*on_tsx_state_changed)(pjsip_inv_session *inv,
@@ -577,14 +577,14 @@ struct pjsip_timer;
  * Note regarding the invite session's pools. The inv_sess used to have
  * only one pool, which is just a pointer to the dialog's pool. Ticket
  * https://github.com/pjsip/pjproject/issues/877 has found that the memory
- * usage will grow considerably everytime re-INVITE or UPDATE is
+ * usage will grow considerably every time re-INVITE or UPDATE is
  * performed.
  *
  * Ticket #877 then created two more memory pools for the inv_sess, so
  * now we have three memory pools:
  *  - pool: to be used to allocate long term data for the session
  *  - pool_prov and pool_active: this is a flip-flop pools to be used
- *     interchangably during re-INVITE and UPDATE. pool_prov is
+ *     interchangeably during re-INVITE and UPDATE. pool_prov is
  *     "provisional" pool, used to allocate SDP offer or answer for
  *     the re-INVITE and UPDATE. Once SDP negotiation is done, the
  *     provisional pool will be made as the active pool, then the
@@ -696,7 +696,7 @@ typedef pjsip_sdp_info pjsip_tdata_sdp_info;
 /**
  * Initialize the invite usage module and register it to the endpoint. 
  * The callback argument contains pointer to functions to be called on 
- * occurences of events in invite sessions.
+ * occurrences of events in invite sessions.
  *
  * @param endpt         The endpoint instance.
  * @param cb            Callback structure.

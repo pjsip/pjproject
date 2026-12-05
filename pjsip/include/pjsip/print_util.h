@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -20,6 +20,9 @@
 #define __PJSIP_PRINT_H__
 
 PJ_BEGIN_DECL
+
+/* Helpers to print headers, used by PJSIP's own modules. */
+/** @cond */
 
 
 #define copy_advance_char_check(buf,chr)   \
@@ -164,7 +167,7 @@ PJ_INLINE(void) init_hdr(void *hptr, pjsip_hdr_e htype, void *vptr)
     hdr->vptr = (pjsip_hdr_vptr*) vptr;
     pj_list_init(hdr);
 }
-
+/** @endcond */
 
 PJ_END_DECL
 

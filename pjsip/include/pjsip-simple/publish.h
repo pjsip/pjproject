@@ -50,7 +50,7 @@ extern const pjsip_method pjsip_publish_method;
 /**
  * @defgroup PJSIP_SIMPLE_PUBLISH_CLIENT SIP Event State Publication Client
  * @ingroup PJSIP_SIMPLE
- * @brief Event State Publication Clien
+ * @brief Event State Publication Client
  * @{
  */
 
@@ -328,7 +328,7 @@ PJ_DECL(pj_status_t) pjsip_publishc_unpublish(pjsip_publishc *pubc,
  * @param pubc      The client publication structure.
  * @param expires   The new expires value.
  *
- * @return          PU_SUCCESS on successfull.
+ * @return          PU_SUCCESS on successful.
  */
 PJ_DECL(pj_status_t) pjsip_publishc_update_expires(pjsip_publishc *pubc,
                                                    pj_uint32_t expires );

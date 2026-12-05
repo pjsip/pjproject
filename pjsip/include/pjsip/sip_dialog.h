@@ -591,7 +591,7 @@ PJ_DECL(void*) pjsip_dlg_get_mod_data( pjsip_dialog *dlg,
 
 
 /**
- * Lock dialog and increment session counter termporarily, to prevent it 
+ * Lock dialog and increment session counter temporarily, to prevent it 
  * from being destroyed.
  *
  * @param dlg               The dialog.
@@ -937,7 +937,7 @@ PJ_DECL(pj_status_t) pjsip_dlg_set_auth_sess(pjsip_dialog *dlg,
 /* 
  * Internal (called by sip_ua_layer.c)
  */
-
+/** @cond */
 /** Internal: receives transaction event (called by user_agent module) */
 void pjsip_dlg_on_tsx_state( pjsip_dialog *dlg,
                              pjsip_transaction *tsx,
@@ -950,6 +950,7 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg,
 /** Internal */
 void pjsip_dlg_on_rx_response( pjsip_dialog *dlg,
                                pjsip_rx_data *rdata );
+/** @endcond */
 
 
 PJ_END_DECL

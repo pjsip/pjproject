@@ -33,7 +33,7 @@ PJ_BEGIN_DECL
 
 /**
  * @defgroup PJSIP_TRANSACT Transaction Layer
- * @brief Provides statefull message processing.
+ * @brief Provides stateful message processing.
  *
  * This module provides stateful processing to incoming or outgoing SIP
  * messages. 
@@ -127,7 +127,7 @@ struct pjsip_transaction
     pj_sockaddr                 addr;           /**< Destination address.   */
     int                         addr_len;       /**< Address length.        */
     pjsip_response_addr         res_addr;       /**< Response address.      */
-    unsigned                    transport_flag; /**< Miscelaneous flag.     */
+    unsigned                    transport_flag; /**< Miscellaneous flag.     */
     pj_status_t                 transport_err;  /**< Internal error code.   */
     pjsip_tpselector            tp_sel;         /**< Transport selector.    */
     pjsip_tx_data              *pending_tx;     /**< Tdata which caused
@@ -236,7 +236,7 @@ PJ_DECL(pjsip_transaction*) pjsip_tsx_layer_find_tsx2( const pj_str_t *key,
  * @param tdata     The outgoing request message.
  * @param p_tsx     On return will contain the new transaction instance.
  *
- * @return          PJ_SUCCESS if successfull.
+ * @return          PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_create_uac( pjsip_module *tsx_user,
                                            pjsip_tx_data *tdata,
@@ -259,7 +259,7 @@ PJ_DECL(pj_status_t) pjsip_tsx_create_uac( pjsip_module *tsx_user,
  *                  own group lock.
  * @param p_tsx     On return will contain the new transaction instance.
  *
- * @return          PJ_SUCCESS if successfull.
+ * @return          PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_create_uac2(pjsip_module *tsx_user,
                                            pjsip_tx_data *tdata,
@@ -278,7 +278,7 @@ PJ_DECL(pj_status_t) pjsip_tsx_create_uac2(pjsip_module *tsx_user,
  * @param rdata     The received incoming request.
  * @param p_tsx     On return will contain the new transaction instance.
  *
- * @return          PJ_SUCCESS if successfull.
+ * @return          PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_create_uas( pjsip_module *tsx_user,
                                            pjsip_rx_data *rdata,
@@ -301,7 +301,7 @@ PJ_DECL(pj_status_t) pjsip_tsx_create_uas( pjsip_module *tsx_user,
  *                  own group lock.
  * @param p_tsx     On return will contain the new transaction instance.
  *
- * @return          PJ_SUCCESS if successfull.
+ * @return          PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_create_uas2(pjsip_module *tsx_user,
                                            pjsip_rx_data *rdata,
@@ -370,7 +370,7 @@ PJ_DECL(void) pjsip_tsx_recv_msg( pjsip_transaction *tsx,
  *                  last message transmitted (or the message specified 
  *                  in UAC initialization) will be sent.
  *
- * @return          PJ_SUCCESS if successfull.
+ * @return          PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_send_msg( pjsip_transaction *tsx,
                                          pjsip_tx_data *tdata);
@@ -379,7 +379,7 @@ PJ_DECL(pj_status_t) pjsip_tsx_send_msg( pjsip_transaction *tsx,
 /**
  * Manually retransmit the last message transmitted by this transaction,
  * without updating the transaction state. This function is useful when
- * TU wants to maintain the retransmision by itself (for example,
+ * TU wants to maintain the retransmission by itself (for example,
  * retransmitting reliable provisional response).
  *
  * @param tsx       The transaction.
@@ -538,7 +538,7 @@ PJ_DECL(void) pjsip_tsx_initialize_timer_values(void);
  * settings, i.e: if the timeout timer occurs before the maximum
  * retransmission is reached, the transaction will still gets timeout.
  *
- * When this is set to zero or possitive number P, a transaction timeout
+ * When this is set to zero or positive number P, a transaction timeout
  * will occur right before the retransmission number (P+1). For example,
  * if this is set to 1 there will be two transmissions: the initial
  * transmission and one retransmission, before the transaction gets timeout.
@@ -562,14 +562,6 @@ PJ_DECL(pjsip_transaction*) pjsip_rdata_get_tsx( pjsip_rx_data *rdata );
 
 
 /**
- * @}
- */
-
-/*
- * Internal.
- */
-
-/**
  * Dump transaction layer.
  */
 PJ_DECL(void) pjsip_tsx_layer_dump(pj_bool_t detail);
@@ -585,6 +577,10 @@ PJ_DECL(const char *) pjsip_tsx_state_str(pjsip_tsx_state_e state);
  * @param role  Role.
  */
 PJ_DECL(const char *) pjsip_role_name(pjsip_role_e role);
+
+/**
+ * @}
+ */
 
 
 PJ_END_DECL

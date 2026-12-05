@@ -152,7 +152,7 @@ PJ_BEGIN_DECL
  * pj_dns_resolver_set_ns() function, and pass the DNS resolver object to 
  * #pjsip_resolver_set_resolver() function.
  *
- * Once the resolver is set, it will be used automatically by PJSIP everytime
+ * Once the resolver is set, it will be used automatically by PJSIP every time
  * PJSIP needs to send SIP request/response messages.
  *
  * \section PJSIP_RESOLVE_EXT_RESOLVER External Resolver
@@ -418,6 +418,7 @@ PJ_DECL(void) pjsip_resolve( pjsip_resolver_t *resolver,
  * @}
  */
 
+/** @cond */
 /**
  * Internal API for the stateful send: the number of times the failed
  * servers were cleared.
@@ -432,6 +433,7 @@ pj_status_t pjsip_resolver_set_server_failed_gen(pjsip_resolver_t *res,
                                                  const pj_sockaddr_t *addr,
                                                  unsigned duration,
                                                  unsigned gen);
+/** @endcond */
 
 PJ_END_DECL
 
