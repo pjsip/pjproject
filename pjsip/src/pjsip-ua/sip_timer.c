@@ -1234,14 +1234,17 @@ PJ_DEF(pj_status_t) pjsip_timer_update_resp(pjsip_inv_session *inv,
                 } else {
                     unsigned i;
                     for (i = 0; i < req_hdr->count; ++i) {
-                        if (pj_stricmp(&req_hdr->values[i], &STR_TIMER)) {
+                        if (!pj_stricmp(&req_hdr->values[i], &STR_TIMER)) {
                             req_hdr_has_timer = PJ_TRUE;
                             break;
                         }
                     }
                 }
-                if (!req_hdr_has_timer)
+                if (!req_hdr_has_timer &&
+                    req_hdr->count < PJ_ARRAY_SIZE(req_hdr->values))
+                {
                     req_hdr->values[req_hdr->count++] = STR_TIMER;
+                }
             }
             
             /* Finally, start timer. */
