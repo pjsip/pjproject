@@ -955,6 +955,127 @@ static int tsx_create_and_send_req(void *arg)
     return PJ_SUCCESS;
 }
 
+static int tsx_send_req_held(void *arg)
+{
+    pj_status_t status;
+
+    pj_bzero(&held_query, sizeof(held_query));
+    status = pjsip_endpt_set_ext_resolver(endpt, &held_resolver);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = tsx_create_and_send_req(arg);
+    if (status == PJ_SUCCESS && !held_query.cb)
+        return PJ_EBUG;
+    return status;
+}
+
+static pj_bool_t watched_tsx_destroyed;
+static pj_bool_t held_tx_sent;
+static pj_bool_t held_tsx_alive_at_answer;
+
+static void on_watched_tsx_destroy(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+    watched_tsx_destroyed = PJ_TRUE;
+}
+
+/* Send with a transaction we watch, the query is never answered */
+static int tsx_send_req_held_watch(void *arg)
+{
+    pj_str_t dst_uri = pj_str((char*)arg);
+    pj_str_t from_uri = pj_str((char*)"<sip:user@host>");
+    pjsip_tx_data *tdata;
+    pjsip_transaction *tsx;
+    pj_status_t status;
+
+    pj_bzero(&held_query, sizeof(held_query));
+    watched_tsx_destroyed = PJ_FALSE;
+    held_tx_sent = PJ_FALSE;
+    status = pjsip_endpt_set_ext_resolver(endpt, &held_resolver);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pjsip_endpt_create_request(endpt, &pjsip_options_method,
+                                        &dst_uri, &from_uri, &dst_uri,
+                                        NULL, NULL, -1, NULL, &tdata);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pjsip_tsx_create_uac(NULL, tdata, &tsx);
+    if (status != PJ_SUCCESS) {
+        pjsip_tx_data_dec_ref(tdata);
+        return status;
+    }
+
+    status = pj_grp_lock_add_handler(tsx->grp_lock, NULL, NULL,
+                                     &on_watched_tsx_destroy);
+    if (status == PJ_SUCCESS)
+        status = pjsip_tsx_send_msg(tsx, NULL);
+    if (status != PJ_SUCCESS) {
+        pjsip_tx_data_dec_ref(tdata);
+        pjsip_tsx_terminate(tsx, PJSIP_SC_INTERNAL_SERVER_ERROR);
+        return status;
+    }
+
+    return held_query.cb ? PJ_SUCCESS : PJ_EBUG;
+}
+
+static void answer_held_resolved(void)
+{
+    held_query_answer(PJ_TRUE);
+}
+
+static pj_status_t held_on_stop(void)
+{
+    held_tsx_alive_at_answer = !watched_tsx_destroyed;
+    held_query_answer(PJ_TRUE);
+    return PJ_SUCCESS;
+}
+
+static pj_status_t held_on_tx_request(pjsip_tx_data *tdata)
+{
+    PJ_UNUSED_ARG(tdata);
+    held_tx_sent = PJ_TRUE;
+    return PJ_SUCCESS;
+}
+
+/* Answers the query after the transaction layer has stopped, before it is
+ * unloaded, and sees what the layer lets through.
+ */
+static pjsip_module mod_held_answer =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-held-answer", 15 },          /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TSX_LAYER-4,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    &held_on_stop,                      /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &held_on_tx_request,                /* on_tx_request()      */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+static int tsx_send_req_held_stop(void *arg)
+{
+    pj_status_t status;
+
+    held_tsx_alive_at_answer = PJ_FALSE;
+    status = pjsip_endpt_register_module(endpt, &mod_held_answer);
+    if (status != PJ_SUCCESS)
+        return status;
+    return tsx_send_req_held_watch(arg);
+}
+
+static void answer_held_unresolved(void)
+{
+    held_query_answer(PJ_FALSE);
+}
+
 int tsx_destroy_test()
 {
     struct tsx_test_state state;
@@ -965,6 +1086,9 @@ int tsx_destroy_test()
         void *arg;
         int sleep_before_unload;
         int sleep_after_unload;
+        void (*after_unload)(void);
+        pj_bool_t tsx_destroyed_only;
+        pj_bool_t answer_on_stop;
     } test_entries[] =
     {
         {
@@ -980,6 +1104,48 @@ int tsx_destroy_test()
             "sip:user@somehost",
             1,
             20000
+        },
+        /* The layer is destroyed while the query is held (#2287) */
+        {
+            "resolve, destroy, resolved",
+            &tsx_send_req_held,
+            "sip:user@somehost",
+            1,
+            1,
+            &answer_held_resolved
+        },
+        {
+            "resolve, destroy, unresolved",
+            &tsx_send_req_held,
+            "sip:user@somehost",
+            1,
+            1,
+            &answer_held_unresolved
+        },
+        /* The query is never answered: the transaction must still be
+         * destroyed. The request leaks, so the pools are not counted.
+         */
+        {
+            "resolve and destroy all",
+            &tsx_send_req_held_watch,
+            "sip:user@somehost",
+            1,
+            1,
+            NULL,
+            PJ_TRUE
+        },
+        /* The query is answered when the layer has stopped: the request
+         * must not be sent, and its memory must still be there.
+         */
+        {
+            "resolve, stop, resolved",
+            &tsx_send_req_held_stop,
+            "sip:user@somehost",
+            1,
+            1,
+            NULL,
+            PJ_TRUE,
+            PJ_TRUE
         },
 #if PJ_HAS_TCP && PJTEST_HAS_OUTSIDE_ROUTE
         /* The connection must still be in progress when the layer goes */
@@ -1022,20 +1188,43 @@ int tsx_destroy_test()
 
         rc = td->func(td->arg);
         if (rc != PJ_SUCCESS) {
+            destroy_endpt();
+            init_endpt();
             pj_log_add_indent(-INDENT*2);
             return -20;
         }
 
         flush_events(td->sleep_before_unload);
-        pjsip_tsx_layer_destroy();
+        if (!td->answer_on_stop)
+            pjsip_tsx_layer_destroy();
+        if (td->after_unload)
+            (*td->after_unload)();
         flush_events(td->sleep_after_unload);
         destroy_endpt();
 
-        rc = check_tsx_test_state(&state);
-        if (rc != PJ_SUCCESS) {
-            init_endpt();
-            pj_log_add_indent(-INDENT*2);
-            return -30;
+        if (td->tsx_destroyed_only) {
+            rc = 0;
+            if (!watched_tsx_destroyed)
+                rc = -35;
+            else if (held_tx_sent)
+                rc = -36;
+            else if (td->answer_on_stop && !held_tsx_alive_at_answer)
+                rc = -37;
+            if (rc != 0) {
+                PJ_LOG(3,(THIS_FILE, "the transaction was not destroyed, "
+                          "its request was sent, or it was destroyed "
+                          "too early"));
+                init_endpt();
+                pj_log_add_indent(-INDENT*2);
+                return rc;
+            }
+        } else {
+            rc = check_tsx_test_state(&state);
+            if (rc != PJ_SUCCESS) {
+                init_endpt();
+                pj_log_add_indent(-INDENT*2);
+                return -30;
+            }
         }
 
         pj_log_add_indent(-INDENT);
@@ -1064,7 +1253,8 @@ static int poller_proc(void *arg)
 
 /* Terminate a transaction while its send callback waits for its lock. Without
  * the fix the callback releases the transaction twice, which is caught by the
- * group lock assertion or by ASan.
+ * group lock assertion or by ASan; if it doesn't release it, the transaction
+ * is never destroyed.
  */
 int tsx_send_cb_terminate_test(unsigned tid)
 {
@@ -1088,6 +1278,10 @@ int tsx_send_cb_terminate_test(unsigned tid)
                     NULL, return -300);
     PJ_TEST_SUCCESS(pjsip_tsx_create_uac(NULL, tdata, &tsx), NULL,
                     { pjsip_tx_data_dec_ref(tdata); return -305; });
+    watched_tsx_destroyed = PJ_FALSE;
+    PJ_TEST_SUCCESS(pj_grp_lock_add_handler(tsx->grp_lock, NULL, NULL,
+                                            &on_watched_tsx_destroy),
+                    NULL, { rc = -307; goto on_error; });
 
     /* A new connection, so that the send waits for the connect */
     pj_bzero(&tp_sel, sizeof(tp_sel));
@@ -1132,6 +1326,8 @@ on_terminate:
     flush_events(500);
     if (pjsip_tx_data_dec_ref(tdata) != PJSIP_EBUFDESTROYED && rc == 0)
         rc = -330;
+    if (!watched_tsx_destroyed && rc == 0)
+        rc = -335;
 
     return rc;
 

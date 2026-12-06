@@ -93,55 +93,49 @@ int dlg_core_test(void)
     return tag_hval_zero_test();
 }
 
-/* An external resolver that holds the query until the test answers it */
-static struct {
-    pj_bool_t                started;
-    void                    *token;
-    pjsip_resolver_callback *cb;
-} held;
-
-static void hold_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
-                         const pjsip_host_info *target, void *token,
-                         pjsip_resolver_callback *cb)
-{
-    PJ_UNUSED_ARG(resolver);
-    PJ_UNUSED_ARG(pool);
-    PJ_UNUSED_ARG(target);
-
-    held.started = PJ_TRUE;
-    held.token = token;
-    held.cb = cb;
-}
-
-/* What the test sees of the ACK and its dialog */
+/* What the test sees of the request and its dialog */
 static struct {
     pjsip_dialog            *dlg;
+    pjsip_method_e           method;
     pj_bool_t                destroyed;
-    pj_bool_t                ack_sent;
+    pj_bool_t                sent;
     pj_bool_t                dlg_alive_at_tx;
-} ack_state;
+    pj_bool_t                terminate_on_tx;
+    unsigned                 addr_idx;
+} tx_state;
 
-static void on_dlg_destroy(void *arg)
+static void on_watched_destroy(void *arg)
 {
     PJ_UNUSED_ARG(arg);
-    ack_state.destroyed = PJ_TRUE;
+    tx_state.destroyed = PJ_TRUE;
 }
 
-static pj_status_t ack_on_tx_request(pjsip_tx_data *tdata)
+static pj_status_t watch_on_tx_request(pjsip_tx_data *tdata)
 {
-    if (tdata->msg->line.req.method.id == PJSIP_ACK_METHOD &&
-        pjsip_tdata_get_dlg(tdata) == ack_state.dlg)
+    if (tdata->msg->line.req.method.id == tx_state.method &&
+        pjsip_tdata_get_dlg(tdata) == tx_state.dlg)
     {
-        ack_state.ack_sent = PJ_TRUE;
-        ack_state.dlg_alive_at_tx = !ack_state.destroyed;
+        tx_state.sent = PJ_TRUE;
+        tx_state.dlg_alive_at_tx = !tx_state.destroyed;
+        tx_state.addr_idx = tdata->dest_info.cur_addr;
+
+        /* Past the transaction layer, so it is still sent */
+        if (tx_state.terminate_on_tx) {
+            pjsip_transaction *tsx = (pjsip_transaction*)
+                tdata->mod_data[pjsip_tsx_layer_instance()->id];
+
+            tx_state.terminate_on_tx = PJ_FALSE;
+            if (tsx)
+                pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+        }
     }
     return PJ_SUCCESS;
 }
 
-static pjsip_module mod_ack_tx =
+static pjsip_module mod_tx_watch =
 {
     NULL, NULL,                         /* prev, next.          */
-    { "mod-ack-tx", 10 },               /* Name.                */
+    { "mod-tx-watch", 12 },             /* Name.                */
     -1,                                 /* Id                   */
     PJSIP_MOD_PRIORITY_TRANSPORT_LAYER-1,/* Priority            */
     NULL,                               /* load()               */
@@ -150,10 +144,76 @@ static pjsip_module mod_ack_tx =
     NULL,                               /* unload()             */
     NULL,                               /* on_rx_request()      */
     NULL,                               /* on_rx_response()     */
-    &ack_on_tx_request,                 /* on_tx_request()      */
+    &watch_on_tx_request,               /* on_tx_request()      */
     NULL,                               /* on_tx_response()     */
     NULL,                               /* on_tsx_state()       */
 };
+
+/* Create a locked dialog whose requests have to be resolved, and watch its
+ * requests of this method and its destruction. Error codes are -230 to -260
+ * minus off.
+ */
+static int create_routed_dlg(pj_pool_t *pool, pjsip_method_e method,
+                             int off, pjsip_dialog **p_dlg)
+{
+    pj_str_t local = pj_str("sip:alice@127.0.0.1");
+    pj_str_t remote = pj_str("sip:bob@127.0.0.1");
+    pj_str_t route_name = pj_str("Route");
+    char route_buf[] = "<sip:proxy.invalid;lr>";
+    pjsip_route_hdr route_set, *route;
+    pjsip_dialog *dlg;
+    int rc = 0;
+
+    pj_bzero(&held_query, sizeof(held_query));
+    pj_bzero(&tx_state, sizeof(tx_state));
+    tx_state.method = method;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
+                                         &remote, &remote, &dlg),
+                    NULL, return -230 - off);
+    /* Without a session, any unlock would destroy the dialog: hold it */
+    pjsip_dlg_inc_lock(dlg);
+    tx_state.dlg = dlg;
+    PJ_TEST_SUCCESS(pj_grp_lock_add_handler(dlg->grp_lock_, pool, NULL,
+                                            &on_watched_destroy),
+                    NULL, {pjsip_dlg_dec_lock(dlg); return -235 - off;});
+    /* Past the caching pool's largest size class (64 KB), so that the
+     * dialog's pool is really freed with the dialog; less on a small board
+     */
+    PJ_TEST_NOT_NULL(pj_pool_alloc(dlg->pool, PJTEST_TARGET_RAM_KB < 1024 ?
+                                               72 * 1024 : 128 * 1024),
+                     NULL, {rc = -240 - off; goto on_error;});
+
+    /* A loose route to a host name, to be resolved */
+    route = (pjsip_route_hdr*)
+            pjsip_parse_hdr(pool, &route_name, route_buf,
+                            sizeof(route_buf) - 1, NULL);
+    PJ_TEST_NOT_NULL(route, NULL, {rc = -250 - off; goto on_error;});
+    pj_list_init(&route_set);
+    pj_list_push_back(&route_set, route);
+    PJ_TEST_SUCCESS(pjsip_dlg_set_route_set(dlg, &route_set), NULL,
+                    {rc = -260 - off; goto on_error;});
+
+    *p_dlg = dlg;
+    return 0;
+
+on_error:
+    pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_watched_destroy);
+    pjsip_dlg_dec_lock(dlg);
+    return rc;
+}
+
+/* Answer the held query, then wait for the dialog to be destroyed */
+static void answer_and_wait(pj_status_t status,
+                            const pjsip_server_addresses *addr)
+{
+    unsigned i;
+
+    (*held_query.cb)(status, held_query.token,
+                     status == PJ_SUCCESS ? addr : NULL);
+    for (i = 0; i < 250 && !tx_state.destroyed; ++i)
+        flush_events(20);
+}
 
 /* How the held query is answered */
 enum ack_answer
@@ -169,50 +229,18 @@ enum ack_answer
  */
 static int ack_resolve_case(pj_pool_t *pool, enum ack_answer answer)
 {
-    pj_str_t local = pj_str("sip:alice@127.0.0.1");
-    pj_str_t remote = pj_str("sip:bob@127.0.0.1");
-    pj_str_t route_name = pj_str("Route");
-    char route_buf[] = "<sip:proxy.invalid;lr>";
-    pjsip_route_hdr route_set, *route;
     pjsip_host_port via_addr;
     pjsip_server_addresses addr;
-    pj_str_t lo = pj_str("127.0.0.1");
     pjsip_dialog *dlg;
     pjsip_tx_data *tdata;
     pj_uint32_t dlg_set_cnt;
-    unsigned i;
     int off = 200 * (int)answer;
     int rc = 0;
 
-    pj_bzero(&held, sizeof(held));
-    pj_bzero(&ack_state, sizeof(ack_state));
-
     dlg_set_cnt = pjsip_ua_get_dlg_set_count();
-    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
-                                         &remote, &remote, &dlg),
-                    NULL, return -230 - off);
-    /* Without a session, any unlock would destroy the dialog: hold it */
-    pjsip_dlg_inc_lock(dlg);
-    ack_state.dlg = dlg;
-    PJ_TEST_SUCCESS(pj_grp_lock_add_handler(dlg->grp_lock_, pool, NULL,
-                                            &on_dlg_destroy),
-                    NULL, {pjsip_dlg_dec_lock(dlg); return -235 - off;});
-    /* Past the caching pool's largest size class (64 KB), so that the
-     * dialog's pool is really freed with the dialog; less on a small board
-     */
-    PJ_TEST_NOT_NULL(pj_pool_alloc(dlg->pool, PJTEST_TARGET_RAM_KB < 1024 ?
-                                               72 * 1024 : 128 * 1024),
-                     NULL, {rc = -240 - off; goto on_error;});
-
-    /* A loose route to a host name, so that the ACK has to be resolved */
-    route = (pjsip_route_hdr*)
-            pjsip_parse_hdr(pool, &route_name, route_buf,
-                            sizeof(route_buf) - 1, NULL);
-    PJ_TEST_NOT_NULL(route, NULL, {rc = -250 - off; goto on_error;});
-    pj_list_init(&route_set);
-    pj_list_push_back(&route_set, route);
-    PJ_TEST_SUCCESS(pjsip_dlg_set_route_set(dlg, &route_set), NULL,
-                    {rc = -260 - off; goto on_error;});
+    rc = create_routed_dlg(pool, PJSIP_ACK_METHOD, off, &dlg);
+    if (rc != 0)
+        return rc;
 
     /* A Via sent-by, as pjsua sets for its calls */
     via_addr.host = pj_str("192.0.2.1");
@@ -225,7 +253,7 @@ static int ack_resolve_case(pj_pool_t *pool, enum ack_answer answer)
                     NULL, {rc = -270 - off; goto on_error;});
     PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, tdata, -1, NULL), NULL,
                     {rc = -280 - off; goto on_error;});
-    PJ_TEST_TRUE(held.started, "the ACK was not resolved asynchronously",
+    PJ_TEST_TRUE(held_query.started, "the ACK was not resolved asynchronously",
                  {rc = -290 - off; goto on_error;});
 
     /* From here on the held query is always answered, to free the ACK */
@@ -237,80 +265,250 @@ static int ack_resolve_case(pj_pool_t *pool, enum ack_answer answer)
     PJ_TEST_EQ(pjsip_ua_get_dlg_set_count(), dlg_set_cnt,
                "the dialog was not unregistered", rc = -310 - off);
     /* ...but the ACK keeps its memory */
-    PJ_TEST_TRUE(!ack_state.destroyed,
+    PJ_TEST_TRUE(!tx_state.destroyed,
                  "the dialog was destroyed before its ACK was done",
                  rc = -315 - off);
 
-    /* The answer arrives after the dialog has ended */
+    /* The answer arrives after the dialog has ended. No UDP6 transport, so
+     * a first UDP6 address fails.
+     */
     pj_bzero(&addr, sizeof(addr));
-    if (answer == ACK_SECOND_ADDR) {
-        /* No UDP6 transport, so the first address fails */
-        addr.entry[addr.count].type = PJSIP_TRANSPORT_UDP6;
-        addr.entry[addr.count].name = pj_str("::1");
-        pj_sockaddr_init(pj_AF_INET6(), &addr.entry[addr.count].addr,
-                         &addr.entry[addr.count].name, 9);
-        addr.entry[addr.count].addr_len =
-            pj_sockaddr_get_len(&addr.entry[addr.count].addr);
-        ++addr.count;
-    }
-    addr.entry[addr.count].type = PJSIP_TRANSPORT_UDP;
-    addr.entry[addr.count].name = lo;
-    pj_sockaddr_init(pj_AF_INET(), &addr.entry[addr.count].addr, &lo, 9);
-    addr.entry[addr.count].addr_len =
-        pj_sockaddr_get_len(&addr.entry[addr.count].addr);
-    ++addr.count;
-
-    if (answer == ACK_UNRESOLVED)
-        (*held.cb)(PJ_ERESOLVE, held.token, NULL);
-    else
-        (*held.cb)(PJ_SUCCESS, held.token, &addr);
-    for (i = 0; i < 50 && !ack_state.destroyed; ++i)
-        flush_events(20);
+    if (answer == ACK_SECOND_ADDR)
+        held_query_add_addr(&addr, PJSIP_TRANSPORT_UDP6);
+    held_query_add_addr(&addr, PJSIP_TRANSPORT_UDP);
+    answer_and_wait(answer == ACK_UNRESOLVED ? PJ_ERESOLVE : PJ_SUCCESS,
+                    &addr);
 
     if (answer == ACK_UNRESOLVED) {
-        PJ_TEST_TRUE(!ack_state.ack_sent, "an unresolved ACK was sent",
+        PJ_TEST_TRUE(!tx_state.sent, "an unresolved ACK was sent",
                      rc = -320 - off);
     } else {
-        PJ_TEST_TRUE(ack_state.ack_sent, "the ACK was not sent",
+        PJ_TEST_TRUE(tx_state.sent, "the ACK was not sent",
                      rc = -320 - off);
-        PJ_TEST_TRUE(ack_state.dlg_alive_at_tx,
+        PJ_TEST_TRUE(tx_state.dlg_alive_at_tx,
                      "the ACK was sent with its dialog destroyed",
                      rc = -325 - off);
     }
-    PJ_TEST_TRUE(ack_state.destroyed,
+    PJ_TEST_TRUE(tx_state.destroyed,
                  "the ACK did not release its dialog", rc = -330 - off);
 
     /* A dialog that is still alive keeps the handler from the pool */
-    if (!ack_state.destroyed)
-        pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_dlg_destroy);
+    if (!tx_state.destroyed)
+        pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_watched_destroy);
     return rc;
 
 on_error:
-    pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_dlg_destroy);
+    pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_watched_destroy);
     pjsip_dlg_dec_lock(dlg);
     return rc;
 }
 
+/* How the held query of a request with a transaction is answered */
+enum tsx_answer
+{
+    TSX_RESOLVED_UDP,       /* printed before the transport is chosen */
+    TSX_UNRESOLVED,
+    TSX_RESOLVED_TCP,       /* not printed before the transport is chosen */
+    TSX_SECOND_ADDR,        /* the first address fails */
+    TSX_REARMED,            /* terminated while sent to the second address */
+    TSX_ANSWER_CNT
+};
+
+/* Send a request of the dialog, terminate its transaction and end the
+ * dialog, then answer the query. Error codes are offset by 200 for each
+ * kind of answer, and by 600 more in create_routed_dlg(). A failure keeps
+ * its first code.
+ */
+static int tsx_resolve_case(pj_pool_t *pool, enum tsx_answer answer)
+{
+    pjsip_server_addresses addr;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+    pjsip_transaction *tsx;
+    pj_str_t key;
+    unsigned i;
+    pj_bool_t rearmed = (answer == TSX_REARMED);
+    int off = 200 * (int)answer;
+    int rc = 0;
+
+    rc = create_routed_dlg(pool, PJSIP_OPTIONS_METHOD, off + 600, &dlg);
+    if (rc != 0)
+        return rc;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_request(dlg, &pjsip_options_method, -1,
+                                             &tdata),
+                    NULL, {rc = -870 - off; goto on_error;});
+    PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, tdata, -1, NULL), NULL,
+                    {rc = -880 - off; goto on_error;});
+    PJ_TEST_TRUE(held_query.started,
+                 "the request was not resolved asynchronously",
+                 {rc = -890 - off; goto on_error;});
+
+    /* From here on the held query is always answered, to free the request */
+    tsx = (pjsip_transaction*)
+          tdata->mod_data[pjsip_tsx_layer_instance()->id];
+    PJ_TEST_NOT_NULL(tsx, "the request has no transaction", rc = -900 - off);
+    if (tsx) {
+        pj_strdup(pool, &key, &tsx->transaction_key);
+        if (rearmed)
+            tx_state.terminate_on_tx = PJ_TRUE;
+        else
+            pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+    }
+    pjsip_dlg_dec_lock(dlg);
+
+    /* Wait for the transaction to be unregistered */
+    for (i = 0; tsx && !rearmed && i < 250 &&
+         pjsip_tsx_layer_find_tsx2(&key, PJ_FALSE); ++i)
+    {
+        flush_events(20);
+    }
+    PJ_TEST_TRUE(!tsx || rearmed || !pjsip_tsx_layer_find_tsx2(&key, PJ_FALSE),
+                 "the transaction was not unregistered",
+                 if (!rc) rc = -905 - off);
+    PJ_TEST_TRUE(!tx_state.destroyed,
+                 "the dialog was destroyed before its request was done",
+                 if (!rc) rc = -910 - off);
+
+    pj_bzero(&addr, sizeof(addr));
+    if (answer == TSX_SECOND_ADDR || rearmed)
+        held_query_add_addr(&addr, PJSIP_TRANSPORT_UDP6);
+    held_query_add_addr(&addr, answer == TSX_RESOLVED_TCP ?
+                               PJSIP_TRANSPORT_TCP : PJSIP_TRANSPORT_UDP);
+    answer_and_wait(answer == TSX_UNRESOLVED ? PJ_ERESOLVE : PJ_SUCCESS,
+                    &addr);
+
+    if (rearmed) {
+        PJ_TEST_TRUE(tx_state.sent, "the request was not sent",
+                     if (!rc) rc = -915 - off);
+        PJ_TEST_TRUE(tx_state.dlg_alive_at_tx,
+                     "the request was sent with its dialog destroyed",
+                     if (!rc) rc = -916 - off);
+        PJ_TEST_EQ(tx_state.addr_idx, 1, "the first address did not fail",
+                   if (!rc) rc = -917 - off);
+    } else {
+        PJ_TEST_TRUE(!tx_state.sent,
+                     "the request of a terminated transaction was sent",
+                     if (!rc) rc = -920 - off);
+    }
+    PJ_TEST_TRUE(tx_state.destroyed,
+                 "the request did not release its dialog",
+                 if (!rc) rc = -930 - off);
+
+    if (!tx_state.destroyed)
+        pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_watched_destroy);
+    return rc;
+
+on_error:
+    pj_grp_lock_del_handler(dlg->grp_lock_, NULL, &on_watched_destroy);
+    pjsip_dlg_dec_lock(dlg);
+    return rc;
+}
+
+/* Answers the held query while the transaction user is told that the
+ * transaction has ended.
+ */
+static void term_answer_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
+{
+    PJ_UNUSED_ARG(e);
+    if (tsx->state == PJSIP_TSX_STATE_TERMINATED)
+        held_query_answer(PJ_TRUE);
+}
+
+static pjsip_module mod_term_answer =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-term-answer", 15 },          /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_APPLICATION,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    NULL,                               /* on_tx_request()      */
+    NULL,                               /* on_tx_response()     */
+    &term_answer_on_tsx_state,          /* on_tsx_state()       */
+};
+
+/* The request of a transaction is resolved while its user is told that the
+ * transaction has ended: it must not be sent.
+ */
+static int tsx_notify_case(void)
+{
+    pj_str_t target = pj_str("sip:bob@notify.example");
+    pj_str_t from = pj_str("sip:alice@127.0.0.1");
+    pjsip_tx_data *tdata;
+    pjsip_transaction *tsx;
+    unsigned i;
+    int rc = 0;
+
+    pj_bzero(&held_query, sizeof(held_query));
+    pj_bzero(&tx_state, sizeof(tx_state));
+    tx_state.method = PJSIP_OPTIONS_METHOD;
+
+    PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt, &pjsip_options_method,
+                                               &target, &from, &target, NULL,
+                                               NULL, -1, NULL, &tdata),
+                    NULL, return -1740);
+    PJ_TEST_SUCCESS(pjsip_tsx_create_uac(&mod_term_answer, tdata, &tsx),
+                    NULL, {pjsip_tx_data_dec_ref(tdata); return -1745;});
+    PJ_TEST_SUCCESS(pj_grp_lock_add_handler(tsx->grp_lock, NULL, NULL,
+                                            &on_watched_destroy),
+                    NULL, {pjsip_tx_data_dec_ref(tdata); rc = -1750;
+                           goto on_error;});
+    PJ_TEST_SUCCESS(pjsip_tsx_send_msg(tsx, NULL), NULL,
+                    {pjsip_tx_data_dec_ref(tdata); rc = -1755;
+                     goto on_error;});
+    PJ_TEST_TRUE(held_query.started,
+                 "the request was not resolved asynchronously",
+                 {rc = -1760; goto on_error;});
+
+    pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+    for (i = 0; i < 250 && !tx_state.destroyed; ++i)
+        flush_events(20);
+
+    PJ_TEST_TRUE(!held_query.cb, "the query was not answered",
+                 if (!rc) rc = -1765);
+    PJ_TEST_TRUE(!tx_state.sent,
+                 "the request was sent after its transaction ended",
+                 if (!rc) rc = -1770);
+    PJ_TEST_TRUE(tx_state.destroyed, "the transaction was not destroyed",
+                 if (!rc) rc = -1775);
+    return rc;
+
+on_error:
+    pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+    return rc;
+}
+
 /*
- * An ACK for a 2xx has no transaction, so it may still wait for its
- * destination to be resolved when the dialog is released. The dialog,
- * whose memory the ACK uses, must live until the ACK is sent or fails.
+ * A request may still wait for its destination to be resolved when its
+ * dialog is released. The dialog, whose memory the request uses (e.g. its
+ * route set), must live until the request is sent or fails:
+ * - an ACK for a 2xx has no transaction, and is still sent;
+ * - a request whose transaction is terminated meanwhile is not sent,
+ *   unless the transaction layer has already passed it, nor when it is
+ *   resolved while the transaction user is told.
  * ASan also reports the access. As in inv_dec_ref_unlocked_test(), the
  * dialog pool is grown so that its release is a real free.
  */
 int dlg_ack_resolve_test(void)
 {
-    static pjsip_ext_resolver ext = { &hold_resolve };
     pj_str_t lo = pj_str("127.0.0.1");
     pj_dns_resolver *prev_res;
     pj_sockaddr_in tp_addr;
     pjsip_transport *tp = NULL;
+#if PJ_HAS_TCP
+    pjsip_tpfactory *tcp = NULL;
+#endif
     pj_pool_t *pool;
     pj_bool_t mod_registered = PJ_FALSE;
     int answer;
     int rc = 0;
 
-    PJ_LOG(3,(THIS_FILE, "  ACK outliving its dialog during resolution"));
+    PJ_LOG(3,(THIS_FILE, "  Request outliving its dialog during resolution"));
 
     PJ_TEST_SUCCESS(init_ua_layer(NULL), NULL, return -200);
 
@@ -324,25 +522,49 @@ int dlg_ack_resolve_test(void)
     if (prev_res)
         pjsip_endpt_set_resolver(endpt, NULL);
 
-    PJ_TEST_SUCCESS(pjsip_endpt_set_ext_resolver(endpt, &ext), NULL,
+    PJ_TEST_SUCCESS(pjsip_endpt_set_ext_resolver(endpt, &held_resolver), NULL,
                     {rc = -220; goto on_return;});
 
-    /* The ACK is sent over UDP: don't depend on other tests for it */
+    /* The requests are sent over UDP and TCP: don't depend on other tests
+     * for them
+     */
     pj_sockaddr_in_init(&tp_addr, &lo, 0);
     PJ_TEST_SUCCESS(pjsip_udp_transport_start(endpt, &tp_addr, NULL, 1, &tp),
                     NULL, {rc = -222; goto on_return;});
-    PJ_TEST_SUCCESS(pjsip_endpt_register_module(endpt, &mod_ack_tx), NULL,
+#if PJ_HAS_TCP
+    PJ_TEST_SUCCESS(pjsip_tcp_transport_start(endpt, &tp_addr, 1, &tcp),
+                    NULL, {rc = -226; goto on_return;});
+#endif
+    PJ_TEST_SUCCESS(pjsip_endpt_register_module(endpt, &mod_tx_watch), NULL,
                     {rc = -224; goto on_return;});
     mod_registered = PJ_TRUE;
+    PJ_TEST_SUCCESS(pjsip_endpt_register_module(endpt, &mod_term_answer),
+                    NULL, {rc = -228; goto on_return;});
 
     for (answer = 0; answer < ACK_ANSWER_CNT && rc == 0; ++answer)
         rc = ack_resolve_case(pool, (enum ack_answer)answer);
 
+    for (answer = 0; answer < TSX_ANSWER_CNT && rc == 0; ++answer) {
+#if !PJ_HAS_TCP
+        if (answer == TSX_RESOLVED_TCP)
+            continue;
+#endif
+        rc = tsx_resolve_case(pool, (enum tsx_answer)answer);
+    }
+    if (rc == 0)
+        rc = tsx_notify_case();
+
 on_return:
     if (mod_registered)
-        pjsip_endpt_unregister_module(endpt, &mod_ack_tx);
+        pjsip_endpt_unregister_module(endpt, &mod_tx_watch);
+    if (mod_term_answer.id != -1)
+        pjsip_endpt_unregister_module(endpt, &mod_term_answer);
     if (tp)
         pjsip_transport_shutdown(tp);
+#if PJ_HAS_TCP
+    if (tcp)
+        (*tcp->destroy)(tcp);
+#endif
     pjsip_endpt_set_ext_resolver(endpt, NULL);
     if (prev_res)
         pjsip_endpt_set_resolver(endpt, prev_res);
