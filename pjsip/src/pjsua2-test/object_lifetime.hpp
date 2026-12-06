@@ -34,6 +34,8 @@ public:
 
     void deleteActiveCall();
     void deleteCallCreatingMedia();
+    void rejectHangupWithDifferentOwner();
+    void finishDeferredHangupAfterDeletingCall();
     void deleteCallWithLibraryBusy();
     void deleteCallWithDialogBusy();
     void deleteCallWithLibraryBriefBusy();
