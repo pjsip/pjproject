@@ -1218,6 +1218,15 @@ pj_status_t acquire_call_dlg(const char *title,
  */
 pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner);
 
+/* Answer the call associated with this PJSUA2 object. */
+pj_status_t pjsua_call_answer_for_owner(pjsua_call_id call_id,
+                                       const void *owner,
+                                       const pjmedia_sdp_session *sdp,
+                                       const pjsua_call_setting *opt,
+                                       unsigned code,
+                                       const pj_str_t *reason,
+                                       const pjsua_msg_data *msg_data);
+
 const char *good_number(char *buf, unsigned buf_size, pj_int32_t val);
 void print_call(const char *title,
                 int call_id,
