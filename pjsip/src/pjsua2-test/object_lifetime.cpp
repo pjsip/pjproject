@@ -218,6 +218,33 @@ ObjectLifetimeTests::~ObjectLifetimeTests()
 }
 
 
+void ObjectLifetimeTests::rejectAnswerWithDifferentOwner()
+{
+    TestCallPtr out, in, current;
+    CallOpParam answer;
+    pj_status_t answer_status = PJ_SUCCESS;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    current.reset(new TestCall(*calleeAcc, in->getId()));
+
+    answer.statusCode = PJSIP_SC_OK;
+    try {
+        in->answer(answer);
+    } catch (const Error &err) {
+        answer_status = err.status;
+    }
+    TEST_ASSERT(answer_status == PJSIP_ESESSIONTERMINATED);
+
+    current->answer(answer);
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    current->hangup(CallOpParam());
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  rejectAnswerWithDifferentOwner: PASSED\n";
+}
+
+
 /*****************************************************************************
  * Test 1: deleteActiveCall
  *

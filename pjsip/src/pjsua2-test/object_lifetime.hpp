@@ -32,6 +32,7 @@ public:
     ObjectLifetimeTests& operator=(const ObjectLifetimeTests&) = delete;
     ~ObjectLifetimeTests();
 
+    void rejectAnswerWithDifferentOwner();
     void deleteActiveCall();
     void deleteCallCreatingMedia();
     void deleteCallWithLibraryBusy();

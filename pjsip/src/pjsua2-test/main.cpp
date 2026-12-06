@@ -68,6 +68,7 @@ int main()
         {
             ObjectLifetimeTests objectLifetimeTests;
 
+            objectLifetimeTests.rejectAnswerWithDifferentOwner();
             objectLifetimeTests.deleteActiveCall();
             objectLifetimeTests.deleteCallCreatingMedia();
             objectLifetimeTests.deleteCallWithLibraryBusy();

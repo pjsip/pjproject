@@ -788,18 +788,10 @@ void Call::answer(const CallOpParam &prm) PJSUA2_THROW(Error)
                      pool_guard.get(), prm.sdp.wholeSdp);
     PJSUA2_CHECK_RAISE_ERROR2(param.sdp_status, "Call::answer()");
     
-    if (param.sdp) {
-        PJSUA2_CHECK_EXPR( pjsua_call_answer_with_sdp(id, param.sdp,
-                                                      param.p_opt,
-                                                      prm.statusCode,
-                                                      param.p_reason,
-                                                      param.p_msg_data) );
-    } else {
-        PJSUA2_CHECK_EXPR( pjsua_call_answer2(id, param.p_opt, prm.statusCode,
-                                              param.p_reason,
-                                              param.p_msg_data) );
-    }
-    
+    PJSUA2_CHECK_EXPR( pjsua_call_answer_for_owner(id, this, param.sdp,
+                                                  param.p_opt, prm.statusCode,
+                                                  param.p_reason,
+                                                  param.p_msg_data) );
 }
 
 void Call::hangup(const CallOpParam &prm) PJSUA2_THROW(Error)
