@@ -65,6 +65,15 @@ static pj_status_t mod_tsx_layer_stop(void);
 static pj_status_t mod_tsx_layer_unload(void);
 static pj_bool_t   mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata);
 static pj_bool_t   mod_tsx_layer_on_rx_response(pjsip_rx_data *rdata);
+static pj_status_t mod_tsx_layer_on_tx_request(pjsip_tx_data *tdata);
+
+/* The pending request of a terminated transaction, see tsx_set_state() */
+typedef struct cancelled_tx
+{
+    PJ_DECL_LIST_MEMBER(struct cancelled_tx);
+    pjsip_tx_data       *tdata;
+    pjsip_transaction   *tsx;
+} cancelled_tx;
 
 /* Transaction layer module definition. */
 static struct mod_tsx_layer
@@ -75,6 +84,8 @@ static struct mod_tsx_layer
     pj_mutex_t          *mutex;
     pj_hash_table_t     *htable;
     pj_hash_table_t     *htable2;
+    cancelled_tx         cancelled;     /* Under the mutex */
+    pj_bool_t            released;      /* See mod_tsx_layer_unload() */
 } mod_tsx_layer = 
 {   {
         NULL, NULL,                     /* List's prev and next.    */
@@ -87,9 +98,13 @@ static struct mod_tsx_layer
         mod_tsx_layer_unload,           /* unload()                 */
         mod_tsx_layer_on_rx_request,    /* on_rx_request()          */
         mod_tsx_layer_on_rx_response,   /* on_rx_response()         */
+        mod_tsx_layer_on_tx_request,    /* on_tx_request()          */
         NULL
     }
 };
+
+/* In tdata->mod_data[], the request of a terminated transaction */
+#define TSX_CANCELLED_TX    ((void*)&mod_tsx_layer)
 
 /* Transaction state names */
 static const char *state_str[] = 
@@ -530,6 +545,8 @@ PJ_DEF(pj_status_t) pjsip_tsx_layer_init_module(pjsip_endpoint *endpt)
     /* Initialize some attributes. */
     mod_tsx_layer.pool = pool;
     mod_tsx_layer.endpt = endpt;
+    pj_list_init(&mod_tsx_layer.cancelled);
+    mod_tsx_layer.released = PJ_FALSE;
 
 
     /* Create hash table. */
@@ -858,6 +875,28 @@ static void tsx_layer_destroy(pjsip_endpoint *endpt)
  */
 static pj_status_t mod_tsx_layer_unload(void)
 {
+    /* The endpoint destroys its resolver without notifying the queries,
+     * so the send callback of a cancelled request won't come: release
+     * the transactions the layer holds for them.
+     */
+    for (;;) {
+        cancelled_tx *ctx = NULL;
+        pjsip_transaction *tsx;
+
+        pj_mutex_lock(mod_tsx_layer.mutex);
+        mod_tsx_layer.released = PJ_TRUE;
+        if (!pj_list_empty(&mod_tsx_layer.cancelled)) {
+            ctx = mod_tsx_layer.cancelled.next;
+            pj_list_erase(ctx);
+        }
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+
+        if (!ctx)
+            break;
+        tsx = ctx->tsx;
+        pj_grp_lock_dec_ref(tsx->grp_lock);
+    }
+
     /* Only self destroy when there's no transaction in the table.
      * Transaction may refuse to destroy when it has pending
      * transmission. If we destroy the module now, application will
@@ -877,6 +916,48 @@ static pj_status_t mod_tsx_layer_unload(void)
     tsx_layer_destroy(mod_tsx_layer.endpt);
 
     return PJ_SUCCESS;
+}
+
+
+/* Don't send the request of a transaction that has been terminated while
+ * its destination was being resolved: nobody would handle its responses.
+ */
+static pj_status_t mod_tsx_layer_on_tx_request(pjsip_tx_data *tdata)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    /* The transaction marks it from another thread */
+    pj_mutex_lock(mod_tsx_layer.mutex);
+    if (tdata->mod_data[mod_tsx_layer.mod.id] == TSX_CANCELLED_TX)
+        status = PJ_ECANCELLED;
+    pj_mutex_unlock(mod_tsx_layer.mutex);
+
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(4,(THIS_FILE, "Not sending %s: its transaction has ended",
+                  pjsip_tx_data_get_info(tdata)));
+    }
+    return status;
+}
+
+
+/* Remove the cancelled request of a transaction, with the layer mutex held.
+ * Returns whether it was there, i.e. whether its send counter is still ours.
+ */
+static pj_bool_t remove_cancelled_tx(pjsip_tx_data *tdata,
+                                     pjsip_transaction *tsx)
+{
+    cancelled_tx *ctx = mod_tsx_layer.cancelled.next;
+
+    while (ctx != &mod_tsx_layer.cancelled) {
+        if (ctx->tdata == tdata && ctx->tsx == tsx) {
+            pj_list_erase(ctx);
+            if (tdata->mod_data[mod_tsx_layer.mod.id] == TSX_CANCELLED_TX)
+                tdata->mod_data[mod_tsx_layer.mod.id] = NULL;
+            return PJ_TRUE;
+        }
+        ctx = ctx->next;
+    }
+    return PJ_FALSE;
 }
 
 
@@ -1509,6 +1590,43 @@ static void tsx_set_state( pjsip_transaction *tsx,
 
     }
 
+    /* Cancel the pending request (#1033) before the user is told, so that
+     * it doesn't go out after that. Keep the pending send counter until the
+     * send callback: the request may use the memory of our user, e.g. the
+     * route set of the dialog.
+     */
+    if (state == PJSIP_TSX_STATE_TERMINATED &&
+        (tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT))
+    {
+        if (tsx->pending_tx) {
+            pjsip_tx_data *tdata = tsx->pending_tx;
+            cancelled_tx *ctx;
+            pj_bool_t released;
+
+            ctx = PJ_POOL_ZALLOC_T(tsx->pool, cancelled_tx);
+            ctx->tdata = tdata;
+            ctx->tsx = tsx;
+
+            /* Under the layer mutex, see send_msg_callback() */
+            pj_mutex_lock(mod_tsx_layer.mutex);
+            released = mod_tsx_layer.released;
+            if (!released) {
+                if (tdata->mod_data[mod_tsx_layer.mod.id] == tsx) {
+                    tdata->mod_data[mod_tsx_layer.mod.id] =
+                        TSX_CANCELLED_TX;
+                }
+                pj_list_push_back(&mod_tsx_layer.cancelled, ctx);
+            }
+            pj_mutex_unlock(mod_tsx_layer.mutex);
+            tsx->pending_tx = NULL;
+
+            /* The layer is unloaded and won't release it */
+            if (released)
+                pj_grp_lock_dec_ref(tsx->grp_lock);
+        }
+        tsx->transport_flag &= ~(TSX_HAS_PENDING_TRANSPORT);
+    }
+
     /* Inform TU about state changed. */
     if (tsx->tsx_user && tsx->tsx_user->on_tsx_state &&
         (flag & NO_NOTIFY) == 0)
@@ -1549,26 +1667,6 @@ static void tsx_set_state( pjsip_transaction *tsx,
      */
     if (state == PJSIP_TSX_STATE_TERMINATED) {
         pj_time_val timeout = { 0, 0 };
-
-        /* If we're still waiting for a message to be sent.. */
-        if (tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT) {
-            /* Disassociate ourselves from the outstanding transmit data
-             * so that when the send callback is called we will be able
-             * to ignore that (otherwise we'll get assertion, see
-             * https://github.com/pjsip/pjproject/issues/1033)
-             */
-            if (tsx->pending_tx) {
-                /* Under the layer mutex, see send_msg_callback() */
-                pj_mutex_lock(mod_tsx_layer.mutex);
-                tsx->pending_tx->mod_data[mod_tsx_layer.mod.id] = NULL;
-                pj_mutex_unlock(mod_tsx_layer.mutex);
-                tsx->pending_tx = NULL;
-
-                /* Decrease pending send counter */
-                pj_grp_lock_dec_ref(tsx->grp_lock);
-            }
-            tsx->transport_flag &= ~(TSX_HAS_PENDING_TRANSPORT);
-        }
 
         lock_timer(tsx);
         tsx_cancel_timer(tsx, &tsx->timeout_timer);
@@ -1661,25 +1759,23 @@ PJ_DEF(pj_status_t) pjsip_tsx_create_uac2(pjsip_module *tsx_user,
         pjsip_msg_insert_first_hdr(msg, (pjsip_hdr*) via);
     }
 
-    /* Generate branch parameter if it doesn't exist. */
+    /* Generate branch parameter if it doesn't exist. In the pool of the
+     * request, which may outlive the transaction.
+     */
     if (via->branch_param.slen == 0) {
         pj_str_t tmp;
-        via->branch_param.ptr = (char*)
-                                pj_pool_alloc(tsx->pool, PJSIP_MAX_BRANCH_LEN);
+        via->branch_param.ptr = (char*)pj_pool_alloc(tdata->pool,
+                                                     PJSIP_MAX_BRANCH_LEN);
         via->branch_param.slen = PJSIP_MAX_BRANCH_LEN;
         pj_memcpy(via->branch_param.ptr, PJSIP_RFC3261_BRANCH_ID, 
                   PJSIP_RFC3261_BRANCH_LEN);
         tmp.ptr = via->branch_param.ptr + PJSIP_RFC3261_BRANCH_LEN + 2;
         *(tmp.ptr-2) = 80; *(tmp.ptr-1) = 106;
         pj_generate_unique_string( &tmp );
-
-        /* Save branch parameter. */
-        tsx->branch = via->branch_param;
-
-    } else {
-        /* Copy branch parameter. */
-        pj_strdup(tsx->pool, &tsx->branch, &via->branch_param);
     }
+
+    /* Copy branch parameter. */
+    pj_strdup(tsx->pool, &tsx->branch, &via->branch_param);
 
    /* Generate transaction key. */
     create_tsx_key_3261( tsx->pool, &tsx->transaction_key,
@@ -2224,12 +2320,18 @@ static void send_msg_callback( pjsip_send_state *send_state,
         return;
     }
 
-    /* The transaction may cancel itself and drop its pending send counter
-     * at any time, so check it and take a reference under the layer mutex.
+    /* Hold the transaction over the wait for its lock: meanwhile it may be
+     * terminated, and then released by mod_tsx_layer_unload().
      */
     pj_mutex_lock(mod_tsx_layer.mutex);
-    if (tdata->mod_data[mod_tsx_layer.mod.id] == NULL) {
-        /* Cancelled from this transmit notification (#1033) */
+    if (remove_cancelled_tx(tdata, tsx)) {
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+        *cont = PJ_FALSE;
+        pj_grp_lock_dec_ref(tsx->grp_lock);
+        return;
+    }
+    if (mod_tsx_layer.released) {
+        /* Released by mod_tsx_layer_unload() */
         pj_mutex_unlock(mod_tsx_layer.mutex);
         *cont = PJ_FALSE;
         return;
@@ -2238,14 +2340,26 @@ static void send_msg_callback( pjsip_send_state *send_state,
     pj_mutex_unlock(mod_tsx_layer.mutex);
 
     pj_grp_lock_acquire(tsx->grp_lock);
-    pj_grp_lock_dec_ref(tsx->grp_lock);
 
     /* Cancelled while we were waiting for the lock */
     if (tsx->pending_tx != tdata) {
+        pj_bool_t ours = PJ_FALSE;
+
+        /* Once unloaded, the module id is invalid and the list empty */
+        if (mod_tsx_layer.mod.id >= 0) {
+            pj_mutex_lock(mod_tsx_layer.mutex);
+            ours = remove_cancelled_tx(tdata, tsx);
+            pj_mutex_unlock(mod_tsx_layer.mutex);
+        }
+
         *cont = PJ_FALSE;
         pj_grp_lock_release(tsx->grp_lock);
+        if (ours)
+            pj_grp_lock_dec_ref(tsx->grp_lock);
+        pj_grp_lock_dec_ref(tsx->grp_lock);
         return;
     }
+    pj_grp_lock_dec_ref(tsx->grp_lock);
 
     /* Decrease pending send counter */
     pj_grp_lock_dec_ref(tsx->grp_lock);
