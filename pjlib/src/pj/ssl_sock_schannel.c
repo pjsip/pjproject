@@ -241,6 +241,15 @@ static pj_str_t sch_err_print(pj_status_t e, char *msg, pj_size_t max)
     while (len > 0 && (msg[len-1] == '\r' || msg[len-1] == '\n'))
         msg[--len] = 0;
 
+    /* FormatMessageA() returns 0 and leaves msg untouched when the
+     * message does not fit.
+     */
+    if (len == 0) {
+        int n = pj_ansi_snprintf(msg, max, "Schannel error 0x%08x",
+                                 (unsigned)ss);
+        len = (n < 1 || n >= (int)max) ? (DWORD)(max - 1) : (DWORD)n;
+    }
+
     pj_strset(&pjstr, msg, len);
 
     return pjstr;
