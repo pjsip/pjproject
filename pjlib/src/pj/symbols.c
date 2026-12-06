@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -330,6 +330,8 @@ PJ_EXPORT_SYMBOL(pj_utoa_pad)
 PJ_EXPORT_SYMBOL(pj_ansi_strxcpy)
 PJ_EXPORT_SYMBOL(pj_ansi_strxcpy2)
 PJ_EXPORT_SYMBOL(pj_ansi_strxcat)
+PJ_EXPORT_SYMBOL(pj_memeq_ct)
+PJ_EXPORT_SYMBOL(pj_strieq_ct)
 
 /*
  * timer.h
