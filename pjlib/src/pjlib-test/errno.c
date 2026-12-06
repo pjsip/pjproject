@@ -112,6 +112,74 @@ static int win32_long_msg_test(void)
 }
 #endif
 
+/* Unused error space for a test handler */
+#define TEST_ERRNO_START    (PJ_ERRNO_START_USER + PJ_ERRNO_SPACE_SIZE*20)
+
+#define TEST_STATIC_MSG     "Static error message"
+
+/* A handler that does not terminate buf: an empty result with buf left
+ * untouched, a length beyond the buffer, or a string outside buf.
+ */
+static pj_str_t unterminated_strerror(pj_status_t status, char *buf,
+                                      pj_size_t bufsize)
+{
+    pj_str_t errstr;
+
+    if (status == TEST_ERRNO_START + 2)
+        return pj_str(TEST_STATIC_MSG);
+
+    errstr.ptr = buf;
+    errstr.slen = (status == TEST_ERRNO_START) ? 0 :
+                  (pj_ssize_t)bufsize + 10;
+    return errstr;
+}
+
+/* pj_strerror() must return a handler's result in buf, terminated. */
+static int handler_result_test(void)
+{
+    char buf[16];
+    pj_str_t msg;
+    pj_status_t status;
+
+    status = pj_register_strerror(TEST_ERRNO_START, 3,
+                                  &unterminated_strerror);
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(3,(THIS_FILE, "...error: pj_register_strerror() failed"));
+        return -70;
+    }
+
+    pj_memset(buf, 'x', sizeof(buf));
+    msg = pj_strerror(TEST_ERRNO_START, buf, sizeof(buf));
+    if (msg.ptr != buf || msg.slen != 0 || buf[0] != '\0') {
+        PJ_LOG(3,(THIS_FILE, "...error: empty handler result not "
+                  "terminated"));
+        return -71;
+    }
+
+    pj_memset(buf, 'x', sizeof(buf));
+    msg = pj_strerror(TEST_ERRNO_START + 1, buf, sizeof(buf));
+    if (msg.ptr != buf || msg.slen != (pj_ssize_t)sizeof(buf) - 1 ||
+        buf[sizeof(buf) - 1] != '\0')
+    {
+        PJ_LOG(3,(THIS_FILE, "...error: long handler result not "
+                  "truncated"));
+        return -72;
+    }
+
+    pj_memset(buf, 'x', sizeof(buf));
+    msg = pj_strerror(TEST_ERRNO_START + 2, buf, sizeof(buf));
+    if (msg.ptr != buf || msg.slen != (pj_ssize_t)sizeof(buf) - 1 ||
+        buf[sizeof(buf) - 1] != '\0' ||
+        pj_ansi_strncmp(buf, TEST_STATIC_MSG, sizeof(buf) - 1) != 0)
+    {
+        PJ_LOG(3,(THIS_FILE, "...error: handler result outside buf not "
+                  "copied"));
+        return -73;
+    }
+
+    return 0;
+}
+
 int errno_test(void)
 {
     enum { CUT = 6 };
@@ -218,8 +286,12 @@ int errno_test(void)
     }
 
     pj_strerror(PJ_EBUG, errbuf, CUT);
-    PJ_LOG(3,(THIS_FILE, "...msg for rc=PJ_EBUG, cut at %d chars: '%s'", 
+    PJ_LOG(3,(THIS_FILE, "...msg for rc=PJ_EBUG, cut at %d chars: '%s'",
               CUT, errbuf));
+
+    rc = handler_result_test();
+    if (rc != 0)
+        return (int)rc;
 
     /* Perror */
     pj_perror(3, THIS_FILE, PJ_SUCCESS, "...testing %s", "pj_perror");

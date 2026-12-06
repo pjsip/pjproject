@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -196,7 +196,19 @@ PJ_DEF(pj_str_t) pj_strerror( pj_status_t statcode,
         /* Find user handler to get the error message. */
         for (i=0; i<err_msg_hnd_cnt; ++i) {
             if (IN_RANGE(statcode, err_msg_hnd[i].begin, err_msg_hnd[i].end)) {
-                return (*err_msg_hnd[i].strerror)(statcode, buf, bufsize);
+                errstr = (*err_msg_hnd[i].strerror)(statcode, buf, bufsize);
+                /* Callers print buf as a C string, so put the result
+                 * there and terminate it.
+                 */
+                if (errstr.slen < 0 || !errstr.ptr)
+                    errstr.slen = 0;
+                else if (errstr.slen >= (pj_ssize_t)bufsize)
+                    errstr.slen = bufsize - 1;
+                if (errstr.ptr != buf && errstr.slen > 0)
+                    pj_memmove(buf, errstr.ptr, errstr.slen);
+                buf[errstr.slen] = '\0';
+                errstr.ptr = buf;
+                return errstr;
             }
         }
 
