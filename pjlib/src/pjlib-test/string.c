@@ -624,6 +624,82 @@ static int strxcat_test(void)
     return 0;
 }
 
+
+/* Verify that the constant time comparisons report exactly the same
+ * equality as their variable time counterparts, including on the byte
+ * values that the branchless case folding in pj_strieq_ct() has to get
+ * right ('@' vs '`', '[' vs '{', and the digits).
+ */
+static int ct_compare_test(void)
+{
+    static const char ref[] = "5d41402abc4b2a76b9719d911017c592";
+    static const char *same[] = {
+        "5d41402abc4b2a76b9719d911017c592",   /* identical                */
+        "5D41402ABC4B2A76B9719D911017C592",   /* all upper case           */
+        "5d41402ABC4b2a76B9719d911017c592"    /* mixed case               */
+    };
+    static const char *diff[] = {
+        "6d41402abc4b2a76b9719d911017c592",   /* first character differs  */
+        "5d41402abc4b2a76b9719d911017c593",   /* last character differs   */
+        "5d41402abc4b2a86b9719d911017c592"    /* middle character differs */
+    };
+    enum { REF_LEN = sizeof(ref) - 1 };
+    pj_str_t s1, s2;
+    unsigned i;
+    char c1, c2;
+
+    /* pj_memeq_ct() */
+    if (!pj_memeq_ct(ref, ref, REF_LEN))
+        return -800;
+    if (!pj_memeq_ct(ref, "x", 0))
+        return -801;
+    for (i=0; i<PJ_ARRAY_SIZE(diff); ++i) {
+        if (pj_memeq_ct(ref, diff[i], REF_LEN))
+            return -802 - (int)i;
+    }
+
+    /* pj_strieq_ct() agrees with pj_stricmp() on equality */
+    s1 = pj_str((char*)ref);
+    for (i=0; i<PJ_ARRAY_SIZE(same); ++i) {
+        s2 = pj_str((char*)same[i]);
+        if (!pj_strieq_ct(&s1, &s2) || pj_stricmp(&s1, &s2) != 0)
+            return -810 - (int)i;
+    }
+    for (i=0; i<PJ_ARRAY_SIZE(diff); ++i) {
+        s2 = pj_str((char*)diff[i]);
+        if (pj_strieq_ct(&s1, &s2) || pj_stricmp(&s1, &s2) == 0)
+            return -820 - (int)i;
+    }
+
+    /* A length mismatch is never equal, whatever the shared prefix is */
+    s2 = pj_str((char*)ref);
+    s2.slen--;
+    if (pj_strieq_ct(&s1, &s2))
+        return -830;
+
+    /* Empty strings are equal */
+    s1.slen = s2.slen = 0;
+    if (!pj_strieq_ct(&s1, &s2))
+        return -831;
+
+    /* Case folding must match pj_stricmp() for every printable byte, so
+     * that no non-letter pair such as '@'/'`' is treated as equal.
+     */
+    s1.ptr = &c1;
+    s1.slen = 1;
+    s2.ptr = &c2;
+    s2.slen = 1;
+    for (i=0x20; i<0x7f; ++i) {
+        c1 = (char)i;
+        c2 = (char)(i ^ 0x20);
+        if (pj_strieq_ct(&s1, &s2) != (pj_stricmp(&s1, &s2)==0))
+            return -840 - (int)i;
+    }
+
+    return 0;
+}
+
+
 int string_test(void)
 {
     const pj_str_t hello_world = { HELLO_WORLD, HELLO_WORLD_LEN };
@@ -772,6 +848,11 @@ int string_test(void)
 
     /* strxcat test */
     i = strxcat_test();
+    if (i != 0)
+        return i;
+
+    /* constant time comparison test */
+    i = ct_compare_test();
     if (i != 0)
         return i;
 
