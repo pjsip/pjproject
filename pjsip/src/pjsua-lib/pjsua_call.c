@@ -3861,18 +3861,16 @@ static pj_status_t answer_call(pjsua_call_id call_id, const void *owner,
     pj_bool_t local_offer;
     pj_status_t status, cancel_status;
     pjmedia_sdp_session *pending_sdp = NULL;
+    const char *title = apply_sdp ? "pjsua_call_answer_with_sdp()" :
+                                    "pjsua_call_answer()";
 
     PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
                      PJ_EINVAL);
 
-    status = acquire_call("pjsua_call_answer()", call_id, &call, &dlg);
+    status = acquire_call_lock(title, call_id, PJ_FALSE, owner, &call, &dlg);
     if (status != PJ_SUCCESS)
         return status;
 
-    if (owner && pjsua_call_get_user_data(call_id) != owner) {
-        status = PJSIP_ESESSIONTERMINATED;
-        goto on_return;
-    }
     if (!apply_sdp) {
         status = call_answer_locked(call, dlg, opt, code, reason, msg_data,
                                     NULL);
@@ -4000,19 +3998,8 @@ PJ_DEF(pj_status_t) pjsua_call_answer2(pjsua_call_id call_id,
                                       const pj_str_t *reason,
                                       const pjsua_msg_data *msg_data)
 {
-    return answer_call(call_id, NULL, PJ_FALSE, NULL, opt, code, reason,
-                       msg_data);
-}
-
-pj_status_t pjsua_call_answer_for_owner(pjsua_call_id call_id,
-                                       const void *owner,
-                                       const pjmedia_sdp_session *sdp,
-                                       const pjsua_call_setting *opt,
-                                       unsigned code, const pj_str_t *reason,
-                                       const pjsua_msg_data *msg_data)
-{
-    return answer_call(call_id, owner, sdp != NULL, sdp, opt, code, reason,
-                       msg_data);
+    return answer_call(call_id, take_call_owner(call_id), PJ_FALSE, NULL,
+                       opt, code, reason, msg_data);
 }
 
 PJ_DEF(pj_status_t)
@@ -4023,8 +4010,8 @@ pjsua_call_answer_with_sdp(pjsua_call_id call_id,
                           const pj_str_t *reason,
                           const pjsua_msg_data *msg_data)
 {
-    return answer_call(call_id, NULL, PJ_TRUE, sdp, opt, code, reason,
-                       msg_data);
+    return answer_call(call_id, take_call_owner(call_id), PJ_TRUE, sdp,
+                       opt, code, reason, msg_data);
 }
 
 static pj_status_t call_inv_send_ack(pjsip_inv_session *inv,

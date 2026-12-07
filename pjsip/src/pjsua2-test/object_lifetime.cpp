@@ -222,19 +222,38 @@ void ObjectLifetimeTests::rejectAnswerWithDifferentOwner()
 {
     TestCallPtr out, in, current;
     CallOpParam answer;
-    pj_status_t answer_status = PJ_SUCCESS;
+    pjsip_inv_session *inv;
+    pjmedia_sdp_neg_state sdp_state;
 
     make_ringing_call(*callerAcc, port, out, in);
     current.reset(new TestCall(*calleeAcc, in->getId()));
 
     answer.statusCode = PJSIP_SC_OK;
-    try {
-        in->answer(answer);
-    } catch (const Error &err) {
-        answer_status = err.status;
-    }
-    TEST_ASSERT(answer_status == PJSIP_ESESSIONTERMINATED);
+    inv = pjsua_var.calls[in->getId()].inv;
+    TEST_ASSERT(inv && inv->neg);
+    sdp_state = pjmedia_sdp_neg_get_state(inv->neg);
+    for (bool supply_sdp : {false, true}) {
+        pj_status_t answer_status = PJ_SUCCESS;
 
+        if (supply_sdp) {
+            answer.sdp.wholeSdp = "v=0\r\n"
+                                  "o=- 1 1 IN IP4 127.0.0.1\r\n"
+                                  "s=-\r\n"
+                                  "c=IN IP4 127.0.0.1\r\n"
+                                  "t=0 0\r\n"
+                                  "m=audio 4000 RTP/AVP 0\r\n";
+        }
+        try {
+            in->answer(answer);
+        } catch (const Error &err) {
+            answer_status = err.status;
+        }
+        TEST_ASSERT(answer_status == PJSIP_ESESSIONTERMINATED);
+        TEST_ASSERT(pjsua_var.calls[in->getId()].inv == inv);
+        TEST_ASSERT(pjmedia_sdp_neg_get_state(inv->neg) == sdp_state);
+    }
+
+    answer.sdp.wholeSdp.clear();
     current->answer(answer);
     TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
     current->hangup(CallOpParam());
