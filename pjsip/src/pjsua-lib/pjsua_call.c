@@ -6078,6 +6078,14 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
         return PJ_EINVALIDOP;
     }
 
+    /* Nothing can be sent before the dialog is established, e.g. after a
+     * provisional response without To tag, so wait for CONFIRMED.
+     */
+    if (inv->dlg->state != PJSIP_DIALOG_STATE_ESTABLISHED) {
+        call->reinv_pending = PJ_TRUE;
+        return PJ_EPENDING;
+    }
+
     if (inv->state == PJSIP_INV_STATE_EARLY) {
         if (pjsip_dlg_remote_has_cap(inv->dlg, PJSIP_H_ALLOW, NULL,
                 &ST_UPDATE) == PJSIP_DIALOG_CAP_SUPPORTED &&
