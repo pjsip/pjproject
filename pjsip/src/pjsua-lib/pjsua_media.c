@@ -2098,33 +2098,73 @@ void call_med_event_cb(void *user_data)
     pj_mutex_unlock(pjsua_var.timer_mutex);
 }
 
+/* Get a free event list entry. */
+static pjsua_event_list *alloc_event_list(void)
+{
+    pjsua_event_list *eve;
+
+    pj_mutex_lock(pjsua_var.timer_mutex);
+
+    if (pj_list_empty(&pjsua_var.event_list)) {
+        eve = PJ_POOL_ALLOC_T(pjsua_var.timer_pool, pjsua_event_list);
+    } else {
+        eve = pjsua_var.event_list.next;
+        pj_list_erase(eve);
+    }
+
+    pj_mutex_unlock(pjsua_var.timer_mutex);
+
+    return eve;
+}
+
 /* Send video keyframe request via SIP INFO. This is called using timer,
  * as sending needs the call lock, while the thread holding it may be
  * waiting for the media event callback to return, e.g: to unsubscribe.
+ * The request is dropped if the video stream that needs the keyframe is
+ * no longer the call's stream, e.g: the call has ended.
  */
 static void call_req_keyframe_cb(void *user_data)
 {
-    pjsua_call_id call_id = (pjsua_call_id)(pj_ssize_t)user_data;
-    pjsua_msg_data msg_data;
-    const pj_str_t SIP_INFO = {"INFO", 4};
-    const char *BODY_TYPE = "application/media_control+xml";
-    const char *BODY =
-        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
-        "<media_control><vc_primitive><to_encoder>"
-        "<picture_fast_update/>"
-        "</to_encoder></vc_primitive></media_control>";
+    pjsua_event_list *eve = (pjsua_event_list *)user_data;
+    pjmedia_vid_stream *strm = (pjmedia_vid_stream *)eve->event.epub;
+    pjsua_call *call;
+    pjsip_dialog *dlg = NULL;
     pj_status_t status;
 
-    PJ_LOG(4,(THIS_FILE, "Sending video keyframe request via SIP INFO"));
+    status = acquire_call("call_req_keyframe_cb()", eve->call_id,
+                          &call, &dlg);
+    if (status == PJ_SUCCESS && eve->med_idx < call->med_cnt &&
+        call->media[eve->med_idx].strm.v.stream == strm)
+    {
+        pjsua_msg_data msg_data;
+        const pj_str_t SIP_INFO = {"INFO", 4};
+        const char *BODY_TYPE = "application/media_control+xml";
+        const char *BODY =
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+            "<media_control><vc_primitive><to_encoder>"
+            "<picture_fast_update/>"
+            "</to_encoder></vc_primitive></media_control>";
 
-    pjsua_msg_data_init(&msg_data);
-    pj_cstr(&msg_data.content_type, BODY_TYPE);
-    pj_cstr(&msg_data.msg_body, BODY);
-    status = pjsua_call_send_request(call_id, &SIP_INFO, &msg_data);
-    if (status != PJ_SUCCESS) {
-        PJ_PERROR(3,(THIS_FILE, status,
-                     "Failed requesting keyframe via SIP INFO"));
+        PJ_LOG(4,(THIS_FILE, "Sending video keyframe request via SIP INFO"));
+
+        pjsua_msg_data_init(&msg_data);
+        pj_cstr(&msg_data.content_type, BODY_TYPE);
+        pj_cstr(&msg_data.msg_body, BODY);
+        status = pjsua_call_send_request(eve->call_id, &SIP_INFO,
+                                         &msg_data);
+        if (status != PJ_SUCCESS) {
+            PJ_PERROR(3,(THIS_FILE, status,
+                         "Failed requesting keyframe via SIP INFO"));
+        }
     }
+    if (dlg)
+        pjsip_dlg_dec_lock(dlg);
+
+    pj_grp_lock_dec_ref(((pjmedia_stream_common *)strm)->grp_lock);
+
+    pj_mutex_lock(pjsua_var.timer_mutex);
+    pj_list_push_back(&pjsua_var.event_list, eve);
+    pj_mutex_unlock(pjsua_var.timer_mutex);
 }
 
 /* Callback to receive media events of a call */
@@ -2144,7 +2184,9 @@ pj_status_t call_media_on_event(pjmedia_event *event,
 
     switch(event->type) {
         case PJMEDIA_EVENT_KEYFRAME_MISSING:
-            if (call->opt.req_keyframe_method & PJSUA_VID_REQ_KEYFRAME_SIP_INFO)
+            if ((call->opt.req_keyframe_method &
+                 PJSUA_VID_REQ_KEYFRAME_SIP_INFO) &&
+                call_med->strm.v.stream)
             {
                 pj_timestamp now;
 
@@ -2152,12 +2194,27 @@ pj_status_t call_media_on_event(pjmedia_event *event,
                 if (pj_elapsed_msec(&call_med->last_req_keyframe, &now) >=
                     PJSUA_VID_REQ_KEYFRAME_INTERVAL)
                 {
-                    status = pjsua_schedule_timer2(
-                                            &call_req_keyframe_cb,
-                                            (void*)(pj_ssize_t)call->index,
-                                            0);
-                    if (status == PJ_SUCCESS)
+                    pjsua_event_list *eve = alloc_event_list();
+                    pj_grp_lock_t *grp_lock = ((pjmedia_stream_common *)
+                                         call_med->strm.v.stream)->grp_lock;
+
+                    eve->call_id = call->index;
+                    eve->med_idx = call_med->idx;
+                    pj_memcpy(&eve->event, event, sizeof(pjmedia_event));
+                    eve->event.epub = call_med->strm.v.stream;
+
+                    /* Keep the stream until the timer callback is done */
+                    pj_grp_lock_add_ref(grp_lock);
+                    status = pjsua_schedule_timer2(&call_req_keyframe_cb,
+                                                   eve, 0);
+                    if (status == PJ_SUCCESS) {
                         call_med->last_req_keyframe = now;
+                    } else {
+                        pj_grp_lock_dec_ref(grp_lock);
+                        pj_mutex_lock(pjsua_var.timer_mutex);
+                        pj_list_push_back(&pjsua_var.event_list, eve);
+                        pj_mutex_unlock(pjsua_var.timer_mutex);
+                    }
                 }
             }
             break;
@@ -2212,18 +2269,7 @@ pj_status_t call_media_on_event(pjmedia_event *event,
     }
 
     if (pjsua_var.ua_cfg.cb.on_call_media_event && !call->hanging_up) {
-        pjsua_event_list *eve = NULL;
- 
-        pj_mutex_lock(pjsua_var.timer_mutex);
-
-        if (pj_list_empty(&pjsua_var.event_list)) {
-            eve = PJ_POOL_ALLOC_T(pjsua_var.timer_pool, pjsua_event_list);
-        } else {
-            eve = pjsua_var.event_list.next;
-            pj_list_erase(eve);
-        }
-
-        pj_mutex_unlock(pjsua_var.timer_mutex);
+        pjsua_event_list *eve = alloc_event_list();
 
         eve->call_id = call->index;
         eve->med_idx = call_med->idx;
