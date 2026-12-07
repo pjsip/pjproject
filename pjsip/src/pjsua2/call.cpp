@@ -830,9 +830,10 @@ void Call::hangup(const CallOpParam &prm) PJSUA2_THROW(Error)
 {
     call_param param(prm.txOption, prm.opt, prm.reason);
     
-    CallOwnerScope owner(id, this);
-    PJSUA2_CHECK_EXPR( pjsua_call_hangup(id, prm.statusCode, param.p_reason,
-                                        param.p_msg_data) );
+    const pjsua_call_id call_id = id;
+    CallOwnerScope owner(call_id, this);
+    PJSUA2_CHECK_EXPR( pjsua_call_hangup(call_id, prm.statusCode,
+                                        param.p_reason, param.p_msg_data) );
 }
 
 void Call::sendAck(int cseq, const SdpSession &sdp)

@@ -1816,8 +1816,8 @@ public:
      * or of another call during an IP change, is being created and waits
      * for the STUN server, the hangup is queued as soon as the wait is
      * detected. This function returns once queued and onCallState()
-     * reports DISCONNECTED once the call can be hung up, from another
-     * thread. A wait of the call itself ends for the hangup, apart from a
+     * reports DISCONNECTED once the call can be hung up during event
+     * processing. A wait of the call itself ends for the hangup, apart from a
      * running STUN query (up to two seconds) and the wait of an incoming
      * call not answered yet; another call's wait goes on, up to the STUN
      * timeout.

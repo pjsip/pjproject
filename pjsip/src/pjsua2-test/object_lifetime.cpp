@@ -407,6 +407,7 @@ static void check_deferred_hangup(Account &caller, pj_uint16_t port,
     pj_pool_t *pool;
     pj_thread_t *thread = NULL;
     pjsua_call *call;
+    pj_status_t busy_status = PJ_SUCCESS;
     pj_status_t hangup_status = PJ_SUCCESS;
     bool started, pending = false, stop = false;
 
@@ -414,6 +415,7 @@ static void check_deferred_hangup(Account &caller, pj_uint16_t port,
     answer.statusCode = PJSIP_SC_OK;
     in->answer(answer);
     TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
     call = &pjsua_var.calls[out->getId()];
     if (stale_owner)
         current.reset(new TestCall(caller, out->getId()));
@@ -428,6 +430,13 @@ static void check_deferred_hangup(Account &caller, pj_uint16_t port,
                                0, 0, &thread) == PJ_SUCCESS;
     if (started) {
         pj_sem_wait(g_locked);
+        if (stale_owner) {
+            try {
+                out->hangup(CallOpParam());
+            } catch (const Error &err) {
+                busy_status = err.status;
+            }
+        }
         /* Model a media wait while another thread holds the dialog. */
         pj_mutex_lock(pjsua_var.call_owner_mutex);
         call->med_wait = PJ_TRUE;
@@ -463,6 +472,7 @@ static void check_deferred_hangup(Account &caller, pj_uint16_t port,
     TEST_ASSERT(started);
     TEST_ASSERT(!stop);
     if (stale_owner) {
+        TEST_ASSERT(busy_status == PJSIP_ESESSIONTERMINATED);
         TEST_ASSERT(hangup_status == PJSIP_ESESSIONTERMINATED);
         TEST_ASSERT(!pending);
         TEST_ASSERT(pjsua_call_is_active(current->getId()));
