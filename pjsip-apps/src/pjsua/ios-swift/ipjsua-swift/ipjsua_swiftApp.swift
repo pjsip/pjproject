@@ -44,6 +44,11 @@ class PjsipVars: ObservableObject {
 }
 
 #if TEST_BG
+/* The hooks for the background UI test are active only when the test
+ * launches the app with this argument, so a normal run is unchanged.
+ */
+let test_bg = ProcessInfo.processInfo.arguments.contains("-TEST_BG")
+
 /* Poll the received video packet count, from the pjsua timer thread */
 private func poll_vid_rx(user_data: UnsafeMutableRawPointer?) {
     let pjsip_vars = AppDelegate.Shared.pjsip_vars
@@ -218,10 +223,12 @@ struct ipjsua_swiftApp: App {
         /* When coming back from the background, clear the video window so
          * that the UI test can tell whether the video resumes.
          */
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil, queue: .main) { _ in
-            clear_vid_win(AppDelegate.Shared.pjsip_vars.vid_win)
+        if (test_bg) {
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil, queue: .main) { _ in
+                clear_vid_win(AppDelegate.Shared.pjsip_vars.vid_win)
+            }
         }
 #endif
     }
@@ -321,7 +328,7 @@ private func on_call_media_state(call_id: pjsua_call_id)
                         let pjsip_vars = AppDelegate.Shared.pjsip_vars;
                         pjsip_vars.rx_call_id = call_id;
                         pjsip_vars.rx_med_idx = media.index;
-                        if (!pjsip_vars.rx_polling) {
+                        if (test_bg && !pjsip_vars.rx_polling) {
                             pjsip_vars.rx_polling = true;
                             pjsua_schedule_timer2_dbg(poll_vid_rx, nil, 500,
                                                       "swift", 0);

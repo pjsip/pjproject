@@ -49,10 +49,11 @@ final class ipjsua_swiftVidTest: XCTestCase {
     /* Background tests: send the app to the background or lock the device,
      * bring it back, and check that the video is rendered again. Locking uses
      * a private XCUIDevice API. If it stops working, remove TEST_BG from
-     * SWIFT_ACTIVE_COMPILATION_CONDITIONS to disable these tests.
+     * SWIFT_ACTIVE_COMPILATION_CONDITIONS to disable these tests. The app
+     * enables its hooks for these tests when launched with -TEST_BG.
      */
     func testVideoBgHome() throws {
-        let app = startVideoCall()
+        let app = startVideoCall(["-TEST_BG"])
         checkVideoActive(app)
         let clear_cnt = videoClearCount(app)
 
@@ -72,7 +73,7 @@ final class ipjsua_swiftVidTest: XCTestCase {
         try XCTSkipUnless(XCUIDevice.shared.responds(to: lock),
                           "XCUIDevice has no pressLockButton")
 
-        let app = startVideoCall()
+        let app = startVideoCall(["-TEST_BG"])
         checkVideoActive(app)
         let clear_cnt = videoClearCount(app)
 
@@ -211,9 +212,10 @@ final class ipjsua_swiftVidTest: XCTestCase {
 #endif
 
     // Make a video call to ourselves and wait for the video to appear
-    func startVideoCall() -> XCUIApplication {
+    func startVideoCall(_ args: [String] = []) -> XCUIApplication {
         // UI tests must launch the application that they test.
         let app = XCUIApplication()
+        app.launchArguments += args
         app.launch()
 
         // Access the Destination text field

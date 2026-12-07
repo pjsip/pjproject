@@ -26,8 +26,10 @@ struct VidView: UIViewRepresentable {
         view.backgroundColor = UIColor.black;
 #if TEST_BG
         /* Let the UI test find the view to take its screenshot */
-        view.isAccessibilityElement = true;
-        view.accessibilityIdentifier = "vid_view";
+        if (test_bg) {
+            view.isAccessibilityElement = true;
+            view.accessibilityIdentifier = "vid_view";
+        }
 #endif
         return view;
     }
@@ -116,7 +118,7 @@ struct ContentView: View {
                 .background(Color.green);
 
 #if TEST_BG
-            if (pjsip_vars.calling) {
+            if (test_bg && pjsip_vars.calling) {
                 HStack(alignment: .center) {
                     Text("Video cleared:")
                     Text("\(pjsip_vars.vid_clear_cnt)")
