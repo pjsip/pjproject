@@ -60,6 +60,10 @@
  *  11. A 200 sent from the EARLY state callback, i.e. while the reliable
  *      180 that triggered the callback is being sent, must stop the
  *      retransmission of that 180, also while the ACK is late.
+ *  12. A video keyframe-missing event must not make the media event thread
+ *      wait for PJSUA_LOCK: a thread holding it may be unsubscribing from
+ *      media events (e.g. to destroy a video stream), which waits for the
+ *      running event callback.
  *
  * Scenarios 5 and 6 are two symptoms of one defect: apply_med_update() derives
  * the stream info from the negotiated SDP, then adjusts it (RTCP mux off when
@@ -412,6 +416,15 @@ static struct
     pj_bool_t     early_final_drop_ack;
     pj_status_t   early_final_status;
     unsigned      early_final_ringing_cnt;
+
+    /* ---- video keyframe request ---- */
+
+    /* When armed, on_incoming_call answers with video and on_call_tsx_state
+     * records the final response to the outgoing INFO.
+     */
+    pj_bool_t     keyframe_armed;
+    int           keyframe_info_code;
+    pj_atomic_t  *keyframe_cb_entered;
 } g_ctx;
 
 static pj_status_t parse_sdp_text(pj_pool_t *pool, const char *text,
@@ -914,6 +927,14 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
         }
         g_ctx.initial_app_managed_answer_status = status;
         pj_pool_release(pool);
+        return;
+    }
+
+    if (g_ctx.keyframe_armed) {
+        pjsua_call_setting_default(&opt);
+        opt.vid_cnt = 1;
+        pjsua_call_answer2(call_id, &opt, 200, NULL, NULL);
+        g_ctx.incoming_seen = PJ_TRUE;
         return;
     }
 
@@ -1438,6 +1459,13 @@ static void on_call_tsx_state(pjsua_call_id call_id,
         pj_stricmp2(&tsx->method.name, "REFER") == 0)
     {
         g_ctx.managed_refer_code = tsx->status_code;
+    }
+
+    if (g_ctx.keyframe_armed && tsx->role == PJSIP_ROLE_UAC &&
+        tsx->status_code >= 200 &&
+        pj_stricmp2(&tsx->method.name, "INFO") == 0)
+    {
+        g_ctx.keyframe_info_code = tsx->status_code;
     }
 
     if ((g_ctx.offerless_armed || g_ctx.initial_app_managed_armed) &&
@@ -8101,6 +8129,161 @@ on_return:
     return rc;
 }
 
+#if PJSUA_HAS_VIDEO
+/* Wraps pjsua's media event callback to signal that it has started. */
+static pj_status_t on_test_media_event(pjmedia_event *event, void *user_data)
+{
+    pj_atomic_set(g_ctx.keyframe_cb_entered, 1);
+    return call_media_on_event(event, user_data);
+}
+
+static pj_bool_t keyframe_info_done(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_ctx.keyframe_info_code != 0;
+}
+
+/* Scenario 12: post a keyframe-missing event of a call's video stream while
+ * holding PJSUA_LOCK and, once the event callback has started, time
+ * unsubscribing it, which waits for the callback to return. The keyframe
+ * request must still be sent via SIP INFO.
+ */
+static int test_keyframe_req_while_locked(int err_base)
+{
+    pjsua_acc_config acc_cfg;
+    pjsua_call_setting opt;
+    pj_str_t uri = pj_str(g_ctx.self_uri);
+    pjsua_call_id caller = PJSUA_INVALID_ID;
+    pjmedia_vid_dev_index rend_id, saved_rend_id = 0;
+    pjsua_call_media *call_med = NULL;
+    pjmedia_vid_stream *strm = NULL;
+    pjmedia_event event;
+    pj_timestamp t0, t1;
+    pj_bool_t acc_modified = PJ_FALSE;
+    pj_bool_t entered;
+    pj_pool_t *pool;
+    unsigned i, elapsed;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  video keyframe request while PJSUA_LOCK is held"));
+
+    if (pjmedia_vid_dev_lookup("Null", "Null renderer", &rend_id) !=
+        PJ_SUCCESS)
+    {
+        PJ_LOG(3, (THIS_FILE, "    skipped: no null renderer"));
+        return 0;
+    }
+
+    pool = pjsua_pool_create("keyframe-req", 1024, 1024);
+    if (!pool)
+        return err_base - 1;
+    if (pj_atomic_create(pool, 0, &g_ctx.keyframe_cb_entered) != PJ_SUCCESS) {
+        pj_pool_release(pool);
+        return err_base - 1;
+    }
+
+    /* Render the received video on the null renderer. */
+    if (pjsua_acc_get_config(g_ctx.acc_id, pool, &acc_cfg) != PJ_SUCCESS) {
+        rc = err_base - 2;
+        goto on_return;
+    }
+    saved_rend_id = acc_cfg.vid_rend_dev;
+    acc_cfg.vid_rend_dev = rend_id;
+    if (pjsua_acc_modify(g_ctx.acc_id, &acc_cfg) != PJ_SUCCESS) {
+        rc = err_base - 3;
+        goto on_return;
+    }
+    acc_modified = PJ_TRUE;
+
+    g_ctx.keyframe_armed = PJ_TRUE;
+    g_ctx.keyframe_info_code = 0;
+    pjsua_call_setting_default(&opt);
+    opt.vid_cnt = 1;
+    if (pjsua_call_make_call(g_ctx.acc_id, &uri, &opt, NULL, NULL,
+                             &caller) != PJ_SUCCESS ||
+        !wait_until(&call_is_confirmed, caller, TEST_TIMEOUT_MSEC))
+    {
+        rc = err_base - 4;
+        goto on_return;
+    }
+
+    for (i = 0; i < pjsua_var.calls[caller].med_cnt; ++i) {
+        call_med = &pjsua_var.calls[caller].media[i];
+        if (call_med->type == PJMEDIA_TYPE_VIDEO && call_med->strm.v.stream) {
+            strm = call_med->strm.v.stream;
+            /* Make sure the request is not rate-limited. */
+            pj_bzero(&call_med->last_req_keyframe,
+                     sizeof(call_med->last_req_keyframe));
+            break;
+        }
+    }
+    if (!strm) {
+        PJ_LOG(3, (THIS_FILE, "    skipped: no video stream"));
+        goto on_return;
+    }
+
+    /* Run pjsua's callback for the stream's events via the wrapper. */
+    pjmedia_event_unsubscribe(NULL, &call_media_on_event, call_med, strm);
+    if (pjmedia_event_subscribe(NULL, &on_test_media_event, call_med,
+                                strm) != PJ_SUCCESS)
+    {
+        pjmedia_event_subscribe(NULL, &call_media_on_event, call_med, strm);
+        rc = err_base - 5;
+        goto on_return;
+    }
+
+    PJSUA_LOCK();
+    pjmedia_event_init(&event, PJMEDIA_EVENT_KEYFRAME_MISSING, NULL, strm);
+    pjmedia_event_publish(NULL, strm, &event,
+                          PJMEDIA_EVENT_PUBLISH_POST_EVENT);
+    for (i = 0; i < TEST_TIMEOUT_MSEC / 10 &&
+                !pj_atomic_get(g_ctx.keyframe_cb_entered); ++i)
+    {
+        pj_thread_sleep(10);
+    }
+    entered = pj_atomic_get(g_ctx.keyframe_cb_entered) != 0;
+    pj_get_timestamp(&t0);
+    pjmedia_event_unsubscribe(NULL, &on_test_media_event, call_med, strm);
+    pj_get_timestamp(&t1);
+    PJSUA_UNLOCK();
+    pjmedia_event_subscribe(NULL, &call_media_on_event, call_med, strm);
+
+    if (!entered) {
+        PJ_LOG(1, (THIS_FILE, "    the event callback did not run"));
+        rc = err_base - 6;
+        goto on_return;
+    }
+
+    elapsed = pj_elapsed_msec(&t0, &t1);
+    if (elapsed >= PJSUA_ACQUIRE_CALL_TIMEOUT / 2) {
+        PJ_LOG(1, (THIS_FILE, "    unsubscribing waited %u ms for the event "
+                   "callback", elapsed));
+        rc = err_base - 7;
+        goto on_return;
+    }
+
+    if (!wait_until(&keyframe_info_done, caller, TEST_TIMEOUT_MSEC) ||
+        g_ctx.keyframe_info_code != PJSIP_SC_OK)
+    {
+        PJ_LOG(1, (THIS_FILE, "    keyframe request INFO got %d",
+                   g_ctx.keyframe_info_code));
+        rc = err_base - 8;
+    }
+
+on_return:
+    drain_all_calls();
+    g_ctx.keyframe_armed = PJ_FALSE;
+    if (acc_modified) {
+        acc_cfg.vid_rend_dev = saved_rend_id;
+        pjsua_acc_modify(g_ctx.acc_id, &acc_cfg);
+    }
+    pj_atomic_destroy(g_ctx.keyframe_cb_entered);
+    g_ctx.keyframe_cb_entered = NULL;
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
 int pjsua_call_test(void)
 {
     extern pjsip_endpoint *endpt;       /* test framework endpoint */
@@ -8371,6 +8554,11 @@ int pjsua_call_test(void)
 
     rc = test_reinvite_while_offer_pending(-9580);
     if (rc != 0) goto on_return;
+
+#if PJSUA_HAS_VIDEO
+    rc = test_keyframe_req_while_locked(-8000);
+    if (rc != 0) goto on_return;
+#endif
 
 
 on_return:
