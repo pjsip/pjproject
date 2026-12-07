@@ -2120,36 +2120,52 @@ static pjsua_event_list *alloc_event_list(void)
 /* Send video keyframe request via SIP INFO. This is called using timer,
  * as sending needs the call lock, while the thread holding it may be
  * waiting for the media event callback to return, e.g: to unsubscribe.
- * Stopping the video stream waits for a pending request, so the call
- * can't be gone and its slot reused.
+ * The request is sent via the dialog locked by acquire_call(), so that
+ * PJSUA_LOCK is not needed while holding the dialog lock.
  */
-void call_req_keyframe_cb(void *user_data)
+static void call_req_keyframe_cb(void *user_data)
 {
     pjsua_event_list *eve = (pjsua_event_list *)user_data;
+    pjsua_call *call;
+    pjsip_dialog *dlg = NULL;
+    pj_status_t status;
 
-    if (!pjsua_var.calls[eve->call_id].hanging_up) {
+    status = acquire_call("call_req_keyframe_cb()", eve->call_id,
+                          &call, &dlg);
+
+    /* Skip if the call is ending or has ended, maybe with its slot reused */
+    if (status == PJ_SUCCESS && !call->hanging_up &&
+        PJ_TIME_VAL_EQ(call->start_time, eve->call_start))
+    {
         pjsua_msg_data msg_data;
-        const pj_str_t SIP_INFO = {"INFO", 4};
+        pj_str_t SIP_INFO = {"INFO", 4};
         const char *BODY_TYPE = "application/media_control+xml";
         const char *BODY =
             "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
             "<media_control><vc_primitive><to_encoder>"
             "<picture_fast_update/>"
             "</to_encoder></vc_primitive></media_control>";
-        pj_status_t status;
+        pjsip_method method;
+        pjsip_tx_data *tdata;
 
         PJ_LOG(4,(THIS_FILE, "Sending video keyframe request via SIP INFO"));
 
         pjsua_msg_data_init(&msg_data);
         pj_cstr(&msg_data.content_type, BODY_TYPE);
         pj_cstr(&msg_data.msg_body, BODY);
-        status = pjsua_call_send_request(eve->call_id, &SIP_INFO,
-                                         &msg_data);
+        pjsip_method_init_np(&method, &SIP_INFO);
+        status = pjsip_dlg_create_request(dlg, &method, -1, &tdata);
+        if (status == PJ_SUCCESS) {
+            pjsua_process_msg_data(tdata, &msg_data);
+            status = pjsip_dlg_send_request(dlg, tdata, -1, NULL);
+        }
         if (status != PJ_SUCCESS) {
             PJ_PERROR(3,(THIS_FILE, status,
                          "Failed requesting keyframe via SIP INFO"));
         }
     }
+    if (dlg)
+        pjsip_dlg_dec_lock(dlg);
 
     pj_mutex_lock(pjsua_var.timer_mutex);
     pj_list_push_back(&pjsua_var.event_list, eve);
@@ -2185,6 +2201,7 @@ pj_status_t call_media_on_event(pjmedia_event *event,
 
                     eve->call_id = call->index;
                     eve->med_idx = call_med->idx;
+                    eve->call_start = call->start_time;
                     pj_memcpy(&eve->event, event, sizeof(pjmedia_event));
                     status = pjsua_schedule_timer2(&call_req_keyframe_cb,
                                                    eve, 0);
