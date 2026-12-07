@@ -2805,13 +2805,20 @@ static pj_status_t call_set_tx_video(pjsua_call *call,
         pjsua_vid_win_id wid;
         pjsua_vid_win *w;
 
-        /* Pause stream in encoding direction */
-        status = pjmedia_vid_stream_pause( call_med->strm.v.stream,
-                                           PJMEDIA_DIR_ENCODING);
-        
+        /* Pause stream in encoding direction, if any (e.g: not disabled) */
+        status = PJ_SUCCESS;
+        if (call_med->strm.v.stream) {
+            status = pjmedia_vid_stream_pause(call_med->strm.v.stream,
+                                              PJMEDIA_DIR_ENCODING);
+        }
+
         PJSUA_LOCK();
-        
-        wid = vid_preview_get_win(call_med->strm.v.cap_dev, PJ_FALSE);
+
+        /* The window may be shared with other calls or a preview, so
+         * only release it if this call still holds it, i.e: not already
+         * stopped.
+         */
+        wid = call_med->strm.v.cap_win_id;
         if (wid != PJSUA_INVALID_ID) {
             w = &pjsua_var.win[wid];
 
@@ -2824,7 +2831,7 @@ static pj_status_t call_set_tx_video(pjsua_call *call,
                                       call_med->strm.v.strm_enc_slot);
 
             /* Decrement ref count of the video window */
-            dec_vid_win(call_med->strm.v.cap_win_id);
+            dec_vid_win(wid);
             call_med->strm.v.cap_win_id = PJSUA_INVALID_ID;
         }
         
