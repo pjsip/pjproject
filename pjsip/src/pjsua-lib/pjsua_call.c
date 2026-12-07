@@ -4440,6 +4440,13 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
          * A call still creating its media has only the async dialog.
          */
         pj_mutex_lock(pjsua_var.call_owner_mutex);
+        /* Reject an already replaced owner before preparing a request.
+         * A later replacement is checked again when the request is queued.
+         */
+        if (!call_matches_owner(call, owner)) {
+            pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            return PJSIP_ESESSIONTERMINATED;
+        }
         cur_dlg = call_cur_dlg(call);
         if (!dlg)
             dlg = cur_dlg;
@@ -4448,13 +4455,6 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
         waiting = cur_dlg && cur_dlg == dlg &&
                   (call->med_wait || call->hangup_req.stop ||
                    pjsua_var.med_wait_cnt > 0);
-        /* When we cannot defer, reject a stale owner without waiting for
-         * a dialog the owner will never be allowed to use.
-         */
-        if (!waiting && !call_matches_owner(call, owner)) {
-            pj_mutex_unlock(pjsua_var.call_owner_mutex);
-            return PJSIP_ESESSIONTERMINATED;
-        }
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
         pj_gettickcount(&now);
