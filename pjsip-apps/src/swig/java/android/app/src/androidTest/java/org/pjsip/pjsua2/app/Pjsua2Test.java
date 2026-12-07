@@ -385,7 +385,11 @@ public class Pjsua2Test {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             bmp.getConfig() == Bitmap.Config.HARDWARE)
         {
-            bmp = bmp.copy(Bitmap.Config.ARGB_8888, false);
+            Bitmap copy = bmp.copy(Bitmap.Config.ARGB_8888, false);
+            bmp.recycle();
+            if (copy == null)
+                return 0;
+            bmp = copy;
         }
 
         for (int y = rect.top; y < Math.min(rect.bottom, bmp.getHeight());
@@ -404,6 +408,7 @@ public class Pjsua2Test {
                 total++;
             }
         }
+        bmp.recycle();
         return total > 0 ? (double)colored / total : 0;
     }
 
