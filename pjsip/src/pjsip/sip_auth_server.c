@@ -18,7 +18,7 @@
  */
 
 #include <pjsip/sip_auth.h>
-#include <pjsip/sip_auth_parser.h>      /* just to get pjsip_DIGEST_STR */
+#include <pjsip/sip_auth_parser.h>      /* pjsip_DIGEST_STR, pjsip_AUTH_STR */
 #include <pjsip/sip_auth_msg.h>
 #include <pjsip/sip_errno.h>
 #include <pjsip/sip_transport.h>
@@ -278,7 +278,7 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
  * Add authentication challenge headers to the outgoing response in tdata. 
  * Application may specify its customized nonce and opaque for the challenge, 
  * or can leave the value to NULL to make the function fills them in with 
- * random characters.
+ * random characters. A NULL qop sends "auth".
  */
 PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
                                                const pj_str_t *qop,
@@ -330,7 +330,8 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
     if (qop) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.qop, qop);
     } else {
-        hdr->challenge.digest.qop.slen = 0;
+        /* RFC 3261 section 22.4: servers must always send qop */
+        hdr->challenge.digest.qop = pjsip_AUTH_STR;
     }
     pj_strdup(tdata->pool, &hdr->challenge.digest.realm, &auth_srv->realm);
     hdr->challenge.digest.stale = stale;

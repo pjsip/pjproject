@@ -215,6 +215,97 @@ static int run_case(pj_pool_t *pool, const struct test_case *tc)
     return 0;
 }
 
+/* The qop sent by pjsip_auth_srv_challenge()/challenge2(): "auth" when
+ * the qop argument is NULL, none when it is empty.
+ */
+static int challenge_qop_test(void)
+{
+    static const struct
+    {
+        const char  *title;
+        pj_bool_t    legacy;
+        const char  *qop;       /* NULL to pass NULL */
+        const char  *expected;  /* NULL when no qop must be sent */
+    } cases[] =
+    {
+        { "challenge2, NULL qop", PJ_FALSE, NULL, "qop=\"auth\"" },
+        { "challenge, NULL qop", PJ_TRUE, NULL, "qop=\"auth\"" },
+        { "challenge2, empty qop", PJ_FALSE, "", NULL },
+        { "challenge2, auth-int qop", PJ_FALSE, "auth-int",
+          "qop=\"auth-int\"" },
+    };
+    pj_str_t s_realm = pj_str(REALM);
+    pjsip_auth_srv auth_srv;
+    pj_pool_t *pool;
+    unsigned i;
+    int rc = 0;
+
+    pool = pjsip_endpt_create_pool(endpt, "authsrvqop", 1000, 1000);
+    PJ_TEST_NOT_NULL(pool, NULL, return -200);
+    PJ_TEST_SUCCESS(pjsip_auth_srv_init(pool, &auth_srv, &s_realm,
+                                        &lookup, 0),
+                    NULL, { rc = -210; goto on_return; });
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases); ++i) {
+        pjsip_tx_data *tdata;
+        pjsip_hdr *hdr;
+        pj_str_t s_qop;
+        const pj_str_t *qop = NULL;
+        char buf[256];
+        int len;
+
+        PJ_LOG(3, (THIS_FILE, "  %s", cases[i].title));
+
+        if (cases[i].qop) {
+            s_qop = pj_str((char*)cases[i].qop);
+            qop = &s_qop;
+        }
+
+        PJ_TEST_SUCCESS(pjsip_endpt_create_tdata(endpt, &tdata),
+                        cases[i].title, { rc = -220; goto on_return; });
+        pjsip_tx_data_add_ref(tdata);
+        tdata->msg = pjsip_msg_create(tdata->pool, PJSIP_RESPONSE_MSG);
+        tdata->msg->line.status.code = PJSIP_SC_UNAUTHORIZED;
+
+        if (cases[i].legacy) {
+            PJ_TEST_SUCCESS(pjsip_auth_srv_challenge(&auth_srv, qop, NULL,
+                                                     NULL, PJ_FALSE, tdata),
+                            cases[i].title, { rc = -230; goto on_error; });
+        } else {
+            PJ_TEST_SUCCESS(pjsip_auth_srv_challenge2(&auth_srv, qop, NULL,
+                                                      NULL, PJ_FALSE, tdata,
+                                                PJSIP_AUTH_ALGORITHM_MD5),
+                            cases[i].title, { rc = -230; goto on_error; });
+        }
+
+        hdr = (pjsip_hdr*)pjsip_msg_find_hdr(tdata->msg,
+                                             PJSIP_H_WWW_AUTHENTICATE, NULL);
+        PJ_TEST_NOT_NULL(hdr, cases[i].title, { rc = -240; goto on_error; });
+        len = pjsip_hdr_print_on(hdr, buf, sizeof(buf) - 1);
+        PJ_TEST_GT(len, 0, cases[i].title, { rc = -250; goto on_error; });
+        buf[len] = '\0';
+
+        if (cases[i].expected) {
+            PJ_TEST_NOT_NULL(pj_ansi_strstr(buf, cases[i].expected),
+                             buf, { rc = -260; goto on_error; });
+        } else {
+            PJ_TEST_TRUE(pj_ansi_strstr(buf, "qop=") == NULL, buf,
+                         { rc = -270; goto on_error; });
+        }
+
+        pjsip_tx_data_dec_ref(tdata);
+        continue;
+
+on_error:
+        pjsip_tx_data_dec_ref(tdata);
+        break;
+    }
+
+on_return:
+    pjsip_endpt_release_pool(endpt, pool);
+    return rc;
+}
+
 int auth_srv_test(void)
 {
     pj_bool_t has_sha256;
@@ -240,6 +331,9 @@ int auth_srv_test(void)
         if (rc != 0)
             break;
     }
+
+    if (rc == 0)
+        rc = challenge_qop_test();
 
     return rc;
 }
