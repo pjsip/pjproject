@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -651,7 +651,8 @@ PJ_DECL(pj_uint32_t) pjmedia_sdp_transport_get_proto(const pj_str_t *tp);
 
 
 /**
- * Deactivate SDP media.
+ * Deactivate SDP media: set its port and port count to zero, and remove
+ * its attributes.
  *
  * @param pool      Memory pool to allocate memory from.
  * @param m         The SDP media to deactivate.
@@ -664,7 +665,8 @@ PJ_DECL(pj_status_t) pjmedia_sdp_media_deactivate(pj_pool_t *pool,
 
 
 /**
- * Clone SDP media description and deactivate the new SDP media.
+ * Clone SDP media description and deactivate the new SDP media, see
+ * #pjmedia_sdp_media_deactivate().
  *
  * @param pool      Memory pool to allocate memory for the clone.
  * @param rhs       The SDP media to clone.
