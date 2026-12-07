@@ -191,6 +191,7 @@ typedef enum leg_filter {
 typedef struct vid_link {
     pjsua_call_id   a;
     pjsua_call_id   b;
+    pj_bool_t       busy;   /* a worker is connecting or disconnecting it */
 } vid_link_t;
 
 /* CLI options. */
@@ -694,24 +695,27 @@ static void do_vid_preview(worker_ctx_t *w, pj_bool_t start)
         w->ok_ops[op]++;
 }
 
-/* Drop the a->b link record, if any. */
-static void vid_link_remove(pjsua_call_id a, pjsua_call_id b)
+/* Index of the a->b link record, or -1. Caller holds the registry
+ * mutex. */
+static int vid_link_find_locked(pjsua_call_id a, pjsua_call_id b)
 {
     int i;
-    pj_mutex_lock(g.mutex);
     for (i = 0; i < g.vid_link_count; ++i) {
-        if (g.vid_links[i].a == a && g.vid_links[i].b == b) {
-            g.vid_links[i] = g.vid_links[--g.vid_link_count];
-            break;
-        }
+        if (g.vid_links[i].a == a && g.vid_links[i].b == b)
+            return i;
     }
-    pj_mutex_unlock(g.mutex);
+    return -1;
 }
 
 /* Connect one call's decoded video into another call's encoder, as a
  * video conference would, or disconnect a link made that way. The links
  * are recorded, once per pair and up to vid_link_max, so a disconnect
  * picks one this test made and they don't pile up and slow the bridge.
+ *
+ * A record is busy while its worker connects or disconnects it, so the
+ * pair can't be disconnected before its connect is queued, nor recorded
+ * again before its disconnect is queued; the bridge runs them in queue
+ * order.
  *
  * Both ways look the ports up from the calls just before using them.
  * Only this test links a decoder to another call's encoder, so a
@@ -726,7 +730,7 @@ static void do_vid_conf(worker_ctx_t *w, pj_bool_t connect)
     pjsua_call_id a = PJSUA_INVALID_ID, b = PJSUA_INVALID_ID;
     pjsua_conf_port_id src, sink;
     pj_status_t status;
-    int i;
+    int i, idle;
 
     if (connect && !registry_pick_two(&w->rng_state, LEG_VIDEO, &a, &b))
         return;
@@ -735,22 +739,31 @@ static void do_vid_conf(worker_ctx_t *w, pj_bool_t connect)
     if (connect) {
         /* Record the link before making it, so the cap holds and a pair
          * is recorded once even with workers racing on it. */
-        for (i = 0; i < g.vid_link_count; ++i) {
-            if (g.vid_links[i].a == a && g.vid_links[i].b == b)
-                break;
-        }
-        if (i < g.vid_link_count || g.vid_link_count >= g.vid_link_max) {
+        if (vid_link_find_locked(a, b) >= 0 ||
+            g.vid_link_count >= g.vid_link_max)
+        {
             a = PJSUA_INVALID_ID;
         } else {
-            g.vid_links[g.vid_link_count].a = a;
-            g.vid_links[g.vid_link_count].b = b;
-            g.vid_link_count++;
+            i = g.vid_link_count++;
+            g.vid_links[i].a = a;
+            g.vid_links[i].b = b;
+            g.vid_links[i].busy = PJ_TRUE;
         }
-    } else if (g.vid_link_count > 0) {
-        i = rand_r(&w->rng_state) % g.vid_link_count;
-        a = g.vid_links[i].a;
-        b = g.vid_links[i].b;
-        g.vid_links[i] = g.vid_links[--g.vid_link_count];
+    } else {
+        for (i = idle = 0; i < g.vid_link_count; ++i) {
+            if (!g.vid_links[i].busy)
+                ++idle;
+        }
+        if (idle > 0) {
+            idle = rand_r(&w->rng_state) % idle;
+            for (i = 0; i < g.vid_link_count; ++i) {
+                if (!g.vid_links[i].busy && idle-- == 0)
+                    break;
+            }
+            g.vid_links[i].busy = PJ_TRUE;
+            a = g.vid_links[i].a;
+            b = g.vid_links[i].b;
+        }
     }
     pj_mutex_unlock(g.mutex);
     if (a == PJSUA_INVALID_ID)
@@ -765,11 +778,20 @@ static void do_vid_conf(worker_ctx_t *w, pj_bool_t connect)
         status = pjsua_vid_conf_connect(src, sink, NULL);
     else
         status = pjsua_vid_conf_disconnect(src, sink);
-
     if (status == PJ_SUCCESS)
         w->ok_ops[op]++;
-    else if (connect)
-        vid_link_remove(a, b);
+
+    /* No other worker removes a busy record, so this finds ours. Keep
+     * it only for a connect that was queued. */
+    pj_mutex_lock(g.mutex);
+    i = vid_link_find_locked(a, b);
+    if (i >= 0) {
+        if (connect && status == PJ_SUCCESS)
+            g.vid_links[i].busy = PJ_FALSE;
+        else
+            g.vid_links[i] = g.vid_links[--g.vid_link_count];
+    }
+    pj_mutex_unlock(g.mutex);
 }
 #endif  /* PJSUA_HAS_VIDEO */
 
