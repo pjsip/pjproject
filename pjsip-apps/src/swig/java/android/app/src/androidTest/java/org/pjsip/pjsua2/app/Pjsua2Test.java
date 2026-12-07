@@ -306,7 +306,16 @@ public class Pjsua2Test {
                 }
             }
         });
-        waitFor("the call to end", () -> MainActivity.currentCall == null);
+        waitFor("the call to end", () -> !hasCurrentCall());
+    }
+
+    /* MainActivity.currentCall is set and cleared on the main thread */
+    private static boolean hasCurrentCall() {
+        final Holder<Boolean> has = new Holder<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            has.value = MainActivity.currentCall != null;
+        });
+        return has.value;
     }
 
     private static boolean isCallActivityResumed() {
@@ -332,8 +341,12 @@ public class Pjsua2Test {
             if (call == null)
                 return;
             try {
-                pkt.value = call.getStreamStat(call.vidGetStreamIdx())
-                                .getRtcp().getRxStat().getPkt();
+                /* The RTCP stats refer to memory owned by stat, so keep it
+                 * alive until they are read.
+                 */
+                StreamStat stat = call.getStreamStat(call.vidGetStreamIdx());
+                pkt.value = stat.getRtcp().getRxStat().getPkt();
+                stat.delete();
             } catch (Exception e) {
                 Log.e(TAG, "Getting stream stat failed: " + e.getMessage());
             }
