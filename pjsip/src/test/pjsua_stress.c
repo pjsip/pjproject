@@ -16,7 +16,12 @@
  *      reaches -n N (with up to -v V of those legs carrying video).
  *   3. Stress: spawn -t T worker threads. Each thread loops, picking a
  *      random op (hangup / make / conf-conn / conf-disc / hold / unhold)
- *      on a random tracked leg, until a deadline.
+ *      on a random tracked leg, until a deadline. With -v > 0 it also
+ *      picks, less often, the video ops an app drives on a running call:
+ *      add / remove video, change its direction or capture device, start /
+ *      stop transmitting, send a keyframe, start / stop a preview of the
+ *      capture device the calls share, and connect / disconnect video
+ *      conference ports between calls.
  *   4. Cleanup: hangup_all, wait for the call count to drain, pjsua_destroy.
  *
  * Usage:
@@ -115,23 +120,76 @@ enum {
     OP_CONF_DISC,
     OP_HOLD,
     OP_UNHOLD,
+    /* Video-only ops from here on, picked only when video is enabled. */
+    OP_VID_ADD,
+    OP_VID_REMOVE,
+    OP_VID_DIR,
+    OP_VID_CAP_DEV,
+    OP_VID_TX_START,
+    OP_VID_TX_STOP,
+    OP_VID_KEYFRAME,
+    OP_VID_PREV_START,
+    OP_VID_PREV_STOP,
+    OP_VID_CONF_CONN,
+    OP_VID_CONF_DISC,
     OP_COUNT
+};
+
+#define OP_FIRST_VIDEO  OP_VID_ADD
+
+/* Name and relative pick weight of each op. The video ops land on the few
+ * video legs only, so they get a lower weight to keep them from crowding
+ * out the call-level ops.
+ */
+static const struct op_desc {
+    const char *name;
+    unsigned    weight;
+} op_desc[OP_COUNT] = {
+    { "hangup",         4 },
+    { "make_audio",     4 },
+    { "make_video",     4 },
+    { "conf_conn",      4 },
+    { "conf_disc",      4 },
+    { "hold",           4 },
+    { "unhold",         4 },
+    { "vid_add",        1 },
+    { "vid_remove",     1 },
+    { "vid_dir",        1 },
+    { "vid_cap_dev",    1 },
+    { "vid_tx_start",   1 },
+    { "vid_tx_stop",    1 },
+    { "vid_keyframe",   1 },
+    { "vid_prev_start", 1 },
+    { "vid_prev_stop",  1 },
+    { "vid_conf_conn",  1 },
+    { "vid_conf_disc",  1 },
 };
 
 static const char *op_name(int op)
 {
-    static const char *names[] = {
-        "hangup", "make_audio", "make_video", "conf_conn", "conf_disc",
-        "hold", "unhold"
-    };
-    return (op >= 0 && op < OP_COUNT) ? names[op] : "?";
+    return (op >= 0 && op < OP_COUNT) ? op_desc[op].name : "?";
 }
 
 /* Tracked call leg. */
 typedef struct leg_entry {
     pjsua_call_id   id;
-    pj_bool_t       has_video;
+    pj_bool_t       has_video;      /* has an active (not inactive) video */
+    pj_bool_t       has_vid_media;  /* has any m=video, even a disabled one */
 } leg_entry_t;
+
+/* Which legs a random pick chooses from. */
+typedef enum leg_filter {
+    LEG_ANY,
+    LEG_VIDEO,          /* has_video */
+    LEG_NO_VIDEO,       /* !has_video */
+    LEG_VID_MEDIA       /* has_vid_media */
+} leg_filter_t;
+
+/* A video conference link made by OP_VID_CONF_CONN. */
+typedef struct vid_link {
+    pjsua_conf_port_id  src;
+    pjsua_conf_port_id  sink;
+} vid_link_t;
 
 /* CLI options. */
 typedef struct stress_opts {
@@ -160,12 +218,18 @@ static struct {
     pj_caching_pool     cp;
     pj_bool_t           cp_inited;
     pj_pool_t          *pool;
-    pj_mutex_t         *mutex;          /* protects legs[], leg_count, video_leg_count */
+    pj_mutex_t         *mutex;          /* protects legs[], leg_count,
+                                         * video_leg_count, vid_links[],
+                                         * vid_link_count */
     leg_entry_t        *legs;           /* size = max_legs */
     int                 leg_count;
     int                 video_leg_count;
+    vid_link_t         *vid_links;      /* size = vid_link_max */
+    int                 vid_link_count;
+    int                 vid_link_max;
     pjsua_acc_id        acc_id;
     pjmedia_vid_dev_index colorbar_dev;
+    pjmedia_vid_dev_index colorbar2_dev;  /* switch target for vid_cap_dev */
     pjmedia_vid_dev_index null_rend_dev;
     stress_opts_t       opts;
     pj_atomic_t        *stop_flag;
@@ -190,23 +254,31 @@ static void stop_flag_set(pj_bool_t stop)
  * Registry helpers
  *==========================================================================*/
 
-/* Add a leg. Caller must NOT hold the registry mutex. */
-static void registry_add(pjsua_call_id id, pj_bool_t has_video)
+/* Add a leg, or update its video state if it is tracked already (the
+ * callback fires CONFIRMED again after each re-INVITE, which may have
+ * added, removed or (de)activated video). Caller must NOT hold the
+ * registry mutex. */
+static void registry_update(pjsua_call_id id, pj_bool_t has_video,
+                            pj_bool_t has_vid_media)
 {
+    leg_entry_t *e = NULL;
     int i;
     pj_mutex_lock(g.mutex);
-    /* Skip if already tracked (callback can fire CONFIRMED more than once
-     * across re-INVITEs). */
     for (i = 0; i < g.leg_count; ++i) {
         if (g.legs[i].id == id) {
-            pj_mutex_unlock(g.mutex);
-            return;
+            e = &g.legs[i];
+            if (e->has_video)
+                g.video_leg_count--;
+            break;
         }
     }
-    if (g.leg_count < g.opts.max_legs) {
-        g.legs[g.leg_count].id = id;
-        g.legs[g.leg_count].has_video = has_video;
-        g.leg_count++;
+    if (!e && g.leg_count < g.opts.max_legs) {
+        e = &g.legs[g.leg_count++];
+        e->id = id;
+    }
+    if (e) {
+        e->has_video = has_video;
+        e->has_vid_media = has_vid_media;
         if (has_video)
             g.video_leg_count++;
     }
@@ -231,33 +303,83 @@ static void registry_remove(pjsua_call_id id)
     pj_mutex_unlock(g.mutex);
 }
 
-/* Pick a random leg's id, returning PJSUA_INVALID_ID if empty. */
-static pjsua_call_id registry_pick_random(unsigned *rng)
+static pj_bool_t leg_matches(const leg_entry_t *e, leg_filter_t filter)
+{
+    switch (filter) {
+    case LEG_VIDEO:     return e->has_video;
+    case LEG_NO_VIDEO:  return !e->has_video;
+    case LEG_VID_MEDIA: return e->has_vid_media;
+    default:            return PJ_TRUE;
+    }
+}
+
+/* Number of legs matching the filter. Caller holds the registry mutex. */
+static int registry_count_locked(leg_filter_t filter)
+{
+    int i, n = 0;
+    if (filter == LEG_ANY)
+        return g.leg_count;
+    for (i = 0; i < g.leg_count; ++i) {
+        if (leg_matches(&g.legs[i], filter))
+            ++n;
+    }
+    return n;
+}
+
+/* Id of the nth (0-based) leg matching the filter. Caller holds the
+ * registry mutex and passes nth < registry_count_locked(filter). */
+static pjsua_call_id registry_nth_locked(leg_filter_t filter, int nth)
+{
+    int i;
+    for (i = 0; i < g.leg_count; ++i) {
+        if (leg_matches(&g.legs[i], filter) && nth-- == 0)
+            return g.legs[i].id;
+    }
+    return PJSUA_INVALID_ID;
+}
+
+/* Pick a random matching leg's id, returning PJSUA_INVALID_ID if none. */
+static pjsua_call_id registry_pick_random(unsigned *rng, leg_filter_t filter)
 {
     pjsua_call_id id = PJSUA_INVALID_ID;
+    int n;
     pj_mutex_lock(g.mutex);
-    if (g.leg_count > 0) {
-        int idx = rand_r(rng) % g.leg_count;
-        id = g.legs[idx].id;
-    }
+    n = registry_count_locked(filter);
+    if (n > 0)
+        id = registry_nth_locked(filter, rand_r(rng) % n);
     pj_mutex_unlock(g.mutex);
     return id;
 }
 
-/* Pick two distinct random leg ids. Returns PJ_FALSE if fewer than 2 legs. */
-static pj_bool_t registry_pick_two(unsigned *rng, pjsua_call_id *a,
-                                   pjsua_call_id *b)
+/* Pick two distinct random matching leg ids. Returns PJ_FALSE if fewer
+ * than 2 legs match. */
+static pj_bool_t registry_pick_two(unsigned *rng, leg_filter_t filter,
+                                   pjsua_call_id *a, pjsua_call_id *b)
 {
     pj_bool_t ok = PJ_FALSE;
+    int n;
     pj_mutex_lock(g.mutex);
-    if (g.leg_count >= 2) {
-        int i = rand_r(rng) % g.leg_count;
-        int j = rand_r(rng) % (g.leg_count - 1);
+    n = registry_count_locked(filter);
+    if (n >= 2) {
+        int i = rand_r(rng) % n;
+        int j = rand_r(rng) % (n - 1);
         if (j >= i) ++j;
-        *a = g.legs[i].id;
-        *b = g.legs[j].id;
+        *a = registry_nth_locked(filter, i);
+        *b = registry_nth_locked(filter, j);
         ok = PJ_TRUE;
     }
+    pj_mutex_unlock(g.mutex);
+    return ok;
+}
+
+/* Whether both legs of one more conversation can gain video within -v.
+ * Like the cap check in do_make_call(), it is only a snapshot: concurrent
+ * workers may overshoot by a few legs. */
+static pj_bool_t registry_video_room(void)
+{
+    pj_bool_t ok;
+    pj_mutex_lock(g.mutex);
+    ok = (g.video_leg_count + 2 <= g.opts.max_video_legs);
     pj_mutex_unlock(g.mutex);
     return ok;
 }
@@ -313,6 +435,7 @@ static void on_call_state_change_deferred(pj_timer_heap_t *th,
     pjsua_call_id call_id = (pjsua_call_id)(pj_ssize_t)te->user_data;
     pjsua_call_info ci;
     pj_bool_t has_video = PJ_FALSE;
+    pj_bool_t has_vid_media = PJ_FALSE;
     unsigned i;
 
     PJ_UNUSED_ARG(th);
@@ -323,16 +446,17 @@ static void on_call_state_change_deferred(pj_timer_heap_t *th,
     }
 
     for (i = 0; i < ci.media_cnt; ++i) {
-        if (ci.media[i].type == PJMEDIA_TYPE_VIDEO &&
-            ci.media[i].dir != PJMEDIA_DIR_NONE)
-        {
-            has_video = PJ_TRUE;
-            break;
+        if (ci.media[i].type == PJMEDIA_TYPE_VIDEO) {
+            has_vid_media = PJ_TRUE;
+            if (ci.media[i].dir != PJMEDIA_DIR_NONE) {
+                has_video = PJ_TRUE;
+                break;
+            }
         }
     }
 
     if (ci.state == PJSIP_INV_STATE_CONFIRMED) {
-        registry_add(call_id, has_video);
+        registry_update(call_id, has_video, has_vid_media);
     } else if (ci.state == PJSIP_INV_STATE_DISCONNECTED) {
         registry_remove(call_id);
     }
@@ -374,7 +498,7 @@ static void on_call_media_state(pjsua_call_id call_id)
 
 static void do_hangup(worker_ctx_t *w)
 {
-    pjsua_call_id id = registry_pick_random(&w->rng_state);
+    pjsua_call_id id = registry_pick_random(&w->rng_state, LEG_ANY);
     if (id == PJSUA_INVALID_ID) return;
     w->ops[OP_HANGUP]++;
     if (pjsua_call_hangup(id, 200, NULL, NULL) == PJ_SUCCESS)
@@ -395,12 +519,8 @@ static void do_make_call(worker_ctx_t *w, pj_bool_t with_video)
      * an inconsistent state on retry. Reserve room for both legs. */
     if ((int)pjsua_call_get_count() + 2 > g.opts.max_legs)
         return;
-    pj_mutex_lock(g.mutex);
-    if (with_video && g.video_leg_count + 2 > g.opts.max_video_legs) {
-        pj_mutex_unlock(g.mutex);
+    if (with_video && !registry_video_room())
         return;
-    }
-    pj_mutex_unlock(g.mutex);
 
     make_call_setting(&opt, with_video);
     uri = pj_str(g.opts.self_uri);
@@ -417,7 +537,7 @@ static void do_conf_conn(worker_ctx_t *w, pj_bool_t connect)
     pjsua_call_info ci_a, ci_b;
     int op = connect ? OP_CONF_CONN : OP_CONF_DISC;
 
-    if (!registry_pick_two(&w->rng_state, &a, &b))
+    if (!registry_pick_two(&w->rng_state, LEG_ANY, &a, &b))
         return;
     w->ops[op]++;
     if (pjsua_call_get_info(a, &ci_a) != PJ_SUCCESS) return;
@@ -435,7 +555,7 @@ static void do_conf_conn(worker_ctx_t *w, pj_bool_t connect)
 
 static void do_hold(worker_ctx_t *w)
 {
-    pjsua_call_id id = registry_pick_random(&w->rng_state);
+    pjsua_call_id id = registry_pick_random(&w->rng_state, LEG_ANY);
     if (id == PJSUA_INVALID_ID) return;
     w->ops[OP_HOLD]++;
     if (pjsua_call_set_hold(id, NULL) == PJ_SUCCESS)
@@ -444,7 +564,7 @@ static void do_hold(worker_ctx_t *w)
 
 static void do_unhold(worker_ctx_t *w)
 {
-    pjsua_call_id id = registry_pick_random(&w->rng_state);
+    pjsua_call_id id = registry_pick_random(&w->rng_state, LEG_ANY);
     pjsua_call_setting opt;
     if (id == PJSUA_INVALID_ID) return;
     make_call_setting(&opt, (g.opts.max_video_legs > 0));
@@ -455,15 +575,203 @@ static void do_unhold(worker_ctx_t *w)
         w->ok_ops[OP_UNHOLD]++;
 }
 
+#if PJSUA_HAS_VIDEO
+static pjmedia_vid_dev_index pick_cap_dev(worker_ctx_t *w)
+{
+    return (rand_r(&w->rng_state) & 1) ? g.colorbar_dev : g.colorbar2_dev;
+}
+
+/* The pjsua_call_set_vid_strm() ops that need no media index. */
+static void do_vid_strm(worker_ctx_t *w, int op)
+{
+    pjsua_call_vid_strm_op_param prm;
+    pjsua_call_vid_strm_op strm_op;
+    pjsua_call_id id;
+
+    pjsua_call_vid_strm_op_param_default(&prm);
+
+    if (op == OP_VID_ADD) {
+        /* To an audio-only call, or one whose video was removed (giving
+         * it a second m=video). Both legs gain video. */
+        if (!registry_video_room())
+            return;
+        id = registry_pick_random(&w->rng_state, LEG_NO_VIDEO);
+        strm_op = PJSUA_CALL_VID_STRM_ADD;
+    } else {
+        id = registry_pick_random(&w->rng_state, LEG_VIDEO);
+        switch (op) {
+        case OP_VID_REMOVE:
+            strm_op = PJSUA_CALL_VID_STRM_REMOVE;
+            break;
+        case OP_VID_CAP_DEV:
+            strm_op = PJSUA_CALL_VID_STRM_CHANGE_CAP_DEV;
+            prm.cap_dev = pick_cap_dev(w);
+            break;
+        case OP_VID_TX_START:
+            strm_op = PJSUA_CALL_VID_STRM_START_TRANSMIT;
+            break;
+        case OP_VID_TX_STOP:
+            strm_op = PJSUA_CALL_VID_STRM_STOP_TRANSMIT;
+            break;
+        default:    /* OP_VID_KEYFRAME */
+            strm_op = PJSUA_CALL_VID_STRM_SEND_KEYFRAME;
+            break;
+        }
+    }
+    if (id == PJSUA_INVALID_ID)
+        return;
+
+    w->ops[op]++;
+    if (pjsua_call_set_vid_strm(id, strm_op, &prm) == PJ_SUCCESS)
+        w->ok_ops[op]++;
+}
+
+/* Change the direction of a random video stream, which also re-enables
+ * one that was removed or made inactive. */
+static void do_vid_dir(worker_ctx_t *w)
+{
+    static const pjmedia_dir dirs[] = {
+        PJMEDIA_DIR_ENCODING_DECODING, PJMEDIA_DIR_ENCODING,
+        PJMEDIA_DIR_DECODING, PJMEDIA_DIR_NONE
+    };
+    pjsua_call_vid_strm_op_param prm;
+    pjsua_call_info ci;
+    int vid_idx[PJ_ARRAY_SIZE(ci.media)];
+    unsigned i, vid_cnt = 0;
+    pjsua_call_id id;
+
+    id = registry_pick_random(&w->rng_state, LEG_VID_MEDIA);
+    if (id == PJSUA_INVALID_ID)
+        return;
+    if (pjsua_call_get_info(id, &ci) != PJ_SUCCESS)
+        return;
+    for (i = 0; i < ci.media_cnt; ++i) {
+        if (ci.media[i].type == PJMEDIA_TYPE_VIDEO)
+            vid_idx[vid_cnt++] = (int)i;
+    }
+    if (vid_cnt == 0)
+        return;
+
+    pjsua_call_vid_strm_op_param_default(&prm);
+    prm.med_idx = vid_idx[rand_r(&w->rng_state) % vid_cnt];
+    prm.dir = dirs[rand_r(&w->rng_state) % PJ_ARRAY_SIZE(dirs)];
+    if (ci.media[prm.med_idx].dir == PJMEDIA_DIR_NONE &&
+        prm.dir != PJMEDIA_DIR_NONE && !registry_video_room())
+    {
+        return;
+    }
+
+    w->ops[OP_VID_DIR]++;
+    if (pjsua_call_set_vid_strm(id, PJSUA_CALL_VID_STRM_CHANGE_DIR,
+                                &prm) == PJ_SUCCESS)
+    {
+        w->ok_ops[OP_VID_DIR]++;
+    }
+}
+
+/* Start or stop a preview of a capture device, which shares its capture
+ * window with the calls using that device. */
+static void do_vid_preview(worker_ctx_t *w, pj_bool_t start)
+{
+    pjmedia_vid_dev_index dev = pick_cap_dev(w);
+    int op = start ? OP_VID_PREV_START : OP_VID_PREV_STOP;
+    pj_status_t status;
+
+    w->ops[op]++;
+    if (start) {
+        pjsua_vid_preview_param prm;
+
+        pjsua_vid_preview_param_default(&prm);
+        prm.rend_id = g.null_rend_dev;
+        prm.show = PJ_FALSE;
+        status = pjsua_vid_preview_start(dev, &prm);
+    } else {
+        status = pjsua_vid_preview_stop(dev);
+    }
+    if (status == PJ_SUCCESS)
+        w->ok_ops[op]++;
+}
+
+/* Connect one call's decoded video into another call's encoder, as a
+ * video conference would, or disconnect a link made that way. The links
+ * are tracked so a disconnect removes one that exists (unless its call
+ * has gone since), and capped so they don't pile up and slow the bridge.
+ */
+static void do_vid_conf(worker_ctx_t *w, pj_bool_t connect)
+{
+    pjsua_call_id a, b;
+    vid_link_t link;
+    pj_bool_t full;
+    int idx;
+
+    if (!connect) {
+        pj_mutex_lock(g.mutex);
+        if (g.vid_link_count == 0) {
+            pj_mutex_unlock(g.mutex);
+            return;
+        }
+        idx = rand_r(&w->rng_state) % g.vid_link_count;
+        link = g.vid_links[idx];
+        g.vid_links[idx] = g.vid_links[--g.vid_link_count];
+        pj_mutex_unlock(g.mutex);
+
+        w->ops[OP_VID_CONF_DISC]++;
+        if (pjsua_vid_conf_disconnect(link.src, link.sink) == PJ_SUCCESS)
+            w->ok_ops[OP_VID_CONF_DISC]++;
+        return;
+    }
+
+    pj_mutex_lock(g.mutex);
+    full = (g.vid_link_count >= g.opts.max_video_legs);
+    pj_mutex_unlock(g.mutex);
+    if (full || !registry_pick_two(&w->rng_state, LEG_VIDEO, &a, &b))
+        return;
+
+    w->ops[OP_VID_CONF_CONN]++;
+    link.src = pjsua_call_get_vid_conf_port(a, PJMEDIA_DIR_DECODING);
+    link.sink = pjsua_call_get_vid_conf_port(b, PJMEDIA_DIR_ENCODING);
+    if (link.src == PJSUA_INVALID_ID || link.sink == PJSUA_INVALID_ID)
+        return;
+    if (pjsua_vid_conf_connect(link.src, link.sink, NULL) != PJ_SUCCESS)
+        return;
+    w->ok_ops[OP_VID_CONF_CONN]++;
+
+    /* vid_link_max leaves room for every worker past the check above. */
+    pj_mutex_lock(g.mutex);
+    if (g.vid_link_count < g.vid_link_max)
+        g.vid_links[g.vid_link_count++] = link;
+    pj_mutex_unlock(g.mutex);
+}
+#endif  /* PJSUA_HAS_VIDEO */
+
+/* Pick an op at random by its weight, skipping the video ops when
+ * video is off. */
+static int pick_op(worker_ctx_t *w, pj_bool_t video_ops)
+{
+    int op_end = video_ops ? OP_COUNT : OP_FIRST_VIDEO;
+    unsigned total = 0, r;
+    int op;
+
+    for (op = 0; op < op_end; ++op)
+        total += op_desc[op].weight;
+    r = (unsigned)rand_r(&w->rng_state) % total;
+    for (op = 0; op < op_end - 1; ++op) {
+        if (r < op_desc[op].weight)
+            break;
+        r -= op_desc[op].weight;
+    }
+    return op;
+}
+
 static int worker_thread(void *arg)
 {
     worker_ctx_t *w = (worker_ctx_t *)arg;
     pj_bool_t video_enabled = (g.opts.max_video_legs > 0);
-    int op_modulus = OP_COUNT;
+    pj_bool_t video_ops = (PJSUA_HAS_VIDEO && video_enabled);
 
     PJ_LOG(4, (THIS_FILE, "worker %d started", w->id));
     while (!stop_flag_get()) {
-        int op = rand_r(&w->rng_state) % op_modulus;
+        int op = pick_op(w, video_ops);
         switch (op) {
         case OP_HANGUP:      do_hangup(w);             break;
         case OP_MAKE_AUDIO:  do_make_call(w, PJ_FALSE); break;
@@ -475,6 +783,19 @@ static int worker_thread(void *arg)
         case OP_CONF_DISC: do_conf_conn(w, PJ_FALSE); break;
         case OP_HOLD:        do_hold(w);                break;
         case OP_UNHOLD:      do_unhold(w);              break;
+#if PJSUA_HAS_VIDEO
+        case OP_VID_ADD:
+        case OP_VID_REMOVE:
+        case OP_VID_CAP_DEV:
+        case OP_VID_TX_START:
+        case OP_VID_TX_STOP:
+        case OP_VID_KEYFRAME:   do_vid_strm(w, op);          break;
+        case OP_VID_DIR:        do_vid_dir(w);               break;
+        case OP_VID_PREV_START: do_vid_preview(w, PJ_TRUE);  break;
+        case OP_VID_PREV_STOP:  do_vid_preview(w, PJ_FALSE); break;
+        case OP_VID_CONF_CONN:  do_vid_conf(w, PJ_TRUE);     break;
+        case OP_VID_CONF_DISC:  do_vid_conf(w, PJ_FALSE);    break;
+#endif
         }
         /* Back-off to leave CPU for pjsua's worker threads (which run
          * re-INVITE state machines, transport callbacks, etc.). Without
@@ -589,6 +910,20 @@ static int setup_pjsua(const stress_opts_t *opts)
         } else {
             PJ_LOG(2, (THIS_FILE,
                        "Colorbar-active device not found, using default"));
+        }
+        /* The passive colorbar, as the second device for vid_cap_dev
+         * and vid_prev_*. Without it those ops stay on the first one. */
+        g.colorbar2_dev = g.colorbar_dev;
+        status = pjmedia_vid_dev_lookup("Colorbar", "Colorbar generator",
+                                        &idx);
+        if (status == PJ_SUCCESS) {
+            g.colorbar2_dev = idx;
+            PJ_LOG(3, (THIS_FILE,
+                       "Using Colorbar generator as second capture dev "
+                       "id=%d", idx));
+        } else {
+            PJ_LOG(2, (THIS_FILE, "Colorbar generator device not found, "
+                       "using one capture dev only"));
         }
         status = pjmedia_vid_dev_lookup("Null", "Null renderer", &idx);
         if (status == PJ_SUCCESS) {
@@ -806,6 +1141,8 @@ static int run_stress(const stress_opts_t *opts)
 static void print_op_totals(void)
 {
     int op, w;
+    int op_end = (PJSUA_HAS_VIDEO && g.opts.max_video_legs > 0) ?
+                 OP_COUNT : OP_FIRST_VIDEO;
     pj_uint64_t totals[OP_COUNT] = {0};
     pj_uint64_t ok_totals[OP_COUNT] = {0};
 
@@ -816,8 +1153,8 @@ static void print_op_totals(void)
         }
     }
     PJ_LOG(3, (THIS_FILE, "Op totals (ok / attempted):"));
-    for (op = 0; op < OP_COUNT; ++op) {
-        PJ_LOG(3, (THIS_FILE, "  %-12s %llu / %llu", op_name(op),
+    for (op = 0; op < op_end; ++op) {
+        PJ_LOG(3, (THIS_FILE, "  %-14s %llu / %llu", op_name(op),
                    (unsigned long long)ok_totals[op],
                    (unsigned long long)totals[op]));
     }
@@ -1114,7 +1451,12 @@ int main(int argc, char *argv[])
         g.pool, sizeof(worker_ctx_t) * g.opts.worker_count);
     g.deferred_state_timers = (pj_timer_entry *)pj_pool_zalloc(
         g.pool, sizeof(pj_timer_entry) * g.opts.max_legs);
-    if (!g.legs || !g.workers || !g.deferred_state_timers) {
+    /* do_vid_conf() caps the links at -v, plus room for every worker
+     * that passes that check at the same time. */
+    g.vid_link_max = g.opts.max_video_legs + g.opts.worker_count;
+    g.vid_links = (vid_link_t *)pj_pool_zalloc(
+        g.pool, sizeof(vid_link_t) * g.vid_link_max);
+    if (!g.legs || !g.workers || !g.deferred_state_timers || !g.vid_links) {
         PJ_LOG(1, (THIS_FILE, "pool alloc failed"));
         pjsua_destroy();
         return 1;
