@@ -27,6 +27,30 @@ using namespace std;
 
 #define THIS_FILE               "call.cpp"
 
+namespace {
+
+class CallOwnerScope
+{
+public:
+    CallOwnerScope(pjsua_call_id id, const Call *owner)
+    {
+        PJSUA2_CHECK_EXPR(pjsua_call_owner_scope_begin(&scope, id, owner));
+    }
+
+    ~CallOwnerScope()
+    {
+        pjsua_call_owner_scope_end(&scope);
+    }
+
+private:
+    CallOwnerScope(const CallOwnerScope &);
+    CallOwnerScope &operator=(const CallOwnerScope &);
+
+    pjsua_call_owner_scope scope;
+};
+
+} // namespace
+
 ///////////////////////////////////////////////////////////////////////////////
 
 /* Avoid conflict with predefined standard macros. */
