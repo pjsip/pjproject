@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -399,7 +399,12 @@ public class CallActivity extends Activity
                     return false;
                 }
 
-                remoteVideoHandler.setVideoWindow(cmi.getVideoWindow());
+                /* Use a VideoWindow of our own: the one in cmi refers to
+                 * memory owned by ci, which the garbage collector may free
+                 * while the handler still uses it.
+                 */
+                remoteVideoHandler.setVideoWindow(
+                    new VideoWindow(cmi.getVideoIncomingWindowId()));
                 setupIncomingVideoLayout();
                 if (BuildConfig.IS_TEST) {
                     if (!MainActivity.getIdlingResource().isIdleNow())
