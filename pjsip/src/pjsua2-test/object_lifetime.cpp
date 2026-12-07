@@ -224,12 +224,16 @@ void ObjectLifetimeTests::rejectAnswerWithDifferentOwner()
     CallOpParam answer;
     pjsip_inv_session *inv;
     pjmedia_sdp_neg_state sdp_state;
+    pjsua_call_owner_scope scope;
+    pj_status_t scoped_status, plain_status;
+    pjsua_call_id call_id;
 
     make_ringing_call(*callerAcc, port, out, in);
-    current.reset(new TestCall(*calleeAcc, in->getId()));
+    call_id = in->getId();
+    current.reset(new TestCall(*calleeAcc, call_id));
 
     answer.statusCode = PJSIP_SC_OK;
-    inv = pjsua_var.calls[in->getId()].inv;
+    inv = pjsua_var.calls[call_id].inv;
     TEST_ASSERT(inv && inv->neg);
     sdp_state = pjmedia_sdp_neg_get_state(inv->neg);
     for (bool supply_sdp : {false, true}) {
@@ -249,9 +253,22 @@ void ObjectLifetimeTests::rejectAnswerWithDifferentOwner()
             answer_status = err.status;
         }
         TEST_ASSERT(answer_status == PJSIP_ESESSIONTERMINATED);
-        TEST_ASSERT(pjsua_var.calls[in->getId()].inv == inv);
+        TEST_ASSERT(pjsua_var.calls[call_id].inv == inv);
         TEST_ASSERT(pjmedia_sdp_neg_get_state(inv->neg) == sdp_state);
     }
+
+    /* A C call made during the same scope must not inherit the owner
+     * once the scoped entry has taken it, even when that entry fails.
+     */
+    TEST_ASSERT(pjsua_call_owner_scope_begin(&scope, call_id, in.get()) ==
+                PJ_SUCCESS);
+    scoped_status = pjsua_call_answer2(call_id, NULL, PJSIP_SC_RINGING, NULL,
+                                       NULL);
+    plain_status = pjsua_call_answer2(call_id, NULL, PJSIP_SC_RINGING, NULL,
+                                      NULL);
+    pjsua_call_owner_scope_end(&scope);
+    TEST_ASSERT(scoped_status == PJSIP_ESESSIONTERMINATED);
+    TEST_ASSERT(plain_status == PJ_SUCCESS);
 
     answer.sdp.wholeSdp.clear();
     current->answer(answer);
