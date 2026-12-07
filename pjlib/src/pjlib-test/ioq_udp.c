@@ -1215,23 +1215,23 @@ typedef struct fair_poll_socket
 static void fair_poll_read(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
                            pj_ssize_t bytes_read)
 {
-    fair_poll_socket *socket = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
-    pj_ssize_t size = sizeof(socket->data);
+    fair_poll_socket *sock = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
+    pj_ssize_t size = sizeof(sock->data);
 
-    if (bytes_read == sizeof(socket->data))
-        ++socket->reads;
-    socket->rearm_status = pj_ioqueue_recv(key, op_key, &socket->data, &size,
-                                          PJ_IOQUEUE_ALWAYS_ASYNC);
+    if (bytes_read == sizeof(sock->data))
+        ++sock->reads;
+    sock->rearm_status = pj_ioqueue_recv(key, op_key, &sock->data, &size,
+                                         PJ_IOQUEUE_ALWAYS_ASYNC);
 }
 
 static void fair_poll_write(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
                             pj_ssize_t bytes_written)
 {
-    fair_poll_socket *socket = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
+    fair_poll_socket *sock = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
 
     PJ_UNUSED_ARG(op_key);
-    if (bytes_written == sizeof(socket->data))
-        ++socket->writes;
+    if (bytes_written == sizeof(sock->data))
+        ++sock->writes;
 }
 
 static pj_bool_t fair_poll_wait_readable(const fair_poll_socket *sockets,
@@ -1294,7 +1294,7 @@ static int fair_poll_test(const pj_ioqueue_cfg *cfg, pj_bool_t mixed_events)
         return result;
 
     sockets = (fair_poll_socket*)pj_pool_calloc(pool, socket_count,
-                                               sizeof(*sockets));
+                                                sizeof(*sockets));
     if (!sockets || pj_ioqueue_create2(pool, socket_count, cfg, &ioqueue) !=
                     PJ_SUCCESS)
         goto cleanup;
@@ -1319,8 +1319,8 @@ static int fair_poll_test(const pj_ioqueue_cfg *cfg, pj_bool_t mixed_events)
         pj_sockaddr_in address;
         pj_ioqueue_key_t *key;
         int address_size = sizeof(address);
-        fair_poll_socket *socket = &sockets[i];
-        pj_ssize_t size = sizeof(socket->data);
+        fair_poll_socket *sock = &sockets[i];
+        pj_ssize_t size = sizeof(sock->data);
 
         if (pj_sockaddr_in_init(&address, &loopback, 0) != PJ_SUCCESS ||
             pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &receiver) !=
@@ -1328,25 +1328,25 @@ static int fair_poll_test(const pj_ioqueue_cfg *cfg, pj_bool_t mixed_events)
             pj_sock_bind(receiver, &address, address_size) != PJ_SUCCESS ||
             pj_sock_getsockname(receiver, &address, &address_size) !=
             PJ_SUCCESS ||
-            pj_ioqueue_register_sock(pool, ioqueue, receiver, socket, &callback,
+            pj_ioqueue_register_sock(pool, ioqueue, receiver, sock, &callback,
                                      &key) != PJ_SUCCESS) {
             goto cleanup;
         }
 
-        socket->fd = receiver;
-        socket->key = key;
+        sock->fd = receiver;
+        sock->key = key;
         receiver = PJ_INVALID_SOCKET;
-        pj_ioqueue_op_key_init(&socket->read_op, sizeof(socket->read_op));
-        socket->rearm_status = pj_ioqueue_recv(socket->key, &socket->read_op,
-                                             &socket->data, &size,
+        pj_ioqueue_op_key_init(&sock->read_op, sizeof(sock->read_op));
+        sock->rearm_status = pj_ioqueue_recv(sock->key, &sock->read_op,
+                                             &sock->data, &size,
                                              PJ_IOQUEUE_ALWAYS_ASYNC);
-        if (socket->rearm_status != PJ_EPENDING)
+        if (sock->rearm_status != PJ_EPENDING)
             goto cleanup;
 
         /* Keep the same sockets ready even after the first poll. */
         for (packet = 0; packet < PACKETS; ++packet) {
-            size = sizeof(socket->data);
-            if (pj_sock_sendto(sender, &socket->data, &size, 0, &address,
+            size = sizeof(sock->data);
+            if (pj_sock_sendto(sender, &sock->data, &size, 0, &address,
                                address_size) != PJ_SUCCESS) {
                 goto cleanup;
             }

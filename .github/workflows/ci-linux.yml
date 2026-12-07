@@ -854,7 +854,7 @@ jobs:
               #define PJ_RACE_ME(x) pj_thread_sleep(pj_rand() % (x))
             configure_args: ""
             install_deps: ""
-            test_targets: udp_ioqueue_test
+            test_targets: udp_ioqueue_test tcp_ioqueue_test
           - name: epoll+gtls
             config_site: |
               #define PJ_TODO(x)

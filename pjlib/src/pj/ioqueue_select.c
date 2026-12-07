@@ -1089,15 +1089,17 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
         }
 
 #if PJ_HAS_TCP
-        /* A failed connect() may appear in both sets. The write event
-         * already completes it in that case.
+        /* A failed connect() may be flagged in both the write and the
+         * exception set (Zephyr does); the write event already completes
+         * it. The exception event would be a no-op that still counts
+         * in the number of events returned.
          */
         if (pending_connect && PJ_FD_ISSET(h->fd, &xfdset) &&
             !PJ_FD_ISSET(h->fd, &wfdset))
         {
             ready |= EXCEPTION_EVENT;
         }
-        /* Complete a writable connect before any deferred read. */
+        /* Prioritize a writable connect over a deferred read. */
         if (pending_connect && (ready & WRITEABLE_EVENT))
             first_event = NO_EVENT;
 #endif
@@ -1106,6 +1108,9 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
         while (ready && event_cnt < MAX_EVENTS) {
             enum ioqueue_event_type type;
 
+            /* Prefer writes by default to handle data piggybacked on
+             * accept().
+             */
             if (ready & first_event)
                 type = first_event;
             else if (ready & WRITEABLE_EVENT)
@@ -1124,9 +1129,9 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
             ++event_cnt;
 
             if (event_cnt == PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL) {
-                /* Resume at the event that did not fit. After resuming it,
-                 * advance past this key even if the earlier event is ready
-                 * again. A key has at most two ready event types.
+                /* Prefer the remaining ready event on the next poll.
+                 * Then advance past this key even if the earlier event
+                 * is ready again. A key has at most two ready event types.
                  */
                 if (ready && type != first_event &&
                     !(type == WRITEABLE_EVENT && pending_connect))
