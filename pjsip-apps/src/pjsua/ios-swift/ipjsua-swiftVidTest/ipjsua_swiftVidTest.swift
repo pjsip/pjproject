@@ -53,6 +53,7 @@ final class ipjsua_swiftVidTest: XCTestCase {
      */
     func testVideoBgHome() throws {
         let app = startVideoCall()
+        checkVideoActive(app)
         let clear_cnt = videoClearCount(app)
 
         XCUIDevice.shared.press(.home)
@@ -72,6 +73,7 @@ final class ipjsua_swiftVidTest: XCTestCase {
                           "XCUIDevice has no pressLockButton")
 
         let app = startVideoCall()
+        checkVideoActive(app)
         let clear_cnt = videoClearCount(app)
 
         XCUIDevice.shared.perform(lock)
@@ -108,49 +110,64 @@ final class ipjsua_swiftVidTest: XCTestCase {
         return Int(app.staticTexts["vid_rx"].label) ?? -1
     }
 
-    /* Check that video packets are received again, and that the video is
-     * rendered again. The app clears the video window when it becomes active
-     * again, so the video shows only if the renderer draws new frames.
-     */
-    func checkVideoResumed(_ app: XCUIApplication, clear_cnt: Int) {
-        var result: XCTWaiter.Result
-
-        /* The count shown may still be the one from before the app was
-         * suspended, so require it to grow twice.
-         */
-        for _ in 0..<2 {
-            let rx_pkt = videoRxPackets(app)
-            let received = NSPredicate { _, _ in
-                self.videoRxPackets(app) > rx_pkt
-            }
-            result = XCTWaiter().wait(
+    /* Wait for the received video packet count to grow */
+    func waitForRxPackets(_ app: XCUIApplication, _ msg: String) {
+        let rx_pkt = videoRxPackets(app)
+        let received = NSPredicate { _, _ in
+            self.videoRxPackets(app) > rx_pkt
+        }
+        let result = XCTWaiter().wait(
                          for: [XCTNSPredicateExpectation(predicate: received,
                                                          object: nil)],
                          timeout: 10)
-            XCTAssertEqual(result, .completed,
-                           "No video packets received after resume " +
-                           "(\(rx_pkt))")
-        }
+        XCTAssertEqual(result, .completed, "\(msg) (\(rx_pkt))")
+    }
 
-        let cleared = NSPredicate { _, _ in
-            self.videoClearCount(app) > clear_cnt
-        }
-        result = XCTWaiter().wait(
-                     for: [XCTNSPredicateExpectation(predicate: cleared,
-                                                     object: nil)],
-                     timeout: 5)
-        XCTAssertEqual(result, .completed, "Video window was not cleared")
-
+    /* Wait for the video window to be mostly colored */
+    func waitForRendered(_ app: XCUIApplication) -> XCTWaiter.Result {
         let view = app.descendants(matching: .any)["vid_view"]
         let rendered = NSPredicate { _, _ in
             let ratio = self.colorRatio(view.screenshot().image)
             print("Video color ratio:", ratio)
             return ratio > 0.5
         }
-        result = XCTWaiter().wait(
-                     for: [XCTNSPredicateExpectation(predicate: rendered,
-                                                     object: nil)],
-                     timeout: 10)
+        return XCTWaiter().wait(
+                   for: [XCTNSPredicateExpectation(predicate: rendered,
+                                                   object: nil)],
+                   timeout: 10)
+    }
+
+    /* Check that the video is received and rendered before going to the
+     * background, so that the test exercises resuming it.
+     */
+    func checkVideoActive(_ app: XCUIApplication) {
+        waitForRxPackets(app, "No video packets received")
+        XCTAssertEqual(waitForRendered(app), .completed,
+                       "Video is not rendered")
+    }
+
+    /* Check that video packets are received again, and that the video is
+     * rendered again. The app clears the video window when it becomes active
+     * again, so the video shows only if the renderer draws new frames.
+     */
+    func checkVideoResumed(_ app: XCUIApplication, clear_cnt: Int) {
+        /* The count shown may still be the one from before the app was
+         * suspended, so require it to grow twice.
+         */
+        for _ in 0..<2 {
+            waitForRxPackets(app, "No video packets received after resume")
+        }
+
+        let cleared = NSPredicate { _, _ in
+            self.videoClearCount(app) > clear_cnt
+        }
+        var result = XCTWaiter().wait(
+                         for: [XCTNSPredicateExpectation(predicate: cleared,
+                                                         object: nil)],
+                         timeout: 5)
+        XCTAssertEqual(result, .completed, "Video window was not cleared")
+
+        result = waitForRendered(app)
 
         let screenshot = app.windows.firstMatch.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)
