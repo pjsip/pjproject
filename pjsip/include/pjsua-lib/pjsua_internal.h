@@ -1218,6 +1218,21 @@ pj_status_t pjsua_call_hangup_for_owner(pjsua_call_id call_id,
                                        const pj_str_t *reason,
                                        const pjsua_msg_data *msg_data);
 
+/* Give the next owner-aware C entry point for this call ID an owner.
+ * The entry point consumes it before calling application code.
+ */
+typedef struct pjsua_call_owner_scope
+{
+    pjsua_call_id                   call_id;
+    const void                     *owner;
+    struct pjsua_call_owner_scope  *previous;
+} pjsua_call_owner_scope;
+
+pj_status_t pjsua_call_owner_scope_begin(pjsua_call_owner_scope *scope,
+                                        pjsua_call_id call_id,
+                                        const void *owner);
+void pjsua_call_owner_scope_end(pjsua_call_owner_scope *scope);
+
 /* If the call's user data is still owner, clear it and hang up the call,
  * unless the library is being destroyed. Used by pjsua2 when a Call is
  * deleted. Returns PJ_ETIMEDOUT if the call or the library is busy, the
