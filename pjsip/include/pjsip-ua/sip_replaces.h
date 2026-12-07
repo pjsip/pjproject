@@ -46,6 +46,11 @@
  * Application needs to call #pjsip_replaces_init_module() during application
  * initialization stage to register "replaces" support in PJSIP. 
  *
+ * Once initialized, a request other than INVITE that carries a Replaces
+ * header is rejected with 400 "Bad Request" before it reaches the dialog
+ * or the application, as required by RFC 3891 Section 3 (except ACK,
+ * which cannot be answered).
+ *
  *
  * 
  * \subsection PJSIP_REPLACES_UAC_SUBSEC UAC Behavior: Sending a Replaces Header
@@ -249,7 +254,9 @@ typedef struct pjsip_replaces_hdr
 
 /**
  * Initialize Replaces support in PJSIP. This would, among other things, 
- * register the header parser for Replaces header.
+ * register the header parser for Replaces header, and a module that
+ * rejects a request other than INVITE (and ACK) carrying a Replaces
+ * header with 400 "Bad Request".
  *
  * @param endpt     The endpoint instance.
  *
