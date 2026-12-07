@@ -32,6 +32,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Environment;
 import android.util.Log;
 import android.util.SparseBooleanArray;
@@ -270,8 +271,16 @@ public class Pjsua2Test {
      * two seconds.
      */
     private void checkVideo(final String when) throws Exception {
-        final long pkt = videoRxPackets();
-        waitFor("video packets " + when, () -> videoRxPackets() > pkt);
+        final Holder<Long> pkt = new Holder<>();
+
+        /* Start from a valid count, so that a failed read cannot pass for
+         * growth.
+         */
+        waitFor("video statistics " + when, () -> {
+            pkt.value = videoRxPackets();
+            return pkt.value >= 0;
+        });
+        waitFor("video packets " + when, () -> videoRxPackets() > pkt.value);
         waitFor("the video to be shown " + when, () -> {
             double ratio = 0;
             for (int i = 0; i < 8; i++) {
@@ -360,8 +369,11 @@ public class Pjsua2Test {
                                      .takeScreenshot();
         if (bmp == null)
             return 0;
-        if (bmp.getConfig() == Bitmap.Config.HARDWARE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            bmp.getConfig() == Bitmap.Config.HARDWARE)
+        {
             bmp = bmp.copy(Bitmap.Config.ARGB_8888, false);
+        }
 
         for (int y = rect.top; y < Math.min(rect.bottom, bmp.getHeight());
              y += rect.height() / 32 + 1)
