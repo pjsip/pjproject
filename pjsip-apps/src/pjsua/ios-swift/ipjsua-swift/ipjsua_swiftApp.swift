@@ -47,14 +47,18 @@ class PjsipVars: ObservableObject {
 /* Poll the received video packet count, from the pjsua timer thread */
 private func poll_vid_rx(user_data: UnsafeMutableRawPointer?) {
     let pjsip_vars = AppDelegate.Shared.pjsip_vars
+    /* on_call_state() may reset rx_call_id from another worker, so read it
+     * once. A stale but valid call ID just makes the query fail.
+     */
+    let call_id = pjsip_vars.rx_call_id
+    let med_idx = pjsip_vars.rx_med_idx
     var stat = pjsua_stream_stat()
 
-    if (pjsip_vars.rx_call_id == PJSUA_INVALID_ID.rawValue) {
+    if (call_id == PJSUA_INVALID_ID.rawValue) {
         pjsip_vars.rx_polling = false
         return
     }
-    if (pjsua_call_get_stream_stat(pjsip_vars.rx_call_id,
-                                   pjsip_vars.rx_med_idx,
+    if (pjsua_call_get_stream_stat(call_id, med_idx,
                                    &stat) == PJ_SUCCESS.rawValue)
     {
         let pkt = stat.rtcp.rx.pkt
@@ -65,23 +69,41 @@ private func poll_vid_rx(user_data: UnsafeMutableRawPointer?) {
     pjsua_schedule_timer2_dbg(poll_vid_rx, nil, 500, "swift", 0)
 }
 
-/* Clear the video window to black. The UI test checks that the video is
- * drawn again afterwards, which needs new frames from the renderer.
+/* Clear the video window to black, and count the clear once it has been
+ * done. The UI test checks that the video is drawn again afterwards, which
+ * needs new frames from the renderer. Use a new drawable rather than the
+ * view's current one, which the renderer may have presented already.
  */
-private func clear_vid_win(_ view: UIView?) -> Bool {
+private func clear_vid_win(_ view: UIView?) {
     guard let mtk_view = view as? MTKView,
-          let rpd = mtk_view.currentRenderPassDescriptor,
-          let drawable = mtk_view.currentDrawable,
+          let layer = mtk_view.layer as? CAMetalLayer,
+          let drawable = layer.nextDrawable(),
           let queue = mtk_view.device?.makeCommandQueue(),
-          let cmd_buf = queue.makeCommandBuffer(),
-          let encoder = cmd_buf.makeRenderCommandEncoder(descriptor: rpd)
+          let cmd_buf = queue.makeCommandBuffer()
     else {
-        return false
+        return
+    }
+
+    let rpd = MTLRenderPassDescriptor()
+    rpd.colorAttachments[0].texture = drawable.texture
+    rpd.colorAttachments[0].loadAction = .clear
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+    rpd.colorAttachments[0].storeAction = .store
+    guard let encoder = cmd_buf.makeRenderCommandEncoder(descriptor: rpd)
+    else {
+        return
     }
     encoder.endEncoding()
+
     cmd_buf.present(drawable)
+    cmd_buf.addCompletedHandler { buf in
+        if (buf.status == .completed) {
+            DispatchQueue.main.async {
+                AppDelegate.Shared.pjsip_vars.vid_clear_cnt += 1
+            }
+        }
+    }
     cmd_buf.commit()
-    return true
 }
 #endif
 
@@ -199,10 +221,7 @@ struct ipjsua_swiftApp: App {
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { _ in
-            let pjsip_vars = AppDelegate.Shared.pjsip_vars
-            if (clear_vid_win(pjsip_vars.vid_win)) {
-                pjsip_vars.vid_clear_cnt += 1
-            }
+            clear_vid_win(AppDelegate.Shared.pjsip_vars.vid_win)
         }
 #endif
     }
