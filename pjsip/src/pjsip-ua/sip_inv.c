@@ -3448,18 +3448,15 @@ PJ_DEF(pj_status_t) pjsip_inv_set_sdp_answer( pjsip_inv_session *inv,
 
 
 /*
- * End session.
+ * End session, the dialog must be locked.
  */
-PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
-                                            int st_code,
-                                            const pj_str_t *st_text,
-                                            pjsip_tx_data **p_tdata )
+static pj_status_t inv_end_session(pjsip_inv_session *inv,
+                                   int st_code,
+                                   const pj_str_t *st_text,
+                                   pjsip_tx_data **p_tdata)
 {
     pjsip_tx_data *tdata;
     pj_status_t status;
-
-    /* Verify arguments. */
-    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
     pj_log_push_indent();
     pjsip_inv_add_ref(inv);
@@ -3580,6 +3577,31 @@ PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
     pjsip_inv_dec_ref(inv);
     pj_log_pop_indent();
     return PJ_SUCCESS;
+}
+
+/*
+ * End session.
+ */
+PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
+                                            int st_code,
+                                            const pj_str_t *st_text,
+                                            pjsip_tx_data **p_tdata )
+{
+    pjsip_dialog *dlg;
+    pj_status_t status;
+
+    /* Verify arguments. */
+    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
+
+    /* Incoming messages may update the session (e.g. its timer) from
+     * another thread, so hold the dialog lock as the other APIs do.
+     */
+    dlg = inv->dlg;
+    pjsip_dlg_inc_lock(dlg);
+    status = inv_end_session(inv, st_code, st_text, p_tdata);
+    pjsip_dlg_dec_lock(dlg);
+
+    return status;
 }
 
 /*
