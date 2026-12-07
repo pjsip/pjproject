@@ -4360,7 +4360,7 @@ static pj_status_t call_defer_hangup(pjsua_call *call, unsigned code,
         msg_data_copy = pjsua_msg_data_clone(pool, msg_data);
 
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    if (call_cur_dlg(call) != dlg || (owner && call->user_data != owner)) {
+    if (!call_matches_owner(call, owner) || call_cur_dlg(call) != dlg) {
         /* Reset meanwhile, maybe given to a new call */
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
         pj_pool_release(pool);
@@ -4431,7 +4431,8 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
 
     pj_gettickcount(&start);
     for (retry = 0; ; ++retry) {
-        status = try_acquire_call(call_id, p_call, p_dlg);
+        status = try_acquire_call_lock(call_id, PJ_TRUE, owner, p_call,
+                                        p_dlg, NULL);
         if (status != PJ_ETIMEDOUT)
             return status;
 
@@ -4440,10 +4441,6 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
          */
         pj_mutex_lock(pjsua_var.call_owner_mutex);
         cur_dlg = call_cur_dlg(call);
-        if (owner && call->user_data != owner) {
-            pj_mutex_unlock(pjsua_var.call_owner_mutex);
-            return PJSIP_ESESSIONTERMINATED;
-        }
         if (!dlg)
             dlg = cur_dlg;
         if (!owner && call->med_wait && cur_dlg && cur_dlg == dlg)
@@ -4455,8 +4452,9 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
 
         pj_gettickcount(&now);
         PJ_TIME_VAL_SUB(now, start);
-        /* A scoped hangup cancels the media wait only once it can queue
-         * an authorized request. Its pending flag does the cancellation.
+        /* A scoped hangup waits to cancel media until the request is
+         * authorized and queued. Setting stop during this retry could
+         * abort media even if the owner changed before we queued it.
          */
         if ((owner && waiting) || no_wait ||
             PJ_TIME_VAL_MSEC(now) >= PJSUA_ACQUIRE_CALL_TIMEOUT)
@@ -4536,11 +4534,6 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
 
     /* The media init the hangup asked to end has returned */
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    if (owner && call->user_data != owner) {
-        pj_mutex_unlock(pjsua_var.call_owner_mutex);
-        status = PJSIP_ESESSIONTERMINATED;
-        goto on_return;
-    }
     call->hangup_req.stop = PJ_FALSE;
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
@@ -4650,16 +4643,8 @@ PJ_DEF(pj_status_t) pjsua_call_hangup(pjsua_call_id call_id,
                                       const pj_str_t *reason,
                                       const pjsua_msg_data *msg_data)
 {
-    return pjsua_call_hangup_for_owner(call_id, NULL, code, reason, msg_data);
-}
+    const void *owner = take_call_owner(call_id);
 
-
-pj_status_t pjsua_call_hangup_for_owner(pjsua_call_id call_id,
-                                       const void *owner,
-                                       unsigned code,
-                                       const pj_str_t *reason,
-                                       const pjsua_msg_data *msg_data)
-{
     return call_hangup(call_id, code, reason, msg_data, PJ_FALSE, PJ_FALSE,
                        NULL, owner);
 }

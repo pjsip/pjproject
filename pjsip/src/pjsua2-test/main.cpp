@@ -71,6 +71,7 @@ int main()
             objectLifetimeTests.deleteActiveCall();
             objectLifetimeTests.deleteCallCreatingMedia();
             objectLifetimeTests.rejectHangupWithDifferentOwner();
+            objectLifetimeTests.rejectDeferredHangupWithDifferentOwner();
             objectLifetimeTests.finishDeferredHangupAfterDeletingCall();
             objectLifetimeTests.deleteCallWithLibraryBusy();
             objectLifetimeTests.deleteCallWithDialogBusy();

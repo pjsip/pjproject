@@ -1211,13 +1211,6 @@ pj_status_t acquire_call_dlg(const char *title,
                              pjsua_call **p_call,
                              pjsip_dialog **p_dlg);
 
-/* Hang up the call associated with this PJSUA2 object. */
-pj_status_t pjsua_call_hangup_for_owner(pjsua_call_id call_id,
-                                       const void *owner,
-                                       unsigned code,
-                                       const pj_str_t *reason,
-                                       const pjsua_msg_data *msg_data);
-
 /* Give the next owner-aware C entry point for this call ID an owner.
  * The entry point consumes it before calling application code.
  */
