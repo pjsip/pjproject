@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021-2021 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2021-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -24,6 +24,11 @@ struct VidView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView();
         view.backgroundColor = UIColor.black;
+#if TEST_BG
+        /* Let the UI test find the view to take its screenshot */
+        view.isAccessibilityElement = true;
+        view.accessibilityIdentifier = "vid_view";
+#endif
         return view;
     }
 
@@ -109,6 +114,19 @@ struct ContentView: View {
             }
                 .padding(.all, 8.0)
                 .background(Color.green);
+
+#if TEST_BG
+            if (pjsip_vars.calling) {
+                HStack(alignment: .center) {
+                    Text("Video cleared:")
+                    Text("\(pjsip_vars.vid_clear_cnt)")
+                        .accessibilityIdentifier("vid_clear")
+                    Text("RX packets:")
+                    Text("\(pjsip_vars.vid_rx_pkt)")
+                        .accessibilityIdentifier("vid_rx")
+                }
+            }
+#endif
 
             VidView(vid_view: $pjsip_vars.vid_win)
         }
