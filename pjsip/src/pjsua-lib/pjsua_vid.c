@@ -1560,10 +1560,11 @@ void pjsua_vid_stop_stream(pjsua_call_media *call_med)
 
     /* Now that we have unsubscribed from all events, we no longer
      * receive future events. But we may have scheduled some timers
-     * to call media event callbacks, so we need to wait until those
-     * complete. Note that we can't cancel those timers since timer
-     * implementation doesn't guarantee there's no race between
-     * entry cancellation and the callback being called from poll.
+     * to call media event callbacks or to request keyframes, so we
+     * need to wait until those complete. Note that we can't cancel
+     * those timers since timer implementation doesn't guarantee
+     * there's no race between entry cancellation and the callback
+     * being called from poll.
      */
     while (1) {
         pjsua_timer_list *act_timer;
@@ -1578,7 +1579,9 @@ void pjsua_vid_stop_stream(pjsua_call_media *call_med)
         pj_mutex_lock(pjsua_var.timer_mutex);
         act_timer = pjsua_var.active_timer_list.next;
         while (act_timer != &pjsua_var.active_timer_list) {
-            if (act_timer->cb == &call_med_event_cb) {
+            if (act_timer->cb == &call_med_event_cb ||
+                act_timer->cb == &call_req_keyframe_cb)
+            {
                 pjsua_event_list *eve =
                                     (pjsua_event_list *)act_timer->user_data;
 

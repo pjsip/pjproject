@@ -1061,6 +1061,7 @@ void pjsua_media_prov_revert(pjsua_call_id call_id);
 /* Callback to receive media events */
 pj_status_t on_media_event(pjmedia_event *event, void *user_data);
 void call_med_event_cb(void *user_data);
+void call_req_keyframe_cb(void *user_data);
 pj_status_t call_media_on_event(pjmedia_event *event,
                                 void *user_data);
 

@@ -2120,22 +2120,14 @@ static pjsua_event_list *alloc_event_list(void)
 /* Send video keyframe request via SIP INFO. This is called using timer,
  * as sending needs the call lock, while the thread holding it may be
  * waiting for the media event callback to return, e.g: to unsubscribe.
- * The request is dropped if the video stream that needs the keyframe is
- * no longer the call's stream, e.g: the call has ended.
+ * Stopping the video stream waits for a pending request, so the call
+ * can't be gone and its slot reused.
  */
-static void call_req_keyframe_cb(void *user_data)
+void call_req_keyframe_cb(void *user_data)
 {
     pjsua_event_list *eve = (pjsua_event_list *)user_data;
-    pjmedia_vid_stream *strm = (pjmedia_vid_stream *)eve->event.epub;
-    pjsua_call *call;
-    pjsip_dialog *dlg = NULL;
-    pj_status_t status;
 
-    status = acquire_call("call_req_keyframe_cb()", eve->call_id,
-                          &call, &dlg);
-    if (status == PJ_SUCCESS && eve->med_idx < call->med_cnt &&
-        call->media[eve->med_idx].strm.v.stream == strm)
-    {
+    if (!pjsua_var.calls[eve->call_id].hanging_up) {
         pjsua_msg_data msg_data;
         const pj_str_t SIP_INFO = {"INFO", 4};
         const char *BODY_TYPE = "application/media_control+xml";
@@ -2144,6 +2136,7 @@ static void call_req_keyframe_cb(void *user_data)
             "<media_control><vc_primitive><to_encoder>"
             "<picture_fast_update/>"
             "</to_encoder></vc_primitive></media_control>";
+        pj_status_t status;
 
         PJ_LOG(4,(THIS_FILE, "Sending video keyframe request via SIP INFO"));
 
@@ -2157,10 +2150,6 @@ static void call_req_keyframe_cb(void *user_data)
                          "Failed requesting keyframe via SIP INFO"));
         }
     }
-    if (dlg)
-        pjsip_dlg_dec_lock(dlg);
-
-    pj_grp_lock_dec_ref(((pjmedia_stream_common *)strm)->grp_lock);
 
     pj_mutex_lock(pjsua_var.timer_mutex);
     pj_list_push_back(&pjsua_var.event_list, eve);
@@ -2184,9 +2173,7 @@ pj_status_t call_media_on_event(pjmedia_event *event,
 
     switch(event->type) {
         case PJMEDIA_EVENT_KEYFRAME_MISSING:
-            if ((call->opt.req_keyframe_method &
-                 PJSUA_VID_REQ_KEYFRAME_SIP_INFO) &&
-                call_med->strm.v.stream)
+            if (call->opt.req_keyframe_method & PJSUA_VID_REQ_KEYFRAME_SIP_INFO)
             {
                 pj_timestamp now;
 
@@ -2195,22 +2182,15 @@ pj_status_t call_media_on_event(pjmedia_event *event,
                     PJSUA_VID_REQ_KEYFRAME_INTERVAL)
                 {
                     pjsua_event_list *eve = alloc_event_list();
-                    pj_grp_lock_t *grp_lock = ((pjmedia_stream_common *)
-                                         call_med->strm.v.stream)->grp_lock;
 
                     eve->call_id = call->index;
                     eve->med_idx = call_med->idx;
                     pj_memcpy(&eve->event, event, sizeof(pjmedia_event));
-                    eve->event.epub = call_med->strm.v.stream;
-
-                    /* Keep the stream until the timer callback is done */
-                    pj_grp_lock_add_ref(grp_lock);
                     status = pjsua_schedule_timer2(&call_req_keyframe_cb,
                                                    eve, 0);
                     if (status == PJ_SUCCESS) {
                         call_med->last_req_keyframe = now;
                     } else {
-                        pj_grp_lock_dec_ref(grp_lock);
                         pj_mutex_lock(pjsua_var.timer_mutex);
                         pj_list_push_back(&pjsua_var.event_list, eve);
                         pj_mutex_unlock(pjsua_var.timer_mutex);
