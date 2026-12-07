@@ -185,10 +185,12 @@ typedef enum leg_filter {
     LEG_VID_MEDIA       /* has_vid_media */
 } leg_filter_t;
 
-/* A video conference link made by OP_VID_CONF_CONN. */
+/* A video conference link made by OP_VID_CONF_CONN, from call a's decoder
+ * to call b's encoder. It is kept by call, not by port: a call's ports go
+ * with its stream and the bridge reuses their slots for other ports. */
 typedef struct vid_link {
-    pjsua_conf_port_id  src;
-    pjsua_conf_port_id  sink;
+    pjsua_call_id   a;
+    pjsua_call_id   b;
 } vid_link_t;
 
 /* CLI options. */
@@ -692,55 +694,82 @@ static void do_vid_preview(worker_ctx_t *w, pj_bool_t start)
         w->ok_ops[op]++;
 }
 
+/* Drop the a->b link record, if any. */
+static void vid_link_remove(pjsua_call_id a, pjsua_call_id b)
+{
+    int i;
+    pj_mutex_lock(g.mutex);
+    for (i = 0; i < g.vid_link_count; ++i) {
+        if (g.vid_links[i].a == a && g.vid_links[i].b == b) {
+            g.vid_links[i] = g.vid_links[--g.vid_link_count];
+            break;
+        }
+    }
+    pj_mutex_unlock(g.mutex);
+}
+
 /* Connect one call's decoded video into another call's encoder, as a
  * video conference would, or disconnect a link made that way. The links
- * are tracked so a disconnect removes one that exists (unless its call
- * has gone since), and capped so they don't pile up and slow the bridge.
+ * are recorded, once per pair and up to vid_link_max, so a disconnect
+ * picks one this test made and they don't pile up and slow the bridge.
+ *
+ * Both ways look the ports up from the calls just before using them.
+ * Only this test links a decoder to another call's encoder, so a
+ * disconnect never removes a link pjsua made; once either call or its
+ * stream is gone, the lookup finds no port and the record is dropped.
+ * Like do_conf_conn(), this leaves the bridge free to remove and reuse a
+ * port in the moment between the lookup and the call.
  */
 static void do_vid_conf(worker_ctx_t *w, pj_bool_t connect)
 {
-    pjsua_call_id a, b;
-    vid_link_t link;
-    pj_bool_t full;
-    int idx;
+    int op = connect ? OP_VID_CONF_CONN : OP_VID_CONF_DISC;
+    pjsua_call_id a = PJSUA_INVALID_ID, b = PJSUA_INVALID_ID;
+    pjsua_conf_port_id src, sink;
+    pj_status_t status;
+    int i;
 
-    if (!connect) {
-        pj_mutex_lock(g.mutex);
-        if (g.vid_link_count == 0) {
-            pj_mutex_unlock(g.mutex);
-            return;
+    if (connect && !registry_pick_two(&w->rng_state, LEG_VIDEO, &a, &b))
+        return;
+
+    pj_mutex_lock(g.mutex);
+    if (connect) {
+        /* Record the link before making it, so the cap holds and a pair
+         * is recorded once even with workers racing on it. */
+        for (i = 0; i < g.vid_link_count; ++i) {
+            if (g.vid_links[i].a == a && g.vid_links[i].b == b)
+                break;
         }
-        idx = rand_r(&w->rng_state) % g.vid_link_count;
-        link = g.vid_links[idx];
-        g.vid_links[idx] = g.vid_links[--g.vid_link_count];
-        pj_mutex_unlock(g.mutex);
-
-        w->ops[OP_VID_CONF_DISC]++;
-        if (pjsua_vid_conf_disconnect(link.src, link.sink) == PJ_SUCCESS)
-            w->ok_ops[OP_VID_CONF_DISC]++;
-        return;
+        if (i < g.vid_link_count || g.vid_link_count >= g.vid_link_max) {
+            a = PJSUA_INVALID_ID;
+        } else {
+            g.vid_links[g.vid_link_count].a = a;
+            g.vid_links[g.vid_link_count].b = b;
+            g.vid_link_count++;
+        }
+    } else if (g.vid_link_count > 0) {
+        i = rand_r(&w->rng_state) % g.vid_link_count;
+        a = g.vid_links[i].a;
+        b = g.vid_links[i].b;
+        g.vid_links[i] = g.vid_links[--g.vid_link_count];
     }
-
-    pj_mutex_lock(g.mutex);
-    full = (g.vid_link_count >= g.opts.max_video_legs);
     pj_mutex_unlock(g.mutex);
-    if (full || !registry_pick_two(&w->rng_state, LEG_VIDEO, &a, &b))
+    if (a == PJSUA_INVALID_ID)
         return;
 
-    w->ops[OP_VID_CONF_CONN]++;
-    link.src = pjsua_call_get_vid_conf_port(a, PJMEDIA_DIR_DECODING);
-    link.sink = pjsua_call_get_vid_conf_port(b, PJMEDIA_DIR_ENCODING);
-    if (link.src == PJSUA_INVALID_ID || link.sink == PJSUA_INVALID_ID)
-        return;
-    if (pjsua_vid_conf_connect(link.src, link.sink, NULL) != PJ_SUCCESS)
-        return;
-    w->ok_ops[OP_VID_CONF_CONN]++;
+    w->ops[op]++;
+    src = pjsua_call_get_vid_conf_port(a, PJMEDIA_DIR_DECODING);
+    sink = pjsua_call_get_vid_conf_port(b, PJMEDIA_DIR_ENCODING);
+    if (src == PJSUA_INVALID_ID || sink == PJSUA_INVALID_ID)
+        status = PJ_ENOTFOUND;
+    else if (connect)
+        status = pjsua_vid_conf_connect(src, sink, NULL);
+    else
+        status = pjsua_vid_conf_disconnect(src, sink);
 
-    /* vid_link_max leaves room for every worker past the check above. */
-    pj_mutex_lock(g.mutex);
-    if (g.vid_link_count < g.vid_link_max)
-        g.vid_links[g.vid_link_count++] = link;
-    pj_mutex_unlock(g.mutex);
+    if (status == PJ_SUCCESS)
+        w->ok_ops[op]++;
+    else if (connect)
+        vid_link_remove(a, b);
 }
 #endif  /* PJSUA_HAS_VIDEO */
 
@@ -1451,11 +1480,9 @@ int main(int argc, char *argv[])
         g.pool, sizeof(worker_ctx_t) * g.opts.worker_count);
     g.deferred_state_timers = (pj_timer_entry *)pj_pool_zalloc(
         g.pool, sizeof(pj_timer_entry) * g.opts.max_legs);
-    /* do_vid_conf() caps the links at -v, plus room for every worker
-     * that passes that check at the same time. */
-    g.vid_link_max = g.opts.max_video_legs + g.opts.worker_count;
+    g.vid_link_max = g.opts.max_video_legs;
     g.vid_links = (vid_link_t *)pj_pool_zalloc(
-        g.pool, sizeof(vid_link_t) * g.vid_link_max);
+        g.pool, sizeof(vid_link_t) * PJ_MAX(g.vid_link_max, 1));
     if (!g.legs || !g.workers || !g.deferred_state_timers || !g.vid_links) {
         PJ_LOG(1, (THIS_FILE, "pool alloc failed"));
         pjsua_destroy();
