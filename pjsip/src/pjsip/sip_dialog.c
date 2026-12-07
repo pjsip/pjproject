@@ -2339,6 +2339,39 @@ static void dlg_update_routeset(pjsip_dialog *dlg, const pjsip_rx_data *rdata)
 }
 
 
+/* Check if a response may establish or update the dialog. A provisional
+ * response without To tag does not (RFC 3261 Section 12.1), unless it is
+ * sent reliably: RFC 3262 Section 4 says it then must create the dialog.
+ * A 2xx without To tag is tolerated (#1096).
+ */
+static pj_bool_t dlg_res_can_establish(const pjsip_rx_data *rdata)
+{
+    const pj_str_t tag_100rel = { "100rel", 6 };
+    const pjsip_msg *msg = rdata->msg_info.msg;
+    const pjsip_require_hdr *req;
+
+    if (msg->line.status.code/100 == 2 || rdata->msg_info.to->tag.slen)
+        return PJ_TRUE;
+
+    /* Same check as pjsip_100rel_is_reliable() */
+    req = rdata->msg_info.require;
+    while (req) {
+        unsigned i;
+
+        for (i = 0; i < req->count; ++i) {
+            if (!pj_stricmp(&req->values[i], &tag_100rel))
+                return PJ_TRUE;
+        }
+        if ((const void*)req->next == (const void*)&msg->hdr)
+            break;
+        req = (const pjsip_require_hdr*)
+              pjsip_msg_find_hdr(msg, PJSIP_H_REQUIRE, req->next);
+    }
+
+    return PJ_FALSE;
+}
+
+
 /* This function is called by user agent upon receiving incoming response
  * message.
  */
@@ -2375,18 +2408,21 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
      * New update:
      * We also need to update the dialog for 1xx responses, to handle the
      * case when 100rel is used, otherwise PRACK will be sent to the
-     * wrong target.
+     * wrong target. An unreliable 1xx without To tag is skipped, see
+     * dlg_res_can_establish().
      */
     if ((dlg->state == PJSIP_DIALOG_STATE_NULL &&
          pjsip_method_creates_dialog(&rdata->msg_info.cseq->method) &&
-         (res_code > 100 && res_code < 300))
+         (res_code > 100 && res_code < 300) &&
+         dlg_res_can_establish(rdata))
          ||
         (dlg->role==PJSIP_ROLE_UAC &&
          !dlg->uac_has_2xx &&
          res_code > 100 &&
          res_code/100 <= 2 &&
          pjsip_method_creates_dialog(&rdata->msg_info.cseq->method) &&
-         pj_stricmp(&dlg->remote.info->tag, &rdata->msg_info.to->tag)))
+         pj_stricmp(&dlg->remote.info->tag, &rdata->msg_info.to->tag) &&
+         dlg_res_can_establish(rdata)))
     {
         pjsip_contact_hdr *contact;
 

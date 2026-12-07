@@ -5286,6 +5286,15 @@ PJ_DEF(pj_status_t) pjsua_call_update3(
         goto on_return;
     }
 
+    /* UPDATE is sent within an early or confirmed dialog (RFC 3311) */
+    if (dlg->state != PJSIP_DIALOG_STATE_ESTABLISHED) {
+        PJ_LOG(3,(THIS_FILE,
+                  "Can not send UPDATE on call %d before the dialog is "
+                  "established", call_id));
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
+
     /* Don't check media changing if UPDATE is sent without SDP, unless a
      * media wait of the call is running (the sync ICE wait, or a polled
      * wait on this thread): the UPDATE would still initialize the media.
@@ -6067,6 +6076,14 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
     if (inv->state > PJSIP_INV_STATE_CONFIRMED || inv->cause >= 200)
     {
         return PJ_EINVALIDOP;
+    }
+
+    /* Nothing can be sent before the dialog is established, e.g. after a
+     * provisional response without To tag, so wait for CONFIRMED.
+     */
+    if (inv->dlg->state != PJSIP_DIALOG_STATE_ESTABLISHED) {
+        call->reinv_pending = PJ_TRUE;
+        return PJ_EPENDING;
     }
 
     if (inv->state == PJSIP_INV_STATE_EARLY) {
