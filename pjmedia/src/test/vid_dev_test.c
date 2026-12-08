@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -27,7 +27,7 @@
 
 
 #define THIS_FILE       "vid_dev_test.c"
-#define LOOP_DURATION   10
+#define LOOP_DURATION   2
 
 static pj_bool_t is_quitting = PJ_FALSE;
 
@@ -78,10 +78,12 @@ static int enum_devs(void)
 static pj_status_t vid_event_cb(pjmedia_event *event,
                                 void *user_data)
 {
-    PJ_UNUSED_ARG(user_data);
+    pj_atomic_t *dev_err = (pj_atomic_t*)user_data;
 
     if (event->type == PJMEDIA_EVENT_WND_CLOSED)
         is_quitting = PJ_TRUE;
+    else if (event->type == PJMEDIA_EVENT_VID_DEV_ERROR)
+        pj_atomic_set(dev_err, event->data.vid_dev_err.status);
 
     return PJ_SUCCESS;
 }
@@ -94,18 +96,26 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
     pjmedia_vid_dev_info cdi, rdi;
     pjmedia_vid_port_param param;
     pjmedia_video_format_detail *vfd;
-    pj_status_t status;
+    pj_atomic_t *dev_err = NULL;
+    pj_status_t status, flush_status;
     int rc = 0, i;
 
     pool = pj_pool_create(mem, "vidloop", 1000, 1000, NULL);
 
+    status = pj_atomic_create(pool, PJ_SUCCESS, &dev_err);
+    if (status != PJ_SUCCESS) {
+        rc = 80; goto on_return;
+    }
+
     status = pjmedia_vid_dev_get_info(cap_dev_id, &cdi);
-    if (status != PJ_SUCCESS)
-        goto on_return;
+    if (status != PJ_SUCCESS) {
+        rc = 85; goto on_return;
+    }
 
     status = pjmedia_vid_dev_get_info(rend_dev_id, &rdi);
-    if (status != PJ_SUCCESS)
-        goto on_return;
+    if (status != PJ_SUCCESS) {
+        rc = 90; goto on_return;
+    }
 
     PJ_LOG(3,(THIS_FILE,
               "  %s (%s) ===> %s (%s)\t%s\t%dx%d\t@%d:%d fps",
@@ -140,6 +150,11 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
         rc = 110; goto on_return;
     }
 
+    status = pjmedia_event_subscribe(NULL, &vid_event_cb, dev_err, capture);
+    if (status != PJ_SUCCESS) {
+        rc = 115; goto on_return;
+    }
+
     /* Create renderer, set it to passive (slave)  */
     status = pjmedia_vid_dev_default_param(pool, rend_dev_id,
                                            &param.vidparam);
@@ -158,8 +173,10 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
         rc = 130; goto on_return;
     }
 
-    /* Set event handler */
-    pjmedia_event_subscribe(NULL, &vid_event_cb, NULL, renderer);
+    status = pjmedia_event_subscribe(NULL, &vid_event_cb, dev_err, renderer);
+    if (status != PJ_SUCCESS) {
+        rc = 135; goto on_return;
+    }
 
     /* Connect capture to renderer */
     status = pjmedia_vid_port_connect(
@@ -181,24 +198,42 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
     }
 
     /* Sleep while the webcam is being displayed... */
-    for (i = 0; i < LOOP_DURATION*10 && (!is_quitting); i++) {
+    for (i = 0; i < LOOP_DURATION*10 && (!is_quitting) &&
+                pj_atomic_get(dev_err) == PJ_SUCCESS; i++)
+    {
         pj_thread_sleep(100);
     }
 
 on_return:
-    if (status != PJ_SUCCESS)
-        PJ_PERROR(3, (THIS_FILE, status, "   error"));
-
     if (capture)
         pjmedia_vid_port_stop(capture);
     if (renderer)
         pjmedia_vid_port_stop(renderer);
-    if (capture)
+    flush_status = flush_media_events(pool);
+    if (capture) {
+        pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, capture);
         pjmedia_vid_port_destroy(capture);
+    }
     if (renderer) {
-        pjmedia_event_unsubscribe(NULL, &vid_event_cb, NULL, renderer);
+        pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, renderer);
         pjmedia_vid_port_destroy(renderer);
     }
+    /* Read after unsubscribing so a late error is not missed */
+    if (dev_err) {
+        if (rc == 0) {
+            status = (pj_status_t)pj_atomic_get(dev_err);
+            if (status != PJ_SUCCESS)
+                rc = 170;
+        }
+        pj_atomic_destroy(dev_err);
+    }
+    if (rc == 0 && flush_status != PJ_SUCCESS) {
+        status = flush_status;
+        rc = 175;
+    }
+
+    if (status != PJ_SUCCESS)
+        PJ_PERROR(3, (THIS_FILE, status, "   error"));
 
     pj_pool_release(pool);
     return rc;
@@ -224,6 +259,7 @@ static int loopback_test(void)
         {30, 1},
     };
     pj_status_t status;
+    int rc;
 
     PJ_LOG(3, (THIS_FILE, " Loopback tests (prepare you webcams):"));
 
@@ -268,7 +304,9 @@ static int loopback_test(void)
                                                   test_fpses[m].num,
                                                   test_fpses[m].denum);
 
-                        capture_render_loopback(i, j, &fmt);
+                        rc = capture_render_loopback(i, j, &fmt);
+                        if (rc != 0)
+                            return rc;
                     }
                 }
             } /* k */
