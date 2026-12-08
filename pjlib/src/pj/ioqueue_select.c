@@ -102,6 +102,7 @@ PJ_STATIC_ASSERT(PJ_RETURN_OS_ERROR(100) == PJ_STATUS_FROM_OS(100),
 struct pj_ioqueue_key_t
 {
     DECLARE_COMMON_KEY
+    enum ioqueue_event_type first_event;
 };
 
 /*
@@ -426,6 +427,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
 
 
     /* Put in active list. */
+    key->first_event = NO_EVENT;
     pj_list_insert_before(&ioqueue->active_list, key);
     ++ioqueue->count;
 
@@ -972,7 +974,7 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
 #endif
     int nfds;
     int i, count, event_cnt, processed_cnt;
-    pj_ioqueue_key_t *h;
+    pj_ioqueue_key_t *h, *next_poll = NULL;
     enum { MAX_EVENTS = PJ_IOQUEUE_MAX_CAND_EVENTS };
     struct event
     {
@@ -1063,58 +1065,91 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
 
     event_cnt = 0;
 
-    /* Scan for writable sockets first to handle piggy-back data
-     * coming with accept().
-     */
     for (h = ioqueue->active_list.next;
          h != &ioqueue->active_list && event_cnt < MAX_EVENTS;
          h = h->next)
     {
-        if (h->fd == PJ_INVALID_SOCKET)
+        enum ioqueue_event_type first_event = h->first_event;
+        unsigned ready = 0;
+        pj_bool_t pending_connect;
+
+        if (h->fd == PJ_INVALID_SOCKET || IS_CLOSING(h))
             continue;
 
-        if ( (key_has_pending_write(h) || key_has_pending_connect(h))
-             && PJ_FD_ISSET(h->fd, &wfdset) && !IS_CLOSING(h))
+        pending_connect = key_has_pending_connect(h);
+        if ((key_has_pending_write(h) || pending_connect) &&
+            PJ_FD_ISSET(h->fd, &wfdset))
         {
-#if PJ_IOQUEUE_HAS_SAFE_UNREG
-            increment_counter(h);
-#endif
-            event[event_cnt].key = h;
-            event[event_cnt].event_type = WRITEABLE_EVENT;
-            ++event_cnt;
+            ready |= WRITEABLE_EVENT;
         }
-
-        /* Scan for readable socket. */
-        if ((key_has_pending_read(h) || key_has_pending_accept(h))
-            && PJ_FD_ISSET(h->fd, &rfdset) && !IS_CLOSING(h) &&
-            event_cnt < MAX_EVENTS)
+        if ((key_has_pending_read(h) || key_has_pending_accept(h)) &&
+            PJ_FD_ISSET(h->fd, &rfdset))
         {
-#if PJ_IOQUEUE_HAS_SAFE_UNREG
-            increment_counter(h);
-#endif
-            event[event_cnt].key = h;
-            event[event_cnt].event_type = READABLE_EVENT;
-            ++event_cnt;
+            ready |= READABLE_EVENT;
         }
 
 #if PJ_HAS_TCP
         /* A failed connect() may be flagged in both the write and the
-         * exception set (Zephyr does); the write event above then already
-         * completes it. Without this check the exception event would be a
-         * no-op that still counts in the number of events returned.
+         * exception set (Zephyr does); the write event already completes
+         * it. The exception event would be a no-op that still counts
+         * in the number of events returned.
          */
-        if (key_has_pending_connect(h) && PJ_FD_ISSET(h->fd, &xfdset) &&
-            !PJ_FD_ISSET(h->fd, &wfdset) &&
-            !IS_CLOSING(h) && event_cnt < MAX_EVENTS)
+        if (pending_connect && PJ_FD_ISSET(h->fd, &xfdset) &&
+            !PJ_FD_ISSET(h->fd, &wfdset))
         {
+            ready |= EXCEPTION_EVENT;
+        }
+        /* Prioritize a writable connect over a deferred read. */
+        if (pending_connect && (ready & WRITEABLE_EVENT))
+            first_event = NO_EVENT;
+#endif
+
+        h->first_event = NO_EVENT;
+        while (ready && event_cnt < MAX_EVENTS) {
+            enum ioqueue_event_type type;
+
+            /* Prefer writes by default to handle data piggybacked on
+             * accept().
+             */
+            if (ready & first_event)
+                type = first_event;
+            else if (ready & WRITEABLE_EVENT)
+                type = WRITEABLE_EVENT;
+            else if (ready & READABLE_EVENT)
+                type = READABLE_EVENT;
+            else
+                type = EXCEPTION_EVENT;
+            ready &= ~(unsigned)type;
+
 #if PJ_IOQUEUE_HAS_SAFE_UNREG
             increment_counter(h);
 #endif
             event[event_cnt].key = h;
-            event[event_cnt].event_type = EXCEPTION_EVENT;
+            event[event_cnt].event_type = type;
             ++event_cnt;
+
+            if (event_cnt == PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL) {
+                /* Prefer the remaining ready event on the next poll.
+                 * Then advance past this key even if the earlier event
+                 * is ready again. A key has at most two ready event types.
+                 */
+                if (ready && type != first_event &&
+                    !(type == WRITEABLE_EVENT && pending_connect))
+                {
+                    h->first_event = (enum ioqueue_event_type)ready;
+                    next_poll = h;
+                } else {
+                    next_poll = h->next;
+                }
+            }
         }
-#endif
+    }
+
+    if (next_poll && next_poll != &ioqueue->active_list &&
+        next_poll != ioqueue->active_list.next)
+    {
+        pj_list_erase(&ioqueue->active_list);
+        pj_list_insert_before(next_poll, &ioqueue->active_list);
     }
 
     for (i=0; i<event_cnt; ++i) {
