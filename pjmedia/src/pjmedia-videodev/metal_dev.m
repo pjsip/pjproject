@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -465,14 +465,40 @@ static pj_status_t metal_factory_default_param(pj_pool_t *pool,
 
 - (void)update_image
 {
+#if TARGET_OS_IPHONE
+    /* iOS doesn't allow GPU work in the background */
+    if ([UIApplication sharedApplication].applicationState !=
+        UIApplicationStateBackground)
+#endif
+    {
+        /* Calls drawInMTKView, with a new drawable for each call */
+        [_view draw];
+    }
+
+    stream->is_rendering = PJ_FALSE;
+}
+
+/* Called by update_image() via [MTKView draw] */
+- (void)drawInMTKView:(nonnull MTKView *)view
+{
     MTLRenderPassDescriptor *renderPassDescriptor;
     id<MTLCommandBuffer> commandBuffer;
     id<MTLRenderCommandEncoder> renderEncoder;
-    id<MTLDrawable> drawable;
     id<MTLTexture> texture;
     MTLTextureDescriptor *textureDescriptor;
     MTLRegion region;
     unsigned width = stream->size.w, height = stream->size.h;
+
+    /* Only draw a frame given by put_frame() */
+    if (!stream->is_rendering)
+        return;
+
+    /* The render pass descriptor references the texture into which Metal
+     * should draw. It is nil if no drawable is available.
+     */
+    renderPassDescriptor = view.currentRenderPassDescriptor;
+    if (renderPassDescriptor == nil)
+        return;
 
     /* Place the buffer into a texture */
     textureDescriptor = [MTLTextureDescriptor
@@ -483,13 +509,6 @@ static pj_status_t metal_factory_default_param(pj_pool_t *pool,
     region = MTLRegionMake2D(0, 0, width, height);
     [texture replaceRegion:region mipmapLevel:0 withBytes:stream->render_buf
              bytesPerRow:stream->bytes_per_row];
-
-    /* The render pass descriptor references the texture into which Metal
-     * should draw.
-     */
-    renderPassDescriptor = _view.currentRenderPassDescriptor;
-    if (renderPassDescriptor == nil)
-        return;
 
     commandBuffer = [commandQueue commandBuffer];
 
@@ -504,25 +523,14 @@ static pj_status_t metal_factory_default_param(pj_pool_t *pool,
                    vertexCount:4];
 
     [renderEncoder endEncoding];
-    
-    /* Get the drawable that will be presented at the end of the frame */
-    drawable = _view.currentDrawable;
 
     /* Request that the drawable texture be presented by the windowing system
      * once drawing is done.
      */
-    [commandBuffer presentDrawable:drawable];
+    [commandBuffer presentDrawable:view.currentDrawable];
     [commandBuffer commit];
 
     [texture release];
-
-    stream->is_rendering = PJ_FALSE;
-}
-
-
-/* Called whenever the view needs to render a frame. */
-- (void)drawInMTKView:(nonnull MTKView *)view
-{
 }
 
 /* Called whenever view changes orientation or is resized */
@@ -552,8 +560,9 @@ static pj_status_t metal_init_view(struct metal_stream *strm)
     if (!strm->view)
         return PJMEDIA_EVID_SYSERR;
 
+    /* Draw only when update_image() calls draw */
     strm->view.enableSetNeedsDisplay = NO;
-    strm->view.paused = NO;
+    strm->view.paused = YES;
     strm->view.device = MTLCreateSystemDefaultDevice();
     strm->view.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
     strm->param.window.info.window = strm->view;
@@ -921,7 +930,8 @@ static pj_status_t metal_stream_stop(pjmedia_vid_dev_stream *strm)
 
     /* Wait until the rendering finishes */
     for (i = 0; i < 15; i++) pj_thread_sleep(10);
-    while (stream->is_rendering);
+    while (stream->is_rendering)
+        pj_thread_sleep(10);
     
     return PJ_SUCCESS;
 }
