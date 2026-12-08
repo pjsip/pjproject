@@ -73,6 +73,7 @@ int main()
             objectLifetimeTests.deleteCallCreatingMedia();
             objectLifetimeTests.rejectHangupWithDifferentOwner();
             objectLifetimeTests.repeatHangupWhileDisconnecting();
+            objectLifetimeTests.hangupInRemoteDisconnectCallback();
             objectLifetimeTests.rejectDeferredHangupWithDifferentOwner();
             objectLifetimeTests.finishDeferredHangupAfterDeletingCall();
             objectLifetimeTests.deleteCallWithLibraryBusy();

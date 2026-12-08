@@ -3471,6 +3471,24 @@ PJ_DEF(pj_status_t) pjsua_call_set_user_data( pjsua_call_id call_id,
 }
 
 
+void pjsua_call_detach_disconnected_owner(pjsua_call_id call_id,
+                                          const void *owner)
+{
+    pjsua_call *call;
+
+    PJ_ASSERT_ON_FAIL(owner && call_id >= 0 &&
+                      call_id < (int)pjsua_var.ua_cfg.max_calls, return);
+
+    call = &pjsua_var.calls[call_id];
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    if (call->user_data == owner) {
+        call->hangup_owner = owner;
+        call->user_data = NULL;
+    }
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+}
+
+
 /*
  * Get user data attached to the call.
  */

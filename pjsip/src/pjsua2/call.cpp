@@ -1152,13 +1152,14 @@ void Call::processMediaUpdate(OnCallMediaStateParam &prm)
 
 void Call::processStateChange(OnCallStateParam &prm)
 {
+    const pjsua_call_id call_id = id;
     pjsua_call_info pj_ci;
     unsigned mi;
     
-    if (pjsua_call_get_info(id, &pj_ci) == PJ_SUCCESS &&
+    if (pjsua_call_get_info(call_id, &pj_ci) == PJ_SUCCESS &&
         pj_ci.state == PJSIP_INV_STATE_DISCONNECTED)
     {
-        pjsua_call *call = &pjsua_var.calls[id];
+        pjsua_call *call = &pjsua_var.calls[call_id];
 
         /* We are going to remove the Call object association below,
          * so we need to call onStreamDestroyed() callback here.
@@ -1178,8 +1179,7 @@ void Call::processStateChange(OnCallStateParam &prm)
 
         clearMedias();
 
-        /* Remove this Call object association */
-        pjsua_call_set_user_data(id, NULL);
+        pjsua_call_detach_disconnected_owner(call_id, this);
     }
     
     onCallState(prm);
