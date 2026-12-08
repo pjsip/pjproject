@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -390,16 +390,22 @@ public class CallActivity extends Activity
                 prm.getMedIdx() == MainActivity.currentCall.vidGetStreamIdx() &&
                 MainActivity.currentCall.vidWin != null)
             {
-                CallMediaInfo cmi;
+                int winId;
                 try {
                     CallInfo ci = MainActivity.currentCall.getInfo();
-                    cmi = ci.getMedia().get((int)prm.getMedIdx());
+                    /* The media info and its VideoWindow refer to memory
+                     * owned by ci, so copy the window ID while ci is alive
+                     * and use a VideoWindow of our own.
+                     */
+                    winId = ci.getMedia().get((int)prm.getMedIdx())
+                              .getVideoIncomingWindowId();
+                    ci.delete();
                 } catch (Exception e) {
                     System.out.println(e);
                     return false;
                 }
 
-                remoteVideoHandler.setVideoWindow(cmi.getVideoWindow());
+                remoteVideoHandler.setVideoWindow(new VideoWindow(winId));
                 setupIncomingVideoLayout();
                 if (BuildConfig.IS_TEST) {
                     if (!MainActivity.getIdlingResource().isIdleNow())
