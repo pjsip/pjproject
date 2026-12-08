@@ -161,14 +161,7 @@ static int capture_render_loopback(pj_bool_t active,
         pj_thread_sleep(100);
     }
 
-    status = (pj_status_t)pj_atomic_get(dev_err);
-    if (status != PJ_SUCCESS)
-        rc = 170;
-
 on_return:
-    if (status != PJ_SUCCESS)
-        PJ_PERROR(3, (THIS_FILE, status, "   error"));
-
     if (capture)
         pjmedia_vid_port_stop(capture);
     if (renderer)
@@ -181,8 +174,18 @@ on_return:
         pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, renderer);
         pjmedia_vid_port_destroy(renderer);
     }
-    if (dev_err)
+    /* Read after unsubscribing so a late error is not missed */
+    if (dev_err) {
+        if (rc == 0) {
+            status = (pj_status_t)pj_atomic_get(dev_err);
+            if (status != PJ_SUCCESS)
+                rc = 170;
+        }
         pj_atomic_destroy(dev_err);
+    }
+
+    if (status != PJ_SUCCESS)
+        PJ_PERROR(3, (THIS_FILE, status, "   error"));
 
     pj_pool_release(pool);
     return rc;
