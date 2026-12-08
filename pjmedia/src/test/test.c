@@ -41,26 +41,34 @@ static pj_status_t flush_event_cb(pjmedia_event *event, void *user_data)
 }
 
 /* Wait until the media events posted so far have been delivered */
-void flush_media_events(pj_pool_t *pool)
+pj_status_t flush_media_events(pj_pool_t *pool)
 {
     pj_atomic_t *done;
     pjmedia_event e;
+    pj_status_t status;
     int i;
 
-    if (pj_atomic_create(pool, 0, &done) != PJ_SUCCESS)
-        return;
+    status = pj_atomic_create(pool, 0, &done);
+    if (status != PJ_SUCCESS)
+        return status;
 
-    if (pjmedia_event_subscribe(NULL, &flush_event_cb, done, done) ==
-        PJ_SUCCESS)
-    {
+    status = pjmedia_event_subscribe(NULL, &flush_event_cb, done, done);
+    if (status == PJ_SUCCESS) {
         pjmedia_event_init(&e, PJMEDIA_EVENT_NONE, NULL, done);
-        pjmedia_event_publish(NULL, done, &e,
-                              PJMEDIA_EVENT_PUBLISH_POST_EVENT);
-        for (i = 0; i < 100 && pj_atomic_get(done) == 0; i++)
+        status = pjmedia_event_publish(NULL, done, &e,
+                                       PJMEDIA_EVENT_PUBLISH_POST_EVENT);
+        for (i = 0; i < 500 && status == PJ_SUCCESS &&
+                    pj_atomic_get(done) == 0; i++)
+        {
             pj_thread_sleep(10);
+        }
+        if (status == PJ_SUCCESS && pj_atomic_get(done) == 0)
+            status = PJ_ETIMEDOUT;
         pjmedia_event_unsubscribe(NULL, &flush_event_cb, done, done);
     }
     pj_atomic_destroy(done);
+
+    return status;
 }
 
 /* Force linking PLC stuff if G.711 is disabled. See:

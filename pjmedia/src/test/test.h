@@ -80,7 +80,7 @@ int transport_srtp_test(void);
 
 extern pj_pool_factory *mem;
 void app_perror(pj_status_t status, const char *title);
-void flush_media_events(pj_pool_t *pool);
+pj_status_t flush_media_events(pj_pool_t *pool);
 
 int test_main(int argc, char *argv[]);
 

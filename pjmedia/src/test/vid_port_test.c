@@ -54,7 +54,7 @@ static int capture_render_loopback(pj_bool_t active,
     pjmedia_vid_port_param param;
     pjmedia_video_format_detail *vfd;
     pj_atomic_t *dev_err = NULL;
-    pj_status_t status;
+    pj_status_t status, flush_status;
     int rc = 0, i;
 
     pool = pj_pool_create(mem, "vidportloop", 1000, 1000, NULL);
@@ -166,7 +166,7 @@ on_return:
         pjmedia_vid_port_stop(capture);
     if (renderer)
         pjmedia_vid_port_stop(renderer);
-    flush_media_events(pool);
+    flush_status = flush_media_events(pool);
     if (capture) {
         pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, capture);
         pjmedia_vid_port_destroy(capture);
@@ -183,6 +183,10 @@ on_return:
                 rc = 170;
         }
         pj_atomic_destroy(dev_err);
+    }
+    if (rc == 0 && flush_status != PJ_SUCCESS) {
+        status = flush_status;
+        rc = 175;
     }
 
     if (status != PJ_SUCCESS)
