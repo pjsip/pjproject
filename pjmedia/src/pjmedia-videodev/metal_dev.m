@@ -529,6 +529,10 @@ static pj_status_t metal_factory_default_param(pj_pool_t *pool,
      */
     [commandBuffer presentDrawable:view.currentDrawable];
     [commandBuffer commit];
+#if TARGET_OS_IPHONE
+    /* Committed work must be scheduled before the app enters background */
+    [commandBuffer waitUntilScheduled];
+#endif
 
     [texture release];
 }
