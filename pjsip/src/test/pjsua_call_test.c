@@ -217,6 +217,8 @@ static struct
     pj_bool_t     incoming_seen;
     pj_bool_t     idle_sound_ringing;
     pj_atomic_t  *idle_sound_frames;
+    pj_bool_t     early_update_armed;
+    int           early_update_code;
     /* Incoming (callee) leg of the most recent self-call. */
     pjsua_call_id incoming_call_id;
     pj_bool_t     initial_app_managed_armed;
@@ -802,7 +804,7 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
 
     g_ctx.incoming_call_id = call_id;
 
-    if (g_ctx.idle_sound_ringing) {
+    if (g_ctx.idle_sound_ringing || g_ctx.early_update_armed) {
         g_ctx.incoming_seen = PJ_TRUE;
         pjsua_call_answer(call_id, PJSIP_SC_RINGING, NULL, NULL);
         return;
@@ -2909,6 +2911,106 @@ on_return:
     }
     drain_all_calls();
     pj_pool_release(pool);
+    return rc;
+}
+
+static void on_early_update_tsx(void *token, pjsip_event *e)
+{
+    PJ_UNUSED_ARG(token);
+
+    if (e->type == PJSIP_EVENT_TSX_STATE)
+        g_ctx.early_update_code = e->body.tsx_state.tsx->status_code;
+}
+
+static pj_bool_t early_update_answered(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_ctx.early_update_code >= 200;
+}
+
+/* The callee of an INVITE without offer creates its media only when it
+ * answers the call, so an UPDATE with an offer while it is still ringing
+ * can't be answered and must get 488.
+ */
+static int test_early_update_offer_before_media(void)
+{
+    static const pjsip_method UPDATE_METHOD = { PJSIP_OTHER_METHOD,
+                                                {"UPDATE", 6}};
+    static const char offer[] =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\n";
+    pj_str_t uri = pj_str(g_ctx.self_uri);
+    pj_str_t type, subtype, text;
+    pjsua_call_setting opt;
+    pjsua_call_id caller = PJSUA_INVALID_ID;
+    pjsua_call_info ci;
+    pjsip_tx_data *tdata;
+    pj_status_t status;
+    int rc = -19001;
+
+    PJ_LOG(3, (THIS_FILE, "  early UPDATE offer before the callee media"));
+
+    g_ctx.early_update_armed = PJ_TRUE;
+    g_ctx.early_update_code = 0;
+    g_ctx.incoming_call_id = PJSUA_INVALID_ID;
+
+    pjsua_call_setting_default(&opt);
+    opt.flag |= PJSUA_CALL_NO_SDP_OFFER;
+    if (pjsua_call_make_call(g_ctx.acc_id, &uri, &opt, NULL, NULL,
+                             &caller) != PJ_SUCCESS ||
+        !wait_until(&idle_sound_call_is_ringing, caller, TEST_TIMEOUT_MSEC))
+    {
+        goto on_return;
+    }
+
+    if (g_ctx.incoming_call_id == PJSUA_INVALID_ID ||
+        pjsua_var.calls[g_ctx.incoming_call_id].med_cnt != 0)
+    {
+        rc = -19002;
+        goto on_return;
+    }
+
+    status = pjsip_dlg_create_request(pjsua_var.calls[caller].inv->dlg,
+                                      &UPDATE_METHOD, -1, &tdata);
+    if (status != PJ_SUCCESS) {
+        rc = -19003;
+        goto on_return;
+    }
+    tdata->msg->body = pjsip_msg_body_create(tdata->pool,
+                                             pj_cstr(&type, "application"),
+                                             pj_cstr(&subtype, "sdp"),
+                                             pj_cstr(&text, offer));
+
+    status = pjsip_endpt_send_request(pjsua_var.endpt, tdata, -1, NULL,
+                                      &on_early_update_tsx);
+    if (status != PJ_SUCCESS ||
+        !wait_until(&early_update_answered, PJSUA_INVALID_ID,
+                    TEST_TIMEOUT_MSEC))
+    {
+        rc = -19004;
+        goto on_return;
+    }
+
+    /* The rejected offer must not end the call */
+    if (g_ctx.early_update_code != PJSIP_SC_NOT_ACCEPTABLE_HERE ||
+        pjsua_call_get_info(g_ctx.incoming_call_id, &ci) != PJ_SUCCESS ||
+        ci.state != PJSIP_INV_STATE_EARLY)
+    {
+        PJ_LOG(1, (THIS_FILE, "    UPDATE got %d, expecting 488",
+                   g_ctx.early_update_code));
+        rc = -19005;
+        goto on_return;
+    }
+
+    rc = 0;
+
+on_return:
+    g_ctx.early_update_armed = PJ_FALSE;
+    drain_all_calls();
     return rc;
 }
 
@@ -8453,6 +8555,9 @@ int pjsua_call_test(void)
     if (rc != 0) goto on_return;
 
     rc = test_app_managed_offerless_invite();
+    if (rc != 0) goto on_return;
+
+    rc = test_early_update_offer_before_media();
     if (rc != 0) goto on_return;
 
     rc = test_outgoing_app_managed_reoffer_rejection();

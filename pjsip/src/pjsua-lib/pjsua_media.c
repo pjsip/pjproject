@@ -3431,6 +3431,14 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
         break;
     }
 
+    /* No media transport yet, e.g: the media of an incoming call without
+     * SDP offer is only initialized when the call is answered.
+     */
+    if (origin.addr.sa_family == 0) {
+        status = PJ_EINVALIDOP;
+        goto on_error;
+    }
+
     /* Create the base (blank) SDP */
     status = pjmedia_endpt_create_base_sdp(pjsua_var.med_endpt, pool, NULL,
                                            &origin, &sdp);
