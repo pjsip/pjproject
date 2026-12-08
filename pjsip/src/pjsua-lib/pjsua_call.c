@@ -4630,9 +4630,12 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
         }
         call->hanging_up = PJ_TRUE;
 
-        /* DISCONNECTED may detach this owner before the SIP session ends. */
+        /* Keep the owner across DISCONNECTED. If the callback already
+         * detached it, keep the owner recorded at detachment.
+         */
         pj_mutex_lock(pjsua_var.call_owner_mutex);
-        call->hangup_owner = call->user_data;
+        if (call->user_data)
+            call->hangup_owner = call->user_data;
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
         if (!delay_hangup)

@@ -63,17 +63,26 @@ using namespace pj;
 
 namespace {
 
+enum class DisconnectHangup
+{
+    Disabled,
+    Call,
+    AllThenCall
+};
+
+
 class TestCall : public Call
 {
 public:
     pjsip_inv_state state;
     pjsip_inv_state deleteOnState;
-    bool hangupOnDisconnect;
+    DisconnectHangup hangupOnDisconnect;
     pj_status_t disconnectHangupStatus;
 
     TestCall(Account &acc, int call_id = PJSUA_INVALID_ID)
     : Call(acc, call_id), state(PJSIP_INV_STATE_NULL),
-      deleteOnState(PJSIP_INV_STATE_NULL), hangupOnDisconnect(false),
+      deleteOnState(PJSIP_INV_STATE_NULL),
+      hangupOnDisconnect(DisconnectHangup::Disabled),
       disconnectHangupStatus(PJ_EUNKNOWN)
     {}
 
@@ -85,9 +94,14 @@ public:
         PJ_UNUSED_ARG(prm);
         if (pjsua_call_get_info(getId(), &ci) == PJ_SUCCESS)
             state = ci.state;
-        if (hangupOnDisconnect && state == PJSIP_INV_STATE_DISCONNECTED) {
-            hangupOnDisconnect = false;
+        if (hangupOnDisconnect != DisconnectHangup::Disabled &&
+            state == PJSIP_INV_STATE_DISCONNECTED)
+        {
+            const DisconnectHangup action = hangupOnDisconnect;
+            hangupOnDisconnect = DisconnectHangup::Disabled;
             try {
+                if (action == DisconnectHangup::AllThenCall)
+                    Endpoint::instance().hangupAllCalls();
                 hangup(CallOpParam());
                 disconnectHangupStatus = PJ_SUCCESS;
             } catch (const Error &err) {
@@ -512,21 +526,25 @@ void ObjectLifetimeTests::repeatHangupWhileDisconnecting()
 
 void ObjectLifetimeTests::hangupInRemoteDisconnectCallback()
 {
-    TestCallPtr out, in;
-    CallOpParam answer;
+    for (DisconnectHangup action : { DisconnectHangup::Call,
+                                     DisconnectHangup::AllThenCall })
+    {
+        TestCallPtr out, in;
+        CallOpParam answer;
 
-    make_ringing_call(*callerAcc, port, out, in);
-    answer.statusCode = PJSIP_SC_OK;
-    in->answer(answer);
-    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
-    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+        make_ringing_call(*callerAcc, port, out, in);
+        answer.statusCode = PJSIP_SC_OK;
+        in->answer(answer);
+        TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+        TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
 
-    in->hangupOnDisconnect = true;
-    out->hangup(CallOpParam());
+        in->hangupOnDisconnect = action;
+        out->hangup(CallOpParam());
 
-    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
-    TEST_ASSERT(in->disconnectHangupStatus == PJ_SUCCESS);
-    TEST_ASSERT(wait_no_calls());
+        TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+        TEST_ASSERT(in->disconnectHangupStatus == PJ_SUCCESS);
+        TEST_ASSERT(wait_no_calls());
+    }
     std::cout << "  hangupInRemoteDisconnectCallback: PASSED\n";
 }
 
