@@ -35,8 +35,187 @@ final class ipjsua_swiftVidTest: XCTestCase {
     }
 
     func testVideo() throws {
+        let app = startVideoCall()
+
+        sleep(1)
+
+        // Capture a screenshot of the entire screen
+        let fullScreenshot = app.windows.firstMatch.screenshot()
+        // Save the screenshot to a file
+        saveScreenshot(image: fullScreenshot)
+    }
+
+#if TEST_BG
+    /* Background tests: send the app to the background or lock the device,
+     * bring it back, and check that the video is rendered again. Locking uses
+     * a private XCUIDevice API. If it stops working, remove TEST_BG from
+     * SWIFT_ACTIVE_COMPILATION_CONDITIONS to disable these tests. The app
+     * enables its hooks for these tests when launched with -TEST_BG.
+     */
+    func testVideoBgHome() throws {
+        let app = startVideoCall(["-TEST_BG"])
+        checkVideoActive(app)
+        let clear_cnt = videoClearCount(app)
+
+        XCUIDevice.shared.press(.home)
+        waitForBackground(app)
+        sleep(3)
+
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10),
+                      "App did not come back to the foreground")
+
+        checkVideoResumed(app, clear_cnt: clear_cnt)
+    }
+
+    func testVideoBgLock() throws {
+        let lock = NSSelectorFromString("pressLockButton")
+        try XCTSkipUnless(XCUIDevice.shared.responds(to: lock),
+                          "XCUIDevice has no pressLockButton")
+
+        let app = startVideoCall(["-TEST_BG"])
+        checkVideoActive(app)
+        let clear_cnt = videoClearCount(app)
+
+        XCUIDevice.shared.perform(lock)
+        waitForBackground(app)
+        sleep(3)
+
+        /* The first press wakes the screen up, the second one unlocks it */
+        XCUIDevice.shared.press(.home)
+        if (!app.wait(for: .runningForeground, timeout: 3)) {
+            XCUIDevice.shared.press(.home)
+        }
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10),
+                      "App did not come back to the foreground")
+
+        checkVideoResumed(app, clear_cnt: clear_cnt)
+    }
+
+    func waitForBackground(_ app: XCUIApplication) {
+        let predicate = NSPredicate { _, _ in
+            app.state == .runningBackground ||
+            app.state == .runningBackgroundSuspended
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: predicate,
+                                                    object: nil)
+        let result = XCTWaiter().wait(for: [expectation], timeout: 10)
+        XCTAssertEqual(result, .completed, "App did not go to the background")
+    }
+
+    func videoClearCount(_ app: XCUIApplication) -> Int {
+        return Int(app.staticTexts["vid_clear"].label) ?? -1
+    }
+
+    func videoRxPackets(_ app: XCUIApplication) -> Int {
+        return Int(app.staticTexts["vid_rx"].label) ?? -1
+    }
+
+    /* Wait for the received video packet count to grow */
+    func waitForRxPackets(_ app: XCUIApplication, _ msg: String) {
+        let rx_pkt = videoRxPackets(app)
+        let received = NSPredicate { _, _ in
+            self.videoRxPackets(app) > rx_pkt
+        }
+        let result = XCTWaiter().wait(
+                         for: [XCTNSPredicateExpectation(predicate: received,
+                                                         object: nil)],
+                         timeout: 10)
+        XCTAssertEqual(result, .completed, "\(msg) (\(rx_pkt))")
+    }
+
+    /* Wait for the video window to be mostly colored */
+    func waitForRendered(_ app: XCUIApplication) -> XCTWaiter.Result {
+        let view = app.descendants(matching: .any)["vid_view"]
+        let rendered = NSPredicate { _, _ in
+            let ratio = self.colorRatio(view.screenshot().image)
+            print("Video color ratio:", ratio)
+            return ratio > 0.5
+        }
+        return XCTWaiter().wait(
+                   for: [XCTNSPredicateExpectation(predicate: rendered,
+                                                   object: nil)],
+                   timeout: 10)
+    }
+
+    /* Check that the video is received and rendered before going to the
+     * background, so that the test exercises resuming it.
+     */
+    func checkVideoActive(_ app: XCUIApplication) {
+        waitForRxPackets(app, "No video packets received")
+        XCTAssertEqual(waitForRendered(app), .completed,
+                       "Video is not rendered")
+    }
+
+    /* Check that video packets are received again, and that the video is
+     * rendered again. The app clears the video window when it becomes active
+     * again, so the video shows only if the renderer draws new frames.
+     */
+    func checkVideoResumed(_ app: XCUIApplication, clear_cnt: Int) {
+        /* The count shown may still be the one from before the app was
+         * suspended, so require it to grow twice.
+         */
+        for _ in 0..<2 {
+            waitForRxPackets(app, "No video packets received after resume")
+        }
+
+        let cleared = NSPredicate { _, _ in
+            self.videoClearCount(app) > clear_cnt
+        }
+        var result = XCTWaiter().wait(
+                         for: [XCTNSPredicateExpectation(predicate: cleared,
+                                                         object: nil)],
+                         timeout: 5)
+        XCTAssertEqual(result, .completed, "Video window was not cleared")
+
+        result = waitForRendered(app)
+
+        let screenshot = app.windows.firstMatch.screenshot()
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = "Video after resume"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        XCTAssertEqual(result, .completed, "Video did not resume")
+    }
+
+    /* Fraction of the image's pixels that are not black. The colorbar is
+     * mostly colored, a cleared video window is all black.
+     */
+    func colorRatio(_ image: UIImage) -> Double {
+        guard let cg_image = image.cgImage else { return 0 }
+        let w = 64, h = 64
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let info = CGImageAlphaInfo.noneSkipLast.rawValue
+        let drawn = pixels.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: w,
+                                      height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: info)
+            else {
+                return false
+            }
+            ctx.draw(cg_image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        if (!drawn) { return 0 }
+
+        var colored = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            if (max(pixels[i], pixels[i + 1], pixels[i + 2]) > 64) {
+                colored += 1
+            }
+        }
+        return Double(colored) / Double(w * h)
+    }
+#endif
+
+    // Make a video call to ourselves and wait for the video to appear
+    func startVideoCall(_ args: [String] = []) -> XCUIApplication {
         // UI tests must launch the application that they test.
         let app = XCUIApplication()
+        app.launchArguments += args
         app.launch()
 
         // Access the Destination text field
@@ -65,12 +244,7 @@ final class ipjsua_swiftVidTest: XCTestCase {
         // This is necessary to invoke UI interruption monitor above
         app.staticTexts["Video"].tap()
 
-        sleep(1)
-        
-        // Capture a screenshot of the entire screen
-        let fullScreenshot = app.windows.firstMatch.screenshot()
-        // Save the screenshot to a file
-        saveScreenshot(image: fullScreenshot)
+        return app
     }
 
     // Helper method to wait for an element to appear/exist
