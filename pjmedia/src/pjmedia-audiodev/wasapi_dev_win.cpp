@@ -144,10 +144,16 @@
 #define SAFE_RELEASE(p)         do { if (p) { (p)->Release(); (p) = NULL; } \
                                 } while (0)
 
+#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE && \
+    PJMEDIA_WASAPI_DEV_USE_COMMUNICATIONS_CATEGORY
+#  error "Raw mode bypasses the communications processing, set only one"
+#endif
+
 /* AudioClientProperties including Options (Windows 8.1). Redefined locally
  * because pjlib sets _WIN32_WINNT to XP, which makes the SDK hide those
  * fields; for Windows, cbSize = 16 identifies the 8.1 version. */
-#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE
+#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE || \
+    PJMEDIA_WASAPI_DEV_USE_COMMUNICATIONS_CATEGORY
 typedef struct wasapi_client_props
 {
     UINT32  cbSize;
@@ -789,7 +795,7 @@ static pj_status_t init_client(struct wasapi_stream *s, IMMDevice *dev,
     REFERENCE_TIME def_period = 0, min_period = 0, latency = 0;
     unsigned period_ms, buffer_ms, target_ms = 0;
     UINT32 buf_frames = 0;
-    pj_bool_t raw = PJ_FALSE;
+    const char *props_note = "";
     HRESULT hr;
 
     hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL,
@@ -799,29 +805,46 @@ static pj_status_t init_client(struct wasapi_stream *s, IMMDevice *dev,
         return PJMEDIA_EAUD_SYSERR;
     }
 
-#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE
-    /* Raw mode has to be set before Initialize() */
+#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE || \
+    PJMEDIA_WASAPI_DEV_USE_COMMUNICATIONS_CATEGORY
+    /* Client properties have to be set before Initialize() */
     {
         IAudioClient2 *client2 = NULL;
+        wasapi_client_props props;
+
+        pj_bzero(&props, sizeof(props));
+        props.cbSize = sizeof(props);
+#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE
+        props.Options = WASAPI_STREAMOPTIONS_RAW;
+#else
+        props.eCategory = AudioCategory_Communications;
+#endif
 
         hr = client->QueryInterface(__uuidof(IAudioClient2),
                                     (void**)&client2);
         if (SUCCEEDED(hr)) {
-            wasapi_client_props props;
-
-            pj_bzero(&props, sizeof(props));
-            props.cbSize = sizeof(props);
-            props.Options = WASAPI_STREAMOPTIONS_RAW;
             hr = client2->SetClientProperties(
                                 (const AudioClientProperties*)&props);
-            raw = SUCCEEDED(hr);
             SAFE_RELEASE(client2);
         }
-        if (!raw) {
+#if PJMEDIA_WASAPI_DEV_USE_RAW_MODE
+        if (SUCCEEDED(hr)) {
+            props_note = ", raw mode";
+        } else {
             PJ_LOG(4, (THIS_FILE, "WASAPI %s: raw mode not available "
                        "(hr=0x%08lx)", playback ? "playback" : "capture",
                        (unsigned long)hr));
         }
+#else
+        if (SUCCEEDED(hr)) {
+            props_note = ", communications category";
+        } else {
+            PJ_LOG(4, (THIS_FILE, "WASAPI %s: communications category "
+                       "not available (hr=0x%08lx)",
+                       playback ? "playback" : "capture",
+                       (unsigned long)hr));
+        }
+#endif
     }
 #endif
 
@@ -926,7 +949,7 @@ static pj_status_t init_client(struct wasapi_stream *s, IMMDevice *dev,
                (unsigned)((min_period / 1000) % 10),
                hns_to_ms(latency), buf_frames,
                buf_frames * 1000 / prm->clock_rate,
-               raw ? ", raw mode" : ""));
+               props_note));
     if (playback) {
         PJ_LOG(4, (THIS_FILE, "WASAPI playback: fill level %u ms",
                    s->param.output_latency_ms));
