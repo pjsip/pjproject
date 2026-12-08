@@ -386,6 +386,85 @@ static pj_bool_t ack_fail_on_rx_invite(pjsip_rx_data *rdata)
     return PJ_TRUE;
 }
 
+/* State of inv_no_neg_test(). The caller is a bare dialog, so that it can
+ * send requests that its own invite session would not send.
+ */
+static struct no_neg_test_t
+{
+    pj_bool_t           offer_in_invite;    /* Callee answers in 183    */
+    pj_bool_t           reliable;           /* Callee requires 100rel   */
+
+    int                 prov_code;          /* 18x received by caller   */
+    pj_uint32_t         rseq;
+    pj_int32_t          inv_cseq;
+    int                 inv_code;           /* Final response to INVITE */
+    int                 req_code;           /* Final response to UPDATE or
+                                               PRACK                    */
+    pj_bool_t           req_resp_has_sdp;
+} no_neg;
+
+/* Callee of inv_no_neg_test(): answer with 180 without SDP, or with 183
+ * with SDP if the INVITE has an offer.
+ */
+static pj_bool_t no_neg_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pjmedia_sdp_session *sdp = NULL;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    if (no_neg.offer_in_invite)
+        sdp = create_sdp(rdata->tp_info.pool, oa_sdp[0].answer);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata, sdp,
+                                         no_neg.reliable ?
+                                            PJSIP_INV_REQUIRE_100REL : 0,
+                                         &inv_test.uas),
+                    NULL, {pjsip_dlg_dec_lock(dlg); return PJ_TRUE;});
+
+    /* Keep the session readable after it disconnects */
+    pjsip_inv_add_ref(inv_test.uas);
+    pjsip_dlg_dec_lock(dlg);
+
+    PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas, rdata,
+                                             (sdp ? 183 : 180), NULL, NULL,
+                                             &tdata),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    return PJ_TRUE);
+    return PJ_TRUE;
+}
+
+/* Caller of inv_no_neg_test(): record the responses */
+static void no_neg_on_rx_response(pjsip_rx_data *rdata)
+{
+    pjsip_msg *msg = rdata->msg_info.msg;
+    int code = msg->line.status.code;
+
+    if (rdata->msg_info.cseq->method.id == PJSIP_INVITE_METHOD) {
+        if (code > 100 && code < 200 && no_neg.prov_code == 0) {
+            const pj_str_t rseq_name = { "RSeq", 4 };
+            pjsip_generic_string_hdr *rseq;
+
+            rseq = (pjsip_generic_string_hdr*)
+                   pjsip_msg_find_hdr_by_name(msg, &rseq_name, NULL);
+            if (rseq)
+                no_neg.rseq = (pj_uint32_t)pj_strtoul(&rseq->hvalue);
+            no_neg.inv_cseq = rdata->msg_info.cseq->cseq;
+            no_neg.prov_code = code;
+        } else if (code >= 200) {
+            no_neg.inv_code = code;
+        }
+    } else if (code >= 200) {
+        pjsip_rdata_sdp_info *sdp_info = pjsip_rdata_get_sdp_info(rdata);
+
+        no_neg.req_resp_has_sdp = (sdp_info->sdp != NULL);
+        no_neg.req_code = code;
+    }
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     if (rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
@@ -398,6 +477,9 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_ack_fail_test"))
             return ack_fail_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test"))
+            return no_neg_on_rx_invite(rdata);
 
         if (!is_user_equal(rdata->msg_info.from, "inv_offer_answer_test"))
             return PJ_FALSE;
@@ -750,6 +832,12 @@ static pj_bool_t log_on_rx_msg(pjsip_rx_data *rdata)
 {
     pjsip_msg *msg = rdata->msg_info.msg;
     char info[80];
+
+    if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test")) {
+        if (msg->type == PJSIP_RESPONSE_MSG)
+            no_neg_on_rx_response(rdata);
+        return PJ_FALSE;
+    }
 
     if (!is_user_equal(rdata->msg_info.from, "inv_offer_answer_test"))
         return PJ_FALSE;
@@ -1148,6 +1236,168 @@ static int inv_ack_send_fail_test(void)
     return rc;
 }
 
+/*
+ * UPDATE and PRACK that the callee receives before any offer has been sent
+ * or received, i.e. while it has no SDP negotiator, or with a body that
+ * doesn't leave its negotiator ready to negotiate, must be answered rather
+ * than trip an assertion.
+ */
+typedef enum no_neg_body
+{
+    NO_NEG_BODY_NONE,
+    NO_NEG_BODY_SDP,
+    NO_NEG_BODY_OTHER
+} no_neg_body;
+
+static int inv_no_neg_test(void)
+{
+    struct test_vec
+    {
+        const char     *title;
+        pj_bool_t       offer_in_invite;
+        pj_bool_t       prack;              /* Otherwise UPDATE         */
+        no_neg_body     body;
+        int             exp_code;
+        pj_bool_t       exp_answer;
+        int             exp_inv_code;       /* 0: call still early      */
+    } test_vec[] =
+    {
+        { "UPDATE without body before any offer",
+          PJ_FALSE, PJ_FALSE, NO_NEG_BODY_NONE,  200, PJ_FALSE, 0 },
+        { "UPDATE with offer before any offer",
+          PJ_FALSE, PJ_FALSE, NO_NEG_BODY_SDP,   200, PJ_TRUE,  0 },
+        { "UPDATE with non-SDP body before any offer",
+          PJ_FALSE, PJ_FALSE, NO_NEG_BODY_OTHER, 488, PJ_FALSE, 0 },
+        { "PRACK with offer before any offer",
+          PJ_FALSE, PJ_TRUE,  NO_NEG_BODY_SDP,   200, PJ_TRUE,  0 },
+        { "PRACK with non-SDP body before any offer",
+          PJ_FALSE, PJ_TRUE,  NO_NEG_BODY_OTHER, 200, PJ_FALSE, 488 },
+        { "PRACK with non-SDP body after the answer",
+          PJ_TRUE,  PJ_TRUE,  NO_NEG_BODY_OTHER, 200, PJ_FALSE, 488 },
+    };
+    static const pjsip_method update_method =
+    {
+        PJSIP_OTHER_METHOD,
+        { "UPDATE", 6 }
+    };
+    pj_str_t local = pj_str("sip:inv_no_neg_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    unsigned i, j;
+    int rc = 0;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(test_vec) && rc == 0; ++i) {
+        const struct test_vec *t = &test_vec[i];
+        pjsip_dialog *dlg;
+        pjsip_tx_data *tdata;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", t->title));
+
+        pj_bzero(&inv_test, sizeof(inv_test));
+        pj_bzero(&no_neg, sizeof(no_neg));
+        no_neg.offer_in_invite = t->offer_in_invite;
+        no_neg.reliable = t->prack;
+
+        PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                             &local, &target, &target,
+                                             &dlg),
+                        NULL, return -600);
+        pjsip_dlg_inc_session(dlg, &mod_inv_oa_test);
+
+        /* INVITE, with an offer only if the callee is to answer in 183 */
+        PJ_TEST_SUCCESS(pjsip_dlg_create_request(dlg, &pjsip_invite_method,
+                                                 -1, &tdata),
+                        NULL, { rc = -610; goto on_error; });
+        if (t->offer_in_invite) {
+            PJ_TEST_SUCCESS(pjsip_create_sdp_body(tdata->pool,
+                                create_sdp(tdata->pool, oa_sdp[0].offer),
+                                &tdata->msg->body),
+                            NULL, { pjsip_tx_data_dec_ref(tdata);
+                                    rc = -611; goto on_error; });
+        }
+        PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, tdata, -1, NULL),
+                        NULL, { rc = -612; goto on_error; });
+
+        for (j = 0; j < 100 && no_neg.prov_code == 0; ++j)
+            flush_events(20);
+        PJ_TEST_EQ(no_neg.prov_code, (t->offer_in_invite ? 183 : 180),
+                   "provisional response", { rc = -620; goto on_error; });
+        if (t->prack) {
+            PJ_TEST_NEQ(no_neg.rseq, 0, "RSeq", { rc = -621;
+                                                  goto on_error; });
+        }
+
+        /* UPDATE or PRACK in the early dialog */
+        PJ_TEST_SUCCESS(pjsip_dlg_create_request(dlg,
+                                                 (t->prack ?
+                                                    &pjsip_prack_method :
+                                                    &update_method),
+                                                 -1, &tdata),
+                        NULL, { rc = -630; goto on_error; });
+        if (t->prack) {
+            const pj_str_t rack_name = { "RAck", 4 };
+            char rack_buf[40];
+            pj_str_t rack;
+
+            pj_ansi_snprintf(rack_buf, sizeof(rack_buf), "%u %d INVITE",
+                             no_neg.rseq, no_neg.inv_cseq);
+            rack = pj_str(rack_buf);
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)
+                              pjsip_generic_string_hdr_create(tdata->pool,
+                                                              &rack_name,
+                                                              &rack));
+        }
+        if (t->body == NO_NEG_BODY_SDP) {
+            PJ_TEST_SUCCESS(pjsip_create_sdp_body(tdata->pool,
+                                create_sdp(tdata->pool, oa_sdp[0].offer),
+                                &tdata->msg->body),
+                            NULL, { pjsip_tx_data_dec_ref(tdata);
+                                    rc = -631; goto on_error; });
+        } else if (t->body == NO_NEG_BODY_OTHER) {
+            pj_str_t type = pj_str("application");
+            pj_str_t subtype = pj_str("isup");
+            pj_str_t data = pj_str("dummy");
+
+            tdata->msg->body = pjsip_msg_body_create(tdata->pool, &type,
+                                                     &subtype, &data);
+        }
+        PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, tdata, -1, NULL),
+                        NULL, { rc = -632; goto on_error; });
+
+        for (j = 0; j < 100 && (no_neg.req_code == 0 ||
+                                no_neg.inv_code < t->exp_inv_code); ++j)
+        {
+            flush_events(20);
+        }
+        flush_events(100);
+
+        PJ_TEST_EQ(no_neg.req_code, t->exp_code, t->title,
+                   { rc = -640; goto on_error; });
+        if (t->exp_answer) {
+            PJ_TEST_TRUE(no_neg.req_resp_has_sdp, t->title,
+                         { rc = -641; goto on_error; });
+        }
+        PJ_TEST_EQ(no_neg.inv_code, t->exp_inv_code, t->title,
+                   { rc = -642; goto on_error; });
+
+on_error:
+        if (inv_test.uas) {
+            if (inv_test.uas->state != PJSIP_INV_STATE_DISCONNECTED &&
+                pjsip_inv_end_session(inv_test.uas, PJSIP_SC_DECLINE, NULL,
+                                      &tdata) == PJ_SUCCESS && tdata)
+            {
+                pjsip_inv_send_msg(inv_test.uas, tdata);
+            }
+            flush_events(100);
+            pjsip_inv_dec_ref(inv_test.uas);
+            inv_test.uas = NULL;
+        }
+        pjsip_dlg_dec_session(dlg, &mod_inv_oa_test);
+        flush_events(100);
+    }
+
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -1209,6 +1459,10 @@ int inv_offer_answer_test(void)
         goto on_return;
 
     rc = inv_ack_send_fail_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_no_neg_test();
     if (rc != 0)
         goto on_return;
 

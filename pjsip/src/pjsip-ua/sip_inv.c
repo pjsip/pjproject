@@ -3448,18 +3448,15 @@ PJ_DEF(pj_status_t) pjsip_inv_set_sdp_answer( pjsip_inv_session *inv,
 
 
 /*
- * End session.
+ * End session, the dialog must be locked.
  */
-PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
-                                            int st_code,
-                                            const pj_str_t *st_text,
-                                            pjsip_tx_data **p_tdata )
+static pj_status_t inv_end_session(pjsip_inv_session *inv,
+                                   int st_code,
+                                   const pj_str_t *st_text,
+                                   pjsip_tx_data **p_tdata)
 {
     pjsip_tx_data *tdata;
     pj_status_t status;
-
-    /* Verify arguments. */
-    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
     pj_log_push_indent();
     pjsip_inv_add_ref(inv);
@@ -3580,6 +3577,31 @@ PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
     pjsip_inv_dec_ref(inv);
     pj_log_pop_indent();
     return PJ_SUCCESS;
+}
+
+/*
+ * End session.
+ */
+PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
+                                            int st_code,
+                                            const pj_str_t *st_text,
+                                            pjsip_tx_data **p_tdata )
+{
+    pjsip_dialog *dlg;
+    pj_status_t status;
+
+    /* Verify arguments. */
+    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
+
+    /* Incoming messages may update the session (e.g. its timer) from
+     * another thread, so hold the dialog lock as the other APIs do.
+     */
+    dlg = inv->dlg;
+    pjsip_dlg_inc_lock(dlg);
+    status = inv_end_session(inv, st_code, st_text, p_tdata);
+    pjsip_dlg_dec_lock(dlg);
+
+    return status;
 }
 
 /*
@@ -4727,7 +4749,9 @@ static void inv_respond_incoming_update(pjsip_inv_session *inv,
         goto on_return;
     }
 
-    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    /* No negotiator yet if no offer has been sent or received */
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
 
     /* If UPDATE doesn't contain SDP, just respond with 200/OK.
      * This is a valid scenario according to session-timer draft.
@@ -5152,7 +5176,8 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
         goto on_return;
     }
 
-    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
     /* If we're waiting for an answer, respond with 200/OK without SDP */
     if (neg_state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER) {
         status = inv_check_sdp_in_incoming_msg(inv, pjsip_rdata_get_tsx(rdata),
@@ -5196,16 +5221,26 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
      * if PRACK contains SDP offer.
      * So if SDP negotiation failed we terminate INVITE transaction
      * with errror 488 "Not Acceptable Here"
+     *
+     * The offer may have been rejected or not processed at all, e.g: the
+     * body is not a valid SDP, so only negotiate if an answer is ready.
      */
-    prack_sdp_status = inv_negotiate_sdp(inv);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
+    if (neg_state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO)
+        prack_sdp_status = inv_negotiate_sdp(inv);
+    else
+        prack_sdp_status = PJMEDIA_SDPNEG_EINSTATE;
     inv->sdp_done_early_rel = PJ_TRUE;
     status = pjsip_dlg_create_response(inv->dlg, rdata, PJSIP_SC_OK, NULL,
                                        &tdata);
     if (status == PJ_SUCCESS) {
         const pjmedia_sdp_session *sdp;
-        status = pjmedia_sdp_neg_get_active_local(inv->neg, &sdp);
-        if (status == PJ_SUCCESS)
+        if (inv->neg &&
+            pjmedia_sdp_neg_get_active_local(inv->neg, &sdp) == PJ_SUCCESS)
+        {
             tdata->msg->body = create_sdp_body(tdata->pool, sdp);
+        }
         pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
     }
     if (prack_sdp_status != PJ_SUCCESS) {
@@ -5214,9 +5249,13 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
         /* SDP negotiation has failed. If negotiator is still
          * stuck at non-DONE state, cancel any ongoing offer.
          */
-        neg_state = pjmedia_sdp_neg_get_state(inv->neg);
-        if (neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
+        neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                    PJMEDIA_SDP_NEG_STATE_NULL;
+        if (neg_state != PJMEDIA_SDP_NEG_STATE_NULL &&
+            neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
+        {
             pjmedia_sdp_neg_cancel_offer(inv->neg);
+        }
 
         /* Terminate the call as we have no way
          * to reply with error code to PRACK

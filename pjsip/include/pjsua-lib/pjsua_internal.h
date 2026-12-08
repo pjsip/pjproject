@@ -655,6 +655,7 @@ typedef struct pjsua_event_list
     pjmedia_event       event;
     pjsua_call_id       call_id;
     unsigned            med_idx;
+    pj_time_val         call_start; /**< To tell a reused call slot.        */
 } pjsua_event_list;
 
 

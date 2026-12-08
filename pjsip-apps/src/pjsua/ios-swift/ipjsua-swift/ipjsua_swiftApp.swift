@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021-2021 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2021-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,6 +21,9 @@
  */
 
 import SwiftUI
+#if TEST_BG
+import MetalKit
+#endif
 
 class PjsipVars: ObservableObject {
     @Published var calling = false
@@ -28,7 +31,86 @@ class PjsipVars: ObservableObject {
     var call_id: pjsua_call_id = PJSUA_INVALID_ID.rawValue
     /* Video window */
     @Published var vid_win:UIView? = nil
+#if TEST_BG
+    /* For the UI test: number of times the video window was cleared, and
+     * video packets received by the call shown in the video window.
+     */
+    @Published var vid_clear_cnt = 0
+    @Published var vid_rx_pkt: UInt32 = 0
+    var rx_call_id: pjsua_call_id = PJSUA_INVALID_ID.rawValue
+    var rx_med_idx: UInt32 = 0
+    var rx_polling = false
+#endif
 }
+
+#if TEST_BG
+/* The hooks for the background UI test are active only when the test
+ * launches the app with this argument, so a normal run is unchanged.
+ */
+let test_bg = ProcessInfo.processInfo.arguments.contains("-TEST_BG")
+
+/* Poll the received video packet count, from the pjsua timer thread */
+private func poll_vid_rx(user_data: UnsafeMutableRawPointer?) {
+    let pjsip_vars = AppDelegate.Shared.pjsip_vars
+    /* on_call_state() may reset rx_call_id from another worker, so read it
+     * once. A stale but valid call ID just makes the query fail.
+     */
+    let call_id = pjsip_vars.rx_call_id
+    let med_idx = pjsip_vars.rx_med_idx
+    var stat = pjsua_stream_stat()
+
+    if (call_id == PJSUA_INVALID_ID.rawValue) {
+        pjsip_vars.rx_polling = false
+        return
+    }
+    if (pjsua_call_get_stream_stat(call_id, med_idx,
+                                   &stat) == PJ_SUCCESS.rawValue)
+    {
+        let pkt = stat.rtcp.rx.pkt
+        DispatchQueue.main.async {
+            pjsip_vars.vid_rx_pkt = pkt
+        }
+    }
+    pjsua_schedule_timer2_dbg(poll_vid_rx, nil, 500, "swift", 0)
+}
+
+/* Clear the video window to black, and count the clear once it has been
+ * done. The UI test checks that the video is drawn again afterwards, which
+ * needs new frames from the renderer. Use a new drawable rather than the
+ * view's current one, which the renderer may have presented already.
+ */
+private func clear_vid_win(_ view: UIView?) {
+    guard let mtk_view = view as? MTKView,
+          let layer = mtk_view.layer as? CAMetalLayer,
+          let drawable = layer.nextDrawable(),
+          let queue = mtk_view.device?.makeCommandQueue(),
+          let cmd_buf = queue.makeCommandBuffer()
+    else {
+        return
+    }
+
+    let rpd = MTLRenderPassDescriptor()
+    rpd.colorAttachments[0].texture = drawable.texture
+    rpd.colorAttachments[0].loadAction = .clear
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+    rpd.colorAttachments[0].storeAction = .store
+    guard let encoder = cmd_buf.makeRenderCommandEncoder(descriptor: rpd)
+    else {
+        return
+    }
+    encoder.endEncoding()
+
+    cmd_buf.present(drawable)
+    cmd_buf.addCompletedHandler { buf in
+        if (buf.status == .completed) {
+            DispatchQueue.main.async {
+                AppDelegate.Shared.pjsip_vars.vid_clear_cnt += 1
+            }
+        }
+    }
+    cmd_buf.commit()
+}
+#endif
 
 class AppDelegate: NSObject, UIApplicationDelegate {
     static let Shared = AppDelegate()
@@ -136,6 +218,19 @@ struct ipjsua_swiftApp: App {
 
         /* Start pjsua */
         status = pjsua_start();
+
+#if TEST_BG
+        /* When coming back from the background, clear the video window so
+         * that the UI test can tell whether the video resumes.
+         */
+        if (test_bg) {
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil, queue: .main) { _ in
+                clear_vid_win(AppDelegate.Shared.pjsip_vars.vid_win)
+            }
+        }
+#endif
     }
 
     var body: some Scene {
@@ -171,6 +266,12 @@ private func on_call_state(call_id: pjsua_call_id,
             AppDelegate.Shared.pjsip_vars.vid_win = nil;
             AppDelegate.Shared.pjsip_vars.calling = false;
         }
+#if TEST_BG
+        let pjsip_vars = AppDelegate.Shared.pjsip_vars;
+        if (call_id == pjsip_vars.rx_call_id) {
+            pjsip_vars.rx_call_id = PJSUA_INVALID_ID.rawValue;
+        }
+#endif
     }
 }
 
@@ -223,6 +324,16 @@ private func on_call_media_state(call_id: pjsua_call_id)
                         DispatchQueue.main.sync {
                             AppDelegate.Shared.pjsip_vars.vid_win = vid_win;
                         }
+#if TEST_BG
+                        let pjsip_vars = AppDelegate.Shared.pjsip_vars;
+                        pjsip_vars.rx_call_id = call_id;
+                        pjsip_vars.rx_med_idx = media.index;
+                        if (test_bg && !pjsip_vars.rx_polling) {
+                            pjsip_vars.rx_polling = true;
+                            pjsua_schedule_timer2_dbg(poll_vid_rx, nil, 500,
+                                                      "swift", 0);
+                        }
+#endif
                     } else {
                         if (AppDelegate.Shared.pjsip_vars.vid_win != vid_win) {
                             /* Transmitter */
