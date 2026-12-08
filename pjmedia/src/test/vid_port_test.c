@@ -166,6 +166,7 @@ on_return:
         pjmedia_vid_port_stop(capture);
     if (renderer)
         pjmedia_vid_port_stop(renderer);
+    flush_media_events(pool);
     if (capture) {
         pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, capture);
         pjmedia_vid_port_destroy(capture);

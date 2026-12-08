@@ -33,6 +33,36 @@ void app_perror(pj_status_t status, const char *msg)
     PJ_LOG(3,(THIS_FILE, "%s: %s", msg, errbuf));
 }
 
+static pj_status_t flush_event_cb(pjmedia_event *event, void *user_data)
+{
+    PJ_UNUSED_ARG(event);
+    pj_atomic_set((pj_atomic_t*)user_data, 1);
+    return PJ_SUCCESS;
+}
+
+/* Wait until the media events posted so far have been delivered */
+void flush_media_events(pj_pool_t *pool)
+{
+    pj_atomic_t *done;
+    pjmedia_event e;
+    int i;
+
+    if (pj_atomic_create(pool, 0, &done) != PJ_SUCCESS)
+        return;
+
+    if (pjmedia_event_subscribe(NULL, &flush_event_cb, done, done) ==
+        PJ_SUCCESS)
+    {
+        pjmedia_event_init(&e, PJMEDIA_EVENT_NONE, NULL, done);
+        pjmedia_event_publish(NULL, done, &e,
+                              PJMEDIA_EVENT_PUBLISH_POST_EVENT);
+        for (i = 0; i < 100 && pj_atomic_get(done) == 0; i++)
+            pj_thread_sleep(10);
+        pjmedia_event_unsubscribe(NULL, &flush_event_cb, done, done);
+    }
+    pj_atomic_destroy(done);
+}
+
 /* Force linking PLC stuff if G.711 is disabled. See:
  *  https://github.com/pjsip/pjproject/issues/1337 
  */
