@@ -868,6 +868,77 @@ static int route_uri_scheme_test(void)
     return 0;
 }
 
+
+/* A sips Request-URI must be sent over secure transport, also when the
+ * first route is a sip URI used as a strict route (RFC 5630 5.1.1).
+ */
+static int sips_route_transport_test(void)
+{
+    static const char *routes[] = {
+        "<sip:proxy.example.com>",
+        "<sip:proxy.example.com;lr>"
+    };
+    pj_str_t hname = { "Route", 5 };
+    unsigned i, j;
+
+    PJ_LOG(3,(THIS_FILE, "   sips Request-URI with sip route test"));
+
+    for (i = 0; i < PJ_ARRAY_SIZE(routes); ++i) {
+        pjsip_tx_data *tdata;
+        pjsip_hdr *route;
+        pjsip_host_info dest;
+        pj_str_t target, from, to, contact;
+        char hdr_line[64];
+        int parsed_len = 0;
+        pj_status_t status;
+
+        target = pj_str("sips:bob@example.com");
+        from = pj_str("sips:alice@example.com");
+        to = pj_str("sips:bob@example.com");
+        contact = pj_str("sips:alice@127.0.0.1");
+        status = pjsip_endpt_create_request(endpt, &pjsip_bye_method,
+                                            &target, &from, &to, &contact,
+                                            NULL, 10, NULL, &tdata);
+        if (status != PJ_SUCCESS) {
+            app_perror("   error: unable to create request", status);
+            return -220;
+        }
+
+        pj_ansi_snprintf(hdr_line, sizeof(hdr_line), "%s\r\n", routes[i]);
+        route = (pjsip_hdr*) pjsip_parse_hdr(tdata->pool, &hname, hdr_line,
+                                             pj_ansi_strlen(hdr_line),
+                                             &parsed_len);
+        if (!route) {
+            PJ_LOG(3,(THIS_FILE, "   error: unable to parse %s", routes[i]));
+            pjsip_tx_data_dec_ref(tdata);
+            return -222;
+        }
+        pjsip_msg_add_hdr(tdata->msg, route);
+        pj_bzero(&dest, sizeof(dest));
+
+        /* The second pass restores a strict route first, as a resent
+         * request does.
+         */
+        for (j = 0; j < 2; ++j) {
+            status = pjsip_process_route_set(tdata, &dest);
+            if (status != PJ_SUCCESS ||
+                (pjsip_cfg()->endpt.disable_tls_switch == 0 &&
+                 (dest.flag & PJSIP_TRANSPORT_SECURE) == 0))
+            {
+                PJ_LOG(3,(THIS_FILE, "   error: route %s, pass %u: status "
+                                     "%d, flag %u", routes[i], j, status,
+                                     dest.flag));
+                pjsip_tx_data_dec_ref(tdata);
+                return -224;
+            }
+        }
+
+        pjsip_tx_data_dec_ref(tdata);
+    }
+
+    return 0;
+}
+
 int txdata_test(void)
 {
     enum { REPEAT = 4 };
@@ -884,6 +955,10 @@ int txdata_test(void)
         return status;
 
     status = route_uri_scheme_test();
+    if (status != 0)
+        return status;
+
+    status = sips_route_transport_test();
     if (status != 0)
         return status;
 

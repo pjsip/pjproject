@@ -1050,9 +1050,12 @@ PJ_DEF(pj_status_t) pjsip_process_route_set(pjsip_tx_data *tdata,
         target_uri = new_request_uri = tdata->msg->line.req.uri;
     }
 
-    /* Fill up the destination host/port from the URI. */
-    status = pjsip_get_dest_info(target_uri, new_request_uri, tdata->pool,
-                                 dest_info);
+    /* Fill up the destination host/port from the URI. Pass the original
+     * Request-URI: a strict route must not bypass the switch to secure
+     * transport for a sips Request-URI (RFC 5630 section 5.1.1).
+     */
+    status = pjsip_get_dest_info(target_uri, tdata->msg->line.req.uri,
+                                 tdata->pool, dest_info);
     if (status != PJ_SUCCESS)
         return status;
 
