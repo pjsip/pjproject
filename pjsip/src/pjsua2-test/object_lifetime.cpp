@@ -391,10 +391,47 @@ void ObjectLifetimeTests::rejectHangupWithDifferentOwner()
     answer.statusCode = PJSIP_SC_OK;
     in->answer(answer);
     TEST_ASSERT(wait_state(current.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
     current->hangup(CallOpParam());
+
+    /* A detached former owner is still stale during the new owner's BYE. */
+    hangup_status = PJ_SUCCESS;
+    try {
+        out->hangup(CallOpParam());
+    } catch (const Error &err) {
+        hangup_status = err.status;
+    }
+    TEST_ASSERT(hangup_status == PJSIP_ESESSIONTERMINATED);
     TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
     TEST_ASSERT(wait_no_calls());
     std::cout << "  rejectHangupWithDifferentOwner: PASSED\n";
+}
+
+
+void ObjectLifetimeTests::repeatHangupWhileDisconnecting()
+{
+    TestCallPtr out, in;
+    CallOpParam answer;
+    pjsua_call_id call_id;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    answer.statusCode = PJSIP_SC_OK;
+    in->answer(answer);
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+
+    call_id = out->getId();
+    out->hangup(CallOpParam());
+    TEST_ASSERT(out->state == PJSIP_INV_STATE_DISCONNECTED);
+    TEST_ASSERT(pjsua_call_get_user_data(call_id) == NULL);
+    TEST_ASSERT(pjsua_var.calls[call_id].inv &&
+                pjsua_var.calls[call_id].hanging_up);
+
+    /* The BYE response is still pending until the next event poll. */
+    out->hangup(CallOpParam());
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+    std::cout << "  repeatHangupWhileDisconnecting: PASSED\n";
 }
 
 
