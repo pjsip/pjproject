@@ -866,8 +866,8 @@ struct UaConfig : public PersistentObject
 {
     /**
      * Maximum calls to support (default: 4). The value specified here
-     * must be smaller than the compile time maximum settings
-     * PJSUA_MAX_CALLS, which by default is 32. To increase this
+     * must be smaller than or equal to the compile time maximum settings
+     * PJSUA_MAX_CALLS, which by default is 4. To increase this
      * limit, the library must be recompiled with new PJSUA_MAX_CALLS
      * value.
      */

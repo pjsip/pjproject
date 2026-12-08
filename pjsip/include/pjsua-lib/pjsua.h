@@ -5171,8 +5171,8 @@ typedef struct pjsua_acc_config
      * 500 (Internal Server Error), 502 (Bad Gateway),
      * 503 (Service Unavailable), 504 (Server Timeout),
      * 6xx (global failure), and failure caused by transport problem.
-     * For registration retry caused by transport failure, the first retry
-     * will be done after \a reg_first_retry_interval seconds instead.
+     * The first retry since the last successful registration will be done
+     * after \a reg_first_retry_interval seconds instead.
      * Note that the interval will be randomized by
      * \a reg_retry_random_interval to avoid all clients re-registering at
      * the same time; see there for the resulting range.

@@ -111,9 +111,9 @@ struct AccountRegConfig : public PersistentObject
     /**
      * Specify interval of auto registration retry upon registration failure
      * (including caused by transport problem), in second. Set to 0 to
-     * disable auto re-registration. Note that if the registration retry
-     * occurs because of transport failure, the first retry will be done
-     * after \a firstRetryIntervalSec seconds instead. Also note that
+     * disable auto re-registration. Note that the first retry since the
+     * last successful registration will be done after
+     * \a firstRetryIntervalSec seconds instead. Also note that
      * the interval will be randomized by \a randomRetryIntervalSec to
      * avoid all clients re-registering at the same time; see there for
      * the resulting range.
