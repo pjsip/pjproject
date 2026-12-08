@@ -1008,7 +1008,6 @@ struct OnDtmfEventParam
     /**
      * DTMF signal duration in milliseconds. Interpretation of the duration
      * depends on the flag PJMEDIA_STREAM_DTMF_IS_END.
-     * depends on the method.
      * If the method is PJSUA_DTMF_METHOD_SIP_INFO, this contains the total
      * duration of the DTMF signal or PJSUA_UNKNOWN_DTMF_DURATION if no signal
      * duration was indicated.

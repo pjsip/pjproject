@@ -2205,7 +2205,8 @@ public:
      * Set output window. This operation is valid only when the underlying
      * video device supports PJMEDIA_VIDEO_DEV_CAP_OUTPUT_WINDOW capability AND
      * allows the output window to be changed on-the-fly, otherwise Error will
-     * be thrown. Currently it is only supported on Android.
+     * be thrown. Currently it is supported on Android and by the SDL
+     * renderer.
      *
      * @param win               The new output window.
      */

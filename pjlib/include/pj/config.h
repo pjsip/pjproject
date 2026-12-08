@@ -467,7 +467,7 @@
  *  - 5: trace
  *  - 6: more detailed trace
  *
- * Default: 4
+ * Default: 5
  */
 #ifndef PJ_LOG_MAX_LEVEL
 #  define PJ_LOG_MAX_LEVEL   5

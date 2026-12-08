@@ -2078,8 +2078,7 @@ public:
      * Set codec parameters.
      *
      * @param codec_id  Codec ID.
-     * @param param     Codec parameter to set. Set to NULL to reset
-     *                  codec parameter to library default settings.
+     * @param param     Codec parameter to set.
      *
      */
     void codecSetParam(const string &codec_id,
