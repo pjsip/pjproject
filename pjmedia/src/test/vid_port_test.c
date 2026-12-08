@@ -27,17 +27,19 @@
 
 
 #define THIS_FILE       "vid_dev_test.c"
-#define LOOP_DURATION   6
+#define LOOP_DURATION   2
 
 static pj_bool_t is_quitting = PJ_FALSE;
 
 static pj_status_t vid_event_cb(pjmedia_event *event,
                                 void *user_data)
 {
-    PJ_UNUSED_ARG(user_data);
+    pj_atomic_t *dev_err = (pj_atomic_t*)user_data;
 
     if (event->type == PJMEDIA_EVENT_WND_CLOSED)
         is_quitting = PJ_TRUE;
+    else if (event->type == PJMEDIA_EVENT_VID_DEV_ERROR)
+        pj_atomic_set(dev_err, event->data.vid_dev_err.status);
 
     return PJ_SUCCESS;
 }
@@ -51,18 +53,26 @@ static int capture_render_loopback(pj_bool_t active,
     pjmedia_vid_dev_info cdi, rdi;
     pjmedia_vid_port_param param;
     pjmedia_video_format_detail *vfd;
+    pj_atomic_t *dev_err = NULL;
     pj_status_t status;
     int rc = 0, i;
 
     pool = pj_pool_create(mem, "vidportloop", 1000, 1000, NULL);
 
+    status = pj_atomic_create(pool, PJ_SUCCESS, &dev_err);
+    if (status != PJ_SUCCESS) {
+        rc = 80; goto on_return;
+    }
+
     status = pjmedia_vid_dev_get_info(cap_dev_id, &cdi);
-    if (status != PJ_SUCCESS)
-        goto on_return;
+    if (status != PJ_SUCCESS) {
+        rc = 85; goto on_return;
+    }
 
     status = pjmedia_vid_dev_get_info(rend_dev_id, &rdi);
-    if (status != PJ_SUCCESS)
-        goto on_return;
+    if (status != PJ_SUCCESS) {
+        rc = 90; goto on_return;
+    }
 
     PJ_LOG(3,(THIS_FILE,
               "  %s (%s) ===> %s (%s)\t%s\t%dx%d\t@%d:%d fps",
@@ -97,6 +107,11 @@ static int capture_render_loopback(pj_bool_t active,
         rc = 110; goto on_return;
     }
 
+    status = pjmedia_event_subscribe(NULL, &vid_event_cb, dev_err, capture);
+    if (status != PJ_SUCCESS) {
+        rc = 115; goto on_return;
+    }
+
     /* Create renderer, set it to passive (slave)  */
     status = pjmedia_vid_dev_default_param(pool, rend_dev_id,
                                            &param.vidparam);
@@ -115,8 +130,10 @@ static int capture_render_loopback(pj_bool_t active,
         rc = 130; goto on_return;
     }
 
-    /* Set event handler */
-    pjmedia_event_subscribe(NULL, &vid_event_cb, NULL, renderer);
+    status = pjmedia_event_subscribe(NULL, &vid_event_cb, dev_err, renderer);
+    if (status != PJ_SUCCESS) {
+        rc = 135; goto on_return;
+    }
 
     /* Connect capture to renderer */
     status = pjmedia_vid_port_connect(
@@ -138,9 +155,15 @@ static int capture_render_loopback(pj_bool_t active,
     }
 
     /* Sleep while the webcam is being displayed... */
-    for (i = 0; i < LOOP_DURATION*10 && (!is_quitting); i++) {
+    for (i = 0; i < LOOP_DURATION*10 && (!is_quitting) &&
+                pj_atomic_get(dev_err) == PJ_SUCCESS; i++)
+    {
         pj_thread_sleep(100);
     }
+
+    status = (pj_status_t)pj_atomic_get(dev_err);
+    if (status != PJ_SUCCESS)
+        rc = 170;
 
 on_return:
     if (status != PJ_SUCCESS)
@@ -150,12 +173,16 @@ on_return:
         pjmedia_vid_port_stop(capture);
     if (renderer)
         pjmedia_vid_port_stop(renderer);
-    if (capture)
+    if (capture) {
+        pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, capture);
         pjmedia_vid_port_destroy(capture);
+    }
     if (renderer) {
-        pjmedia_event_unsubscribe(NULL, &vid_event_cb, NULL, renderer);
+        pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, renderer);
         pjmedia_vid_port_destroy(renderer);
     }
+    if (dev_err)
+        pj_atomic_destroy(dev_err);
 
     pj_pool_release(pool);
     return rc;
@@ -180,7 +207,7 @@ static int find_device(pjmedia_dir dir,
 
 static int vidport_test(void)
 {
-    int i, j, k, l;
+    int i, j, k, l, rc;
     int cap_id, rend_id;
     pjmedia_format_id test_fmts[] = {
         PJMEDIA_FORMAT_RGBA,
@@ -217,7 +244,9 @@ static int vidport_test(void)
 
                     pjmedia_format_init_video(&fmt, test_fmts[l],
                                               640, 480, 25, 1);
-                    capture_render_loopback(i, cap_id, rend_id, &fmt);
+                    rc = capture_render_loopback(i, cap_id, rend_id, &fmt);
+                    if (rc != 0)
+                        return rc;
                 }
             }
         }
