@@ -27,6 +27,30 @@ using namespace std;
 
 #define THIS_FILE               "call.cpp"
 
+namespace {
+
+class CallOwnerScope
+{
+public:
+    CallOwnerScope(pjsua_call_id id, const Call *owner)
+    {
+        PJSUA2_CHECK_EXPR(pjsua_call_owner_scope_begin(&scope, id, owner));
+    }
+
+    ~CallOwnerScope()
+    {
+        pjsua_call_owner_scope_end(&scope);
+    }
+
+private:
+    CallOwnerScope(const CallOwnerScope &);
+    CallOwnerScope &operator=(const CallOwnerScope &);
+
+    pjsua_call_owner_scope scope;
+};
+
+} // namespace
+
 ///////////////////////////////////////////////////////////////////////////////
 
 /* Avoid conflict with predefined standard macros. */
@@ -788,18 +812,19 @@ void Call::answer(const CallOpParam &prm) PJSUA2_THROW(Error)
                      pool_guard.get(), prm.sdp.wholeSdp);
     PJSUA2_CHECK_RAISE_ERROR2(param.sdp_status, "Call::answer()");
     
+    const pjsua_call_id call_id = id;
+    CallOwnerScope owner(call_id, this);
     if (param.sdp) {
-        PJSUA2_CHECK_EXPR( pjsua_call_answer_with_sdp(id, param.sdp,
+        PJSUA2_CHECK_EXPR( pjsua_call_answer_with_sdp(call_id, param.sdp,
                                                       param.p_opt,
                                                       prm.statusCode,
                                                       param.p_reason,
                                                       param.p_msg_data) );
     } else {
-        PJSUA2_CHECK_EXPR( pjsua_call_answer2(id, param.p_opt, prm.statusCode,
-                                              param.p_reason,
+        PJSUA2_CHECK_EXPR( pjsua_call_answer2(call_id, param.p_opt,
+                                              prm.statusCode, param.p_reason,
                                               param.p_msg_data) );
     }
-    
 }
 
 void Call::hangup(const CallOpParam &prm) PJSUA2_THROW(Error)
