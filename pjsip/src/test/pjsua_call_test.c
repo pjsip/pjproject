@@ -219,6 +219,10 @@ static struct
     pj_atomic_t  *idle_sound_frames;
     pj_bool_t     early_update_armed;
     int           early_update_code;
+    pj_bool_t     rejected_seen;
+    int           rejected_code;
+    pj_ssize_t    rejected_local_slen;
+    pj_ssize_t    rejected_remote_slen;
     /* Incoming (callee) leg of the most recent self-call. */
     pjsua_call_id incoming_call_id;
     pj_bool_t     initial_app_managed_armed;
@@ -963,6 +967,15 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
         PJ_PERROR(1, (THIS_FILE, status, "  valid answer2 failed"));
 
     g_ctx.incoming_seen = PJ_TRUE;
+}
+
+static void on_rejected_incoming_call(
+                        const pjsua_on_rejected_incoming_call_param *param)
+{
+    g_ctx.rejected_code = param->st_code;
+    g_ctx.rejected_local_slen = param->local_info.slen;
+    g_ctx.rejected_remote_slen = param->remote_info.slen;
+    g_ctx.rejected_seen = PJ_TRUE;
 }
 
 static pj_bool_t on_call_send_ack(pjsua_call_id call_id,
@@ -3010,6 +3023,78 @@ static int test_early_update_offer_before_media(void)
 
 on_return:
     g_ctx.early_update_armed = PJ_FALSE;
+    drain_all_calls();
+    return rc;
+}
+
+static pj_bool_t rejected_call_seen(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_ctx.rejected_seen;
+}
+
+/* An incoming call rejected for its invalid SDP, from a URI too long to be
+ * printed: the rejected call callback must still get valid string lengths.
+ */
+static int test_rejected_call_long_uri(void)
+{
+    char user[PJSIP_MAX_URL_SIZE + 1];
+    char from_buf[PJSIP_MAX_URL_SIZE + 32];
+    pj_str_t target, from, type, subtype, text;
+    pjsip_tx_data *tdata;
+    pj_status_t status;
+    int rc;
+
+    PJ_LOG(3, (THIS_FILE, "  rejected incoming call with a long From URI"));
+
+    g_ctx.rejected_seen = PJ_FALSE;
+    g_ctx.rejected_code = 0;
+    g_ctx.rejected_local_slen = -1;
+    g_ctx.rejected_remote_slen = -1;
+
+    pj_memset(user, 'a', sizeof(user) - 1);
+    user[sizeof(user) - 1] = '\0';
+    pj_ansi_snprintf(from_buf, sizeof(from_buf), "sip:%s@127.0.0.1", user);
+
+    target = pj_str(g_ctx.self_uri);
+    from = pj_str(from_buf);
+    status = pjsip_endpt_create_request(pjsua_var.endpt, &pjsip_invite_method,
+                                        &target, &from, &target, &target,
+                                        NULL, -1, NULL, &tdata);
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(1, (THIS_FILE, status, "    failed to create INVITE"));
+        return -19101;
+    }
+
+    type = pj_str("application");
+    subtype = pj_str("sdp");
+    text = pj_str("x");
+    tdata->msg->body = pjsip_msg_body_create(tdata->pool, &type, &subtype,
+                                             &text);
+
+    status = pjsip_endpt_send_request(pjsua_var.endpt, tdata, -1, NULL, NULL);
+    if (status != PJ_SUCCESS ||
+        !wait_until(&rejected_call_seen, PJSUA_INVALID_ID,
+                    TEST_TIMEOUT_MSEC))
+    {
+        rc = -19102;
+        goto on_return;
+    }
+
+    if (g_ctx.rejected_code < 300 || g_ctx.rejected_local_slen <= 0 ||
+        g_ctx.rejected_remote_slen != 0)
+    {
+        PJ_LOG(1, (THIS_FILE, "    rejected with %d, local_info.slen %d, "
+                   "remote_info.slen %d", g_ctx.rejected_code,
+                   (int)g_ctx.rejected_local_slen,
+                   (int)g_ctx.rejected_remote_slen));
+        rc = -19103;
+        goto on_return;
+    }
+
+    rc = 0;
+
+on_return:
     drain_all_calls();
     return rc;
 }
@@ -8420,6 +8505,7 @@ int pjsua_call_test(void)
 
     pjsua_config_default(&ua_cfg);
     ua_cfg.cb.on_incoming_call = &on_incoming_call;
+    ua_cfg.cb.on_rejected_incoming_call = &on_rejected_incoming_call;
 #if PJSUA_HAS_SIPREC
     ua_cfg.cb.on_call_siprec_metadata_update =
         &on_call_siprec_metadata_update;
@@ -8558,6 +8644,9 @@ int pjsua_call_test(void)
     if (rc != 0) goto on_return;
 
     rc = test_early_update_offer_before_media();
+    if (rc != 0) goto on_return;
+
+    rc = test_rejected_call_long_uri();
     if (rc != 0) goto on_return;
 
     rc = test_outgoing_app_managed_reoffer_rejection();
