@@ -6,7 +6,8 @@
 
   vid_pattern.py check DIR
       Check that the screenshots in DIR show the camera pattern, as drawn by
-      the SDL renderer, at each window size that vid_dev_test scales it to.
+      the SDL renderer, at each window size that vid_dev_test scales it to,
+      with the bars in the right places.
 
 The camera pattern has eight horizontal bars, in reverse order in the right
 half. Each bar's colour has one RGB component at 128 and the others at 0 or
@@ -42,10 +43,8 @@ COLORBAR_BARS = [
 # A screenshot pixel matches a bar if no component differs by more than
 # TOL, which allows for SDL converting YUV with a different matrix
 TOL = 48
-# The window sizes of vid_dev_test. Each bar covers an eighth of the window,
-# less some of its edges, which scaling blurs.
+# The window sizes of vid_dev_test
 SIZES = [(176, 144), (352, 288), (704, 576)]
-MIN_COVER, MAX_COVER = 0.8, 1.05
 
 
 def rgb_to_yuv(rgb):
@@ -82,37 +81,53 @@ def generate(path, frames):
         f.write(bytes(frame) * frames)
 
 
-def histogram(shot):
-    out = subprocess.run(
-        ["convert", shot, "-depth", "8", "-format", "%c", "histogram:info:-"],
-        capture_output=True, text=True, check=True).stdout
-    hist = []
-    for line in out.splitlines():
-        m = re.match(r"\s*(\d+):\s*\(\s*(\d+),\s*(\d+),\s*(\d+)", line)
-        if m:
-            hist.append((int(m.group(1)),
-                         tuple(int(m.group(i)) for i in (2, 3, 4))))
-    return hist
+def read_screenshot(shot):
+    """Return the width, height and RGB pixels of the screenshot."""
+    ppm = subprocess.run(["convert", shot, "-depth", "8", "ppm:-"],
+                         capture_output=True, check=True).stdout
+    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", ppm)
+    return int(m.group(1)), int(m.group(2)), ppm[m.end():]
 
 
-def camera_window(hist):
-    """Return the window size in which the screenshot shows the camera
-    pattern, or None."""
-    counts = [sum(n for n, rgb in hist if distance(rgb, bar) <= TOL)
-              for bar, _ in CAMERA_BARS]
-    for w, h in SIZES:
-        bar_pixels = w * h / 8
-        if all(MIN_COVER * bar_pixels <= n <= MAX_COVER * bar_pixels
-               for n in counts):
-            return (w, h)
-    return None
+def find_window(width, height, pixels):
+    """Return the left, top, width and height of the area that isn't
+    black, assuming that it is one rectangle, or None."""
+    stride = width * 3
+    rows = [y for y in range(height)
+            if pixels[y * stride:(y + 1) * stride].strip(b"\0")]
+    if not rows:
+        return None
+    top, bottom = rows[0], rows[-1]
+    mid = (top + bottom) // 2
+    row = pixels[mid * stride:(mid + 1) * stride]
+    left = (len(row) - len(row.lstrip(b"\0"))) // 3
+    right = (len(row.rstrip(b"\0")) - 1) // 3
+    return left, top, right - left + 1, bottom - top + 1
+
+
+def camera_window(shot):
+    """Return the size of the window in which the screenshot shows the
+    camera pattern, or None."""
+    width, height, pixels = read_screenshot(shot)
+    box = find_window(width, height, pixels)
+    if not box or box[2:] not in SIZES:
+        return None
+    left, top, w, h = box
+    # The middle of each bar, in both halves
+    for bar in range(8):
+        y = top + (2 * bar + 1) * h // 16
+        for x, shown in ((left + w // 4, bar), (left + w * 3 // 4, 7 - bar)):
+            i = (y * width + x) * 3
+            if distance(pixels[i:i + 3], CAMERA_BARS[shown][0]) > TOL:
+                return None
+    return (w, h)
 
 
 def check(shot_dir):
     shots = sorted(glob.glob(shot_dir + "/*.png"))
     found = {}
     for shot in shots:
-        size = camera_window(histogram(shot))
+        size = camera_window(shot)
         if size and size not in found:
             found[size] = shot
             print(f"{shot} shows the camera pattern at {size[0]}x{size[1]}")
