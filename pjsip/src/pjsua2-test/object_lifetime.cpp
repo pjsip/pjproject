@@ -63,15 +63,27 @@ using namespace pj;
 
 namespace {
 
+enum class DisconnectHangup
+{
+    Disabled,
+    Call,
+    AllThenCall
+};
+
+
 class TestCall : public Call
 {
 public:
     pjsip_inv_state state;
     pjsip_inv_state deleteOnState;
+    DisconnectHangup hangupOnDisconnect;
+    pj_status_t disconnectHangupStatus;
 
     TestCall(Account &acc, int call_id = PJSUA_INVALID_ID)
     : Call(acc, call_id), state(PJSIP_INV_STATE_NULL),
-      deleteOnState(PJSIP_INV_STATE_NULL)
+      deleteOnState(PJSIP_INV_STATE_NULL),
+      hangupOnDisconnect(DisconnectHangup::Disabled),
+      disconnectHangupStatus(PJ_EUNKNOWN)
     {}
 
     /* No exceptions here: this runs from a pjsua callback */
@@ -82,6 +94,20 @@ public:
         PJ_UNUSED_ARG(prm);
         if (pjsua_call_get_info(getId(), &ci) == PJ_SUCCESS)
             state = ci.state;
+        if (hangupOnDisconnect != DisconnectHangup::Disabled &&
+            state == PJSIP_INV_STATE_DISCONNECTED)
+        {
+            const DisconnectHangup action = hangupOnDisconnect;
+            hangupOnDisconnect = DisconnectHangup::Disabled;
+            try {
+                if (action == DisconnectHangup::AllThenCall)
+                    Endpoint::instance().hangupAllCalls();
+                hangup(CallOpParam());
+                disconnectHangupStatus = PJ_SUCCESS;
+            } catch (const Error &err) {
+                disconnectHangupStatus = err.status;
+            }
+        }
         if (deleteOnState != PJSIP_INV_STATE_NULL && state == deleteOnState)
             delete this;
     }
@@ -435,6 +461,201 @@ static bool delete_while_locked(TestCallPtr &call, pjsip_dialog *dlg,
     return ok;
 }
 #endif
+
+void ObjectLifetimeTests::rejectHangupWithDifferentOwner()
+{
+    TestCallPtr out, in, current;
+    CallOpParam answer;
+    pj_status_t hangup_status = PJ_SUCCESS;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    current.reset(new TestCall(*callerAcc, out->getId()));
+    try {
+        out->hangup(CallOpParam());
+    } catch (const Error &err) {
+        hangup_status = err.status;
+    }
+    TEST_ASSERT(hangup_status == PJSIP_ESESSIONTERMINATED);
+
+    answer.statusCode = PJSIP_SC_OK;
+    in->answer(answer);
+    TEST_ASSERT(wait_state(current.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+    current->hangup(CallOpParam());
+
+    /* A detached former owner is still stale during the new owner's BYE. */
+    hangup_status = PJ_SUCCESS;
+    try {
+        out->hangup(CallOpParam());
+    } catch (const Error &err) {
+        hangup_status = err.status;
+    }
+    TEST_ASSERT(hangup_status == PJSIP_ESESSIONTERMINATED);
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+    std::cout << "  rejectHangupWithDifferentOwner: PASSED\n";
+}
+
+
+void ObjectLifetimeTests::repeatHangupWhileDisconnecting()
+{
+    TestCallPtr out, in;
+    CallOpParam answer;
+    pjsua_call_id call_id;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    answer.statusCode = PJSIP_SC_OK;
+    in->answer(answer);
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+
+    call_id = out->getId();
+    out->hangup(CallOpParam());
+    TEST_ASSERT(out->state == PJSIP_INV_STATE_DISCONNECTED);
+    TEST_ASSERT(pjsua_call_get_user_data(call_id) == NULL);
+    TEST_ASSERT(pjsua_var.calls[call_id].inv &&
+                pjsua_var.calls[call_id].hanging_up);
+
+    /* The BYE response is still pending until the next event poll. */
+    out->hangup(CallOpParam());
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+    std::cout << "  repeatHangupWhileDisconnecting: PASSED\n";
+}
+
+
+void ObjectLifetimeTests::hangupInRemoteDisconnectCallback()
+{
+    for (DisconnectHangup action : { DisconnectHangup::Call,
+                                     DisconnectHangup::AllThenCall })
+    {
+        TestCallPtr out, in;
+        CallOpParam answer;
+
+        make_ringing_call(*callerAcc, port, out, in);
+        answer.statusCode = PJSIP_SC_OK;
+        in->answer(answer);
+        TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+        TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+
+        in->hangupOnDisconnect = action;
+        out->hangup(CallOpParam());
+
+        TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+        TEST_ASSERT(in->disconnectHangupStatus == PJ_SUCCESS);
+        TEST_ASSERT(wait_no_calls());
+    }
+    std::cout << "  hangupInRemoteDisconnectCallback: PASSED\n";
+}
+
+
+#if PJ_HAS_THREADS
+static void check_deferred_hangup(Account &caller, pj_uint16_t port,
+                                  bool stale_owner)
+{
+    TestCallPtr out, in, current;
+    CallOpParam answer;
+    pj_pool_t *pool;
+    pj_thread_t *thread = NULL;
+    pjsua_call *call;
+    pj_status_t busy_status = PJ_SUCCESS;
+    pj_status_t hangup_status = PJ_SUCCESS;
+    bool started, pending = false, stop = false;
+
+    make_ringing_call(caller, port, out, in);
+    answer.statusCode = PJSIP_SC_OK;
+    in->answer(answer);
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+    call = &pjsua_var.calls[out->getId()];
+    if (stale_owner)
+        current.reset(new TestCall(caller, out->getId()));
+
+    pool = pjsua_pool_create("deferred", 512, 512);
+    TEST_ASSERT(pool);
+    g_locked = g_done = NULL;
+    g_hold_ms = 0;
+    started = pj_sem_create(pool, "locked", 0, 1, &g_locked) == PJ_SUCCESS &&
+              pj_sem_create(pool, "done", 0, 1, &g_done) == PJ_SUCCESS &&
+              pj_thread_create(pool, "busy", &hold_lock, call->inv->dlg,
+                               0, 0, &thread) == PJ_SUCCESS;
+    if (started) {
+        pj_sem_wait(g_locked);
+        if (stale_owner) {
+            try {
+                out->hangup(CallOpParam());
+            } catch (const Error &err) {
+                busy_status = err.status;
+            }
+        }
+        /* Model a media wait while another thread holds the dialog. */
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        call->med_wait = PJ_TRUE;
+        ++pjsua_var.med_wait_cnt;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+        try {
+            out->hangup(CallOpParam());
+        } catch (const Error &err) {
+            hangup_status = err.status;
+        }
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        pending = call->hangup_req.pending != PJ_FALSE;
+        stop = call->hangup_req.stop != PJ_FALSE;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+        if (!stale_owner)
+            out.reset();
+
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        call->med_wait = PJ_FALSE;
+        --pjsua_var.med_wait_cnt;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+        pj_sem_post(g_done);
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    if (g_locked)
+        pj_sem_destroy(g_locked);
+    if (g_done)
+        pj_sem_destroy(g_done);
+    pj_pool_release(pool);
+
+    TEST_ASSERT(started);
+    TEST_ASSERT(!stop);
+    if (stale_owner) {
+        TEST_ASSERT(busy_status == PJSIP_ESESSIONTERMINATED);
+        TEST_ASSERT(hangup_status == PJSIP_ESESSIONTERMINATED);
+        TEST_ASSERT(!pending);
+        TEST_ASSERT(pjsua_call_is_active(current->getId()));
+        TEST_ASSERT(in->state == PJSIP_INV_STATE_CONFIRMED);
+        current->hangup(CallOpParam());
+    } else {
+        TEST_ASSERT(hangup_status == PJ_SUCCESS);
+        TEST_ASSERT(pending);
+    }
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+}
+#endif
+
+
+void ObjectLifetimeTests::rejectDeferredHangupWithDifferentOwner()
+{
+#if PJ_HAS_THREADS
+    check_deferred_hangup(*callerAcc, port, true);
+    std::cout << "  rejectDeferredHangupWithDifferentOwner: PASSED\n";
+#endif
+}
+
+
+void ObjectLifetimeTests::finishDeferredHangupAfterDeletingCall()
+{
+#if PJ_HAS_THREADS
+    check_deferred_hangup(*callerAcc, port, false);
+    std::cout << "  finishDeferredHangupAfterDeletingCall: PASSED\n";
+#endif
+}
+
 
 void ObjectLifetimeTests::deleteCallWithLibraryBusy()
 {

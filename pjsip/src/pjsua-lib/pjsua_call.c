@@ -90,10 +90,15 @@ PJ_INLINE(const void *) take_call_owner(pjsua_call_id call_id)
 }
 
 /* Caller holds call_owner_mutex. */
-PJ_INLINE(pj_bool_t) call_matches_owner(const pjsua_call *call,
-                                        const void *owner)
+PJ_INLINE(pj_status_t) check_call_owner(const pjsua_call *call,
+                                        const void *owner,
+                                        pj_bool_t for_hangup)
 {
-    return !owner || call->user_data == owner;
+    if (!owner || call->user_data == owner)
+        return PJ_SUCCESS;
+    if (for_hangup && !call->user_data && call->hangup_owner == owner)
+        return PJ_EIGNORED;
+    return PJSIP_ESESSIONTERMINATED;
 }
 
 /*
@@ -3071,6 +3076,7 @@ PJ_DEF(pj_bool_t) pjsua_call_is_active(pjsua_call_id call_id)
 static pj_status_t try_acquire_call_lock(pjsua_call_id call_id,
                                          pj_bool_t no_inv_ok,
                                          const void *owner,
+                                         pj_bool_t for_hangup,
                                          pjsua_call **p_call,
                                          pjsip_dialog **p_dlg,
                                          pj_bool_t *has_pjsua_lock)
@@ -3099,8 +3105,7 @@ static pj_status_t try_acquire_call_lock(pjsua_call_id call_id,
 
     if (owner) {
         pj_mutex_lock(pjsua_var.call_owner_mutex);
-        if (!call_matches_owner(call, owner))
-            status = PJSIP_ESESSIONTERMINATED;
+        status = check_call_owner(call, owner, for_hangup);
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
     }
     if (status == PJ_SUCCESS && !no_inv_ok && !call->inv)
@@ -3146,8 +3151,8 @@ static pj_status_t acquire_call_lock(const char *title,
                 break;
         }
 
-        status = try_acquire_call_lock(call_id, no_inv_ok, owner, p_call,
-                                        p_dlg, &has_pjsua_lock);
+        status = try_acquire_call_lock(call_id, no_inv_ok, owner, PJ_FALSE,
+                                        p_call, p_dlg, &has_pjsua_lock);
         if (status != PJ_ETIMEDOUT) {
             if (status == PJSIP_ESESSIONTERMINATED)
                 PJ_LOG(3,(THIS_FILE, "Call %d unavailable in %s",
@@ -3451,13 +3456,36 @@ PJ_DEF(pjsip_dialog_cap_status) pjsua_call_remote_has_cap(
 PJ_DEF(pj_status_t) pjsua_call_set_user_data( pjsua_call_id call_id,
                                               void *user_data)
 {
+    pjsua_call *call;
+
     PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
                      PJ_EINVAL);
+    call = &pjsua_var.calls[call_id];
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    pjsua_var.calls[call_id].user_data = user_data;
+    if (user_data && user_data != call->user_data)
+        call->hangup_owner = NULL;
+    call->user_data = user_data;
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
     return PJ_SUCCESS;
+}
+
+
+void pjsua_call_detach_disconnected_owner(pjsua_call_id call_id,
+                                          const void *owner)
+{
+    pjsua_call *call;
+
+    PJ_ASSERT_ON_FAIL(owner && call_id >= 0 &&
+                      call_id < (int)pjsua_var.ua_cfg.max_calls, return);
+
+    call = &pjsua_var.calls[call_id];
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    if (call->user_data == owner) {
+        call->hangup_owner = owner;
+        call->user_data = NULL;
+    }
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
 }
 
 
@@ -4239,7 +4267,8 @@ static pj_status_t try_acquire_call(pjsua_call_id call_id,
                                     pjsua_call **p_call,
                                     pjsip_dialog **p_dlg)
 {
-    return try_acquire_call_lock(call_id, PJ_TRUE, NULL, p_call, p_dlg, NULL);
+    return try_acquire_call_lock(call_id, PJ_TRUE, NULL, PJ_FALSE,
+                                  p_call, p_dlg, NULL);
 }
 
 /* How often a deferred hangup tries to lock its call */
@@ -4251,7 +4280,8 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
                                const pjsua_msg_data *msg_data,
                                pj_bool_t released,
                                pj_bool_t no_wait,
-                               pjsip_dialog *locked_dlg);
+                               pjsip_dialog *locked_dlg,
+                               const void *owner);
 
 /* The call's dialog, also while it creates its media before the INVITE */
 static const pjsip_dialog *call_cur_dlg(const pjsua_call *call)
@@ -4310,7 +4340,7 @@ static void hangup_req_timer_cb(void *user_data)
 
     status = call_hangup(call_id, req.code,
                          req.reason.ptr ? &req.reason : NULL, req.msg_data,
-                         req.released, PJ_FALSE, dlg);
+                         req.released, PJ_FALSE, dlg, NULL);
     if (status != PJ_SUCCESS)
         PJ_PERROR(1,(THIS_FILE, status, "Deferred hangup of call %d failed",
                      call_id));
@@ -4326,7 +4356,8 @@ static pj_status_t call_defer_hangup(pjsua_call *call, unsigned code,
                                      const pj_str_t *reason,
                                      const pjsua_msg_data *msg_data,
                                      pj_bool_t released,
-                                     const pjsip_dialog *dlg)
+                                     const pjsip_dialog *dlg,
+                                     const void *owner)
 {
     pj_pool_t *pool;
     pj_str_t reason_copy;
@@ -4344,14 +4375,19 @@ static pj_status_t call_defer_hangup(pjsua_call *call, unsigned code,
         msg_data_copy = pjsua_msg_data_clone(pool, msg_data);
 
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    if (call_cur_dlg(call) != dlg) {
-        /* Reset meanwhile, maybe given to a new call */
+    status = check_call_owner(call, owner, PJ_TRUE);
+    if (status == PJ_SUCCESS && call_cur_dlg(call) != dlg)
+        status = PJSIP_ESESSIONTERMINATED;
+    if (status != PJ_SUCCESS) {
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
         pj_pool_release(pool);
-        return PJSIP_ESESSIONTERMINATED;
+        return status;
     }
     pending = call->hangup_req.pending;
     if (!pending) {
+        /* The owner authorized this request above. Resetting the dialog
+         * clears it, but releasing the Call object does not cancel it.
+         */
         call->hangup_req.pending = PJ_TRUE;
         call->hangup_req.released = released;
         call->hangup_req.code = code;
@@ -4399,6 +4435,7 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
                                           const pjsua_msg_data *msg_data,
                                           pj_bool_t released,
                                           pj_bool_t no_wait,
+                                          const void *owner,
                                           pjsua_call **p_call,
                                           pjsip_dialog **p_dlg)
 {
@@ -4411,7 +4448,8 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
 
     pj_gettickcount(&start);
     for (retry = 0; ; ++retry) {
-        status = try_acquire_call(call_id, p_call, p_dlg);
+        status = try_acquire_call_lock(call_id, PJ_TRUE, owner, PJ_TRUE,
+                                        p_call, p_dlg, NULL);
         if (status != PJ_ETIMEDOUT)
             return status;
 
@@ -4419,30 +4457,45 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
          * A call still creating its media has only the async dialog.
          */
         pj_mutex_lock(pjsua_var.call_owner_mutex);
+        /* Recheck the owner when queuing after this first check. */
+        status = check_call_owner(call, owner, PJ_TRUE);
+        if (status != PJ_SUCCESS) {
+            pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            return status;
+        }
         cur_dlg = call_cur_dlg(call);
         if (!dlg)
             dlg = cur_dlg;
-        if (call->med_wait && cur_dlg && cur_dlg == dlg)
+        if (!owner && call->med_wait && cur_dlg && cur_dlg == dlg)
             call->hangup_req.stop = PJ_TRUE;
         waiting = cur_dlg && cur_dlg == dlg &&
-                  (call->hangup_req.stop || pjsua_var.med_wait_cnt > 0);
+                  (call->med_wait || call->hangup_req.stop ||
+                   pjsua_var.med_wait_cnt > 0);
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
         pj_gettickcount(&now);
         PJ_TIME_VAL_SUB(now, start);
-        if (no_wait || PJ_TIME_VAL_MSEC(now) >= PJSUA_ACQUIRE_CALL_TIMEOUT) {
+        /* A scoped hangup waits to cancel media until the request is
+         * authorized and queued. Setting stop during this retry could
+         * abort media even if the owner changed before we queued it.
+         */
+        if ((owner && waiting) || no_wait ||
+            PJ_TIME_VAL_MSEC(now) >= PJSUA_ACQUIRE_CALL_TIMEOUT)
+        {
             if (!waiting)
                 break;
             status = call_defer_hangup(call, code, reason, msg_data,
-                                       released, dlg);
+                                       released, dlg, owner);
             if (status == PJ_SUCCESS)
                 return PJ_EPENDING;
 
-            /* Not deferred: don't leave the call's media inits cancelled */
-            pj_mutex_lock(pjsua_var.call_owner_mutex);
-            if (call_cur_dlg(call) == dlg)
-                call->hangup_req.stop = PJ_FALSE;
-            pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            if (!owner) {
+                /* No deferred request will clear the stop flag. */
+                pj_mutex_lock(pjsua_var.call_owner_mutex);
+                if (call_cur_dlg(call) == dlg)
+                    call->hangup_req.stop = PJ_FALSE;
+                pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            }
             return status;
         }
         pj_thread_sleep(retry/10);
@@ -4466,7 +4519,8 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
                                const pjsua_msg_data *msg_data,
                                pj_bool_t released,
                                pj_bool_t no_wait,
-                               pjsip_dialog *locked_dlg)
+                               pjsip_dialog *locked_dlg,
+                               const void *owner)
 {
     pjsua_call *call;
     pjsip_dialog *dlg = NULL;
@@ -4491,8 +4545,9 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
         status = PJ_SUCCESS;
     } else {
         status = acquire_call_to_hangup(call_id, code, reason, msg_data,
-                                        released, no_wait, &call, &dlg);
-        if (status == PJ_EPENDING) {
+                                        released, no_wait, owner, &call,
+                                        &dlg);
+        if (status == PJ_EPENDING || status == PJ_EIGNORED) {
             status = PJ_SUCCESS;
             goto on_return;
         }
@@ -4569,14 +4624,22 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
                 pj_strncpy(&call->last_text, reason,
                            sizeof(call->last_text_buf_));
             }
-
-            call->hanging_up = PJ_TRUE;
         } else {
             /* Destroy media session. */
             pjsua_media_channel_deinit(call_id);
-            call->hanging_up = PJ_TRUE;
-            pjsua_check_snd_dev_idle();
         }
+        call->hanging_up = PJ_TRUE;
+
+        /* Keep the owner across DISCONNECTED. If the callback already
+         * detached it, keep the owner recorded at detachment.
+         */
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        if (call->user_data)
+            call->hangup_owner = call->user_data;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+        if (!delay_hangup)
+            pjsua_check_snd_dev_idle();
 
         /* Call callback which will report DISCONNECTED state.
          * Use user event rather than NULL to avoid crash in
@@ -4611,8 +4674,10 @@ PJ_DEF(pj_status_t) pjsua_call_hangup(pjsua_call_id call_id,
                                       const pj_str_t *reason,
                                       const pjsua_msg_data *msg_data)
 {
+    const void *owner = take_call_owner(call_id);
+
     return call_hangup(call_id, code, reason, msg_data, PJ_FALSE, PJ_FALSE,
-                       NULL);
+                       NULL, owner);
 }
 
 
@@ -4644,7 +4709,8 @@ static pj_status_t hangup_released_call(pjsua_call_id call_id,
     pj_bool_t retry;
     pj_status_t status;
 
-    status = call_hangup(call_id, 0, NULL, NULL, PJ_TRUE, no_wait, NULL);
+    status = call_hangup(call_id, 0, NULL, NULL, PJ_TRUE, no_wait, NULL,
+                         NULL);
     if (status != PJ_ETIMEDOUT)
         return status;
 
@@ -4687,6 +4753,8 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
      * on a new call.
      */
     pj_mutex_lock(pjsua_var.call_owner_mutex);
+    if (call->hangup_owner == owner)
+        call->hangup_owner = NULL;
     if (call->user_data == owner) {
         call->user_data = NULL;
         call->owner_released = hangup;

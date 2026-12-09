@@ -35,6 +35,11 @@ public:
     void rejectAnswerWithDifferentOwner();
     void deleteActiveCall();
     void deleteCallCreatingMedia();
+    void rejectHangupWithDifferentOwner();
+    void repeatHangupWhileDisconnecting();
+    void hangupInRemoteDisconnectCallback();
+    void rejectDeferredHangupWithDifferentOwner();
+    void finishDeferredHangupAfterDeletingCall();
     void deleteCallWithLibraryBusy();
     void deleteCallWithDialogBusy();
     void deleteCallWithLibraryBriefBusy();
