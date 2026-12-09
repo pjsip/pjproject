@@ -512,10 +512,12 @@ static void ssl_ciphers_populate()
         char tmp_buf[SZ_ALG_MAX_SIZE] = {0};
         pj_str_t tmp_st;
 
-        pj_unicode_to_ansi(fn->rgpszFunctions[i], -1,
-                           tmp_buf, sizeof(tmp_buf));
-        if (tmp_buf[0] == '\0')
+        if (pj_unicode_to_ansi2(fn->rgpszFunctions[i], -1, tmp_buf,
+                                sizeof(tmp_buf), NULL, NULL) != PJ_SUCCESS ||
+            tmp_buf[0] == '\0')
+        {
             continue;
+        }
         pj_strdup2_with_null(sch_ssl.pool, &tmp_st, tmp_buf);
 
         /* Unfortunately we do not get the ID here.
@@ -552,10 +554,13 @@ static pj_ssl_cipher ssl_get_cipher(pj_ssl_sock_t *ssock)
             char tmp_buf[SZ_ALG_MAX_SIZE+1] = {0};
             unsigned i;
 
-            pj_unicode_to_ansi(ci.szCipherSuite, -1,
-                               tmp_buf, sizeof(tmp_buf));
-            if (tmp_buf[0] == '\0')
+            if (pj_unicode_to_ansi2(ci.szCipherSuite, -1, tmp_buf,
+                                    sizeof(tmp_buf), NULL,
+                                    NULL) != PJ_SUCCESS ||
+                tmp_buf[0] == '\0')
+            {
                 return c;
+            }
 
             /* If cipher is actually in the list and:
              * - if ID is 0, update it, or
@@ -758,13 +763,16 @@ static void cert_parse_info(pj_pool_t* pool, pj_ssl_cert_info* ci,
         for (i = 0; i < alt_name_info->cAltEntry; ++i) {
             CERT_ALT_NAME_ENTRY *ane = &alt_name_info->rgAltEntry[i];
             pj_ssl_cert_name_type type;
-            unsigned len = 0;
+            const wchar_t *wname = NULL;
+            pj_bool_t is_wide = PJ_FALSE;
+            pj_bool_t present = PJ_FALSE;
+            pj_size_t name_len = 0;
 
             switch (ane->dwAltNameChoice) {
             case CERT_ALT_NAME_DNS_NAME:
                 type = PJ_SSL_CERT_NAME_DNS;
-                len = pj_unicode_to_ansi(ane->pwszDNSName, -1,
-                                         buf, sizeof(buf)) != NULL;
+                wname = ane->pwszDNSName;
+                is_wide = PJ_TRUE;
                 break;
             case CERT_ALT_NAME_IP_ADDRESS:
                 type = PJ_SSL_CERT_NAME_IP;
@@ -772,33 +780,60 @@ static void cert_parse_info(pj_pool_t* pool, pj_ssl_cert_info* ci,
                 if (ane->IPAddress.cbData == sizeof(pj_in_addr) ||
                     ane->IPAddress.cbData == sizeof(pj_in6_addr))
                 {
-                    len = pj_inet_ntop(ane->IPAddress.cbData ==
-                                           sizeof(pj_in6_addr)?
-                                           pj_AF_INET6() : pj_AF_INET(),
-                                       ane->IPAddress.pbData, buf,
-                                       sizeof(buf)) == PJ_SUCCESS;
+                    if (pj_inet_ntop(ane->IPAddress.cbData ==
+                                         sizeof(pj_in6_addr)?
+                                         pj_AF_INET6() : pj_AF_INET(),
+                                     ane->IPAddress.pbData, buf,
+                                     sizeof(buf)) == PJ_SUCCESS)
+                    {
+                        name_len = pj_ansi_strlen(buf);
+                        present = PJ_TRUE;
+                    }
                 }
                 break;
             case CERT_ALT_NAME_URL:
                 type = PJ_SSL_CERT_NAME_URI;
-                len = pj_unicode_to_ansi(ane->pwszURL, -1,
-                                         buf, sizeof(buf)) != NULL;
+                wname = ane->pwszURL;
+                is_wide = PJ_TRUE;
                 break;
             case CERT_ALT_NAME_RFC822_NAME:
                 type = PJ_SSL_CERT_NAME_RFC822;
-                len = pj_unicode_to_ansi(ane->pwszRfc822Name, -1,
-                                         buf, sizeof(buf)) != NULL;
+                wname = ane->pwszRfc822Name;
+                is_wide = PJ_TRUE;
                 break;
             default:
                 type = PJ_SSL_CERT_NAME_UNKNOWN;
                 break;
             }
 
-            if (len && type != PJ_SSL_CERT_NAME_UNKNOWN) {
+            if (is_wide) {
+                pj_status_t st = PJ_EINVAL;
+
+                if (wname) {
+                    st = pj_unicode_to_ansi2(wname, -1, buf, sizeof(buf),
+                                             NULL, &name_len);
+                }
+                if (st != PJ_SUCCESS) {
+                    /* Keep the entry so the certificate still counts as
+                     * having a SubjectAltName.
+                     */
+                    PJ_PERROR(4,(SENDER, st, "SubjectAltName entry (type=%d) "
+                                 "not converted, kept with an empty name",
+                                 type));
+                    name_len = 0;
+                }
+                present = PJ_TRUE;
+            }
+
+            if (present && type != PJ_SSL_CERT_NAME_UNKNOWN) {
+                pj_str_t name;
+
+                name.ptr = buf;
+                name.slen = (pj_ssize_t)name_len;
                 ci->subj_alt_name.entry[ci->subj_alt_name.cnt].type = type;
-                pj_strdup2(pool,
-                        &ci->subj_alt_name.entry[ci->subj_alt_name.cnt].name,
-                        buf);
+                pj_strdup(pool,
+                          &ci->subj_alt_name.entry[ci->subj_alt_name.cnt].name,
+                          &name);
                 ci->subj_alt_name.cnt++;
             }
         }
@@ -956,12 +991,15 @@ static PCCERT_CONTEXT find_cert_in_stores(pj_ssl_cert_lookup_type type,
                             cert, CERT_FRIENDLY_NAME_PROP_ID, buf, &buf_size))
                     {
                         char buf2[256];
-                        pj_ssize_t buf2_len;
+                        pj_size_t buf2_len;
 
                         /* The output buf is null-terminated */
-                        pj_unicode_to_ansi(buf, -1, buf2, sizeof(buf2));
-                        buf2_len = pj_ansi_strlen(buf2);
-                        if (keyword->slen == buf2_len &&
+                        if (pj_unicode_to_ansi2(buf, -1, buf2, sizeof(buf2),
+                                                NULL, &buf2_len) != PJ_SUCCESS)
+                        {
+                            continue;
+                        }
+                        if (keyword->slen == (pj_ssize_t)buf2_len &&
                             !pj_memcmp(buf2, keyword->ptr, buf2_len))
                         {
                             /* Found it */

@@ -194,9 +194,13 @@ int platform_strerror( pj_os_err_type os_errcode,
                              PJ_ARRAY_SIZE(wbuf),
                              NULL);
         if (len) {
-            pj_unicode_to_ansi(wbuf, len, buf, bufsize);
-            /* ANSI length may differ from the wide one; 0 if it did not fit. */
-            len = pj_ansi_strlen(buf);
+            pj_unicode_conv_param prm;
+            pj_size_t out_len;
+
+            pj_unicode_conv_param_default(&prm);
+            prm.on_overflow = PJ_UNICODE_CONV_TRUNCATE;
+            pj_unicode_to_ansi2(wbuf, len, buf, bufsize, &prm, &out_len);
+            len = out_len;
         }
 #else
         len = FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM 
