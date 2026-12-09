@@ -240,6 +240,7 @@ PJ_DEF(void) pjmedia_rtp_session_update2( pjmedia_rtp_session *ses,
                                           pj_bool_t check_pt)
 {
     pjmedia_rtp_status seq_st;
+    unsigned badssrc;
 
     /* for now check_pt MUST be either PJ_TRUE or PJ_FALSE.
      * In the future we might change check_pt from boolean to 
@@ -275,8 +276,13 @@ PJ_DEF(void) pjmedia_rtp_session_update2( pjmedia_rtp_session *ses,
     if (ses->received == 0)
         pjmedia_rtp_seq_init( &ses->seq_ctrl, pj_ntohs(hdr->seq) );
 
-    /* Check sequence number to see if remote session has been restarted. */
+    /* Check sequence number to see if remote session has been restarted.
+     * seq_update overwrites the status, so keep the SSRC change flag.
+     */
+    badssrc = seq_st.status.flag.badssrc;
     pjmedia_rtp_seq_update( &ses->seq_ctrl, pj_ntohs(hdr->seq), &seq_st);
+    if (badssrc)
+        seq_st.status.flag.badssrc = -1;
     if (seq_st.status.flag.restart) {
         ++ses->received;
 

@@ -22,6 +22,59 @@
 
 #define THIS_FILE   "rtp_test.c"
 
+static void ssrc_switch_rx(pjmedia_rtp_session *ses, pj_uint32_t ssrc,
+                           pj_uint16_t seq, pjmedia_rtp_status *st)
+{
+    pjmedia_rtp_hdr hdr;
+
+    pj_bzero(&hdr, sizeof(hdr));
+    hdr.v = 2;
+    hdr.pt = 0;
+    hdr.seq = pj_htons(seq);
+    hdr.ts = pj_htonl(seq * 160);
+    hdr.ssrc = pj_htonl(ssrc);
+    pjmedia_rtp_session_update2(ses, &hdr, st, PJ_TRUE);
+}
+
+/*
+ * The peer switches SSRC A->B->A with a big sequence jump each time. The
+ * first packet of each new SSRC must report badssrc and the session must
+ * follow the new SSRC.
+ */
+static int rtp_ssrc_switch_test(void)
+{
+    enum { SSRC_A = 0x1111, SSRC_B = 0x2222 };
+    pjmedia_rtp_session ses;
+    pjmedia_rtp_status st;
+    pj_uint16_t seq;
+
+    PJ_LOG(3, (THIS_FILE, "  RTP SSRC switch test"));
+
+    pjmedia_rtp_session_init(&ses, 0, 0x12345678);
+
+    for (seq = 1000; seq < 1010; ++seq) {
+        ssrc_switch_rx(&ses, SSRC_A, seq, &st);
+        if (st.status.flag.badssrc || st.status.flag.bad)
+            return -100;
+    }
+
+    ssrc_switch_rx(&ses, SSRC_B, 40000, &st);
+    if (!st.status.flag.badssrc || ses.peer_ssrc != SSRC_B)
+        return -110;
+    ssrc_switch_rx(&ses, SSRC_B, 40001, &st);
+    if (st.status.flag.badssrc)
+        return -120;
+
+    ssrc_switch_rx(&ses, SSRC_A, 1010, &st);
+    if (!st.status.flag.badssrc || ses.peer_ssrc != SSRC_A)
+        return -130;
+    ssrc_switch_rx(&ses, SSRC_A, 1011, &st);
+    if (st.status.flag.badssrc)
+        return -140;
+
+    return 0;
+}
+
 /*
  * A packet shorter than the RTP header must be rejected before any of it
  * is read. Each packet is placed at the end of the array, so a read past
@@ -65,5 +118,5 @@ int rtp_test(void)
         }
     }
 
-    return 0;
+    return rtp_ssrc_switch_test();
 }
