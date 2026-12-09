@@ -3,3 +3,4 @@ leak:PEM_ASN1_read_bio
 leak:libcrypto.so
 leak:libgnutls.so
 leak:libtasn1.so
+leak:libdbus-1.so

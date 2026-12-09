@@ -781,6 +781,121 @@ jobs:
         name: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}
         path: artifacts
 
+  vid-v4l2-sdl:
+    # Captures from a v4l2loopback camera fed with a known pattern, and checks
+    # the pattern in the frames and in screenshots of the SDL renderer
+    needs: [detect-changes]
+    if: github.event_name != 'pull_request' || needs.detect-changes.outputs.pjmedia_deps == 'true'
+    runs-on: ubuntu-latest
+    name: V4L2+SDL / vid_dev_test,vid_port_test
+    steps:
+    - uses: actions/checkout@v5
+    - name: install dependencies
+      # videodev, which v4l2loopback needs, ships in linux-modules-extra on
+      # older runner kernels and in linux-modules on newer ones
+      run: |
+        extra=
+        modinfo videodev > /dev/null 2>&1 || extra=linux-modules-extra-$(uname -r)
+        sudo apt-get update
+        sudo apt-get install -y libv4l-dev libsdl2-dev ffmpeg xvfb imagemagick \
+          v4l-utils linux-headers-$(uname -r) $extra
+    - name: load the v4l2loopback camera
+      # Ubuntu's v4l2loopback package trails the runner kernel, so build it
+      run: |
+        sudo modprobe videodev
+        git clone --depth 1 --branch v0.15.4 \
+          https://github.com/umlaeute/v4l2loopback.git /tmp/v4l2loopback
+        make -C /tmp/v4l2loopback > /tmp/v4l2loopback.log 2>&1 ||
+          { cat /tmp/v4l2loopback.log; exit 1; }
+        sudo insmod /tmp/v4l2loopback/v4l2loopback.ko devices=1 video_nr=0 \
+          card_label=pjmedia-pattern exclusive_caps=1
+        sudo chmod 666 /dev/video0
+        ls -l /dev/video0
+        uname -r
+        modinfo /tmp/v4l2loopback/v4l2loopback.ko | grep -E '^(version|vermagic)'
+    - name: stream the test pattern into the camera
+      run: |
+        mkdir -p artifacts
+        python3 tests/videodev/vid_pattern.py generate pattern.yuv 30
+        produce() {
+          $1 ffmpeg -hide_banner -loglevel error -re -stream_loop -1 \
+            -f rawvideo -pix_fmt yuyv422 -video_size 640x480 -framerate 30 \
+            -i pattern.yuv -f v4l2 -pix_fmt yuyv422 /dev/video0 \
+            > artifacts/ffmpeg.log 2>&1 &
+          sleep 3
+          $1 kill -0 $! 2> /dev/null
+        }
+        # On some runners only root can open the camera, whatever its mode
+        if produce; then
+          vid_sudo=
+        else
+          cat artifacts/ffmpeg.log
+          echo "ffmpeg cannot open the camera as $(id -un), so the camera is used as root"
+          produce sudo || { cat artifacts/ffmpeg.log; exit 1; }
+          vid_sudo=sudo
+          echo "VID_SUDO=$vid_sudo" >> $GITHUB_ENV
+        fi
+        $vid_sudo v4l2-ctl -d /dev/video0 --all
+    - name: config site
+      run: |
+        cd pjlib/include/pj && cp config_site_test.h config_site.h
+        echo "#define PJMEDIA_HAS_VIDEO 1" >> config_site.h
+        echo '#define PJMEDIA_TEST_VID_PATTERN_DEV "pjmedia-pattern"' >> config_site.h
+    - name: configure
+      run: CFLAGS="-g -fsanitize=address" CXXFLAGS="-g -fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure
+    - name: check that V4L2 and SDL are enabled
+      run: |
+        grep -E '^V4L2_CFLAGS = .*PJMEDIA_VIDEO_DEV_HAS_V4L2=1' build.mak
+        grep -E '^SDL_CFLAGS = .*PJMEDIA_VIDEO_DEV_HAS_SDL=1' build.mak
+    - name: make
+      run: $MAKE_FAST
+    - name: start the X server
+      run: |
+        Xvfb :99 -screen 0 1280x1024x24 -ac > artifacts/xvfb.log 2>&1 &
+        for i in $(seq 10); do
+          import -display :99 -window root /tmp/x.png 2> /dev/null && break
+          sleep 1
+        done
+        import -display :99 -window root /tmp/x.png
+        echo "DISPLAY=:99" >> $GITHUB_ENV
+    - name: vid_dev_test and vid_port_test
+      # Take a screenshot every second for the SDL check below. Pass the
+      # environment with env, as sudo-rs on newer runners ignores sudo -E.
+      run: |
+        mkdir -p artifacts/screenshots
+        (n=0; while :; do
+           import -display :99 -window root \
+             artifacts/screenshots/$(printf %03d $n).png 2> /dev/null
+           n=$((n+1)); sleep 1
+         done) &
+        shots=$!
+        export LSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/tests/sanitizers/lsan.supp"
+        status=0
+        cd pjmedia/build
+        $VID_SUDO env LSAN_OPTIONS="$LSAN_OPTIONS" DISPLAY=$DISPLAY timeout 900 \
+          ../bin/pjmedia-test-`make -s -C ../.. infotarget` --ci-mode --log-no-cache \
+          vid_dev_test vid_port_test || status=$?
+        kill $shots
+        exit $status
+    - name: check that SDL drew the camera pattern
+      if: ${{ !cancelled() && hashFiles('artifacts/screenshots/*.png') != '' }}
+      run: |
+        python3 tests/videodev/vid_pattern.py check artifacts/screenshots \
+          artifacts/camera
+    - name: upload the screenshots that show the camera pattern
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ github.job }}-camera-screenshots-${{ github.run_id }}
+        path: artifacts/camera
+        if-no-files-found: ignore
+    - name: upload artifacts on failure
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}
+        path: artifacts
+
   ioq-epoll-cb-with-lock-conf-thread:
     needs: [detect-changes]
     if: github.event_name != 'pull_request' || needs.detect-changes.outputs.any_src == 'true'
