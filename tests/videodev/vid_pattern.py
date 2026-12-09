@@ -4,10 +4,11 @@
       Write FRAMES frames of the camera pattern to FILE, as raw YUY2, for
       ffmpeg to stream into a virtual camera.
 
-  vid_pattern.py check DIR
+  vid_pattern.py check DIR [OUTDIR]
       Check that the screenshots in DIR show the camera pattern, as drawn by
       the SDL renderer, at each window size that vid_dev_test scales it to,
-      with the bars in the right places.
+      with the bars in the right places. Copy the first screenshot that shows
+      it at each size to OUTDIR.
 
 The camera pattern has eight horizontal bars, in reverse order in the right
 half. Each bar's colour has one RGB component at 128 and the others at 0 or
@@ -15,7 +16,9 @@ half. Each bar's colour has one RGB component at 128 and the others at 0 or
 draws, is 0 or 255, so the check can't mistake them for the camera's.
 """
 import glob
+import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -123,7 +126,7 @@ def camera_window(shot):
     return (w, h)
 
 
-def check(shot_dir):
+def check(shot_dir, out_dir=None):
     shots = sorted(glob.glob(shot_dir + "/*.png"))
     found = {}
     for shot in shots:
@@ -131,6 +134,9 @@ def check(shot_dir):
         if size and size not in found:
             found[size] = shot
             print(f"{shot} shows the camera pattern at {size[0]}x{size[1]}")
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+                shutil.copy(shot, f"{out_dir}/camera-{size[0]}x{size[1]}.png")
     missing = [f"{w}x{h}" for w, h in SIZES if (w, h) not in found]
     if missing:
         print(f"::error::none of {len(shots)} screenshots shows the camera "
@@ -144,8 +150,8 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == "generate":
         generate(sys.argv[2], int(sys.argv[3]))
         return 0
-    if len(sys.argv) == 3 and sys.argv[1] == "check":
-        return check(sys.argv[2])
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "check":
+        return check(*sys.argv[2:])
     print(__doc__)
     return 2
 

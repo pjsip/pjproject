@@ -832,7 +832,7 @@ jobs:
           cat artifacts/ffmpeg.log
           echo "ffmpeg cannot open the camera as $(id -un), so the camera is used as root"
           produce sudo || { cat artifacts/ffmpeg.log; exit 1; }
-          vid_sudo="sudo -E"
+          vid_sudo=sudo
           echo "VID_SUDO=$vid_sudo" >> $GITHUB_ENV
         fi
         $vid_sudo v4l2-ctl -d /dev/video0 --all
@@ -859,7 +859,8 @@ jobs:
         import -display :99 -window root /tmp/x.png
         echo "DISPLAY=:99" >> $GITHUB_ENV
     - name: vid_dev_test and vid_port_test
-      # Take a screenshot every second for the SDL check below
+      # Take a screenshot every second for the SDL check below. Pass the
+      # environment with env, as sudo-rs on newer runners ignores sudo -E.
       run: |
         mkdir -p artifacts/screenshots
         (n=0; while :; do
@@ -871,13 +872,23 @@ jobs:
         export LSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/tests/sanitizers/lsan.supp"
         status=0
         cd pjmedia/build
-        $VID_SUDO timeout 900 \
+        $VID_SUDO env LSAN_OPTIONS="$LSAN_OPTIONS" DISPLAY=$DISPLAY timeout 900 \
           ../bin/pjmedia-test-`make -s -C ../.. infotarget` --ci-mode --log-no-cache \
           vid_dev_test vid_port_test || status=$?
         kill $shots
         exit $status
     - name: check that SDL drew the camera pattern
-      run: python3 tests/videodev/vid_pattern.py check artifacts/screenshots
+      if: ${{ !cancelled() && hashFiles('artifacts/screenshots/*.png') != '' }}
+      run: |
+        python3 tests/videodev/vid_pattern.py check artifacts/screenshots \
+          artifacts/camera
+    - name: upload the screenshots that show the camera pattern
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ github.job }}-camera-screenshots-${{ github.run_id }}
+        path: artifacts/camera
+        if-no-files-found: ignore
     - name: upload artifacts on failure
       if: ${{ failure() }}
       uses: actions/upload-artifact@v6
