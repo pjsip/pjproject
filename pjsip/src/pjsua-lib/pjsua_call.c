@@ -2047,6 +2047,8 @@ static void rejected_incoming_call_cb(pjsua_call_id call_id,
                                                 uri,
                                                 param.buf_.local_info,
                                                 sizeof(param.buf_.local_info));
+        if (param.local_info.slen < 0)
+            param.local_info.slen = 0;
     }
     if (from_hdr) {
         param.remote_info.ptr = param.buf_.remote_info;
@@ -2055,6 +2057,8 @@ static void rejected_incoming_call_cb(pjsua_call_id call_id,
                                                uri,
                                                param.buf_.remote_info,
                                                sizeof(param.buf_.remote_info));
+        if (param.remote_info.slen < 0)
+            param.remote_info.slen = 0;
     }
 
     if (st_text && st_text->slen) {
