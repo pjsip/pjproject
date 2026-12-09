@@ -934,9 +934,9 @@ static pj_status_t init_endpt()
     return PJ_SUCCESS;
 }
 
-static int tsx_create_and_send_req(void *arg)
+static pj_status_t send_req(const char *uri, pjsip_tx_data **p_tdata)
 {
-    pj_str_t dst_uri = pj_str((char*)arg);
+    pj_str_t dst_uri = pj_str((char*)uri);
     pj_str_t from_uri = pj_str((char*)"<sip:user@host>");
     pjsip_tx_data *tdata;
     pj_status_t status;
@@ -952,11 +952,20 @@ static int tsx_create_and_send_req(void *arg)
     if (status != PJ_SUCCESS)
         return status;
 
+    if (p_tdata)
+        *p_tdata = tdata;
     return PJ_SUCCESS;
+}
+
+static int tsx_create_and_send_req(void *arg)
+{
+    return send_req((const char*)arg, NULL);
 }
 
 static int tsx_send_req_held(void *arg)
 {
+    pjsip_tx_data *tdata;
+    pjsip_transaction *tsx;
     pj_status_t status;
 
     pj_bzero(&held_query, sizeof(held_query));
@@ -964,10 +973,23 @@ static int tsx_send_req_held(void *arg)
     if (status != PJ_SUCCESS)
         return status;
 
-    status = tsx_create_and_send_req(arg);
-    if (status == PJ_SUCCESS && !held_query.cb)
+    status = send_req((const char*)arg, &tdata);
+    if (status != PJ_SUCCESS)
+        return status;
+    if (!held_query.cb)
         return PJ_EBUG;
-    return status;
+
+    /* The held query keeps the request. Grow the transaction's pool past
+     * the caching pool's largest size class, so that it is really freed
+     * with the transaction and ASan sees a request still using it.
+     */
+    tsx = (pjsip_transaction*) tdata->mod_data[pjsip_tsx_layer_instance()->id];
+    if (!tsx)
+        return PJ_EBUG;
+    if (!pj_pool_alloc(tsx->pool, PJTEST_TARGET_RAM_KB < 1024 ?
+                                  72 * 1024 : 128 * 1024))
+        return PJ_ENOMEM;
+    return PJ_SUCCESS;
 }
 
 static pj_bool_t watched_tsx_destroyed;
