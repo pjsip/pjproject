@@ -119,7 +119,7 @@ static pj_status_t watch_on_tx_request(pjsip_tx_data *tdata)
         tx_state.dlg_alive_at_tx = !tx_state.destroyed;
         tx_state.addr_idx = tdata->dest_info.cur_addr;
 
-        /* Past the transaction layer, so it is still sent */
+        /* Past the check of the stateless send, so it is still sent */
         if (tx_state.terminate_on_tx) {
             pjsip_transaction *tsx = (pjsip_transaction*)
                 tdata->mod_data[pjsip_tsx_layer_instance()->id];
@@ -489,7 +489,7 @@ on_error:
  * route set), must live until the request is sent or fails:
  * - an ACK for a 2xx has no transaction, and is still sent;
  * - a request whose transaction is terminated meanwhile is not sent,
- *   unless the transaction layer has already passed it, nor when it is
+ *   unless it is already past the check of the stateless send, nor when it is
  *   resolved while the transaction user is told.
  * ASan also reports the access. As in inv_dec_ref_unlocked_test(), the
  * dialog pool is grown so that its release is a real free.

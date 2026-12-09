@@ -65,9 +65,11 @@ static pj_status_t mod_tsx_layer_stop(void);
 static pj_status_t mod_tsx_layer_unload(void);
 static pj_bool_t   mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata);
 static pj_bool_t   mod_tsx_layer_on_rx_response(pjsip_rx_data *rdata);
-static pj_status_t mod_tsx_layer_on_tx_request(pjsip_tx_data *tdata);
 
-/* The pending request of a terminated transaction, see tsx_set_state() */
+/* The pending request of a terminated transaction, see tsx_set_state().
+ * The layer's mod_data slot holds it in the transaction, and
+ * TSX_CANCELLED_TX in the request.
+ */
 typedef struct cancelled_tx
 {
     PJ_DECL_LIST_MEMBER(struct cancelled_tx);
@@ -98,7 +100,6 @@ static struct mod_tsx_layer
         mod_tsx_layer_unload,           /* unload()                 */
         mod_tsx_layer_on_rx_request,    /* on_rx_request()          */
         mod_tsx_layer_on_rx_response,   /* on_rx_response()         */
-        mod_tsx_layer_on_tx_request,    /* on_tx_request()          */
         NULL
     }
 };
@@ -888,6 +889,7 @@ static pj_status_t mod_tsx_layer_unload(void)
         if (!pj_list_empty(&mod_tsx_layer.cancelled)) {
             ctx = mod_tsx_layer.cancelled.next;
             pj_list_erase(ctx);
+            ctx->tsx->mod_data[mod_tsx_layer.mod.id] = NULL;
         }
         pj_mutex_unlock(mod_tsx_layer.mutex);
 
@@ -919,24 +921,28 @@ static pj_status_t mod_tsx_layer_unload(void)
 }
 
 
-/* Don't send the request of a transaction that has been terminated while
+/* Whether the request is of a transaction that has been terminated while
  * its destination was being resolved: nobody would handle its responses.
+ * Called by the stateless send before it picks a transport (sip_util.c).
  */
-static pj_status_t mod_tsx_layer_on_tx_request(pjsip_tx_data *tdata)
+pj_bool_t pjsip_tsx_layer_is_tx_cancelled(pjsip_tx_data *tdata)
 {
-    pj_status_t status = PJ_SUCCESS;
+    int id = mod_tsx_layer.mod.id;
+    pj_bool_t cancelled;
+
+    if (id < 0)
+        return PJ_FALSE;
 
     /* The transaction marks it from another thread */
     pj_mutex_lock(mod_tsx_layer.mutex);
-    if (tdata->mod_data[mod_tsx_layer.mod.id] == TSX_CANCELLED_TX)
-        status = PJ_ECANCELLED;
+    cancelled = (tdata->mod_data[id] == TSX_CANCELLED_TX);
     pj_mutex_unlock(mod_tsx_layer.mutex);
 
-    if (status != PJ_SUCCESS) {
+    if (cancelled) {
         PJ_LOG(4,(THIS_FILE, "Not sending %s: its transaction has ended",
                   pjsip_tx_data_get_info(tdata)));
     }
-    return status;
+    return cancelled;
 }
 
 
@@ -946,18 +952,16 @@ static pj_status_t mod_tsx_layer_on_tx_request(pjsip_tx_data *tdata)
 static pj_bool_t remove_cancelled_tx(pjsip_tx_data *tdata,
                                      pjsip_transaction *tsx)
 {
-    cancelled_tx *ctx = mod_tsx_layer.cancelled.next;
+    cancelled_tx *ctx = (cancelled_tx*) tsx->mod_data[mod_tsx_layer.mod.id];
 
-    while (ctx != &mod_tsx_layer.cancelled) {
-        if (ctx->tdata == tdata && ctx->tsx == tsx) {
-            pj_list_erase(ctx);
-            if (tdata->mod_data[mod_tsx_layer.mod.id] == TSX_CANCELLED_TX)
-                tdata->mod_data[mod_tsx_layer.mod.id] = NULL;
-            return PJ_TRUE;
-        }
-        ctx = ctx->next;
-    }
-    return PJ_FALSE;
+    if (!ctx || ctx->tdata != tdata)
+        return PJ_FALSE;
+
+    pj_list_erase(ctx);
+    tsx->mod_data[mod_tsx_layer.mod.id] = NULL;
+    if (tdata->mod_data[mod_tsx_layer.mod.id] == TSX_CANCELLED_TX)
+        tdata->mod_data[mod_tsx_layer.mod.id] = NULL;
+    return PJ_TRUE;
 }
 
 
@@ -1616,6 +1620,7 @@ static void tsx_set_state( pjsip_transaction *tsx,
                         TSX_CANCELLED_TX;
                 }
                 pj_list_push_back(&mod_tsx_layer.cancelled, ctx);
+                tsx->mod_data[mod_tsx_layer.mod.id] = ctx;
             }
             pj_mutex_unlock(mod_tsx_layer.mutex);
             tsx->pending_tx = NULL;
@@ -2324,16 +2329,16 @@ static void send_msg_callback( pjsip_send_state *send_state,
      * terminated, and then released by mod_tsx_layer_unload().
      */
     pj_mutex_lock(mod_tsx_layer.mutex);
+    if (mod_tsx_layer.released) {
+        /* Released by mod_tsx_layer_unload(): it may be gone */
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+        *cont = PJ_FALSE;
+        return;
+    }
     if (remove_cancelled_tx(tdata, tsx)) {
         pj_mutex_unlock(mod_tsx_layer.mutex);
         *cont = PJ_FALSE;
         pj_grp_lock_dec_ref(tsx->grp_lock);
-        return;
-    }
-    if (mod_tsx_layer.released) {
-        /* Released by mod_tsx_layer_unload() */
-        pj_mutex_unlock(mod_tsx_layer.mutex);
-        *cont = PJ_FALSE;
         return;
     }
     pj_grp_lock_add_ref(tsx->grp_lock);
@@ -2348,7 +2353,8 @@ static void send_msg_callback( pjsip_send_state *send_state,
         /* Once unloaded, the module id is invalid and the list empty */
         if (mod_tsx_layer.mod.id >= 0) {
             pj_mutex_lock(mod_tsx_layer.mutex);
-            ours = remove_cancelled_tx(tdata, tsx);
+            if (!mod_tsx_layer.released)
+                ours = remove_cancelled_tx(tdata, tsx);
             pj_mutex_unlock(mod_tsx_layer.mutex);
         }
 
