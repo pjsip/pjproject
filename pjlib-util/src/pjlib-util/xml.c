@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -50,6 +50,15 @@ static pj_xml_attr *alloc_attr( pj_pool_t *pool )
     return PJ_POOL_ZALLOC_T(pool, pj_xml_attr);
 }
 
+/* Character at offset off from the current position, or NUL past the end
+ * of the input, so the input doesn't need to be NUL terminated.
+ */
+static char peek_char(const pj_scanner *scanner, pj_size_t off)
+{
+    return ((pj_size_t)(scanner->end - scanner->curptr) > off) ?
+           scanner->curptr[off] : '\0';
+}
+
 /* This is a recursive function! */
 static pj_xml_node *xml_parse_node( pj_pool_t *pool, pj_scanner *scanner,
                                     unsigned rec_level)
@@ -66,16 +75,18 @@ static pj_xml_node *xml_parse_node( pj_pool_t *pool, pj_scanner *scanner,
      * so loop rather than recurse.
      */
     for (;;) {
-        if (*scanner->curptr != '<')
+        if (peek_char(scanner, 0) != '<')
             on_syntax_error(scanner);
 
         /* Handle Processing Instructino (PI) construct (i.e. "<?") */
-        if (*scanner->curptr == '<' && *(scanner->curptr+1) == '?') {
+        if (peek_char(scanner, 0) == '<' && peek_char(scanner, 1) == '?') {
             pj_scan_advance_n(scanner, 2, PJ_FALSE);
             for (;;) {
                 pj_str_t dummy;
                 pj_scan_get_until_ch(scanner, '?', &dummy);
-                if (*scanner->curptr=='?' && *(scanner->curptr+1)=='>') {
+                if (peek_char(scanner, 0) == '?' &&
+                    peek_char(scanner, 1) == '>')
+                {
                     pj_scan_advance_n(scanner, 2, PJ_TRUE);
                     break;
                 } else {
@@ -114,11 +125,11 @@ static pj_xml_node *xml_parse_node( pj_pool_t *pool, pj_scanner *scanner,
     pj_scan_get_until_chr( scanner, " />\t\r\n", &node->name);
 
     /* Get attributes. */
-    while (*scanner->curptr != '>' && *scanner->curptr != '/') {
+    while (peek_char(scanner, 0) != '>' && peek_char(scanner, 0) != '/') {
         pj_xml_attr *attr = alloc_attr(pool);
         
         pj_scan_get_until_chr( scanner, "=> \t\r\n", &attr->name);
-        if (*scanner->curptr == '=') {
+        if (peek_char(scanner, 0) == '=') {
             pj_scan_get_char( scanner );
             pj_scan_get_quotes(scanner, "\"'", "\"'", 2, &attr->value);
             /* remove quote characters */
@@ -129,7 +140,7 @@ static pj_xml_node *xml_parse_node( pj_pool_t *pool, pj_scanner *scanner,
         pj_list_push_back( &node->attr_head, attr );
     }
 
-    if (*scanner->curptr == '/') {
+    if (peek_char(scanner, 0) == '/') {
         pj_scan_get_char(scanner);
         if (pj_scan_get_char(scanner) != '>')
             on_syntax_error(scanner);
@@ -141,8 +152,8 @@ static pj_xml_node *xml_parse_node( pj_pool_t *pool, pj_scanner *scanner,
         on_syntax_error(scanner);
 
     /* Sub nodes. */
-    while (*scanner->curptr == '<' && *(scanner->curptr+1) != '/'
-                                   && *(scanner->curptr+1) != '!')
+    while (peek_char(scanner, 0) == '<' && peek_char(scanner, 1) != '/'
+                                        && peek_char(scanner, 1) != '!')
     {
         pj_xml_node *sub_node = xml_parse_node(pool, scanner, rec_level+1);
         pj_list_push_back( &node->node_head, sub_node );
@@ -154,7 +165,7 @@ static pj_xml_node *xml_parse_node( pj_pool_t *pool, pj_scanner *scanner,
     }
 
     /* CDATA content. */
-    if (*scanner->curptr == '<' && *(scanner->curptr+1) == '!' &&
+    if (peek_char(scanner, 0) == '<' && peek_char(scanner, 1) == '!' &&
         pj_scan_strcmp(scanner, "<![CDATA[", 9) == 0)
     {
         pj_scan_advance_n(scanner, 9, PJ_FALSE);
