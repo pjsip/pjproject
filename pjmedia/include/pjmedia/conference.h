@@ -827,11 +827,16 @@ PJ_DECL(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
  *
  * @param conf          The conference bridge.
  * @param slot          The port index to be removed.
- * @param port          The media port that the caller added to the slot.
+ * @param port          The media port that the caller attached to the slot,
+ *                      with #pjmedia_conf_add_port() or
+ *                      #pjmedia_conf_replace_port().
  *
  * @return              PJ_SUCCESS on success, or PJ_ENOTFOUND if the slot
- *                      is free, holds another port, or the port is already
- *                      being removed.
+ *                      is free, holds another port, the port is already
+ *                      being removed, or a pending
+ *                      #pjmedia_conf_detach_port() or
+ *                      #pjmedia_conf_replace_port() will take the port out
+ *                      of the slot.
  */
 PJ_DECL(pj_status_t) pjmedia_conf_remove_own_port(pjmedia_conf *conf,
                                                   unsigned slot,

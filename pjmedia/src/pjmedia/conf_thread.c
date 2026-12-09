@@ -294,6 +294,8 @@ struct conf_port
                                          * remove it synchronously.        */
     pj_bool_t            removing;      /**< Port is being removed, avoid
                                              queuing connect/disconnect/etc. */
+    unsigned             pending_swaps; /**< Detach/replace ops queued or
+                                             running, protected by mutex.   */
 
     pj_bool_t            is_active_listener;/**< Port was added into
                                              * active_listener[] and must
@@ -578,6 +580,22 @@ static void handle_op_queue(pjmedia_conf *conf)
             pj_assert(!"Invalid sync-op in conference");
             break;
         }
+
+        /* The slot's port is settled again once a detach/replace op has run.
+         * pjmedia_conf_remove_own_port() relies on this to compare the port.
+         */
+        if (type == PJMEDIA_CONF_OP_DETACH_PORT ||
+            type == PJMEDIA_CONF_OP_REPLACE_PORT)
+        {
+            unsigned slot = (type == PJMEDIA_CONF_OP_DETACH_PORT) ?
+                            param.detach_port.port : param.replace_port.port;
+
+            pj_mutex_lock(conf->mutex);
+            if (conf->ports[slot] && conf->ports[slot]->pending_swaps)
+                --conf->ports[slot]->pending_swaps;
+            pj_mutex_unlock(conf->mutex);
+        }
+
         if (conf->cb) {
             pjmedia_conf_op_info info = { 0 };
 
@@ -2348,8 +2366,13 @@ static pj_status_t remove_port(pjmedia_conf *conf,
     pj_mutex_lock(conf->mutex);
 
     conf_port = conf->ports[port];
+
+    /* A queued or running detach/replace op changes the slot's port before
+     * this removal would run, and only the clock thread writes it then.
+     */
     if (own_port &&
-        (!conf_port || conf_port->removing || conf_port->port != own_port))
+        (!conf_port || conf_port->removing || conf_port->pending_swaps ||
+         conf_port->port != own_port))
     {
         pj_mutex_unlock(conf->mutex);
         PJ_LOG(5,(THIS_FILE, "Port %d no longer holds the port to remove",
@@ -2891,6 +2914,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_detach_port( pjmedia_conf *conf,
     ope->type = PJMEDIA_CONF_OP_DETACH_PORT;
     ope->param.detach_port.port = slot;
     pj_list_push_back(conf->op_queue, ope);
+    ++conf->ports[slot]->pending_swaps;
     PJ_LOG(4, (THIS_FILE, "Detach port %d queued", slot));
 
     pj_mutex_unlock(conf->mutex);
@@ -2962,6 +2986,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_replace_port( pjmedia_conf *conf,
     ope->param.replace_port.new_port = strm_port;
     ope->param.replace_port.pool = pool;
     pj_list_push_back(conf->op_queue, ope);
+    ++conf->ports[slot]->pending_swaps;
     PJ_LOG(4, (THIS_FILE, "Replace port %d queued", slot));
 
     pj_mutex_unlock(conf->mutex);
