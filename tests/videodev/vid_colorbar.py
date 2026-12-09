@@ -89,10 +89,21 @@ def find_colorbars(shot):
             x6 = runs[i + 6][2]
             right = x6 + shot.extent(x6, y, 1, 0, 6)
             bar = (right - left + 1) / 6
-            left -= bar
             if any(abs(r[2] - r[1] + COL_STEP - bar) > 2 * COL_STEP
                    for r in runs[i + 1:i + 7]):
                 continue
+            # The places of the white and the black bars must be on the
+            # screen, and the bars must fill at least the middle half of
+            # them, as YUV colours blend at the edges of the bars
+            if (left - bar < -0.5 or right + 1 + bar > shot.w + 0.5 or
+                    any(shot.label(x, y) != 0 for x in
+                        range(round(left - bar * 3 / 4),
+                              round(left - bar / 4))) or
+                    any(shot.label(x, y) != 7 for x in
+                        range(round(right + 1 + bar / 4),
+                              round(right + 1 + bar * 3 / 4)))):
+                continue
+            left -= bar
             tops, bottoms = [], []
             for n in range(1, 7):
                 x = int(left + (n + 0.5) * bar)
