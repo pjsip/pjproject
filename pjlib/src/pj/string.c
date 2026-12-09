@@ -747,6 +747,7 @@ PJ_DEF(pj_bool_t) pj_strieq_ct(const pj_str_t *str1, const pj_str_t *str2)
     pj_size_t i, len;
 
     PJ_ASSERT_RETURN(str1 && str2, PJ_FALSE);
+    PJ_ASSERT_RETURN(str1->slen >= 0 && str2->slen >= 0, PJ_FALSE);
 
     /* The length is not a secret, so bailing out early on a length mismatch
      * leaks nothing about the content.

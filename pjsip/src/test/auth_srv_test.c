@@ -85,6 +85,16 @@ static pj_status_t lookup2(pj_pool_t *pool,
     return lookup(pool, &param->realm, &param->acc_name, cred_info);
 }
 
+/* Applied to the valid response, so that the digest comparison itself is
+ * exercised and not just the length check.
+ */
+enum resp_tweak
+{
+    RESP_AS_IS,
+    RESP_LAST_CHAR,     /* one character changed, same length */
+    RESP_UPPER_CASE,    /* same digest, upper case hex */
+};
+
 static struct test_case
 {
     const char         *title;
@@ -94,31 +104,39 @@ static struct test_case
     const char         *realm;
     const char         *algorithm;      /* NULL: no algorithm parameter */
     const char         *response;       /* NULL: the valid response */
+    enum resp_tweak     tweak;
     pj_bool_t           need_sha256;
     pj_status_t         status;
     int                 code;
 } test_cases[] =
 {
     { "valid response", CRED_PASSWD, PJ_FALSE, USER, REALM, NULL, NULL,
-      PJ_FALSE, PJ_SUCCESS, 200 },
+      RESP_AS_IS, PJ_FALSE, PJ_SUCCESS, 200 },
     { "valid SHA-256 response", CRED_PASSWD, PJ_FALSE, USER, REALM,
-      "SHA-256", NULL, PJ_TRUE, PJ_SUCCESS, 200 },
+      "SHA-256", NULL, RESP_AS_IS, PJ_TRUE, PJ_SUCCESS, 200 },
+    { "valid response, upper case", CRED_PASSWD, PJ_FALSE, USER, REALM, NULL,
+      NULL, RESP_UPPER_CASE, PJ_FALSE, PJ_SUCCESS, 200 },
+    { "one character off", CRED_PASSWD, PJ_FALSE, USER, REALM, NULL, NULL,
+      RESP_LAST_CHAR, PJ_FALSE, PJSIP_EAUTHINVALIDDIGEST, 403 },
+    { "one character off, SHA-256", CRED_PASSWD, PJ_FALSE, USER, REALM,
+      "SHA-256", NULL, RESP_LAST_CHAR, PJ_TRUE, PJSIP_EAUTHINVALIDDIGEST,
+      403 },
     { "wrong response", CRED_PASSWD, PJ_FALSE, USER, REALM, NULL, "0",
-      PJ_FALSE, PJSIP_EAUTHINVALIDDIGEST, 403 },
+      RESP_AS_IS, PJ_FALSE, PJSIP_EAUTHINVALIDDIGEST, 403 },
     { "unknown user", CRED_PASSWD, PJ_FALSE, "bob", REALM, NULL, "0",
-      PJ_FALSE, PJSIP_EAUTHACCNOTFOUND, 403 },
+      RESP_AS_IS, PJ_FALSE, PJSIP_EAUTHACCNOTFOUND, 403 },
     { "realm case", CRED_PASSWD, PJ_FALSE, USER, "EXAMPLE.COM", NULL, "0",
-      PJ_FALSE, PJ_EINVALIDOP, 403 },
+      RESP_AS_IS, PJ_FALSE, PJ_EINVALIDOP, 403 },
     { "username case", CRED_PASSWD, PJ_FALSE, "ALICE", REALM, NULL, "0",
-      PJ_FALSE, PJ_EINVALIDOP, 403 },
+      RESP_AS_IS, PJ_FALSE, PJ_EINVALIDOP, 403 },
     { "MD5 HA1, SHA-256 request", CRED_MD5_HA1, PJ_FALSE, USER, REALM,
-      "SHA-256", "0", PJ_TRUE, PJSIP_EINVALIDALGORITHM, 403 },
+      "SHA-256", "0", RESP_AS_IS, PJ_TRUE, PJSIP_EINVALIDALGORITHM, 403 },
     { "SHA-256 HA1, MD5 request", CRED_SHA256_HA1, PJ_FALSE, USER, REALM,
-      "MD5", "0", PJ_TRUE, PJSIP_EINVALIDALGORITHM, 403 },
+      "MD5", "0", RESP_AS_IS, PJ_TRUE, PJSIP_EINVALIDALGORITHM, 403 },
     { "unknown algorithm", CRED_PASSWD, PJ_FALSE, USER, REALM, "FOO", "0",
-      PJ_FALSE, PJSIP_EINVALIDALGORITHM, 401 },
+      RESP_AS_IS, PJ_FALSE, PJSIP_EINVALIDALGORITHM, 401 },
     { "unknown algorithm, proxy", CRED_PASSWD, PJ_TRUE, USER, REALM, "FOO",
-      "0", PJ_FALSE, PJSIP_EINVALIDALGORITHM, 407 },
+      "0", RESP_AS_IS, PJ_FALSE, PJSIP_EINVALIDALGORITHM, 407 },
 };
 
 static int run_case(pj_pool_t *pool, const struct test_case *tc)
@@ -165,6 +183,19 @@ static int run_case(pj_pool_t *pool, const struct test_case *tc)
                                                   &s_uri, &s_realm, &cred,
                                                   &s_method, alg_type),
                         tc->title, return -30);
+
+        if (tc->tweak == RESP_LAST_CHAR) {
+            char *last = &response.ptr[response.slen - 1];
+
+            *last = (*last == '0')? '1' : '0';
+        } else if (tc->tweak == RESP_UPPER_CASE) {
+            pj_ssize_t i;
+
+            for (i=0; i<response.slen; ++i) {
+                response.ptr[i] =
+                    (char)pj_toupper((unsigned char)response.ptr[i]);
+            }
+        }
     }
 
     msg_buf = (char*)pj_pool_alloc(pool, msg_size);
