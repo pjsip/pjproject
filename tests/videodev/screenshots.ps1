@@ -45,6 +45,9 @@ public static class TopWindows
 $Dir = (New-Item -ItemType Directory -Force $Dir).FullName
 $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
 $format = [System.Drawing.Imaging.PixelFormat]::Format24bppRgb
+# Saved under this name first, so that stopping the script mid-save leaves
+# no partial BMP for the check
+$part = Join-Path $Dir 'screenshot.part'
 for ($n = 0; ; $n++) {
     if ($Process) {
         $pids = @(Get-Process -Name $Process -ErrorAction SilentlyContinue |
@@ -56,9 +59,9 @@ for ($n = 0; ; $n++) {
     $bmp = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height, $format
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path $Dir ('{0:d3}.bmp' -f $n)),
-              [System.Drawing.Imaging.ImageFormat]::Bmp)
+    $bmp.Save($part, [System.Drawing.Imaging.ImageFormat]::Bmp)
     $g.Dispose()
     $bmp.Dispose()
+    Move-Item $part (Join-Path $Dir ('{0:d3}.bmp' -f $n))
     Start-Sleep 1
 }
