@@ -2057,8 +2057,15 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg, pjsip_rx_data *rdata )
         }
     }
 
-    /* Update CSeq. */
-    dlg->remote.cseq = rdata->msg_info.cseq->cseq;
+    /* Update CSeq. ACK and CANCEL carry the CSeq number of the request
+     * they acknowledge or cancel (RFC 3261 Section 12.2.1.1), so they
+     * must not change it.
+     */
+    if (rdata->msg_info.msg->line.req.method.id != PJSIP_ACK_METHOD &&
+        rdata->msg_info.msg->line.req.method.id != PJSIP_CANCEL_METHOD)
+    {
+        dlg->remote.cseq = rdata->msg_info.cseq->cseq;
+    }
 
     /* Update To tag if necessary.
      * This only happens if UAS sends a new request before answering
