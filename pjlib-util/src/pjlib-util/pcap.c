@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -21,6 +21,7 @@
 #include <pj/errno.h>
 #include <pj/file_io.h>
 #include <pj/log.h>
+#include <pj/math.h>
 #include <pj/pool.h>
 #include <pj/sock.h>
 #include <pj/string.h>
@@ -186,12 +187,20 @@ static pj_status_t read_file(pj_pcap_file *file,
     return PJ_SUCCESS;
 }
 
+/* Read rather than seek, so that pipes can be read too */
 static pj_status_t skip(pj_oshandle_t fd, pj_off_t bytes)
 {
-    pj_status_t status;
-    status = pj_file_setpos(fd, bytes, PJ_SEEK_CUR);
-    if (status != PJ_SUCCESS)
-        return status; 
+    char buf[1024];
+
+    while (bytes > 0) {
+        pj_ssize_t sz = (pj_ssize_t)PJ_MIN(bytes, (pj_off_t)sizeof(buf));
+        pj_status_t status = pj_file_read(fd, buf, &sz);
+        if (status != PJ_SUCCESS)
+            return status;
+        if (sz == 0)
+            return PJ_EEOF;
+        bytes -= sz;
+    }
     return PJ_SUCCESS;
 }
 
@@ -273,8 +282,7 @@ PJ_DEF(pj_status_t) pj_pcap_read_udp_with_timestamp(
         rec_incl = tmp.rec.incl_len;
 
         /* Record length is unvalidated file data, check it before parsing.
-         * Too long is rejected rather than skipped, as seeking by such a
-         * length may overflow pj_off_t.
+         * A record longer than libpcap allows means a corrupt file.
          */
         if (rec_incl > MAX_REC_LEN) {
             TRACE_((file->obj_name, "Invalid record length %u", rec_incl));
@@ -437,8 +445,14 @@ PJ_DEF(pj_status_t) pj_pcap_read_udp_with_timestamp(
         /* Check that we've read all the packets */
         //PJ_ASSERT_RETURN(sz_read == rec_incl, PJ_EBUG);
 
-        /* Skip trailer */
-        SKIP_PKT();
+        /* Skip trailer, a capture that ends inside it still has the
+         * packet.
+         */
+        if (rec_incl > sz_read) {
+            status = skip(file->fd, rec_incl - sz_read);
+            if (status != PJ_SUCCESS && status != PJ_EEOF)
+                return status;
+        }
 
         return PJ_SUCCESS;
     }

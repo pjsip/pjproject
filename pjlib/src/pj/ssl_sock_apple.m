@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2020 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2019-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,6 +32,15 @@
 
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 #define SSL_SOCK_IMP_USE_OWN_NETWORK
+
+#include "TargetConditionals.h"
+
+/* On iOS, the certificate info has no SubjectAltName to match the server
+ * name against, so the backend keeps verifying it.
+ */
+#if TARGET_OS_IPHONE
+#   define SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+#endif
 
 #include "ssl_sock_imp_common.h"
 #include "ssl_sock_imp_common.c"
@@ -424,6 +433,7 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
     SecIdentityRef identity = NULL;
     OSStatus err;
     pj_status_t status;
+    const char *import_name;
 
     /* Init */
     *p_identity = NULL;
@@ -466,6 +476,7 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
         }
         
 #if TARGET_OS_IPHONE
+        import_name = "SecPKCS12Import";
         err = SecPKCS12Import(cert_data, options, &items);
 #else
         {
@@ -474,10 +485,11 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
                                                kSecFormatX509Cert/* DER */};
             SecExternalItemType ext_type = kSecItemTypeCertificate;
             SecItemImportExportKeyParameters key_params;
-    
+
             pj_bzero(&key_params, sizeof(key_params));
             key_params.version = SEC_KEY_IMPORT_EXPORT_PARAMS_VERSION;
             key_params.passphrase = password;
+            import_name = "SecItemImport";
 
             for (i = 0; i < (CFIndex)PJ_ARRAY_SIZE(ext_format); i++) {
                 items = NULL;
@@ -495,7 +507,7 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
             CFRelease(password);
         CFRelease(cert_data);
         if (err != noErr || !items) {
-            return pj_status_from_err(assock, "SecItemImport", err);
+            return pj_status_from_err(assock, import_name, err);
         }
     
         count = CFArrayGetCount(items);
@@ -612,6 +624,36 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
         err = SecTrustSetAnchorCertificatesOnly(trust, true);
         if (err != noErr)
             pj_status_from_err(assock, "SetAnchorCertsOnly", err);
+    }
+
+    /* The server name is verified by the common code, if requested. On
+     * iOS, it is verified here instead, whenever it is set: an IP address
+     * is not given to the backend, so set it in the policy explicitly.
+     */
+    if (trust && !assock->base.is_server) {
+        CFStringRef name = NULL;
+
+#ifdef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+        if (assock->base.param.server_name.slen) {
+            name = CFStringCreateWithBytes(NULL,
+                        (const UInt8 *)assock->base.param.server_name.ptr,
+                        assock->base.param.server_name.slen,
+                        kCFStringEncodingUTF8, false);
+        }
+        if (!assock->base.param.server_name.slen || name)
+#endif
+        {
+            SecPolicyRef policy = SecPolicyCreateSSL(true, name);
+
+            if (policy) {
+                err = SecTrustSetPolicies(trust, policy);
+                CFRelease(policy);
+                if (err != noErr)
+                    pj_status_from_err(assock, "SetPolicies", err);
+            }
+        }
+        if (name)
+            CFRelease(name);
     }
 
     result = SecTrustEvaluateWithError(trust, &error);

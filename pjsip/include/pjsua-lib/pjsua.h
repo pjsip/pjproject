@@ -1696,6 +1696,17 @@ typedef struct pjsua_callback
      * See also on_call_replace_request2() callback for the version
      * with \a pjsua_call_setting in the argument list.
      *
+     * The library does not check whether the sender is authorized to
+     * replace the call (RFC 3891 Section 3), as a user agent normally
+     * does not authenticate incoming requests (that is usually done by
+     * the SIP server). Application that needs this check should implement
+     * it in this callback, e.g. based on the P-Asserted-Identity (RFC 3325)
+     * of a request received from a trusted SIP server, and reject the
+     * request when the check fails. If neither this callback nor
+     * on_call_replace_request2() is implemented, the replacement is
+     * accepted without this check. A request to replace a call that is
+     * being hung up is declined with 603 without calling this callback.
+     *
      * @param call_id       The call ID to be replaced.
      * @param rdata         The incoming INVITE request to replace the call.
      * @param st_code       Status code to be set by application. Application
@@ -1710,6 +1721,8 @@ typedef struct pjsua_callback
     /**
      * Notify application about incoming INVITE with Replaces header.
      * Application may reject the request by setting non-2xx code.
+     * See also on_call_replace_request() about checking that the sender
+     * is authorized to replace the call.
      *
      * @param call_id       The call ID to be replaced.
      * @param rdata         The incoming INVITE request to replace the call.
@@ -1900,7 +1913,12 @@ typedef struct pjsua_callback
      * Notify application when registration or unregistration has been
      * initiated. Note that this only notifies the initial registration
      * and unregistration. Once registration session is active, subsequent
-     * refresh will not cause this callback to be called.
+     * refresh will not cause this callback to be called. Each reported
+     * start is followed by \a on_reg_state() for that REGISTER or for a
+     * newer one, unless the account is deleted or its registration
+     * client is destroyed first. An un-REGISTER the account sends only
+     * to tear the registration down before destroying it is not
+     * reported.
      *
      * @param acc_id        The account ID.
      * @param renew         Non-zero for registration and zero for
@@ -1910,7 +1928,11 @@ typedef struct pjsua_callback
 
     /**
      * This is the alternative version of the \a on_reg_started() callback with
-     * \a pjsua_reg_info argument.
+     * \a pjsua_reg_info argument. Each reported start is followed by
+     * \a on_reg_state2() for that REGISTER or for a newer one, unless
+     * the account is deleted or its registration client is destroyed
+     * first; an un-REGISTER the account sends only to tear the
+     * registration down before destroying it is not reported.
      *
      * @param acc_id        The account ID.
      * @param info          The registration info.
@@ -2279,10 +2301,10 @@ typedef struct pjsua_callback
     pjsua_med_tp_state_cb on_call_media_transport_state;
 
     /**
-     * This callback is called to report error in ICE media transport.
-     * Currently it is used to report TURN Refresh error.
+     * This callback is called to report error in ICE media transport,
+     * i.e: TURN Refresh failure or STUN keep-alive failure.
      *
-     * @param index     Transport index.
+     * @param index     The call ID.
      * @param op        Operation which trigger the failure.
      * @param status    Error status.
      * @param param     Additional info about the event. Currently this will
@@ -3217,7 +3239,9 @@ PJ_DECL(pj_status_t) pjsua_start(void);
  * server, terminate presense subscription, and hangup active calls), however,
  * this function will do all of these if it finds there are active sessions
  * that need to be terminated. This function will approximately block for
- * one second to wait for replies from remote.
+ * one second to wait for replies from remote. If another thread is creating
+ * the media of a call and waiting for the STUN server, it also waits for that
+ * to end (the STUN query takes up to two seconds; at most 10 seconds).
  *
  * Application.may safely call this function more than once if it doesn't
  * keep track of it's state.
@@ -6784,6 +6808,17 @@ PJ_DECL(pj_status_t) pjsua_enum_calls(pjsua_call_id ids[],
 
 /**
  * Make outgoing call to the specified URI using the specified account.
+ * If the call is hung up, its account deleted or its IP address changed, or
+ * the library destroyed, while the media of the call waits for the STUN
+ * server, this returns PJ_ECANCELLED. Before that, on_call_state() may
+ * already have reported the call disconnected, for a call ID this function
+ * doesn't return.
+ *
+ * Until the call has its INVITE session, i.e. while its media is being
+ * created, waiting for the STUN server or for the ICE candidates,
+ * pjsua_enum_calls() and pjsua_call_hangup_all() skip the call, and the call
+ * functions that need the session, e.g. pjsua_call_send_request(),
+ * pjsua_call_xfer() or pjsua_call_send_im(), return PJ_EINVALIDOP for it.
  *
  * @param acc_id        The account to be used.
  * @param dst_uri       URI to be put in the To header (normally is the same
@@ -7121,6 +7156,14 @@ PJ_DECL(pj_status_t) pjsua_call_send_ack(pjsua_call_id call_id,
  * and would like to check if there are any free slots remaining, it can
  * query the number of free slots using the APIs:
  * pjsua_call_get_max_count()-pjsua_call_get_count()
+ *
+ * If the call can't be locked in time because the media of the call, or of
+ * another call during an IP change, is being created and waits for the
+ * STUN server, this function returns PJ_SUCCESS and the call is hung up as
+ * above once it can be, from another thread. A wait of the call itself
+ * ends for the hangup, apart from a running STUN query (up to two
+ * seconds) and the wait of an incoming call not answered yet; another
+ * call's wait goes on, up to the STUN timeout.
  *
  * Note that on_call_tsx_state() will not be called when using this API.
  *

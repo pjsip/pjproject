@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2009-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2009-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,6 +20,8 @@
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_event.h>
 #include <pjsip/sip_transaction.h>
+#include <pj/except.h>
+#include <pj/limits.h>
 #include <pj/log.h>
 #include <pj/math.h>
 #include <pj/os.h>
@@ -30,6 +32,10 @@
 
 /* Constant of Session Timers */
 #define ABS_MIN_SE                  90  /* Absolute Min-SE, in seconds      */
+/* Maximum timer delay: keeps it, added to the current tick count, within
+ * a 32-bit signed long.
+ */
+#define MAX_TIMER_DELAY             0x3FFFFFFF
 #define REFRESHER_EXPIRE_TIMER_ID   2   /* Refresher expire timer id        */ 
 
 /* String definitions */
@@ -232,16 +238,32 @@ static pjsip_min_se_hdr* min_se_hdr_shallow_clone(
 
 
 /*
+ * Parse a delta-seconds value, rejecting values above PJ_MAXINT32.
+ */
+static unsigned parse_delta_seconds(pj_scanner *scanner)
+{
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_str_t token;
+    unsigned long value;
+
+    pj_scan_get(scanner, &pc->pjsip_DIGIT_SPEC, &token);
+    if (pj_strtoul3(&token, &value, 10) != PJ_SUCCESS ||
+        value > PJ_MAXINT32)
+    {
+        PJ_THROW(PJSIP_EINVAL_ERR_EXCEPTION);
+    }
+
+    return (unsigned)value;
+}
+
+/*
  * Parse Session-Expires header.
  */
 static pjsip_hdr *parse_hdr_se(pjsip_parse_ctx *ctx)
 {
     pjsip_sess_expires_hdr *hdr = pjsip_sess_expires_hdr_create(ctx->pool);
-    const pjsip_parser_const_t *pc = pjsip_parser_const();
-    pj_str_t token;
 
-    pj_scan_get(ctx->scanner, &pc->pjsip_DIGIT_SPEC, &token);
-    hdr->sess_expires = pj_strtoul(&token);
+    hdr->sess_expires = parse_delta_seconds(ctx->scanner);
 
     while (*ctx->scanner->curptr == ';') {
         pj_str_t pname, pvalue;
@@ -268,11 +290,8 @@ static pjsip_hdr *parse_hdr_se(pjsip_parse_ctx *ctx)
 static pjsip_hdr *parse_hdr_min_se(pjsip_parse_ctx *ctx)
 {
     pjsip_min_se_hdr *hdr = pjsip_min_se_hdr_create(ctx->pool);
-    const pjsip_parser_const_t *pc = pjsip_parser_const();
-    pj_str_t token;
 
-    pj_scan_get(ctx->scanner, &pc->pjsip_DIGIT_SPEC, &token);
-    hdr->min_se = pj_strtoul(&token);
+    hdr->min_se = parse_delta_seconds(ctx->scanner);
 
     while (*ctx->scanner->curptr == ';') {
         pj_str_t pname, pvalue;
@@ -480,6 +499,7 @@ static void start_timer(pjsip_inv_session *inv)
     const pj_str_t UPDATE = { "UPDATE", 6 };
     pjsip_timer *timer = inv->timer;
     pj_time_val delay = {0};
+    unsigned se = PJ_MIN(timer->setting.sess_expires, MAX_TIMER_DELAY);
 
     pj_assert(inv->timer->active == PJ_TRUE);
 
@@ -508,21 +528,20 @@ static void start_timer(pjsip_inv_session *inv)
                             inv,                            /* user data */
                             timer_cb);                      /* callback */
 
-        delay.sec = timer->setting.sess_expires;
+        delay.sec = se;
         /* Schedule the timer */
         pjsip_endpt_schedule_timer(inv->dlg->endpt, &timer->expire_timer, 
                                    &delay);
 
         /* Next refresh, the delay is half of session expire */
-        delay.sec = timer->setting.sess_expires / 2;
+        delay.sec = se / 2;
     } else {
         /* Send BYE if no refresh received until this timer fired, delay
          * is the minimum of 32 seconds and one third of the session interval
          * before session expiration.
          */
-        delay.sec = timer->setting.sess_expires - 
-                    timer->setting.sess_expires/3;
-        delay.sec = PJ_MAX((long)timer->setting.sess_expires-32, delay.sec);
+        delay.sec = se - se/3;
+        delay.sec = PJ_MAX((long)se-32, delay.sec);
     }
 
     /* Schedule the timer */
@@ -1215,14 +1234,21 @@ PJ_DEF(pj_status_t) pjsip_timer_update_resp(pjsip_inv_session *inv,
                 } else {
                     unsigned i;
                     for (i = 0; i < req_hdr->count; ++i) {
-                        if (pj_stricmp(&req_hdr->values[i], &STR_TIMER)) {
+                        if (!pj_stricmp(&req_hdr->values[i], &STR_TIMER)) {
                             req_hdr_has_timer = PJ_TRUE;
                             break;
                         }
                     }
                 }
-                if (!req_hdr_has_timer)
+                if (!req_hdr_has_timer) {
+                    /* No room left, add 'timer' in a new Require header */
+                    if (req_hdr->count >= PJ_ARRAY_SIZE(req_hdr->values)) {
+                        req_hdr = pjsip_require_hdr_create(tdata->pool);
+                        PJ_ASSERT_RETURN(req_hdr, PJ_ENOMEM);
+                        pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)req_hdr);
+                    }
                     req_hdr->values[req_hdr->count++] = STR_TIMER;
+                }
             }
             
             /* Finally, start timer. */

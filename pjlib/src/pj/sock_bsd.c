@@ -317,7 +317,12 @@ PJ_DEF(int) pj_inet_aton(const pj_str_t *cp, pj_in_addr *inp)
 #   if !defined(PJ_SOCK_HAS_INET_PTON) || PJ_SOCK_HAS_INET_PTON == 0
 #       error "PJ_SOCK_HAS_INET_ADDR=0 requires PJ_SOCK_HAS_INET_PTON"
 #   endif
-    return inet_pton(AF_INET, tempaddr, inp) == 1;
+    /* Zephyr's inet_pton() zeroes the output before it fails on a name */
+    if (inet_pton(AF_INET, tempaddr, inp) != 1) {
+        inp->s_addr = PJ_INADDR_NONE;
+        return 0;
+    }
+    return 1;
 #else
     inp->s_addr = inet_addr(tempaddr);
     return inp->s_addr == PJ_INADDR_NONE ? 0 : 1;
@@ -379,7 +384,8 @@ PJ_DEF(pj_status_t) pj_inet_pton(int af, const pj_str_t *src, void *dst)
 
         sock_addr.addr.sa_family = (pj_uint16_t)af;
         rc = WSAStringToAddress(
-                PJ_STRING_TO_NATIVE(tempaddr,wtempaddr,sizeof(wtempaddr)), 
+                PJ_STRING_TO_NATIVE(tempaddr, wtempaddr,
+                                    PJ_ARRAY_SIZE(wtempaddr)),
                 af, NULL, (LPSOCKADDR)&sock_addr, &addr_len);
         if (rc != 0) {
             /* If you get rc 130022 Invalid argument (WSAEINVAL) with IPv6,
@@ -619,7 +625,8 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 #endif
 
     *sock = socket(af, type, proto);
-    TRACE_((THIS_FILE, "Created new socket of type %d: %ld", type, *sock));
+    TRACE_((THIS_FILE, "Created new socket of type %d: %ld", type,
+            (long)*sock));
     if (*sock == PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
@@ -658,13 +665,24 @@ PJ_DEF(pj_status_t) pj_sock_bind( pj_sock_t sock,
                                   const pj_sockaddr_t *addr,
                                   int len)
 {
+    const struct sockaddr *sa = (const struct sockaddr*)addr;
+    pj_sockaddr copy;
+
     PJ_CHECK_STACK();
 
     PJ_ASSERT_RETURN(addr && len >= (int)sizeof(struct sockaddr_in), PJ_EINVAL);
 
     CHECK_ADDR_LEN(addr, len);
 
-    if (bind(sock, (struct sockaddr*)addr, len) != 0)
+    /* Zephyr's bind() writes the port it picks for port 0 back into the
+     * address, so give it a copy to keep ours const. Larger addresses,
+     * such as a Unix-domain one, are passed through as before.
+     */
+    if (len <= (int)sizeof(copy)) {
+        pj_memcpy(&copy, addr, len);
+        sa = (const struct sockaddr*)&copy;
+    }
+    if (bind(sock, (struct sockaddr*)sa, len) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -883,8 +901,9 @@ PJ_DEF(pj_status_t) pj_sock_setsockopt( pj_sock_t sock,
                      (const char*)optval, optlen);
 #else
     status = setsockopt(sock, level, optname, (const char*)optval, optlen);
-    TRACE_((THIS_FILE, "setsockopt %ld level:%d name:%d val:%d(%d)->%d", sock,
-            level, optname, *((const char *)optval), optlen, status));
+    TRACE_((THIS_FILE, "setsockopt %ld level:%d name:%d val:%d(%d)->%d",
+            (long)sock, level, optname, *((const char *)optval), optlen,
+            status));
 #endif
 
     if (status != 0)

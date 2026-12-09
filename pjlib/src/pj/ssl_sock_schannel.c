@@ -241,6 +241,15 @@ static pj_str_t sch_err_print(pj_status_t e, char *msg, pj_size_t max)
     while (len > 0 && (msg[len-1] == '\r' || msg[len-1] == '\n'))
         msg[--len] = 0;
 
+    /* FormatMessageA() returns 0 and leaves msg untouched when the
+     * message does not fit.
+     */
+    if (len == 0) {
+        int n = pj_ansi_snprintf(msg, max, "Schannel error 0x%08x",
+                                 (unsigned)ss);
+        len = (n < 1 || n >= (int)max) ? (DWORD)(max - 1) : (DWORD)n;
+    }
+
     pj_strset(&pjstr, msg, len);
 
     return pjstr;
@@ -1043,8 +1052,11 @@ static pj_status_t init_creds(pj_ssl_sock_t* ssock)
         creds.paCred = &sch_ssock->cert_ctx;
     }
 
-    /* Verification */
+    /* Verification. The server name is verified by the common code, if
+     * requested.
+     */
     if (!ssock->is_server) {
+        creds.dwFlags |= SCH_CRED_NO_SERVERNAME_CHECK;
         if (ssock->param.verify_peer)
             creds.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION |
                              SCH_CRED_REVOCATION_CHECK_CHAIN;
@@ -1139,8 +1151,11 @@ static pj_status_t init_creds_old(pj_ssl_sock_t* ssock)
         creds.paCred = &sch_ssock->cert_ctx;
     }
 
-    /* Verification */
+    /* Verification. The server name is verified by the common code, if
+     * requested.
+     */
     if (!ssock->is_server) {
+        creds.dwFlags |= SCH_CRED_NO_SERVERNAME_CHECK;
         if (ssock->param.verify_peer)
             creds.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION |
                              SCH_CRED_REVOCATION_CHECK_CHAIN;
@@ -1206,7 +1221,7 @@ static void verify_remote_cert(pj_ssl_sock_t* ssock)
 
     if (err == CERT_TRUST_NO_ERROR) {
         ssock->verify_status = PJ_SUCCESS;
-        return;
+        goto on_return;
     }
 
     if (err & CERT_TRUST_IS_NOT_TIME_VALID)

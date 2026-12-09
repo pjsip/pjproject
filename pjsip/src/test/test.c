@@ -124,8 +124,12 @@ static pj_status_t init_report(void)
                      "pjsip-static-bench-%s-%s.htm", PJ_OS_NAME, PJ_CC_NAME);
 
     status = pj_file_open(NULL, tmp, PJ_O_WRONLY, &fd_report);
-    if (status != PJ_SUCCESS)
-        return status;
+    if (status != PJ_SUCCESS) {
+        /* No file system, say: run without the report */
+        PJ_PERROR(3,(THIS_FILE, status, "Report file %s not created", tmp));
+        fd_report = NULL;
+        return PJ_SUCCESS;
+    }
 
     /* Title */
     len = pj_ansi_snprintf(buf, sizeof(buf),
@@ -137,7 +141,8 @@ static pj_status_t init_report(void)
                                "\n", 
                                PJ_VERSION,
                                (PJ_DEBUG ? "Debug" : "Release"));
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Title */
@@ -145,13 +150,15 @@ static pj_status_t init_report(void)
                                "<H1>PJSIP %s (%s) - Static Benchmark</H1>\n", 
                                PJ_VERSION,
                                (PJ_DEBUG ? "Debug" : "Release"));
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
     len = pj_ansi_snprintf(buf, sizeof(buf), 
                                "<P>Below is the benchmark result generated "
                                "by <b>test-pjsip</b> program. The program "
                                "is single-threaded only.</P>\n");
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Write table heading */
@@ -161,7 +168,8 @@ static pj_status_t init_report(void)
                                "      <TD bgColor=\"aqua\" align=\"center\">Value</TD>\n"
                                "      <TD bgColor=\"aqua\" align=\"center\">Description</TD>\n"
                                "  </TR>\n");
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Write version */
@@ -174,7 +182,8 @@ static pj_status_t init_report(void)
 
     /* Write timestamp */
     pj_gettimeofday(&timestamp);
-    report_ival("timestamp", timestamp.sec, "", "System timestamp of the test");
+    report_ival("timestamp", (int)timestamp.sec, "",
+                "System timestamp of the test");
 
 
     /* Write time of day */
@@ -213,7 +222,8 @@ void report_sval(const char *name, const char* value, const char *valname,
                                "      <TD>%s</TD>\n"
                                "  </TR>\n",
                                name, value, valname, desc);
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 }
 
 
@@ -228,7 +238,8 @@ void report_ival(const char *name, int value, const char *valname,
                                "      <TD>%s</TD>\n"
                                "  </TR>\n",
                                name, value, valname, desc);
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 }
 
@@ -396,6 +407,10 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, txdata_test, 0);
 #endif
 
+#if INCLUDE_AUTH_SRV_TEST
+    UT_ADD_TEST(&test_app.ut_app, auth_srv_test, 0);
+#endif
+
 #if INCLUDE_DLG_CORE_TEST
     UT_ADD_TEST(&test_app.ut_app, dlg_core_test, 0);
     /* Exclusive, as it changes the resolver */
@@ -428,9 +443,30 @@ int test_main(int argc, char *argv[])
 #endif
 
 #if INCLUDE_TSX_TEST
-    PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1, &tp),
-                    NULL, goto on_return);
-    tsx_test[tsx_test_cnt].port = tp->local_name.port;
+    {
+        /* Two UDP transports, the target being the one the manager does
+         * not send from: a datagram whose source and destination endpoints
+         * are the same does not arrive on every platform (Zephyr drops it)
+         */
+        pjsip_transport *tp2, *sender;
+        pj_sockaddr_in rem;
+
+        PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1,
+                                                     &tp),
+                        NULL, goto on_return);
+        PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1,
+                                                     &tp2),
+                        NULL, goto on_return);
+        pj_sockaddr_in_init(&rem, &tp->local_name.host,
+                            (pj_uint16_t)tp->local_name.port);
+        PJ_TEST_SUCCESS(rc=pjsip_endpt_acquire_transport(endpt,
+                                                         PJSIP_TRANSPORT_UDP,
+                                                         &rem, sizeof(rem),
+                                                         NULL, &sender),
+                        NULL, goto on_return);
+        pjsip_transport_dec_ref(sender);
+        tsx_test[tsx_test_cnt].port = (sender == tp ? tp2 : tp)->local_name.port;
+    }
     tsx_test[tsx_test_cnt].tp_type = "udp";
     tsx_test[tsx_test_cnt].type = PJSIP_TRANSPORT_UDP;
     ++tsx_test_cnt;
@@ -468,6 +504,11 @@ int test_main(int argc, char *argv[])
 #if INCLUDE_UDP_TEST
     /* Transport tests share same testing codes which are not reentrant */
     UT_ADD_TEST(&test_app.ut_app, transport_udp_test, 0);
+#if PJ_HAS_THREADS
+    /* Exclusive, as it polls the endpoint and floods its transport */
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_restart_test,
+                PJ_TEST_EXCLUSIVE);
+#endif
 #endif
 
 #if INCLUDE_TCP_TEST
@@ -500,6 +541,10 @@ int test_main(int argc, char *argv[])
                 PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
     UT_ADD_TEST(&test_app.ut_app, pjsua_late_sdp_offer_test,
                 PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#if PJ_HAS_THREADS
+    UT_ADD_TEST(&test_app.ut_app, pjsua_stun_wait_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#endif
 #endif
 
 #if INCLUDE_PJSUA_ACC_TEST

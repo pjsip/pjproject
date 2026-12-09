@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1050,9 +1050,12 @@ PJ_DEF(pj_status_t) pjsip_process_route_set(pjsip_tx_data *tdata,
         target_uri = new_request_uri = tdata->msg->line.req.uri;
     }
 
-    /* Fill up the destination host/port from the URI. */
-    status = pjsip_get_dest_info(target_uri, new_request_uri, tdata->pool,
-                                 dest_info);
+    /* Fill up the destination host/port from the URI. Pass the original
+     * Request-URI: a strict route must not bypass the switch to secure
+     * transport for a sips Request-URI (RFC 5630 section 5.1.1).
+     */
+    status = pjsip_get_dest_info(target_uri, tdata->msg->line.req.uri,
+                                 tdata->pool, dest_info);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -1064,7 +1067,8 @@ PJ_DEF(pj_status_t) pjsip_process_route_set(pjsip_tx_data *tdata,
         pjsip_transport_type_e tp_type = PJSIP_TRANSPORT_UNSPECIFIED;
 
         if (tdata->tp_sel.type == PJSIP_TPSELECTOR_TRANSPORT)
-            tp_type = tdata->tp_sel.u.transport->key.type;
+            tp_type = (pjsip_transport_type_e)
+                      tdata->tp_sel.u.transport->key.type;
         else if (tdata->tp_sel.type == PJSIP_TPSELECTOR_LISTENER)
             tp_type = tdata->tp_sel.u.listener->type;
 
@@ -1735,8 +1739,12 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_raw_to_uri(pjsip_endpoint *endpt,
     }
 
     /* Copy data (note: data_len may be zero!) */
-    tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
-    tdata->buf.end = tdata->buf.start + data_len + 1;
+    if (tdata->buf.start == NULL ||
+        (pj_size_t)(tdata->buf.end - tdata->buf.start) <= data_len)
+    {
+        tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
+        tdata->buf.end = tdata->buf.start + data_len + 1;
+    }
     if (data_len)
         pj_memcpy(tdata->buf.start, raw_data, data_len);
     tdata->buf.cur = tdata->buf.start + data_len;

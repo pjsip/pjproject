@@ -589,7 +589,7 @@ static pj_status_t io_write(pj_ssl_sock_t *ssock, circ_buf_t *cb,
 static int openssl_init_count;
 
 /* OpenSSL application data index */
-static int sslsock_idx;
+static int sslsock_idx = -1;
 
 /* Client TLS session cache for session resumption. TLS 1.3 delivers the
  * resumption ticket via a NewSessionTicket message after the handshake, so it
@@ -1043,26 +1043,20 @@ static pj_status_t init_ossl_lock()
 
 #endif
 
-/* Initialize OpenSSL */
-static pj_status_t init_openssl(void)
+/* pj_shutdown() clears the error strings and runs the cleanups registered
+ * by the initialization, so let it run again after the next pj_init().
+ */
+static void reset_openssl_init(void)
+{
+    openssl_init_count = 0;
+}
+
+/* Initialize OpenSSL, called by init_openssl() in the critical section */
+static pj_status_t init_openssl_locked(void)
 {
     pj_status_t status;
 
-    if (openssl_init_count == 1)
-        return PJ_SUCCESS;
-
-    /* Use count as a simple state: 0=not started, -1=in progress, 1=done.
-     * This prevents a race where a concurrent caller sees count=1 (done)
-     * while initialization is still in progress.
-     */
-    if (openssl_init_count == -1) {
-        /* Another thread is initializing. Spin briefly. */
-        int retry;
-        for (retry = 0; retry < 100 && openssl_init_count == -1; ++retry)
-            pj_thread_sleep(10);
-        return (openssl_init_count == 1) ? PJ_SUCCESS : PJ_EBUSY;
-    }
-
+    /* State: 0=not started, -1=in progress, 1=done */
     openssl_init_count = -1;
 
     PJ_LOG(4, (THIS_FILE, "OpenSSL version : %ld", OPENSSL_VERSION_NUMBER));
@@ -1262,10 +1256,15 @@ static pj_status_t init_openssl(void)
         SSL_CTX_free(ctx);
     }
 
-    /* Create OpenSSL application data index for SSL socket */
-    sslsock_idx = SSL_get_ex_new_index(0, "SSL socket", NULL, NULL, NULL);
+    /* Create OpenSSL application data index for SSL socket. OpenSSL keeps
+     * it across pj_shutdown(), so it is created once.
+     */
+    if (sslsock_idx == -1)
+        sslsock_idx = SSL_get_ex_new_index(0, "SSL socket", NULL, NULL,
+                                           NULL);
     if (sslsock_idx == -1) {
-        status = STATUS_FROM_SSL_ERR2("Init", NULL, -1, ERR_get_error(), 0);
+        status = STATUS_FROM_SSL_ERR2("Init", NULL, -1,
+                                      (int)ERR_get_error(), 0);
         PJ_LOG(1,(THIS_FILE,
                "Fatal error: failed to get application data index for "
                "SSL socket"));
@@ -1309,7 +1308,34 @@ static pj_status_t init_openssl(void)
     status = PJ_SUCCESS;
 #endif
 
+    if (pj_atexit(&reset_openssl_init) != PJ_SUCCESS) {
+        PJ_LOG(2, (THIS_FILE, "Warning! Unable to register OpenSSL init "
+                   "reset, SSL will not reinitialize after pj_shutdown()"));
+    }
+
     openssl_init_count = 1;
+    return status;
+}
+
+/* Initialize OpenSSL. The init state and the data it guards are only
+ * accessed in the critical section, so concurrent first calls neither run
+ * the initialization twice nor see it half done.
+ */
+static pj_status_t init_openssl(void)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    pj_enter_critical_section();
+    if (openssl_init_count == -1) {
+        /* Re-entered by this thread during initialization, e.g. from a
+         * log writer.
+         */
+        status = PJ_EBUSY;
+    } else if (openssl_init_count != 1) {
+        status = init_openssl_locked();
+    }
+    pj_leave_critical_section();
+
     return status;
 }
 
@@ -2474,14 +2500,12 @@ static void ssl_reset_sock_state(pj_ssl_sock_t *ssock)
 
 static void ssl_ciphers_populate()
 {
-    if (ssl_cipher_num == 0 || ssl_curves_num == 0) {
-        pj_status_t status = init_openssl();
-        if (status != PJ_SUCCESS) {
-            PJ_PERROR(1, ("ossl", status, "Failed to initialize OpenSSL"));
-            return;
-        }
-        shutdown_openssl();
+    pj_status_t status = init_openssl();
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(1, ("ossl", status, "Failed to initialize OpenSSL"));
+        return;
     }
+    shutdown_openssl();
 }
 
 static pj_ssl_cipher ssl_get_cipher(pj_ssl_sock_t *ssock)
@@ -2598,13 +2622,13 @@ static pj_status_t set_curves_list(pj_ssl_sock_t *ssock)
     }
 
     if( SSL_is_server(ossock->ossl_ssl) ) {
-        ret = SSL_set1_curves(ossock->ossl_ssl, curves,
-                              ssock->param.curves_num);
+        ret = (int)SSL_set1_curves(ossock->ossl_ssl, curves,
+                                   ssock->param.curves_num);
         if (ret < 1)
             return GET_SSL_STATUS(ssock);
     } else {
-        ret = SSL_CTX_set1_curves(ossock->ossl_ctx, curves,
-                                  ssock->param.curves_num);
+        ret = (int)SSL_CTX_set1_curves(ossock->ossl_ctx, curves,
+                                       ssock->param.curves_num);
         if (ret < 1)
             return GET_SSL_STATUS(ssock);
     }
@@ -2623,11 +2647,11 @@ static pj_status_t set_sigalgs(pj_ssl_sock_t *ssock)
     if (ssock->param.sigalgs.ptr && ssock->param.sigalgs.slen) {
 #if !USING_BORINGSSL
         if (ssock->is_server) {
-            ret = SSL_set1_client_sigalgs_list(ossock->ossl_ssl,
-                                               ssock->param.sigalgs.ptr);
+            ret = (int)SSL_set1_client_sigalgs_list(ossock->ossl_ssl,
+                                                    ssock->param.sigalgs.ptr);
         } else {
-            ret = SSL_set1_sigalgs_list(ossock->ossl_ssl,
-                                        ssock->param.sigalgs.ptr);
+            ret = (int)SSL_set1_sigalgs_list(ossock->ossl_ssl,
+                                             ssock->param.sigalgs.ptr);
         }
 #else
         ret = SSL_set1_sigalgs_list(ossock->ossl_ssl,
@@ -2689,6 +2713,17 @@ static pj_bool_t parse_ossl_asn1_time(pj_time_val *tv, pj_bool_t *gmt,
     utc = ASN1_STRING_type(tm) == V_ASN1_UTCTIME;
     p = (char*)M_ASN1_STRING_data(tm);
     len = M_ASN1_STRING_length(tm);
+
+    /* A UTCTime holds at least "YYMMDDHHMMZ" and a GeneralizedTime at least
+     * "YYYYMMDDHHMMZ". OpenSSL keeps the raw ASN.1 bytes without checking the
+     * time format, so a crafted peer certificate can present a shorter field;
+     * reject it rather than read before the buffer or past its end below.
+     */
+    if ((int)len < (utc ? 11 : 13)) {
+        pj_bzero(tv, sizeof(*tv));
+        *gmt = PJ_FALSE;
+        return PJ_FALSE;
+    }
     end = p + len - 1;
 
     /* GMT */
@@ -2716,15 +2751,15 @@ static pj_bool_t parse_ossl_asn1_time(pj_time_val *tv, pj_bool_t *gmt,
     }
 
     /* encode parts to pj_time_val */
-    pt.year = parts[0];
+    pt.year = (int)parts[0];
     if (utc)
         pt.year += (pt.year < 50)? 2000:1900;
-    pt.mon = parts[1] - 1;
-    pt.day = parts[2];
-    pt.hour = parts[3];
-    pt.min = parts[4];
-    pt.sec = parts[5];
-    pt.msec = parts[6];
+    pt.mon = (int)(parts[1] - 1);
+    pt.day = (int)parts[2];
+    pt.hour = (int)parts[3];
+    pt.min = (int)parts[4];
+    pt.sec = (int)parts[5];
+    pt.msec = (int)parts[6];
 
     pj_time_encode(&pt, tv);
 
@@ -2811,7 +2846,7 @@ static void get_cert_info(pj_pool_t *pool, pj_ssl_cert_info *ci, X509 *x,
     pj_bzero(ci, sizeof(pj_ssl_cert_info));
 
     /* Version */
-    ci->version = X509_get_version(x) + 1;
+    ci->version = (unsigned)(X509_get_version(x) + 1);
 
     /* Issuer */
     pj_strdup2(pool, &ci->issuer.info, buf);

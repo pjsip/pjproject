@@ -956,7 +956,7 @@ void print_call(const char *title,
     /* Dump invite sesion info. */
 
     dlg = (inv? inv->dlg: call->async_call.dlg);
-    len = pjsip_hdr_print_on(dlg->remote.info, userinfo, sizeof(userinfo));
+    len = pjsip_hdr_print_on(dlg->remote.info, userinfo, sizeof(userinfo)-1);
     if (len < 0)
         pj_ansi_strxcpy(userinfo, "<--uri too long-->", sizeof(userinfo));
     else
@@ -997,7 +997,7 @@ PJ_DEF(pj_status_t) pjsua_call_dump( pjsua_call_id call_id,
                      PJ_EINVAL);
     PJ_ASSERT_RETURN(maxlen > 3, PJ_ETOOSMALL);
 
-    status = acquire_call("pjsua_call_dump()", call_id, &call, &dlg);
+    status = acquire_call_dlg("pjsua_call_dump()", call_id, &call, &dlg);
     if (status != PJ_SUCCESS)
         return status;
 

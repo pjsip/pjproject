@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -783,13 +783,15 @@ static int parallel_recv_test(const pj_ioqueue_cfg *cfg)
     pj_ioqueue_callback cb;
     enum {
         ASYNC_CNT = 16,
+        /* Polling threads: one per operation, where there is room for them */
+        THREAD_CNT = PJTEST_RAM_SCALE(160, 4, ASYNC_CNT),
         PKT_SIZE = 16,
         SEND_DELAY_MSECS = 250,
         TIMEOUT_SECS = (SEND_DELAY_MSECS*ASYNC_CNT/1000)+2,
     };
     typedef int packet_t;
-    pj_thread_t *threads[ASYNC_CNT];
-    parallel_thread_data thread_datas[ASYNC_CNT], threads_total;
+    pj_thread_t *threads[THREAD_CNT];
+    parallel_thread_data thread_datas[THREAD_CNT], threads_total;
     pj_ioqueue_op_key_t recv_ops[ASYNC_CNT];
     parallel_recv_data recv_datas[ASYNC_CNT];
     unsigned i, async_send = 0, recv_packet_count = 0;
@@ -800,6 +802,8 @@ static int parallel_recv_test(const pj_ioqueue_cfg *cfg)
         app_perror("Unable to create pool", PJ_ENOMEM);
         return -1100;
     }
+    pj_bzero(threads, sizeof(threads));
+    pj_bzero(thread_datas, sizeof(thread_datas));
 
     CHECK(-1110, app_socketpair(pj_AF_INET(), pj_SOCK_STREAM(), 0,
           &ssock, &csock));
@@ -821,8 +825,7 @@ static int parallel_recv_test(const pj_ioqueue_cfg *cfg)
     }
 
     /* spawn polling threads */
-    pj_bzero(thread_datas, sizeof(thread_datas));
-    for (i=0; i<ASYNC_CNT; ++i) {
+    for (i=0; i<THREAD_CNT; ++i) {
         parallel_thread_data *arg = &thread_datas[i];
         arg->ioqueue = ioqueue;
         arg->id = i;
@@ -856,15 +859,16 @@ static int parallel_recv_test(const pj_ioqueue_cfg *cfg)
     }
 
     /* Signal threads that it's done */
-    for (i=0; i<ASYNC_CNT; ++i) {
+    for (i=0; i<THREAD_CNT; ++i) {
         parallel_thread_data *arg = &thread_datas[i];
         arg->quit_flag = 1;
     }
 
     /* Wait until all threads quits */
-    for (i=0; i<ASYNC_CNT; ++i) {
+    for (i=0; i<THREAD_CNT; ++i) {
         CHECK(-1170, pj_thread_join(threads[i]));
         CHECK(-1180, pj_thread_destroy(threads[i]));
+        threads[i] = NULL;
     }
 
     /* Display thread statistics */
@@ -873,7 +877,7 @@ static int parallel_recv_test(const pj_ioqueue_cfg *cfg)
     PJ_LOG(3,(THIS_FILE, "      Thread Wakeups Events  Errors"));
     PJ_LOG(3,(THIS_FILE, "      ============================="));
     pj_bzero(&threads_total, sizeof(threads_total));
-    for (i=0; i<ASYNC_CNT; ++i) {
+    for (i=0; i<THREAD_CNT; ++i) {
         parallel_thread_data *arg = &thread_datas[i];
 
         threads_total.wakeup_cnt += arg->wakeup_cnt;
@@ -909,6 +913,15 @@ static int parallel_recv_test(const pj_ioqueue_cfg *cfg)
         PJ_LOG(3,(THIS_FILE, "....success"));
 
 on_return:
+    /* On failure, the threads created so far still poll the ioqueue */
+    for (i=0; i<THREAD_CNT; ++i)
+        thread_datas[i].quit_flag = 1;
+    for (i=0; i<THREAD_CNT; ++i) {
+        if (threads[i]) {
+            pj_thread_join(threads[i]);
+            pj_thread_destroy(threads[i]);
+        }
+    }
     if (skey)
         pj_ioqueue_unregister(skey);
     if (csock != PJ_INVALID_SOCKET)
@@ -1179,6 +1192,233 @@ on_error:
     return -1;
 }
 
+
+#define TEST_SELECT_READ_FAIRNESS \
+    (PJ_IOQUEUE_MAX_HANDLES > PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL)
+#define TEST_SELECT_MIXED_FAIRNESS \
+    (!PJ_IOQUEUE_FAST_TRACK && PJ_IOQUEUE_MAX_HANDLES > 1 && \
+     PJ_IOQUEUE_MAX_HANDLES >= PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL)
+
+#if PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_SELECT && \
+    (TEST_SELECT_READ_FAIRNESS || TEST_SELECT_MIXED_FAIRNESS)
+
+typedef struct fair_poll_socket
+{
+    pj_sock_t fd;
+    pj_ioqueue_key_t *key;
+    pj_ioqueue_op_key_t read_op;
+    pj_status_t rearm_status;
+    unsigned reads, writes;
+    char data;
+} fair_poll_socket;
+
+static void fair_poll_read(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
+                           pj_ssize_t bytes_read)
+{
+    fair_poll_socket *sock = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
+    pj_ssize_t size = sizeof(sock->data);
+
+    if (bytes_read == sizeof(sock->data))
+        ++sock->reads;
+    sock->rearm_status = pj_ioqueue_recv(key, op_key, &sock->data, &size,
+                                         PJ_IOQUEUE_ALWAYS_ASYNC);
+}
+
+static void fair_poll_write(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
+                            pj_ssize_t bytes_written)
+{
+    fair_poll_socket *sock = (fair_poll_socket*)pj_ioqueue_get_user_data(key);
+
+    PJ_UNUSED_ARG(op_key);
+    if (bytes_written == sizeof(sock->data))
+        ++sock->writes;
+}
+
+static pj_bool_t fair_poll_wait_readable(const fair_poll_socket *sockets,
+                                         int socket_count, unsigned packets)
+{
+    const pj_time_val wait = {2, 0};
+    pj_time_val deadline;
+    int i;
+
+    if (pj_gettickcount(&deadline) != PJ_SUCCESS)
+        return PJ_FALSE;
+    PJ_TIME_VAL_ADD(deadline, wait);
+
+    for (i = 0; i < socket_count; ++i) {
+        pj_fd_set_t read_fds;
+        pj_time_val now, timeout = deadline;
+
+        if (sockets[i].reads == packets)
+            continue;
+        if (pj_gettickcount(&now) != PJ_SUCCESS)
+            return PJ_FALSE;
+        PJ_TIME_VAL_SUB(timeout, now);
+        if (timeout.sec < 0)
+            return PJ_FALSE;
+
+        PJ_FD_ZERO(&read_fds);
+        PJ_FD_SET(sockets[i].fd, &read_fds);
+        if (pj_sock_select((int)(sockets[i].fd + 1), &read_fds, NULL, NULL,
+                           &timeout) != 1) {
+            return PJ_FALSE;
+        }
+    }
+    return PJ_TRUE;
+}
+
+static int fair_poll_test(const pj_ioqueue_cfg *cfg, pj_bool_t mixed_events)
+{
+    enum { POLL_BUDGET = PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL };
+    enum { MAX_SOCKETS = POLL_BUDGET + 1, PACKETS = 2 };
+    const pj_bool_t single_event = mixed_events && POLL_BUDGET == 1;
+    const int socket_count = mixed_events && !single_event ?
+                             POLL_BUDGET : MAX_SOCKETS;
+    const int poll_count = single_event ? PACKETS + 1 : PACKETS;
+    const int duplex_socket = single_event ? 0 : socket_count - 1;
+    const pj_str_t loopback = pj_str("127.0.0.1");
+    const pj_time_val poll_timeout = {0, 100};
+    pj_pool_t *pool = pj_pool_create(mem, "fair_poll", 4096, 4096, NULL);
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_sock_t sender = PJ_INVALID_SOCKET;
+    pj_sock_t receiver = PJ_INVALID_SOCKET;
+    fair_poll_socket *sockets;
+    pj_sockaddr_in sender_address;
+    int sender_address_size = sizeof(sender_address);
+    pj_ioqueue_op_key_t write_ops[PACKETS];
+    const char write_data = 0;
+    pj_ioqueue_callback callback;
+    int i, packet, result = -1;
+
+    if (!pool)
+        return result;
+
+    sockets = (fair_poll_socket*)pj_pool_calloc(pool, socket_count,
+                                                sizeof(*sockets));
+    if (!sockets || pj_ioqueue_create2(pool, socket_count, cfg, &ioqueue) !=
+                    PJ_SUCCESS)
+        goto cleanup;
+
+    if (pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sender) != PJ_SUCCESS)
+        goto cleanup;
+
+    if (mixed_events &&
+        (pj_sockaddr_in_init(&sender_address, &loopback, 0) != PJ_SUCCESS ||
+         pj_sock_bind(sender, &sender_address, sender_address_size) !=
+         PJ_SUCCESS ||
+         pj_sock_getsockname(sender, &sender_address, &sender_address_size) !=
+         PJ_SUCCESS)) {
+        goto cleanup;
+    }
+
+    pj_bzero(&callback, sizeof(callback));
+    callback.on_read_complete = &fair_poll_read;
+    callback.on_write_complete = &fair_poll_write;
+
+    for (i = 0; i < socket_count; ++i) {
+        pj_sockaddr_in address;
+        pj_ioqueue_key_t *key;
+        int address_size = sizeof(address);
+        fair_poll_socket *sock = &sockets[i];
+        pj_ssize_t size = sizeof(sock->data);
+
+        if (pj_sockaddr_in_init(&address, &loopback, 0) != PJ_SUCCESS ||
+            pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &receiver) !=
+            PJ_SUCCESS ||
+            pj_sock_bind(receiver, &address, address_size) != PJ_SUCCESS ||
+            pj_sock_getsockname(receiver, &address, &address_size) !=
+            PJ_SUCCESS ||
+            pj_ioqueue_register_sock(pool, ioqueue, receiver, sock, &callback,
+                                     &key) != PJ_SUCCESS) {
+            goto cleanup;
+        }
+
+        sock->fd = receiver;
+        sock->key = key;
+        receiver = PJ_INVALID_SOCKET;
+        pj_ioqueue_op_key_init(&sock->read_op, sizeof(sock->read_op));
+        sock->rearm_status = pj_ioqueue_recv(sock->key, &sock->read_op,
+                                             &sock->data, &size,
+                                             PJ_IOQUEUE_ALWAYS_ASYNC);
+        if (sock->rearm_status != PJ_EPENDING)
+            goto cleanup;
+
+        /* Keep the same sockets ready even after the first poll. */
+        for (packet = 0; packet < PACKETS; ++packet) {
+            size = sizeof(sock->data);
+            if (pj_sock_sendto(sender, &sock->data, &size, 0, &address,
+                               address_size) != PJ_SUCCESS) {
+                goto cleanup;
+            }
+        }
+    }
+
+    if (mixed_events) {
+        /* At budget one, start with the duplex socket to verify that the
+         * scans also reach the next key after resuming the duplex read.
+         */
+        for (packet = 0; packet < PACKETS; ++packet) {
+            pj_ssize_t size = sizeof(write_data);
+
+            pj_ioqueue_op_key_init(&write_ops[packet], sizeof(write_ops[0]));
+            if (pj_ioqueue_sendto(sockets[duplex_socket].key,
+                                  &write_ops[packet], &write_data, &size, 0,
+                                  &sender_address, sender_address_size) !=
+                PJ_EPENDING) {
+                goto cleanup;
+            }
+        }
+    }
+
+    for (i = 0; i < poll_count; ++i) {
+        int polled;
+
+        if (!fair_poll_wait_readable(sockets, socket_count, PACKETS)) {
+            PJ_LOG(1, (THIS_FILE, "test datagrams did not arrive"));
+            goto cleanup;
+        }
+        polled = pj_ioqueue_poll(ioqueue, &poll_timeout);
+        if (polled != POLL_BUDGET) {
+            PJ_LOG(1, (THIS_FILE, "expected %d events, got %d",
+                       POLL_BUDGET, polled));
+            goto cleanup;
+        }
+    }
+
+    for (i = 0; i < socket_count; ++i) {
+        if (sockets[i].reads == 0 || sockets[i].rearm_status != PJ_EPENDING) {
+            PJ_LOG(1, (THIS_FILE, "%s: ready socket %d of %d not serviced",
+                       mixed_events ? "mixed" : "read-only",
+                       i + 1, socket_count));
+            goto cleanup;
+        }
+    }
+    if (mixed_events && sockets[duplex_socket].writes == 0) {
+        PJ_LOG(1, (THIS_FILE, "ready socket %d did not complete a write",
+                   duplex_socket + 1));
+        goto cleanup;
+    }
+    result = 0;
+
+cleanup:
+    if (receiver != PJ_INVALID_SOCKET)
+        pj_sock_close(receiver);
+    if (sender != PJ_INVALID_SOCKET)
+        pj_sock_close(sender);
+    if (sockets) {
+        for (i = 0; i < socket_count; ++i) {
+            if (sockets[i].key)
+                pj_ioqueue_unregister(sockets[i].key);
+        }
+    }
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return result;
+}
+
+#endif
+
 static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
 {
     int status;
@@ -1202,6 +1442,17 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
         return status;
     }
     PJ_LOG(3, (THIS_FILE, "....unregister test ok"));
+
+#if PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_SELECT
+#   if TEST_SELECT_READ_FAIRNESS
+    if ((status = fair_poll_test(cfg, PJ_FALSE)) != 0)
+        return status;
+#   endif
+#   if TEST_SELECT_MIXED_FAIRNESS
+    if ((status = fair_poll_test(cfg, PJ_TRUE)) != 0)
+        return status;
+#   endif
+#endif
 
     if ((status=many_handles_test(cfg)) != 0) {
         return status;

@@ -22,6 +22,7 @@
 #include <pjmedia.h>
 #include <pjlib.h>
 #include <pjmedia-codec/config.h>
+#include "../../../pjlib/src/pjlib-test/test_profile.h"
 
 #if defined(PJ_EXCLUDE_BENCHMARK_TESTS) && (PJ_EXCLUDE_BENCHMARK_TESTS==1)
 #   define WITH_BENCHMARK           0
@@ -37,12 +38,23 @@
 #endif
 #define HAS_SDP_NEG_TEST        1
 #define HAS_SDP_ATTR_TEST       1
-#define HAS_JBUF_TEST           1
+/* Zephyr: the test app mounts no file system, which the jitter buffer
+ * test's data and the codec vectors come from
+ */
+#if defined(__ZEPHYR__)
+#   define HAS_JBUF_TEST        0
+#   define HAS_CODEC_VECTOR_TEST 0
+#else
+#   define HAS_JBUF_TEST        1
+#   define HAS_CODEC_VECTOR_TEST 1
+#endif
 #define HAS_MIPS_TEST           WITH_BENCHMARK
-#define HAS_CODEC_VECTOR_TEST   1
 #define HAS_OPUS_FMTP_TEST      PJMEDIA_HAS_OPUS_CODEC
+#define HAS_OPUS_PARSE_TEST     PJMEDIA_HAS_OPUS_CODEC
 #define HAS_TONE_DETECTOR_TEST  1
-#define HAS_TXT_STREAM_TEST     1
+/* The text stream paces its RTP with a clock thread */
+#define HAS_TXT_STREAM_TEST     PJ_HAS_THREADS
+#define HAS_AUDIO_STREAM_TEST   1
 #define HAS_TRANSPORT_SRTP_TEST (PJMEDIA_HAS_SRTP && \
                                  PJMEDIA_SRTP_CHECK_ROC_ON_RESTART)
 
@@ -56,16 +68,19 @@ int sdp_attr_test(void);
 int mips_test(void);
 int codec_test_vectors(void);
 int codec_opus_fmtp_test(void);
+int codec_opus_parse_test(void);
 int vid_codec_test(void);
 int vid_dev_test(void);
 int vid_port_test(void);
 int vid_conf_test(void);
 int tone_detector_test(void);
 int txt_stream_test(void);
+int audio_stream_test(void);
 int transport_srtp_test(void);
 
 extern pj_pool_factory *mem;
 void app_perror(pj_status_t status, const char *title);
+pj_status_t flush_media_events(pj_pool_t *pool);
 
 int test_main(int argc, char *argv[]);
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013-2014 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -211,7 +211,7 @@ static void dispatch_sync_on_main_queue(void (^block)(void))
     if ([UIApplication sharedApplication].applicationState ==
         UIApplicationStateBackground)
     {
-        return;
+        goto on_return;
     }
 
 #if ALLOW_DELAYED_INITIALIZATION
@@ -222,20 +222,21 @@ static void dispatch_sync_on_main_queue(void (^block)(void))
                   "success": "failed");
         }
         
-        return;
+        goto on_return;
     }
 #endif
 
     if (![EAGLContext setCurrentContext:stream->ogl_context]) {
         /* Failed to set context */
-        return;
+        goto on_return;
     }
     
     pjmedia_vid_dev_opengl_draw(stream->gl_buf, stream->vid_size.w, stream->vid_size.h,
                                 stream->render_buf);
 
     [stream->ogl_context presentRenderbuffer:GL_RENDERBUFFER];
-    
+
+on_return:
     stream->is_rendering = PJ_FALSE;
 }
 

@@ -212,6 +212,8 @@ case $target in
         AC_DEFINE(PJ_WIN32,1)
         AC_DEFINE(PJ_WIN32_WINNT,0x0501)
         AC_DEFINE(WIN32_LEAN_AND_MEAN)
+        dnl # BCryptGenRandom() for pj_csrand_bytes()
+        AC_CHECK_LIB(bcrypt,puts)
         case $target in
             *_64-w64-mingw* )
             AC_DEFINE(PJ_WIN64,1)
@@ -344,6 +346,23 @@ case $target in
 esac
 
 AC_CHECK_FUNC(localtime_r,[AC_DEFINE(PJ_HAS_LOCALTIME_R,1)])
+
+dnl # OS secure random generators for pj_csrand_bytes()
+AC_MSG_CHECKING([for getrandom()])
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <sys/random.h>]],
+                                [[char b[4];
+                                  return (int)getrandom(b, sizeof(b), 0);]])],
+               [AC_DEFINE(PJ_HAS_GETRANDOM,1)
+                AC_MSG_RESULT(yes)],
+               [AC_MSG_RESULT(no)])
+AC_MSG_CHECKING([for arc4random_buf()])
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <stdlib.h>]],
+                                [[char b[4];
+                                  arc4random_buf(b, sizeof(b));
+                                  return b[0];]])],
+               [AC_DEFINE(PJ_HAS_ARC4RANDOM_BUF,1)
+                AC_MSG_RESULT(yes)],
+               [AC_MSG_RESULT(no)])
 
 AC_MSG_RESULT([Setting PJ_OS_NAME to $target])
 AC_DEFINE_UNQUOTED(PJ_OS_NAME,["$target"])
@@ -2151,14 +2170,10 @@ AC_ARG_WITH(mbedtls,
 )
 
 dnl # Remember an explicit --disable-ssl before the cross-compile default
-dnl # below overwrites enable_ssl, so the two cannot be confused later.
-dnl #
-dnl # The Darwin probe deliberately keys off this rather than off enable_ssl:
-dnl # the cross-compile default exists to stop a cross build picking up *host*
-dnl # OpenSSL/GnuTLS/MbedTLS installations, whereas Secure Transport is a
-dnl # system framework on the target with nothing to detect on the host. So a
-dnl # cross build still probes for it; only an explicit --disable-ssl suppresses
-dnl # it.
+dnl # below overwrites enable_ssl, so the two cannot be confused later. That
+dnl # default only keeps *host* SSL installations out of a cross build; it must
+dnl # not conflict with an Apple backend, which is a system framework on the
+dnl # target, nor suppress the hint pointing to one.
 ac_ssl_disabled_by_user=$enable_ssl
 
 dnl # Do not use default SSL installation if we are cross-compiling
@@ -2171,66 +2186,103 @@ AC_SUBST(ac_no_ssl)
 AC_SUBST(ac_ssl_has_aes_gcm,0)
 AC_SUBST(ac_ssl_backend)
 
+dnl # The Apple SSL backends are opt-in: a bare configure never selects one.
+dnl # A requested backend that cannot be provided stops configure, rather than
+dnl # falling through to a build without TLS.
 AC_ARG_ENABLE(darwin-ssl,
-    AS_HELP_STRING([--disable-darwin-ssl], [Exclude Darwin SSL (default: autodetect)]),
-    [
-        if test "$enable_darwin_ssl" = "no"; then
-            AC_MSG_RESULT([Checking if Darwin SSL support is disabled... yes])
-        fi
-    ],
-    [
-        case $target in
-            *darwin*)
-              if test "x$ac_ssl_disabled_by_user" = "xno"; then
-                AC_MSG_RESULT([Checking if Darwin SSL is available... skipped (--disable-ssl)])
-              elif test "x$with_gnutls" != "xno" -a "x$with_gnutls" != "x"; then
-                AC_MSG_RESULT([Checking if Darwin SSL is available... skipped (--with-gnutls)])
-              elif test "x$with_mbedtls" != "xno" -a "x$with_mbedtls" != "x"; then
-                AC_MSG_RESULT([Checking if Darwin SSL is available... skipped (--with-mbedtls)])
-              else
-                SAVED_CFLAGS="$CFLAGS"
-dnl # The probe replaces CFLAGS rather than inheriting them, deliberately.
-dnl # Several flags a caller may pass decide the answer rather than describe
-dnl # the target: -w and -Wno-deprecated-declarations suppress the deprecation
-dnl # this probe trips over, and a deployment target predating the deprecation
-dnl # (-m*-version-min=, or a triple carrying one) does the same. Inheriting
-dnl # any of them would let an unrelated flag choose the TLS backend.
-                CFLAGS="-Werror"
-                SAVED_LIBS="$LIBS"
-
-                LIBS="-framework Security"
-                AC_COMPILE_IFELSE(
-                    [
-                        AC_LANG_PROGRAM([
-                            [#include <Security/SecureTransport.h>]],
-                            [if (__builtin_available(macOS 10.12, iOS 10.0, *)) {
-                                SSLContextRef ssl_ctx = NULL;
-                                SSLReHandshake(ssl_ctx);
-                            }])
-                    ],
-                    [ac_ssl_backend=darwin],
-                )
-
-                CFLAGS="$SAVED_CFLAGS"
-                LIBS="$SAVED_LIBS"
-                    if test "x$ac_ssl_backend" = "xdarwin"; then
-                    AC_DEFINE(PJ_HAS_SSL_SOCK, 1)
-                    AC_DEFINE(PJ_SSL_SOCK_IMP, PJ_SSL_SOCK_IMP_DARWIN)
-                    LIBS="$LIBS -framework Security"
-                    AC_MSG_RESULT([Checking if Darwin SSL is available... yes])
-                    else
-                        AC_MSG_RESULT([Checking if Darwin SSL is available... no])
-                fi
-              fi
-            ;;
-        esac
-    ]
+    AS_HELP_STRING([--enable-darwin-ssl],
+        [Use the Darwin SSL backend (Secure Transport, deprecated by Apple)
+            on macOS/iOS (default: no)]),
+    [],
+    [enable_darwin_ssl=no]
 )
+
+AC_ARG_ENABLE(apple-ssl,
+    AS_HELP_STRING([--enable-apple-ssl],
+        [Use the Apple SSL backend (Network framework) on macOS/iOS.
+            Requires the select ioqueue (default: no)]),
+    [],
+    [enable_apple_ssl=no]
+)
+
+ac_apple_ssl=
+if test "x$enable_darwin_ssl" != "xno"; then
+    ac_apple_ssl=darwin
+fi
+if test "x$enable_apple_ssl" != "xno"; then
+    if test "x$ac_apple_ssl" != "x"; then
+        AC_MSG_ERROR([--enable-darwin-ssl and --enable-apple-ssl cannot be used together])
+    fi
+    ac_apple_ssl=apple
+fi
+
+if test "x$ac_apple_ssl" != "x"; then
+    case $target in
+        *darwin*)
+        ;;
+        *)
+            AC_MSG_ERROR([--enable-$ac_apple_ssl-ssl requires a macOS or iOS target])
+        ;;
+    esac
+    if test "x$ac_ssl_disabled_by_user" = "xno"; then
+        AC_MSG_ERROR([--enable-$ac_apple_ssl-ssl cannot be used with --disable-ssl])
+    fi
+    if test "x$with_gnutls" != "xno"; then
+        AC_MSG_ERROR([--enable-$ac_apple_ssl-ssl cannot be used with --with-gnutls])
+    fi
+    if test "x$with_mbedtls" != "xno"; then
+        AC_MSG_ERROR([--enable-$ac_apple_ssl-ssl cannot be used with --with-mbedtls])
+    fi
+    if test "$ac_apple_ssl" = "apple" -a "x$enable_kqueue" = "xyes"; then
+        AC_MSG_ERROR([--enable-apple-ssl cannot be used with --enable-kqueue: only the select ioqueue polls the Network framework events])
+    fi
+
+    SAVED_CFLAGS="$CFLAGS"
+    SAVED_LIBS="$LIBS"
+    CFLAGS="$CFLAGS -Wno-deprecated-declarations"
+    if test "$ac_apple_ssl" = "darwin"; then
+        AC_MSG_CHECKING([for the Darwin SSL backend (Secure Transport)])
+        ac_apple_ssl_libs="-framework Security"
+        LIBS="$LIBS $ac_apple_ssl_libs"
+        AC_LINK_IFELSE(
+            [AC_LANG_PROGRAM([[#include <Security/SecureTransport.h>]],
+                [[SSLContextRef ctx = SSLCreateContext(NULL, kSSLClientSide,
+                                                       kSSLStreamType);
+                  (void)ctx;]])],
+            [ac_ssl_backend=darwin]
+        )
+    else
+        AC_MSG_CHECKING([for the Apple SSL backend (Network framework)])
+        ac_apple_ssl_libs="-framework Network -framework Security -framework Foundation"
+        LIBS="$LIBS $ac_apple_ssl_libs"
+        AC_LINK_IFELSE(
+            [AC_LANG_PROGRAM([[#include <Network/Network.h>]],
+                [[nw_protocol_options_t opt = nw_tls_create_options();
+                  (void)opt;]])],
+            [ac_ssl_backend=apple]
+        )
+    fi
+    CFLAGS="$SAVED_CFLAGS"
+    LIBS="$SAVED_LIBS"
+
+    if test "x$ac_ssl_backend" = "x"; then
+        AC_MSG_RESULT(no)
+        AC_MSG_ERROR([--enable-$ac_apple_ssl-ssl was given, but the backend's framework could not be linked; see config.log])
+    fi
+    AC_MSG_RESULT(yes)
+    AC_DEFINE(PJ_HAS_SSL_SOCK, 1)
+    if test "$ac_ssl_backend" = "darwin"; then
+        AC_DEFINE(PJ_SSL_SOCK_IMP, PJ_SSL_SOCK_IMP_DARWIN)
+    else
+        AC_DEFINE(PJ_SSL_SOCK_IMP, PJ_SSL_SOCK_IMP_APPLE)
+    fi
+    LIBS="$LIBS $ac_apple_ssl_libs"
+fi
 
 AC_ARG_ENABLE(ssl,
     AS_HELP_STRING([--disable-ssl], [Exclude SSL support the build (default: autodetect)]),
     [
-        if test "$enable_ssl" = "no"; then
+        if test "$enable_ssl" = "no" -a "x$ac_ssl_backend" = "x"; then
             [ac_no_ssl=1]
             AC_MSG_RESULT([Checking if SSL support is disabled... yes])
         fi
@@ -2392,6 +2444,14 @@ AC_ARG_ENABLE(ssl,
         fi
     ]
 )
+
+if test "x$ac_ssl_backend" = "x" -a "x$ac_ssl_disabled_by_user" != "xno"; then
+    case $target in
+        *darwin*)
+            AC_MSG_RESULT([** No SSL backend found. For native TLS on macOS/iOS, use --enable-apple-ssl or --enable-darwin-ssl **])
+        ;;
+    esac
+fi
 
 dnl # Obsolete option --with-opencore-amrnb
 AC_ARG_WITH(opencore-amrnb,
@@ -2575,7 +2635,7 @@ AC_ARG_ENABLE(opus,
         AC_SUBST(opus_h_present)
         AC_SUBST(opus_present)
         AC_CHECK_HEADER(opus/opus.h,[opus_h_present=1])
-        AC_CHECK_LIB(opus,opus_repacketizer_get_size,[
+        AC_CHECK_LIB(opus,opus_packet_unpad,[
             opus_present=1 && LIBS="-lopus $LIBS"])
 
         if test "x$opus_h_present" = "x1" -a "x$opus_present" = "x1"; then

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -25,6 +25,8 @@
 #if PJ_FILE_IO == PJ_FILE_IO_WIN32
 
 #include <windows.h>
+
+#include "file_path_win32.h"
 
 #ifndef INVALID_SET_FILE_POINTER
 #   define INVALID_SET_FILE_POINTER     ((DWORD)-1)
@@ -80,7 +82,7 @@ PJ_DEF(pj_status_t) pj_file_open( pj_pool_t *pool,
                                   unsigned flags,
                                   pj_oshandle_t *fd)
 {
-    PJ_DECL_UNICODE_TEMP_BUF(wpathname, 256)
+    PJ_DECL_UNICODE_TEMP_BUF(wpathname, MAX_PATH)
     HANDLE hFile;
     DWORD dwDesiredAccess = 0;
     DWORD dwShareMode = 0;
@@ -90,6 +92,11 @@ PJ_DEF(pj_status_t) pj_file_open( pj_pool_t *pool,
     PJ_UNUSED_ARG(pool);
 
     PJ_ASSERT_RETURN(pathname!=NULL, PJ_EINVAL);
+
+    if (PATH_TOO_LONG(pathname, wpathname)) {
+        *fd = 0;
+        return PJ_ENAMETOOLONG;
+    }
 
     if ((flags & PJ_O_WRONLY) == PJ_O_WRONLY) {
         dwDesiredAccess |= GENERIC_WRITE;
@@ -133,12 +140,14 @@ PJ_DEF(pj_status_t) pj_file_open( pj_pool_t *pool,
 
 #if defined(PJ_WIN32_WINPHONE8) && PJ_WIN32_WINPHONE8  
     hFile = CreateFile2(PJ_STRING_TO_NATIVE(pathname,
-                                            wpathname, sizeof(wpathname)),
+                                            wpathname,
+                                            PJ_ARRAY_SIZE(wpathname)),
                         dwDesiredAccess, dwShareMode, dwCreationDisposition,
                         NULL);
 #else
     hFile = CreateFile(PJ_STRING_TO_NATIVE(pathname,
-                                           wpathname, sizeof(wpathname)),
+                                           wpathname,
+                                           PJ_ARRAY_SIZE(wpathname)),
                        dwDesiredAccess, dwShareMode, NULL,
                        dwCreationDisposition, dwFlagsAndAttributes, NULL);
 #endif

@@ -2271,9 +2271,27 @@ static pj_status_t call_reoffer_sdp(pjsua_call_id call_id,
 }
 
 /* Add a new video stream into a call */
+static pj_status_t add_video_media(pjsua_call *call,
+                                   pjmedia_vid_dev_index cap_dev,
+                                   pjmedia_dir dir);
+
 static pj_status_t call_add_video(pjsua_call *call,
                                   pjmedia_vid_dev_index cap_dev,
                                   pjmedia_dir dir)
+{
+    pj_status_t status;
+
+    /* The media transport waits, see call_wait_begin() */
+    pjsua_call_med_init_begin(call);
+    status = add_video_media(call, cap_dev, dir);
+    pjsua_call_med_init_end(call);
+
+    return status;
+}
+
+static pj_status_t add_video_media(pjsua_call *call,
+                                   pjmedia_vid_dev_index cap_dev,
+                                   pjmedia_dir dir)
 {
     pj_pool_t *pool = call->inv->pool_prov;
     pjsua_acc_config *acc_cfg = &pjsua_var.acc[call->acc_id].cfg;
@@ -2291,6 +2309,13 @@ static pj_status_t call_add_video(pjsua_call *call,
 
     if (pjsua_call_media_is_changing(call)) {
         PJ_LOG(1,(THIS_FILE, "Unable to add video" ERR_MEDIA_CHANGING));
+        return PJ_EINVALIDOP;
+    }
+
+    /* As for a re-INVITE, see prepare_call_offer() */
+    if (pjsua_call_offer_pending(call)) {
+        PJ_LOG(3,(THIS_FILE, "Unable to add video while another offer is "
+                             "pending"));
         return PJ_EINVALIDOP;
     }
 
@@ -2383,7 +2408,27 @@ on_error:
 /* Modify a video stream from a call, i.e: update direction,
  * remove/disable.
  */
+static pj_status_t modify_video_media(pjsua_call *call,
+                                     int med_idx,
+                                     pjmedia_dir dir,
+                                     pj_bool_t remove);
+
 static pj_status_t call_modify_video(pjsua_call *call,
+                                     int med_idx,
+                                     pjmedia_dir dir,
+                                     pj_bool_t remove)
+{
+    pj_status_t status;
+
+    /* The media transport waits, see call_wait_begin() */
+    pjsua_call_med_init_begin(call);
+    status = modify_video_media(call, med_idx, dir, remove);
+    pjsua_call_med_init_end(call);
+
+    return status;
+}
+
+static pj_status_t modify_video_media(pjsua_call *call,
                                      int med_idx,
                                      pjmedia_dir dir,
                                      pj_bool_t remove)
@@ -2395,6 +2440,13 @@ static pj_status_t call_modify_video(pjsua_call *call,
 
     if (pjsua_call_media_is_changing(call)) {
         PJ_LOG(1,(THIS_FILE, "Unable to modify video" ERR_MEDIA_CHANGING));
+        return PJ_EINVALIDOP;
+    }
+
+    /* As for a re-INVITE, see prepare_call_offer() */
+    if (pjsua_call_offer_pending(call)) {
+        PJ_LOG(3,(THIS_FILE, "Unable to modify video while another offer is "
+                             "pending"));
         return PJ_EINVALIDOP;
     }
 
@@ -2787,13 +2839,20 @@ static pj_status_t call_set_tx_video(pjsua_call *call,
         pjsua_vid_win_id wid;
         pjsua_vid_win *w;
 
-        /* Pause stream in encoding direction */
-        status = pjmedia_vid_stream_pause( call_med->strm.v.stream,
-                                           PJMEDIA_DIR_ENCODING);
-        
+        /* Pause stream in encoding direction, if any (e.g: not disabled) */
+        status = PJ_SUCCESS;
+        if (call_med->strm.v.stream) {
+            status = pjmedia_vid_stream_pause(call_med->strm.v.stream,
+                                              PJMEDIA_DIR_ENCODING);
+        }
+
         PJSUA_LOCK();
-        
-        wid = vid_preview_get_win(call_med->strm.v.cap_dev, PJ_FALSE);
+
+        /* The window may be shared with other calls or a preview, so
+         * only release it if this call still holds it, i.e: not already
+         * stopped.
+         */
+        wid = call_med->strm.v.cap_win_id;
         if (wid != PJSUA_INVALID_ID) {
             w = &pjsua_var.win[wid];
 
@@ -2805,13 +2864,9 @@ static pj_status_t call_set_tx_video(pjsua_call *call,
             pjsua_vid_conf_disconnect(w->cap_slot,
                                       call_med->strm.v.strm_enc_slot);
 
-            /* Decrement ref count of the video window. The call may not
-             * hold the window when its capture setup previously failed.
-             */
-            if (call_med->strm.v.cap_win_id != PJSUA_INVALID_ID) {
-                dec_vid_win(call_med->strm.v.cap_win_id);
-                call_med->strm.v.cap_win_id = PJSUA_INVALID_ID;
-            }
+            /* Decrement ref count of the video window */
+            dec_vid_win(wid);
+            call_med->strm.v.cap_win_id = PJSUA_INVALID_ID;
         }
         
         PJSUA_UNLOCK();

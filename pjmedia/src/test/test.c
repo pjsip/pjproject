@@ -33,6 +33,44 @@ void app_perror(pj_status_t status, const char *msg)
     PJ_LOG(3,(THIS_FILE, "%s: %s", msg, errbuf));
 }
 
+static pj_status_t flush_event_cb(pjmedia_event *event, void *user_data)
+{
+    PJ_UNUSED_ARG(event);
+    pj_atomic_set((pj_atomic_t*)user_data, 1);
+    return PJ_SUCCESS;
+}
+
+/* Wait until the media events posted so far have been delivered */
+pj_status_t flush_media_events(pj_pool_t *pool)
+{
+    pj_atomic_t *done;
+    pjmedia_event e;
+    pj_status_t status;
+    int i;
+
+    status = pj_atomic_create(pool, 0, &done);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pjmedia_event_subscribe(NULL, &flush_event_cb, done, done);
+    if (status == PJ_SUCCESS) {
+        pjmedia_event_init(&e, PJMEDIA_EVENT_NONE, NULL, done);
+        status = pjmedia_event_publish(NULL, done, &e,
+                                       PJMEDIA_EVENT_PUBLISH_POST_EVENT);
+        for (i = 0; i < 500 && status == PJ_SUCCESS &&
+                    pj_atomic_get(done) == 0; i++)
+        {
+            pj_thread_sleep(10);
+        }
+        if (status == PJ_SUCCESS && pj_atomic_get(done) == 0)
+            status = PJ_ETIMEDOUT;
+        pjmedia_event_unsubscribe(NULL, &flush_event_cb, done, done);
+    }
+    pj_atomic_destroy(done);
+
+    return status;
+}
+
 /* Force linking PLC stuff if G.711 is disabled. See:
  *  https://github.com/pjsip/pjproject/issues/1337 
  */
@@ -111,7 +149,7 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, sdp_attr_test, 0);
 #endif
     //DO_TEST(sdp_test (&caching_pool.factory));
-    //DO_TEST(rtp_test(&caching_pool.factory));
+    UT_ADD_TEST(&test_app.ut_app, rtp_test, 0);
     //DO_TEST(session_test (&caching_pool.factory));
 #if HAS_JBUF_TEST
     UT_ADD_TEST(&test_app.ut_app, jbuf_test, 0);
@@ -123,6 +161,10 @@ int test_main(int argc, char *argv[])
 #if HAS_TXT_STREAM_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, txt_stream_test, PJ_TEST_EXCLUSIVE);
+#endif
+#if HAS_AUDIO_STREAM_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, audio_stream_test, PJ_TEST_EXCLUSIVE);
 #endif
 #if HAS_TRANSPORT_SRTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
@@ -139,6 +181,10 @@ int test_main(int argc, char *argv[])
 #if HAS_OPUS_FMTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, codec_opus_fmtp_test, PJ_TEST_EXCLUSIVE);
+#endif
+#if HAS_OPUS_PARSE_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, codec_opus_parse_test, PJ_TEST_EXCLUSIVE);
 #endif
 
     if (ut_run_tests(&test_app.ut_app, "pjmedia tests", argc, argv)) {

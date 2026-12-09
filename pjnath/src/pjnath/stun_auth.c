@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -222,7 +222,6 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_request(const pj_uint8_t *pkt,
     pj_stun_req_cred_info tmp_info;
     const pj_stun_msgint_attr *amsgi;
     unsigned i, amsgi_pos;
-    pj_bool_t has_attr_beyond_mi;
     const pj_stun_username_attr *auser;
     const pj_stun_realm_attr *arealm;
     const pj_stun_realm_attr *anonce;
@@ -267,17 +266,13 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_request(const pj_uint8_t *pkt,
 
     /* Look for MESSAGE-INTEGRITY while counting the position */
     amsgi_pos = 0;
-    has_attr_beyond_mi = PJ_FALSE;
     amsgi = NULL;
     for (i=0; i<msg->attr_count; ++i) {
         if (msg->attr[i]->type == PJ_STUN_ATTR_MESSAGE_INTEGRITY) {
             amsgi = (const pj_stun_msgint_attr*) msg->attr[i];
-        } else if (amsgi) {
-            has_attr_beyond_mi = PJ_TRUE;
             break;
-        } else {
-            amsgi_pos += ((msg->attr[i]->length+3) & ~0x03) + 4;
         }
+        amsgi_pos += ((msg->attr[i]->length+3) & ~0x03) + 4;
     }
 
     if (amsgi == NULL) {
@@ -452,17 +447,15 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_request(const pj_uint8_t *pkt,
     /* Pre rfc3489bis-06 style of calculation */
     pj_hmac_sha1_update(&ctx, pkt, 20);
 #else
-    /* First calculate HMAC for the header.
-     * The calculation is different depending on whether FINGERPRINT attribute
-     * is present in the message.
+    /* First calculate HMAC for the header. The length field must point to
+     * the end of MESSAGE-INTEGRITY, which is what the sender digested, so
+     * that anything following it is left out.
      */
-    if (has_attr_beyond_mi) {
+    {
         pj_uint8_t hdr_copy[20];
         pj_memcpy(hdr_copy, pkt, 20);
         PUT_VAL16(hdr_copy, 2, (pj_uint16_t)(amsgi_pos + 24));
         pj_hmac_sha1_update(&ctx, hdr_copy, 20);
-    } else {
-        pj_hmac_sha1_update(&ctx, pkt, 20);
     }
 #endif  /* PJ_STUN_OLD_STYLE_MI_FINGERPRINT */
 
@@ -551,7 +544,6 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_response(const pj_uint8_t *pkt,
 {
     const pj_stun_msgint_attr *amsgi;
     unsigned i, amsgi_pos;
-    pj_bool_t has_attr_beyond_mi;
     pj_hmac_sha1_context ctx;
     pj_uint8_t digest[PJ_SHA1_DIGEST_SIZE];
 
@@ -572,17 +564,13 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_response(const pj_uint8_t *pkt,
 
     /* Look for MESSAGE-INTEGRITY while counting the position */
     amsgi_pos = 0;
-    has_attr_beyond_mi = PJ_FALSE;
     amsgi = NULL;
     for (i=0; i<msg->attr_count; ++i) {
         if (msg->attr[i]->type == PJ_STUN_ATTR_MESSAGE_INTEGRITY) {
             amsgi = (const pj_stun_msgint_attr*) msg->attr[i];
-        } else if (amsgi) {
-            has_attr_beyond_mi = PJ_TRUE;
             break;
-        } else {
-            amsgi_pos += ((msg->attr[i]->length+3) & ~0x03) + 4;
         }
+        amsgi_pos += ((msg->attr[i]->length+3) & ~0x03) + 4;
     }
 
     if (amsgi == NULL) {
@@ -596,17 +584,15 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_response(const pj_uint8_t *pkt,
     /* Pre rfc3489bis-06 style of calculation */
     pj_hmac_sha1_update(&ctx, pkt, 20);
 #else
-    /* First calculate HMAC for the header.
-     * The calculation is different depending on whether FINGERPRINT attribute
-     * is present in the message.
+    /* First calculate HMAC for the header. The length field must point to
+     * the end of MESSAGE-INTEGRITY, which is what the sender digested, so
+     * that anything following it is left out.
      */
-    if (has_attr_beyond_mi) {
+    {
         pj_uint8_t hdr_copy[20];
         pj_memcpy(hdr_copy, pkt, 20);
-        PUT_VAL16(hdr_copy, 2, (pj_uint16_t)(amsgi_pos+24));
+        PUT_VAL16(hdr_copy, 2, (pj_uint16_t)(amsgi_pos + 24));
         pj_hmac_sha1_update(&ctx, hdr_copy, 20);
-    } else {
-        pj_hmac_sha1_update(&ctx, pkt, 20);
     }
 #endif  /* PJ_STUN_OLD_STYLE_MI_FINGERPRINT */
 

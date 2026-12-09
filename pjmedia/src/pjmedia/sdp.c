@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1485,11 +1485,14 @@ PJ_DEF(pj_status_t) pjmedia_sdp_parse( pj_pool_t *pool,
     session = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_session);
     PJ_ASSERT_RETURN(session != NULL, PJ_ENOMEM);
 
-    /* Ignore leading newlines */
-    while (*scanner.curptr=='\r' || *scanner.curptr=='\n')
-        pj_scan_get_char(&scanner);
-
     PJ_TRY {
+        /* Ignore leading newlines */
+        while (!pj_scan_is_eof(&scanner) &&
+               (*scanner.curptr=='\r' || *scanner.curptr=='\n'))
+        {
+            pj_scan_get_char(&scanner);
+        }
+
         while (!pj_scan_is_eof(&scanner)) {
                 cur_name = *scanner.curptr;
                 switch (cur_name) {
@@ -1963,8 +1966,9 @@ PJ_DEF(pj_status_t) pjmedia_sdp_media_deactivate(pj_pool_t *pool,
     PJ_ASSERT_RETURN(m, PJ_EINVAL);
     PJ_UNUSED_ARG(pool);
 
-    /* Set port to zero */
+    /* Set port and port count to zero */
     m->desc.port = 0;
+    m->desc.port_count = 0;
 
     /* And remove attributes */
     m->attr_count = 0;

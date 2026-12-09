@@ -40,7 +40,7 @@
 #define PART_COUNT(ps)          (ps->data[0])
 
 /* pj_fd_set_t must have room for the native fd_set after the count. */
-PJ_STATIC_ASSERT(sizeof(pj_fd_set_t)-sizeof(pj_sock_t) >= sizeof(fd_set),
+PJ_STATIC_ASSERT(sizeof(pj_fd_set_t)-sizeof(pj_ssize_t) >= sizeof(fd_set),
                  pj_fd_set_t_must_hold_fd_set);
 
 PJ_DEF(void) PJ_FD_ZERO(pj_fd_set_t *fdsetp)
@@ -96,7 +96,12 @@ PJ_DEF(int) pj_sock_select( int n,
 
     if (timeout) {
         os_timeout.tv_sec = timeout->sec;
+#if defined(PJ_DARWINOS) && PJ_DARWINOS!=0
+        /* tv_usec is an int on Apple platforms */
+        os_timeout.tv_usec = (int)(timeout->msec * 1000);
+#else
         os_timeout.tv_usec = timeout->msec * 1000;
+#endif
         p_os_timeout = &os_timeout;
     } else {
         p_os_timeout = NULL;

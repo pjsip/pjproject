@@ -35,7 +35,7 @@
 
 #include <pjlib.h>
 
-#define LOOP            16
+#define LOOP            PJTEST_TIMER_LOOP
 #define MIN_COUNT       250
 #define MAX_COUNT       (LOOP * MIN_COUNT)
 #define MIN_DELAY       2
@@ -210,17 +210,21 @@ static int test_timer_heap(void)
  */
 #define SIMULATE_ENTRY_DESTROYED    PJ_TIMER_USE_COPY
 
+/* The stress test scales with LOOP so that a small LOOP also shrinks its
+ * thread stacks and entry pool: 20 threads and 10000 entries at the default
+ * LOOP of 16, 2 threads and 1250 entries at 2.
+ */
 #if RANDOMIZED_TEST
-    #define ST_STRESS_THREAD_COUNT          20
+    #define ST_STRESS_THREAD_COUNT          (20 * LOOP / 16)
     #define ST_POLL_THREAD_COUNT            0
     #define ST_CANCEL_THREAD_COUNT          0
 #else
     #define ST_STRESS_THREAD_COUNT          0
-    #define ST_POLL_THREAD_COUNT            10
-    #define ST_CANCEL_THREAD_COUNT          10
+    #define ST_POLL_THREAD_COUNT            (10 * LOOP / 16)
+    #define ST_CANCEL_THREAD_COUNT          (10 * LOOP / 16)
 #endif
 
-#define ST_ENTRY_COUNT              10000
+#define ST_ENTRY_COUNT              (625 * LOOP)
 #define ST_DURATION                 30000
 #define ST_ENTRY_MAX_TIMEOUT_MS     ST_DURATION/10
 
@@ -328,7 +332,7 @@ static int stress_worker(void *arg)
     struct thread_param *tparam = (struct thread_param*)arg;
     int t_idx, i;
 
-    t_idx = pj_atomic_inc_and_get(tparam->idx);
+    t_idx = (int)pj_atomic_inc_and_get(tparam->idx);
     PJ_LOG(4,("test", "...thread #%d (random) started", t_idx));
     while (!tparam->stopping) {
         int job, task;
@@ -343,7 +347,7 @@ static int stress_worker(void *arg)
         else task = NOTHING;
     
         idx = pj_rand() % ST_ENTRY_COUNT;
-        prev_status = pj_atomic_get(tparam->status[idx]);
+        prev_status = (pj_status_t)pj_atomic_get(tparam->status[idx]);
         if (task == SCHEDULING) {
             if (prev_status != 0) continue;
             status = st_schedule_entry(tparam->timer, &tparam->entries[idx]);
@@ -431,7 +435,7 @@ static int poll_worker(void *arg)
     struct thread_param *tparam = (struct thread_param*)arg;
     int idx;
 
-    idx = pj_atomic_inc_and_get(tparam->idx);
+    idx = (int)pj_atomic_inc_and_get(tparam->idx);
     tparam->stat[idx].is_poll = PJ_TRUE;
 
     PJ_LOG(4,("test", "...thread #%d (poll) started", idx));
@@ -756,17 +760,17 @@ on_return:
     if (tparam.idx)
         pj_atomic_destroy(tparam.idx);
     if (tparam.n_sched) {
-        n_sched = pj_atomic_get(tparam.n_sched);
+        n_sched = (unsigned)pj_atomic_get(tparam.n_sched);
         PJ_LOG(3,("test", "Total number of scheduled entries: %d", n_sched));
         pj_atomic_destroy(tparam.n_sched);
     }
     if (tparam.n_cancel) {
-        n_cancel = pj_atomic_get(tparam.n_cancel);
+        n_cancel = (unsigned)pj_atomic_get(tparam.n_cancel);
         PJ_LOG(3,("test", "Total number of cancelled entries: %d", n_cancel));
         pj_atomic_destroy(tparam.n_cancel);
     }
     if (tparam.n_poll) {
-        n_poll = pj_atomic_get(tparam.n_poll);
+        n_poll = (unsigned)pj_atomic_get(tparam.n_poll);
         PJ_LOG(3,("test", "Total number of polled entries: %d", n_poll));
         pj_atomic_destroy(tparam.n_poll);
     }
@@ -888,7 +892,7 @@ static int bench_test(pj_timer_heap_t *timer,
             if (test_type == RANDOM_SCH)
                 delay.msec = get_random_delay();
             else
-                delay.msec = get_next_delay(delay.msec);
+                delay.msec = get_next_delay((int)delay.msec);
 
             pj_timer_entry_init(&entries[j], 0, NULL, &dummy_callback);
 

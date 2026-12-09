@@ -176,6 +176,12 @@ static void set_stun_turn_cfg(struct ice_ept *ept,
         ice_cfg->stun_tp[stun_idx].port = stun_server_port;
 
         ice_cfg->stun_tp[stun_idx].af = GET_AF(use_ipv6);
+        /* Host candidates come from this entry when it is set, so the
+         * host settings below must be mirrored here.
+         */
+        ice_cfg->stun_tp[stun_idx].loop_addr = (ept->cfg.enable_host != 0);
+        if (ept->cfg.enable_host == 0)
+            ice_cfg->stun_tp[stun_idx].max_host_cands = 0;
     }
     ice_cfg->stun.af = GET_AF(use_ipv6);
     if (ept->cfg.enable_host == 0) {    
@@ -1205,7 +1211,7 @@ int ice_one_conc_test(pj_stun_config *stun_cfg, int err_quit)
     /* test a: destroy as soon as nego starts */
     cfg.title = "    ice test a: immediate destroy";
     pj_bzero(&test_param, sizeof(test_param));
-    test_param.worker_cnt = 4;
+    test_param.worker_cnt = PJ_HAS_THREADS ? 4 : 0;
     test_param.worker_timeout = 1000;
     test_param.destroy_after_create = PJ_TRUE;
 
@@ -1227,7 +1233,7 @@ int ice_one_conc_test(pj_stun_config *stun_cfg, int err_quit)
     /* test c: normal */
     cfg.title = "    ice test c: normal flow";
     pj_bzero(&test_param, sizeof(test_param));
-    test_param.worker_cnt = 4;
+    test_param.worker_cnt = PJ_HAS_THREADS ? 4 : 0;
     test_param.worker_timeout = 1000;
 
     rc = perform_test2(cfg.title, stun_cfg, cfg.server_flag,
@@ -2074,6 +2080,9 @@ struct vfull_test
     pj_bool_t        completed;
     pj_bool_t        shim_err;
     struct vfull_pkt txq;
+    /* Delivered packets, reused: the test exchanges a few thousand */
+    struct vfull_pkt freeq;
+    pj_pool_t       *scratch;
 };
 
 static void vfull_queue(struct vfull_test *t, pj_ice_sess *dst,
@@ -2087,7 +2096,13 @@ static void vfull_queue(struct vfull_test *t, pj_ice_sess *dst,
         t->shim_err = PJ_TRUE;
         return;
     }
-    p = PJ_POOL_ZALLOC_T(t->pool, struct vfull_pkt);
+    if (!pj_list_empty(&t->freeq)) {
+        p = t->freeq.next;
+        pj_list_erase(p);
+        pj_bzero(p, sizeof(*p));
+    } else {
+        p = PJ_POOL_ZALLOC_T(t->pool, struct vfull_pkt);
+    }
     p->dst = dst;
     p->comp_id = comp_id;
     p->transport_id = tp_id;
@@ -2101,15 +2116,18 @@ static pj_bool_t vfull_is_nomination(struct vfull_test *t, const void *pkt,
                                      pj_size_t size)
 {
     pj_stun_msg *msg;
+    pj_bool_t nominated = PJ_FALSE;
 
-    if (pj_stun_msg_decode(t->pool, (const pj_uint8_t*)pkt, size,
+    if (pj_stun_msg_decode(t->scratch, (const pj_uint8_t*)pkt, size,
                            PJ_STUN_IS_DATAGRAM, &msg, NULL,
-                           NULL) != PJ_SUCCESS)
+                           NULL) == PJ_SUCCESS)
     {
-        return PJ_FALSE;
+        nominated = PJ_STUN_IS_REQUEST(msg->hdr.type) &&
+                    pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USE_CANDIDATE,
+                                          0) != NULL;
     }
-    return PJ_STUN_IS_REQUEST(msg->hdr.type) &&
-           pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USE_CANDIDATE, 0);
+    pj_pool_reset(t->scratch);
+    return nominated;
 }
 
 static pj_status_t vfull_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
@@ -2241,6 +2259,7 @@ static void vfull_poll(struct vfull_test *t, pj_stun_config *stun_cfg,
             pj_ice_sess_on_rx_pkt(p->dst, p->comp_id, p->transport_id,
                                   p->data, p->len, &p->src_addr,
                                   pj_sockaddr_get_len(&p->src_addr));
+            pj_list_push_back(&t->freeq, p);
         }
 
         pj_gettimeofday(&now);
@@ -2275,6 +2294,12 @@ int ice_valid_list_full_test(void)
     pj_bzero(&t, sizeof(t));
     t.pool = app_sess.pool;
     pj_list_init(&t.txq);
+    pj_list_init(&t.freeq);
+    t.scratch = pj_pool_create(&app_sess.cp.factory, "vfull", 1024, 1024,
+                               NULL);
+    if (t.scratch == NULL) {
+        rc = -11; goto on_return;
+    }
 
     pj_bzero(&cb, sizeof(cb));
     cb.on_tx_pkt = &vfull_on_tx_pkt;
@@ -2379,9 +2404,367 @@ on_return:
     if (t.victim) pj_ice_sess_destroy(t.victim);
     if (t.peer) pj_ice_sess_destroy(t.peer);
     pj_list_init(&t.txq);
+    if (t.scratch) pj_pool_release(t.scratch);
     destroy_stun_config(&app_sess);
     pj_log_pop_indent();
 
+    return rc;
+}
+
+
+/*****************************************************************************
+ * Regular nomination with two host candidates sharing one transport.
+ * Scenario 0: the pair of the higher priority host candidate gets no
+ * response, so only the other pair succeeds. Only that pair may be sent
+ * with USE-CANDIDATE, and ICE must complete with it.
+ * Scenario 1: nomination starts at the first valid pair and the nominated
+ * check gets no response. ICE must fail even though the other pair is
+ * never checked. If a slow runner sends the other pair before nomination
+ * starts, the run is inconclusive and is repeated.
+ */
+struct stnom_test
+{
+    pj_pool_t       *pool;
+    pj_pool_t       *scratch;
+    pj_ice_sess     *victim;
+    pj_ice_sess     *peer;
+    pj_sockaddr      laddr[2];
+    pj_sockaddr      raddr;
+    unsigned         drop_lcand;
+    pj_bool_t        drop_nom;
+    unsigned         nom_cnt;
+    unsigned         wrong_nom_cnt;
+    unsigned         unchecked_cnt;
+    pj_bool_t        raced;
+    pj_bool_t        completed;
+    pj_status_t      ice_status;
+    pj_bool_t        shim_err;
+    struct vfull_pkt txq;
+    struct vfull_pkt freeq;
+};
+
+static void stnom_queue(struct stnom_test *t, pj_ice_sess *dst,
+                        const pj_sockaddr *src, const void *pkt,
+                        pj_size_t size)
+{
+    struct vfull_pkt *p;
+
+    if (size > sizeof(p->data)) {
+        t->shim_err = PJ_TRUE;
+        return;
+    }
+    if (!pj_list_empty(&t->freeq)) {
+        p = t->freeq.next;
+        pj_list_erase(p);
+        pj_bzero(p, sizeof(*p));
+    } else {
+        p = PJ_POOL_ZALLOC_T(t->pool, struct vfull_pkt);
+    }
+    p->dst = dst;
+    p->comp_id = 1;
+    p->transport_id = 1;
+    pj_sockaddr_cp(&p->src_addr, src);
+    p->len = size;
+    pj_memcpy(p->data, pkt, size);
+    pj_list_push_back(&t->txq, p);
+}
+
+static pj_status_t stnom_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
+                                   unsigned transport_id,
+                                   const void *pkt, pj_size_t size,
+                                   const pj_sockaddr_t *dst_addr,
+                                   unsigned dst_addr_len)
+{
+    struct stnom_test *t = (struct stnom_test*) ice->user_data;
+    unsigned i;
+
+    PJ_UNUSED_ARG(comp_id);
+    PJ_UNUSED_ARG(dst_addr_len);
+
+    if (transport_id != 1 || size < 20) {
+        t->shim_err = PJ_TRUE;
+        return PJ_EINVAL;
+    }
+
+    if (ice == t->peer) {
+        stnom_queue(t, t->victim, &t->raddr, pkt, size);
+        return PJ_SUCCESS;
+    }
+
+    if (pj_sockaddr_cmp(dst_addr, &t->raddr) != 0) {
+        t->shim_err = PJ_TRUE;
+        return PJ_EINVAL;
+    }
+
+    /* Find the check sending this request, if any */
+    for (i=0; i<ice->clist.count; ++i) {
+        pj_ice_sess_check *c = &ice->clist.checks[i];
+        if (c->tdata && pj_memcmp(c->tdata->msg->hdr.tsx_id,
+                                  (const pj_uint8_t*)pkt + 8, 12) == 0)
+        {
+            pj_bool_t nom = PJ_FALSE;
+            pj_stun_msg *msg;
+
+            if (pj_stun_msg_decode(t->scratch, (const pj_uint8_t*)pkt, size,
+                                   PJ_STUN_IS_DATAGRAM, &msg, NULL,
+                                   NULL) == PJ_SUCCESS)
+            {
+                nom = pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USE_CANDIDATE,
+                                            0) != NULL;
+            }
+            pj_pool_reset(t->scratch);
+
+            if (nom) {
+                ++t->nom_cnt;
+                if (c->lcand == &ice->lcand[t->drop_lcand])
+                    ++t->wrong_nom_cnt;
+                if (t->drop_nom)
+                    return PJ_SUCCESS;
+            }
+            if (c->lcand == &ice->lcand[t->drop_lcand]) {
+                if (t->nom_cnt == 0)
+                    t->raced = PJ_TRUE;
+                return PJ_SUCCESS;
+            }
+            break;
+        }
+    }
+
+    /* The shared socket sends from the first host address */
+    stnom_queue(t, t->peer, &t->laddr[0], pkt, size);
+    return PJ_SUCCESS;
+}
+
+static void stnom_on_ice_complete(pj_ice_sess *ice, pj_status_t status)
+{
+    struct stnom_test *t = (struct stnom_test*) ice->user_data;
+    unsigned i;
+
+    if (ice != t->victim)
+        return;
+
+    t->completed = PJ_TRUE;
+    t->ice_status = status;
+    for (i=0; i<ice->clist.count; ++i) {
+        if (ice->clist.checks[i].state < PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS)
+            ++t->unchecked_cnt;
+    }
+}
+
+static void stnom_poll(struct stnom_test *t, pj_stun_config *stun_cfg,
+                       unsigned msec)
+{
+    pj_time_val stop, now;
+
+    pj_gettimeofday(&stop);
+    stop.msec += msec;
+    pj_time_val_normalize(&stop);
+
+    do {
+        struct vfull_pkt *p;
+
+        pj_timer_heap_poll(stun_cfg->timer_heap, NULL);
+
+        while (!pj_list_empty(&t->txq)) {
+            p = t->txq.next;
+            pj_list_erase(p);
+            pj_ice_sess_on_rx_pkt(p->dst, p->comp_id, p->transport_id,
+                                  p->data, p->len, &p->src_addr,
+                                  pj_sockaddr_get_len(&p->src_addr));
+            pj_list_push_back(&t->freeq, p);
+        }
+
+        pj_thread_sleep(1);
+        pj_gettimeofday(&now);
+    } while (!t->completed && PJ_TIME_VAL_LT(now, stop));
+}
+
+static int stnom_run(unsigned scenario)
+{
+    app_sess_t app_sess;
+    struct stnom_test t;
+    pj_ice_sess_cb cb;
+    pj_ice_sess_options opt;
+    pj_ice_sess_cand rcand[2];
+    pj_str_t vufrag, vpass, pufrag, ppass, ip, fnd;
+    unsigned i, cand_id;
+    pj_status_t status;
+    int rc = 0;
+
+    status = create_stun_config(&app_sess);
+    if (status != PJ_SUCCESS)
+        return -10;
+
+    pj_bzero(&t, sizeof(t));
+    t.pool = app_sess.pool;
+    pj_list_init(&t.txq);
+    pj_list_init(&t.freeq);
+    t.scratch = pj_pool_create(&app_sess.cp.factory, "stnom", 1024, 1024,
+                               NULL);
+    if (t.scratch == NULL) {
+        rc = -11; goto on_return;
+    }
+
+    if (scenario == 1) {
+        /* Shorten the nominated check timeout */
+        app_sess.stun_cfg.rto_msec = 20;
+        t.drop_nom = PJ_TRUE;
+        t.drop_lcand = 1;
+    } else {
+        t.drop_lcand = 0;
+    }
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_tx_pkt = &stnom_on_tx_pkt;
+    cb.on_ice_complete = &stnom_on_ice_complete;
+    cb.on_rx_data = &wvp_on_rx_data;
+
+    vufrag = pj_str((char*)"stnomUA1");
+    pufrag = pj_str((char*)"stnomUA2");
+    vpass = ppass = pj_str((char*)"0123456789012345678901");
+    ip = pj_str((char*)"127.0.0.1");
+
+    status = pj_ice_sess_create(&app_sess.stun_cfg, "stnomUA1",
+                                PJ_ICE_SESS_ROLE_CONTROLLING, 1, &cb,
+                                &vufrag, &vpass, NULL, &t.victim);
+    if (status != PJ_SUCCESS) {
+        rc = -20; goto on_return;
+    }
+    t.victim->user_data = &t;
+
+    pj_ice_sess_get_options(t.victim, &opt);
+    opt.aggressive = PJ_FALSE;
+    if (scenario == 1)
+        opt.nominated_check_delay = 0;
+    pj_ice_sess_set_options(t.victim, &opt);
+
+    status = pj_ice_sess_create(&app_sess.stun_cfg, "stnomUA2",
+                                PJ_ICE_SESS_ROLE_CONTROLLED, 1, &cb,
+                                &pufrag, &ppass, NULL, &t.peer);
+    if (status != PJ_SUCCESS) {
+        rc = -21; goto on_return;
+    }
+    t.peer->user_data = &t;
+
+    /* Two host candidates with different base addresses, one transport */
+    for (i=0; i<2; ++i) {
+        char f[8];
+
+        pj_ansi_snprintf(f, sizeof(f), "H%d", i);
+        fnd = pj_str(f);
+        pj_sockaddr_init(pj_AF_INET(), &t.laddr[i], &ip,
+                         (pj_uint16_t)(34401 + i));
+        status = pj_ice_sess_add_cand(t.victim, 1, 1,
+                                      PJ_ICE_CAND_TYPE_HOST,
+                                      (pj_uint16_t)(65535 - i), &fnd,
+                                      &t.laddr[i], &t.laddr[i], &t.laddr[i],
+                                      pj_sockaddr_get_len(&t.laddr[i]),
+                                      &cand_id);
+        if (status != PJ_SUCCESS || cand_id != i) {
+            rc = -22; goto on_return;
+        }
+    }
+
+    fnd = pj_str((char*)"R");
+    pj_sockaddr_init(pj_AF_INET(), &t.raddr, &ip, 34501);
+    status = pj_ice_sess_add_cand(t.peer, 1, 1, PJ_ICE_CAND_TYPE_HOST,
+                                  65535, &fnd, &t.raddr, &t.raddr, &t.raddr,
+                                  pj_sockaddr_get_len(&t.raddr), &cand_id);
+    if (status != PJ_SUCCESS) {
+        rc = -23; goto on_return;
+    }
+    rcand[0] = t.peer->lcand[cand_id];
+
+    if (pj_ice_sess_create_check_list(t.victim, &pufrag, &ppass, 1, rcand)) {
+        rc = -24; goto on_return;
+    }
+    rcand[0] = t.victim->lcand[0];
+    rcand[1] = t.victim->lcand[1];
+    if (pj_ice_sess_create_check_list(t.peer, &vufrag, &vpass, 2, rcand)) {
+        rc = -25; goto on_return;
+    }
+
+    pj_ice_sess_start_check(t.victim);
+    stnom_poll(&t, &app_sess.stun_cfg, 15000);
+
+    if (t.shim_err) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: transport shim saw an "
+                  "unexpected packet"));
+        rc = -30; goto on_return;
+    }
+    if (!t.completed) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: ICE did not complete"));
+        rc = -31; goto on_return;
+    }
+    if (t.nom_cnt == 0) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: nominated check not sent"));
+        rc = -32; goto on_return;
+    }
+    if (t.wrong_nom_cnt) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: wrong pair nominated %d time(s)",
+                  t.wrong_nom_cnt));
+        rc = -33; goto on_return;
+    }
+
+    if (scenario == 0) {
+        if (t.ice_status != PJ_SUCCESS ||
+            pj_sockaddr_cmp(&t.victim->comp[0].nominated_check->lcand->
+                            base_addr, &t.laddr[1]) != 0)
+        {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expecting success with the "
+                      "pair of the second host candidate"));
+            rc = -34; goto on_return;
+        }
+    } else {
+        if (t.ice_status != PJNATH_EICEFAILED) {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expecting EICEFAILED, got %d",
+                      t.ice_status));
+            rc = -35; goto on_return;
+        }
+        if (t.unchecked_cnt == 0) {
+            if (t.raced) {
+                /* Inconclusive, the caller retries */
+                rc = 1; goto on_return;
+            }
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expecting an unchecked pair"));
+            rc = -36; goto on_return;
+        }
+    }
+
+on_return:
+    if (t.victim) pj_ice_sess_destroy(t.victim);
+    if (t.peer) pj_ice_sess_destroy(t.peer);
+    pj_list_init(&t.txq);
+    if (t.scratch) pj_pool_release(t.scratch);
+    destroy_stun_config(&app_sess);
+
+    return rc;
+}
+
+int ice_shared_tp_nom_test(void)
+{
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "ICE regular nomination with shared transport"));
+    pj_log_push_indent();
+
+    for (i=0; i<2 && rc==0; ++i) {
+        unsigned retry = 0;
+
+        while ((rc = stnom_run(i)) == 1 && ++retry < 5) {
+            PJ_LOG(3,(THIS_FILE, INDENT "scenario %d: other pair checked "
+                      "before nomination, retrying", i));
+        }
+        if (rc == 1) {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: scenario %d inconclusive", i));
+            rc = -40;
+        }
+        if (rc)
+            rc = rc*10 - (int)i;
+    }
+
+    pj_log_pop_indent();
     return rc;
 }
 
@@ -2510,6 +2893,148 @@ on_return:
         pj_grp_lock_dec_ref(grp_lock);
     if (pool)
         pj_pool_release(pool);
+    destroy_stun_config(&app_sess);
+    pj_log_pop_indent();
+
+    return rc;
+}
+
+
+/*
+ * A STUN keep-alive failure after initialization must be reported as
+ * PJ_ICE_STRANS_OP_KEEP_ALIVE (#5334).
+ */
+struct ka_fail_ept
+{
+    unsigned     init_cnt;
+    pj_status_t  init_status;
+    unsigned     ka_cnt;
+    pj_status_t  ka_status;
+};
+
+static void ka_fail_on_ice_complete(pj_ice_strans *ice_st,
+                                    pj_ice_strans_op op,
+                                    pj_status_t status)
+{
+    struct ka_fail_ept *e;
+
+    e = (struct ka_fail_ept*) pj_ice_strans_get_user_data(ice_st);
+    if (op == PJ_ICE_STRANS_OP_INIT) {
+        ++e->init_cnt;
+        e->init_status = status;
+    } else if (op == PJ_ICE_STRANS_OP_KEEP_ALIVE) {
+        ++e->ka_cnt;
+        e->ka_status = status;
+    }
+}
+
+int ice_stun_ka_fail_test(void)
+{
+    enum { KA_INTERVAL = 1, WAIT_SEC = KA_INTERVAL + 15 };
+    app_sess_t app_sess;
+    test_server *srv = NULL;
+    pj_ice_strans *ice = NULL;
+    pj_ice_strans_cb cb;
+    pj_ice_strans_cfg cfg;
+    struct ka_fail_ept e;
+    pj_ice_sess_cand def_cand;
+    pj_time_val now, deadline;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "ICE STUN keep-alive failure (#5334)"));
+    pj_log_push_indent();
+
+    status = create_stun_config(&app_sess);
+    if (status != PJ_SUCCESS) {
+        pj_log_pop_indent();
+        return -10;
+    }
+
+    status = create_test_server(&app_sess.stun_cfg,
+                                CREATE_STUN_SERVER | SERVER_IPV4,
+                                SRV_DOMAIN, &srv);
+    if (status != PJ_SUCCESS) { rc = -20; goto on_return; }
+
+    pj_bzero(&e, sizeof(e));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_ice_complete = &ka_fail_on_ice_complete;
+
+    /* The srflx address is loopback, so it is not a duplicate of a host
+     * candidate.
+     */
+    pj_ice_strans_cfg_default(&cfg);
+    pj_memcpy(&cfg.stun_cfg, &app_sess.stun_cfg, sizeof(pj_stun_config));
+    cfg.stun_tp_cnt = 1;
+    pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
+    cfg.stun_tp[0].server = pj_str((char*)"127.0.0.1");
+    cfg.stun_tp[0].port = srv->stun_server_port;
+    cfg.stun_tp[0].cfg.ka_interval = KA_INTERVAL;
+
+    status = pj_ice_strans_create(NULL, &cfg, 1, &e, &cb, &ice);
+    if (status != PJ_SUCCESS) { rc = -30; goto on_return; }
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 5;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_gettimeofday(&now);
+    } while (e.init_cnt == 0 && PJ_TIME_VAL_LT(now, deadline));
+
+    if (e.init_cnt != 1 || e.init_status != PJ_SUCCESS) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: init_cnt=%d init_status=%d",
+                  e.init_cnt, e.init_status));
+        rc = -40; goto on_return;
+    }
+
+    /* Let a keep-alive succeed, then stop answering */
+    poll_events(&app_sess.stun_cfg, (KA_INTERVAL * 1000) + 500, PJ_FALSE);
+    srv->stun_no_respond = PJ_TRUE;
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += WAIT_SEC;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_gettimeofday(&now);
+    } while (e.ka_cnt == 0 && PJ_TIME_VAL_LT(now, deadline));
+
+    if (e.ka_cnt == 0 || e.ka_status == PJ_SUCCESS) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: keep-alive failure not reported "
+                  "(ka_cnt=%d)", e.ka_cnt));
+        rc = -50; goto on_return;
+    }
+    if (e.init_cnt != 1) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: init reported %d times",
+                  e.init_cnt));
+        rc = -60; goto on_return;
+    }
+
+    /* The srflx candidate is usable again once the server answers */
+    srv->stun_no_respond = PJ_FALSE;
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += WAIT_SEC;
+    do {
+        poll_events(&app_sess.stun_cfg, 50, PJ_FALSE);
+        pj_ice_strans_get_def_cand(ice, 1, &def_cand);
+        pj_gettimeofday(&now);
+    } while (def_cand.status != PJ_SUCCESS && PJ_TIME_VAL_LT(now, deadline));
+
+    if (def_cand.type != PJ_ICE_CAND_TYPE_SRFLX ||
+        def_cand.status != PJ_SUCCESS)
+    {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: srflx not restored (type=%s "
+                  "status=%d)", pj_ice_get_cand_type_name(def_cand.type),
+                  def_cand.status));
+        rc = -70; goto on_return;
+    }
+
+on_return:
+    if (ice)
+        pj_ice_strans_destroy(ice);
+    poll_events(&app_sess.stun_cfg, 200, PJ_FALSE);
+    if (srv)
+        destroy_test_server(srv);
     destroy_stun_config(&app_sess);
     pj_log_pop_indent();
 

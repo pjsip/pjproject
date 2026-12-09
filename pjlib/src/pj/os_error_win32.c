@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -195,6 +195,8 @@ int platform_strerror( pj_os_err_type os_errcode,
                              NULL);
         if (len) {
             pj_unicode_to_ansi(wbuf, len, buf, bufsize);
+            /* ANSI length may differ from the wide one; 0 if it did not fit. */
+            len = pj_ansi_strlen(buf);
         }
 #else
         len = FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM 

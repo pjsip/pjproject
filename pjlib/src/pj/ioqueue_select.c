@@ -102,6 +102,7 @@ PJ_STATIC_ASSERT(PJ_RETURN_OS_ERROR(100) == PJ_STATUS_FROM_OS(100),
 struct pj_ioqueue_key_t
 {
     DECLARE_COMMON_KEY
+    enum ioqueue_event_type first_event;
 };
 
 /*
@@ -208,7 +209,9 @@ PJ_DEF(pj_status_t) pj_ioqueue_create2(pj_pool_t *pool,
 {
     pj_ioqueue_t *ioqueue;
     pj_lock_t *lock;
+#if PJ_IOQUEUE_HAS_SAFE_UNREG
     pj_size_t i;
+#endif
     pj_status_t rc;
 
     /* Check that arguments are valid. */
@@ -301,7 +304,9 @@ PJ_DEF(pj_status_t) pj_ioqueue_create2(pj_pool_t *pool,
  */
 PJ_DEF(pj_status_t) pj_ioqueue_destroy(pj_ioqueue_t *ioqueue)
 {
+#if PJ_IOQUEUE_HAS_SAFE_UNREG
     pj_ioqueue_key_t *key;
+#endif
 
     PJ_ASSERT_RETURN(ioqueue, PJ_EINVAL);
 
@@ -367,7 +372,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
     if (sizeof(fd_set) < FD_SETSIZE && sock >= FD_SETSIZE) {
         PJ_LOG(4, ("pjlib", "Failed to register socket to ioqueue because "
                             "socket fd is too big (fd=%ld/FD_SETSIZE=%d)",
-                            (long)sock, FD_SETSIZE));
+                            (long)sock, (int)FD_SETSIZE));
         return PJ_ETOOBIG;
     }
 
@@ -422,6 +427,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
 
 
     /* Put in active list. */
+    key->first_event = NO_EVENT;
     pj_list_insert_before(&ioqueue->active_list, key);
     ++ioqueue->count;
 
@@ -780,12 +786,14 @@ static pj_status_t replace_udp_sock(pj_ioqueue_key_t *h)
     /* Can only replace UDP socket */
     pj_assert(h->fd_type == pj_SOCK_DGRAM());
 
-    PJ_LOG(4,(THIS_FILE, "Attempting to replace UDP socket %ld", old_sock));
+    PJ_LOG(4,(THIS_FILE, "Attempting to replace UDP socket %ld",
+                         (long)old_sock));
 
     for (msec=20; (msec<1000 && status != PJ_SUCCESS); msec=msec*2)
     {
         if (msec > 20) {
-            PJ_LOG(4,(THIS_FILE, "Retry to replace UDP socket %ld", h->fd));
+            PJ_LOG(4,(THIS_FILE, "Retry to replace UDP socket %ld",
+                                 (long)h->fd));
             pj_thread_sleep(msec);
         }
         
@@ -933,7 +941,8 @@ on_error:
     }
 
     h->fd = PJ_INVALID_SOCKET;
-    PJ_PERROR(1,(THIS_FILE, status, "Error replacing socket %ld", old_sock));
+    PJ_PERROR(1,(THIS_FILE, status, "Error replacing socket %ld",
+                            (long)old_sock));
     pj_lock_release(h->ioqueue->lock);
     return PJ_ESOCKETSTOP;
 }
@@ -965,7 +974,7 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
 #endif
     int nfds;
     int i, count, event_cnt, processed_cnt;
-    pj_ioqueue_key_t *h;
+    pj_ioqueue_key_t *h, *next_poll = NULL;
     enum { MAX_EVENTS = PJ_IOQUEUE_MAX_CAND_EVENTS };
     struct event
     {
@@ -1000,7 +1009,7 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
         pj_lock_release(ioqueue->lock);
         TRACE__((THIS_FILE, "     poll: no fd is set"));
         if (timeout)
-            pj_thread_sleep(PJ_TIME_VAL_MSEC(*timeout));
+            pj_thread_sleep((unsigned)PJ_TIME_VAL_MSEC(*timeout));
         return 0;
     }
 
@@ -1056,52 +1065,91 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
 
     event_cnt = 0;
 
-    /* Scan for writable sockets first to handle piggy-back data
-     * coming with accept().
-     */
     for (h = ioqueue->active_list.next;
          h != &ioqueue->active_list && event_cnt < MAX_EVENTS;
          h = h->next)
     {
-        if (h->fd == PJ_INVALID_SOCKET)
+        enum ioqueue_event_type first_event = h->first_event;
+        unsigned ready = 0;
+        pj_bool_t pending_connect;
+
+        if (h->fd == PJ_INVALID_SOCKET || IS_CLOSING(h))
             continue;
 
-        if ( (key_has_pending_write(h) || key_has_pending_connect(h))
-             && PJ_FD_ISSET(h->fd, &wfdset) && !IS_CLOSING(h))
+        pending_connect = key_has_pending_connect(h);
+        if ((key_has_pending_write(h) || pending_connect) &&
+            PJ_FD_ISSET(h->fd, &wfdset))
         {
-#if PJ_IOQUEUE_HAS_SAFE_UNREG
-            increment_counter(h);
-#endif
-            event[event_cnt].key = h;
-            event[event_cnt].event_type = WRITEABLE_EVENT;
-            ++event_cnt;
+            ready |= WRITEABLE_EVENT;
         }
-
-        /* Scan for readable socket. */
-        if ((key_has_pending_read(h) || key_has_pending_accept(h))
-            && PJ_FD_ISSET(h->fd, &rfdset) && !IS_CLOSING(h) &&
-            event_cnt < MAX_EVENTS)
+        if ((key_has_pending_read(h) || key_has_pending_accept(h)) &&
+            PJ_FD_ISSET(h->fd, &rfdset))
         {
-#if PJ_IOQUEUE_HAS_SAFE_UNREG
-            increment_counter(h);
-#endif
-            event[event_cnt].key = h;
-            event[event_cnt].event_type = READABLE_EVENT;
-            ++event_cnt;
+            ready |= READABLE_EVENT;
         }
 
 #if PJ_HAS_TCP
-        if (key_has_pending_connect(h) && PJ_FD_ISSET(h->fd, &xfdset) &&
-            !IS_CLOSING(h) && event_cnt < MAX_EVENTS)
+        /* A failed connect() may be flagged in both the write and the
+         * exception set (Zephyr does); the write event already completes
+         * it. The exception event would be a no-op that still counts
+         * in the number of events returned.
+         */
+        if (pending_connect && PJ_FD_ISSET(h->fd, &xfdset) &&
+            !PJ_FD_ISSET(h->fd, &wfdset))
         {
+            ready |= EXCEPTION_EVENT;
+        }
+        /* Prioritize a writable connect over a deferred read. */
+        if (pending_connect && (ready & WRITEABLE_EVENT))
+            first_event = NO_EVENT;
+#endif
+
+        h->first_event = NO_EVENT;
+        while (ready && event_cnt < MAX_EVENTS) {
+            enum ioqueue_event_type type;
+
+            /* Prefer writes by default to handle data piggybacked on
+             * accept().
+             */
+            if (ready & first_event)
+                type = first_event;
+            else if (ready & WRITEABLE_EVENT)
+                type = WRITEABLE_EVENT;
+            else if (ready & READABLE_EVENT)
+                type = READABLE_EVENT;
+            else
+                type = EXCEPTION_EVENT;
+            ready &= ~(unsigned)type;
+
 #if PJ_IOQUEUE_HAS_SAFE_UNREG
             increment_counter(h);
 #endif
             event[event_cnt].key = h;
-            event[event_cnt].event_type = EXCEPTION_EVENT;
+            event[event_cnt].event_type = type;
             ++event_cnt;
+
+            if (event_cnt == PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL) {
+                /* Prefer the remaining ready event on the next poll.
+                 * Then advance past this key even if the earlier event
+                 * is ready again. A key has at most two ready event types.
+                 */
+                if (ready && type != first_event &&
+                    !(type == WRITEABLE_EVENT && pending_connect))
+                {
+                    h->first_event = (enum ioqueue_event_type)ready;
+                    next_poll = h;
+                } else {
+                    next_poll = h->next;
+                }
+            }
         }
-#endif
+    }
+
+    if (next_poll && next_poll != &ioqueue->active_list &&
+        next_poll != ioqueue->active_list.next)
+    {
+        pj_list_erase(&ioqueue->active_list);
+        pj_list_insert_before(next_poll, &ioqueue->active_list);
     }
 
     for (i=0; i<event_cnt; ++i) {

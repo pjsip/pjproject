@@ -473,6 +473,9 @@ static pj_bool_t stun_on_data_recvfrom(pj_activesock_t *asock,
         return PJ_TRUE;
 
     test_srv = (test_server*) pj_activesock_get_user_data(asock);
+    if (test_srv->stun_no_respond)
+        return PJ_TRUE;
+
     pool = pj_pool_create(test_srv->stun_cfg->pf, NULL, 512, 512, NULL);
 
     status = pj_stun_msg_decode(pool, (pj_uint8_t*)data, size, 
@@ -559,6 +562,17 @@ static pj_bool_t turn_tcp_on_data_read(pj_activesock_t *asock,
     test_server *test_srv = (test_server *)pj_activesock_get_user_data(asock);
 
     PJ_UNUSED_ARG(remainder);
+
+    /* The connection is closed or broken: drop it, or a stuck EOF keeps
+     * the ioqueue busy
+     */
+    if (status != PJ_SUCCESS) {
+        if (asock == test_srv->cl_turn_sock)
+            test_srv->cl_turn_sock = NULL;
+        pj_activesock_close(asock);
+        return PJ_FALSE;
+    }
+
     return turn_on_data_read(test_srv, data, size, &test_srv->remote_addr, 
                             sizeof(test_srv->remote_addr), status);
 }
@@ -648,6 +662,14 @@ static pj_bool_t turn_tls_on_data_read(pj_ssl_sock_t *ssl_sock,
     test_server *test_srv = (test_server *)pj_ssl_sock_get_user_data(ssl_sock);
 
     PJ_UNUSED_ARG(remainder);
+
+    if (status != PJ_SUCCESS) {
+        if (ssl_sock == test_srv->ssl_cl_sock)
+            test_srv->ssl_cl_sock = NULL;
+        pj_ssl_sock_close(ssl_sock);
+        return PJ_FALSE;
+    }
+
     return turn_on_data_read(test_srv, data, size, 
                              &test_srv->remote_addr, 
                              sizeof(test_srv->remote_addr), 

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -66,6 +66,118 @@ const char *my_stristr(const char *whole, const char *part)
         ++whole;
     }
     return NULL;
+}
+
+#if (defined(PJ_WIN32) && PJ_WIN32 != 0) || \
+    (defined(PJ_WIN64) && PJ_WIN64 != 0)
+/*
+ * Win32 system messages can be longer than the caller's buffer. Check that
+ * pj_strerror() stays inside the buffer and returns a consistent string.
+ * The guard is filled with newlines because a wrong trailing newline
+ * strip would write over them. The overrun only occurs in builds that
+ * define UNICODE.
+ */
+static int win32_long_msg_test(void)
+{
+    struct {
+        char buf[PJ_ERR_MSG_SIZE];
+        char guard[64];
+    } s;
+    unsigned code;
+
+    for (code = 1; code < 1000; ++code) {
+        pj_str_t msg;
+        unsigned i;
+
+        pj_memset(&s, '\n', sizeof(s));
+        msg = pj_strerror(PJ_STATUS_FROM_OS(code), s.buf, sizeof(s.buf));
+
+        for (i = 0; i < sizeof(s.guard); ++i) {
+            if (s.guard[i] != '\n') {
+                PJ_LOG(3,(THIS_FILE, "...error: buffer overrun, os error %u",
+                          code));
+                return -50;
+            }
+        }
+        if (msg.slen < 1 || msg.slen >= (pj_ssize_t)sizeof(s.buf) ||
+            msg.slen != (pj_ssize_t)strlen(s.buf) ||
+            s.buf[msg.slen-1] == '\n' || s.buf[msg.slen-1] == '\r')
+        {
+            PJ_LOG(3,(THIS_FILE, "...error: bad message, os error %u",
+                      code));
+            return -60;
+        }
+    }
+    return 0;
+}
+#endif
+
+/* Unused error space for a test handler */
+#define TEST_ERRNO_START    (PJ_ERRNO_START_USER + PJ_ERRNO_SPACE_SIZE*20)
+
+#define TEST_STATIC_MSG     "Static error message"
+
+/* A handler that does not terminate buf: an empty result with buf left
+ * untouched, a length beyond the buffer, or a string outside buf.
+ */
+static pj_str_t unterminated_strerror(pj_status_t status, char *buf,
+                                      pj_size_t bufsize)
+{
+    pj_str_t errstr;
+
+    if (status == TEST_ERRNO_START + 2)
+        return pj_str(TEST_STATIC_MSG);
+
+    errstr.ptr = buf;
+    errstr.slen = (status == TEST_ERRNO_START) ? 0 :
+                  (pj_ssize_t)bufsize + 10;
+    return errstr;
+}
+
+/* pj_strerror() must return a handler's result in buf, terminated. */
+static int handler_result_test(void)
+{
+    char buf[16];
+    pj_str_t msg;
+    pj_status_t status;
+
+    status = pj_register_strerror(TEST_ERRNO_START, 3,
+                                  &unterminated_strerror);
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(3,(THIS_FILE, "...error: pj_register_strerror() failed"));
+        return -70;
+    }
+
+    pj_memset(buf, 'x', sizeof(buf));
+    msg = pj_strerror(TEST_ERRNO_START, buf, sizeof(buf));
+    if (msg.ptr != buf || msg.slen != 0 || buf[0] != '\0') {
+        PJ_LOG(3,(THIS_FILE, "...error: empty handler result not "
+                  "terminated"));
+        return -71;
+    }
+
+    pj_memset(buf, 'x', sizeof(buf));
+    msg = pj_strerror(TEST_ERRNO_START + 1, buf, sizeof(buf));
+    if (msg.ptr != buf || msg.slen != (pj_ssize_t)sizeof(buf) - 1 ||
+        buf[sizeof(buf) - 1] != '\0')
+    {
+        PJ_LOG(3,(THIS_FILE, "...error: long handler result not "
+                  "truncated"));
+        return -72;
+    }
+
+    pj_memset(buf, 'x', sizeof(buf));
+    msg = pj_strerror(TEST_ERRNO_START + 2, buf, sizeof(buf));
+    if (msg.ptr != buf || msg.slen != (pj_ssize_t)sizeof(buf) - 1 ||
+        buf[sizeof(buf) - 1] != '\0' ||
+        pj_ansi_strncmp(buf, TEST_STATIC_MSG, sizeof(buf) - 1) != 0)
+    {
+        PJ_LOG(3,(THIS_FILE, "...error: handler result outside buf not "
+                  "copied"));
+        return -73;
+    }
+
+    return 0;
 }
 
 int errno_test(void)
@@ -158,6 +270,13 @@ int errno_test(void)
     PJ_LOG(3,(THIS_FILE, "...msg for rc=WSAEINVAL (cut): '%s'", errbuf));
 #   endif
 
+#if (defined(PJ_WIN32) && PJ_WIN32 != 0) || \
+    (defined(PJ_WIN64) && PJ_WIN64 != 0)
+    rc = win32_long_msg_test();
+    if (rc != 0)
+        return (int)rc;
+#endif
+
     pj_strerror(PJ_EBUG, errbuf, sizeof(errbuf));
     PJ_LOG(3,(THIS_FILE, "...msg for rc=PJ_EBUG: '%s'", errbuf));
     if (my_stristr(errbuf, "BUG") == NULL) {
@@ -167,8 +286,12 @@ int errno_test(void)
     }
 
     pj_strerror(PJ_EBUG, errbuf, CUT);
-    PJ_LOG(3,(THIS_FILE, "...msg for rc=PJ_EBUG, cut at %d chars: '%s'", 
+    PJ_LOG(3,(THIS_FILE, "...msg for rc=PJ_EBUG, cut at %d chars: '%s'",
               CUT, errbuf));
+
+    rc = handler_result_test();
+    if (rc != 0)
+        return (int)rc;
 
     /* Perror */
     pj_perror(3, THIS_FILE, PJ_SUCCESS, "...testing %s", "pj_perror");

@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- pjsua answers the call, then hangs it up. SIPp holds the BYE with a  -->
+<!-- 100 Trying, so the call is still being hung up when SIPp sends an    -->
+<!-- INVITE with Replaces for it. pjsua must decline it with 603 (RFC     -->
+<!-- 3891 section 3), not accept it without asking the application.      -->
+<!-- The INVITE reuses the Call-ID only so that SIPp gets the response.   -->
+
+<scenario name="UAC Replaces for a call being hung up">
+
+  <send retrans="500">
+    <![CDATA[
+
+      INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:sipp@[local_ip]:[local_port]>
+      Max-Forwards: 70
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=Tester 234 123 IN IP4 127.0.0.1
+      s=Tester
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4000 RTP/AVP 0
+      a=sendrecv
+    ]]>
+  </send>
+
+  <recv response="100" optional="true">
+  </recv>
+
+  <recv response="180" optional="true">
+  </recv>
+
+  <recv response="200" rtd="true">
+    <action>
+      <ereg regexp="tag=([^;> ]+)" search_in="hdr" header="To:"
+            check_it="true" assign_to="to_tag_hdr,to_tag"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
+      Call-ID: [call_id]
+      CSeq: 1 ACK
+      Contact: <sip:sipp@[local_ip]:[local_port]>
+      Max-Forwards: 70
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv request="BYE">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true"
+            assign_to="bye_via"/>
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true"
+            assign_to="bye_from"/>
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true"
+            assign_to="bye_to"/>
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true"
+            assign_to="bye_cseq"/>
+    </action>
+  </recv>
+
+  <!-- Slows down the BYE retransmissions -->
+  <send>
+    <![CDATA[
+
+      SIP/2.0 100 Trying
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+      INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-repl-[call_number]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=repl-[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:sipp@[local_ip]:[local_port]>
+      Replaces: [call_id];to-tag=[$to_tag];from-tag=[call_number]
+      Max-Forwards: 70
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=Tester 235 123 IN IP4 127.0.0.1
+      s=Tester
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4002 RTP/AVP 0
+      a=sendrecv
+    ]]>
+  </send>
+
+  <recv response="100" optional="true">
+  </recv>
+
+  <recv response="603">
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-repl-[call_number]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=repl-[call_number]
+      [last_To:]
+      Call-ID: [call_id]
+      CSeq: 1 ACK
+      Max-Forwards: 70
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      Via: [$bye_via]
+      From: [$bye_from]
+      To: [$bye_to]
+      Call-ID: [call_id]
+      CSeq: [$bye_cseq]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <pause milliseconds="500"/>
+
+  <Reference variables="to_tag_hdr"/>
+
+</scenario>

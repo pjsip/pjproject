@@ -506,6 +506,19 @@ PJ_DEF(pj_status_t) pjsip_tx_data_create( pjsip_tpmgr *mgr,
     pj_ansi_snprintf(tdata->obj_name, sizeof(tdata->obj_name), "tdta%p", tdata);
     pj_memcpy(pool->obj_name, tdata->obj_name, sizeof(pool->obj_name));
 
+    /* The packet buffer now, when the pool's first block has room for it:
+     * allocated after the message's headers it would no longer fit there
+     * and the pool would grow by a block for it. Otherwise it is left to
+     * pjsip_tx_data_encode(), so that only an encoded message pays for it.
+     */
+    if (pj_pool_get_capacity(pool) - pj_pool_get_used_size(pool) >=
+        PJSIP_MAX_PKT_LEN)
+    {
+        tdata->buf.start = (char*) pj_pool_alloc(pool, PJSIP_MAX_PKT_LEN);
+        tdata->buf.cur = tdata->buf.start;
+        tdata->buf.end = tdata->buf.start + PJSIP_MAX_PKT_LEN;
+    }
+
     status = pj_atomic_create(tdata->pool, 0, &tdata->ref_cnt);
     if (status != PJ_SUCCESS) {
         pjsip_endpt_release_pool( mgr->endpt, tdata->pool );
@@ -1136,7 +1149,7 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_send_raw(pjsip_tpmgr *mgr,
 
     /* Allocate buffer */
     if (tdata->buf.start == NULL ||
-        (tdata->buf.end - tdata->buf.start) < (int)data_len)
+        (pj_size_t)(tdata->buf.end - tdata->buf.start) < data_len)
     {
         /* Note: data_len may be zero, so allocate +1 */
         tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
