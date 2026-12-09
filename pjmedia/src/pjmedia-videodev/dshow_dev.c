@@ -520,6 +520,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                         ddi->info.fmt_cnt = 0;
                         enum_dev_cap(filter, ddi->info.dir, NULL, NULL,
                                      0, 0, NULL, &ddi->info);
+                        IBaseFilter_Release(filter);
                     }
                 }
                 VariantClear(&var_name);
