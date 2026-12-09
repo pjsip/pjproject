@@ -818,6 +818,27 @@ PJ_DECL(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
 
 
 /**
+ * Remove a port from the conference bridge only if the slot still holds
+ * that port. Use this when the slot number may be stale: once a port has
+ * been removed, its slot may be reused by another port, and
+ * #pjmedia_conf_remove_port() would remove that other port instead.
+ * The check and the removal are done atomically. Otherwise it behaves like
+ * #pjmedia_conf_remove_port().
+ *
+ * @param conf          The conference bridge.
+ * @param slot          The port index to be removed.
+ * @param port          The media port that the caller added to the slot.
+ *
+ * @return              PJ_SUCCESS on success, or PJ_ENOTFOUND if the slot
+ *                      is free, holds another port, or the port is already
+ *                      being removed.
+ */
+PJ_DECL(pj_status_t) pjmedia_conf_remove_own_port(pjmedia_conf *conf,
+                                                  unsigned slot,
+                                                  const pjmedia_port *port);
+
+
+/**
  * Detach the media port from a slot without freeing the slot or its
  * connections and settings (mute, adjustment level, enable/disable). The slot
  * keeps its identity and produces silence until a new port is attached via

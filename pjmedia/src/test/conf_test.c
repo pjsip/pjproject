@@ -902,6 +902,89 @@ on_return:
 #endif
 
 
+/* An owner that still holds the slot number of its removed port must not
+ * remove the port that has reused the slot since.
+ */
+static int remove_own_port_test(unsigned worker_threads)
+{
+    pj_pool_t *pool = NULL;
+    pjmedia_conf *conf = NULL;
+    pjmedia_conf_param param;
+    pjmedia_conf_port_info info;
+    pjmedia_port *master, *old_port = NULL, *new_port = NULL;
+    unsigned old_slot = 0, new_slot = 0, port_cnt;
+    int rc = 0;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  conf remove own port"));
+
+    pool = pj_pool_create(mem, "conf_own", 4000, 4000, NULL);
+    if (!pool) return -900;
+
+    conf_param(&param, worker_threads);
+    status = pjmedia_conf_create2(pool, &param, &conf);
+    if (status != PJ_SUCCESS) { rc = -901; goto on_return; }
+    master = pjmedia_conf_get_master_port(conf);
+
+    status = pjmedia_null_port_create(pool, CLOCK_RATE, CHANNELS, SPF, BPS,
+                                      &old_port);
+    if (status != PJ_SUCCESS) { rc = -902; goto on_return; }
+    status = pjmedia_null_port_create(pool, CLOCK_RATE, CHANNELS, SPF, BPS,
+                                      &new_port);
+    if (status != PJ_SUCCESS) { rc = -903; goto on_return; }
+
+    status = pjmedia_conf_add_port(conf, pool, old_port, NULL, &old_slot);
+    if (status != PJ_SUCCESS) { rc = -904; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -905; goto on_return; }
+
+    /* Someone else removes the port, and the slot is reused */
+    status = pjmedia_conf_remove_port(conf, old_slot);
+    if (status != PJ_SUCCESS) { rc = -906; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -907; goto on_return; }
+    status = pjmedia_conf_add_port(conf, pool, new_port, NULL, &new_slot);
+    if (status != PJ_SUCCESS) { rc = -908; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -909; goto on_return; }
+    if (new_slot != old_slot) {
+        PJ_LOG(1, (THIS_FILE, "   slot %u was not reused (got %u)",
+                   old_slot, new_slot));
+        rc = -910; goto on_return;
+    }
+    port_cnt = pjmedia_conf_get_port_count(conf);
+
+    status = pjmedia_conf_remove_own_port(conf, old_slot, old_port);
+    if (status != PJ_ENOTFOUND) { rc = -911; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -912; goto on_return; }
+    if (pjmedia_conf_get_port_info(conf, new_slot, &info) != PJ_SUCCESS ||
+        pjmedia_conf_get_port_count(conf) != port_cnt)
+    {
+        PJ_LOG(1, (THIS_FILE, "   the stale owner removed the new port"));
+        rc = -913; goto on_return;
+    }
+
+    /* The owner of the slot removes its port, but only once */
+    status = pjmedia_conf_remove_own_port(conf, new_slot, new_port);
+    if (status != PJ_SUCCESS) { rc = -914; goto on_return; }
+    status = pjmedia_conf_remove_own_port(conf, new_slot, new_port);
+    if (status != PJ_ENOTFOUND) { rc = -915; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -916; goto on_return; }
+    if (pjmedia_conf_get_port_info(conf, new_slot, &info) == PJ_SUCCESS) {
+        rc = -917; goto on_return;
+    }
+
+on_return:
+    if (conf)
+        pjmedia_conf_destroy(conf);
+    if (pool)
+        pj_pool_release(pool);
+    return rc;
+}
+
+
 int conf_test(void)
 {
     int rc;
@@ -930,6 +1013,14 @@ int conf_test(void)
         rc = master_capture_test(worker_threads[i]);
         if (rc != 0) {
             PJ_LOG(1,(THIS_FILE, "  conf master capture test failed"
+                              " (rc=%d, worker_threads=%u)",
+                      rc, worker_threads[i]));
+            return rc;
+        }
+
+        rc = remove_own_port_test(worker_threads[i]);
+        if (rc != 0) {
+            PJ_LOG(1,(THIS_FILE, "  conf remove own port test failed"
                               " (rc=%d, worker_threads=%u)",
                       rc, worker_threads[i]));
             return rc;
