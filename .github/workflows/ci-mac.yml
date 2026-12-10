@@ -429,11 +429,15 @@ jobs:
         security unlock-keychain -p pjsip ci.keychain
         security list-keychains -d user -s ci.keychain $(security list-keychains -d user | tr -d '"')
         security import pjlib/build/privkey.p12 -k ci.keychain -P pjsip -A
-        security set-key-partition-list -S apple-tool:,apple: -s -k pjsip ci.keychain
+        # The ad-hoc signed test binary's partition ID is its cdhash. Without
+        # it, signing with the key waits on an access prompt nobody answers.
+        CDHASH=$(codesign -dvvv pjlib/bin/pjlib-test-`make -s infotarget` 2>&1 | sed -n 's/^CDHash=//p')
+        test -n "$CDHASH"
+        security set-key-partition-list -S apple-tool:,apple:,cdhash:$CDHASH -s -k pjsip ci.keychain
     - name: disable firewall
       run: sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off
     - name: pjlib-test (ssl_sock only)
-      run: cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS ssl_sock_test ssl_sock_apple_test
+      run: cd pjlib/build && $CI_RUNNER ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS ssl_sock_test ssl_sock_apple_test
     - name: upload artifacts on failure
       if: ${{ failure() }}
       uses: actions/upload-artifact@v6
