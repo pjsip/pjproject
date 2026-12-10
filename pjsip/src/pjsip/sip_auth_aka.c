@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -44,7 +44,7 @@ PJ_DEF(pj_status_t) pjsip_auth_create_aka_response(
     int aka_version;
     const pj_str_t pjsip_AKAv1_MD5 = { "AKAv1-MD5", 9 };
     const pj_str_t pjsip_AKAv2_MD5 = { "AKAv2-MD5", 9 };
-    pj_uint8_t *chal_rand, *chal_sqnxoraka, *chal_mac;
+    pj_uint8_t *chal_rand, *chal_sqnxoraka, *chal_amf, *chal_mac;
     pj_uint8_t k[PJSIP_AKA_KLEN];
     pj_uint8_t op[PJSIP_AKA_OPLEN];
     pj_uint8_t amf[PJSIP_AKA_AMFLEN];
@@ -109,20 +109,22 @@ PJ_DEF(pj_status_t) pjsip_auth_create_aka_response(
     /* Get RAND, AUTN, and MAC */
     chal_rand = (pj_uint8_t*)(nonce_bin.ptr + 0);
     chal_sqnxoraka = (pj_uint8_t*) (nonce_bin.ptr + PJSIP_AKA_RANDLEN);
+    chal_amf = (pj_uint8_t*) (nonce_bin.ptr + PJSIP_AKA_RANDLEN +
+                              PJSIP_AKA_SQNLEN);
     chal_mac = (pj_uint8_t*) (nonce_bin.ptr + PJSIP_AKA_RANDLEN + 
                               PJSIP_AKA_SQNLEN + PJSIP_AKA_AMFLEN);
 
-    /* Copy k. op, and amf */
+    /* Copy k and op; the AMF for MAC verification comes from AUTN
+     * (TS 33.102), not from the credential.
+     */
     pj_bzero(k, sizeof(k));
     pj_bzero(op, sizeof(op));
-    pj_bzero(amf, sizeof(amf));
 
     if (cred->ext.aka.k.slen)
         pj_memcpy(k, cred->ext.aka.k.ptr, cred->ext.aka.k.slen);
     if (cred->ext.aka.op.slen)
         pj_memcpy(op, cred->ext.aka.op.ptr, cred->ext.aka.op.slen);
-    if (cred->ext.aka.amf.slen)
-        pj_memcpy(amf, cred->ext.aka.amf.ptr, cred->ext.aka.amf.slen);
+    pj_memcpy(amf, chal_amf, PJSIP_AKA_AMFLEN);
 
     /* Given key K and random challenge RAND, compute response RES,
      * confidentiality key CK, integrity key IK and anonymity key AK.
