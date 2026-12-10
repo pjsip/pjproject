@@ -864,12 +864,17 @@ jobs:
         }
         Start-Process .\akvcam-setup.exe -ArgumentList '/S', '/D=C:\akvcam' -Wait
         python tests/videodev/vid_pattern.py bmp C:\akvcam\pattern.bmp
-        $mgr = "C:\akvcam\x64\AkVCamManager.exe"
-        & $mgr add-device -i PjCam pjmedia-pattern
-        & $mgr add-format PjCam RGB24 640 480 30
-        & $mgr set-picture C:\akvcam\pattern.bmp
-        & $mgr update
-        & $mgr devices
+        function akvcam {
+          & C:\akvcam\x64\AkVCamManager.exe @args
+          if ($LASTEXITCODE) {
+            throw "AkVCamManager $args failed with exit code $LASTEXITCODE"
+          }
+        }
+        akvcam add-device -i PjCam pjmedia-pattern
+        akvcam add-format PjCam RGB24 640 480 30
+        akvcam set-picture C:\akvcam\pattern.bmp
+        akvcam update
+        akvcam devices
       shell: powershell
     - name: get sdl
       run: Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/release-2.26.2/SDL2-devel-2.26.2-VC.zip" -Outfile ".\sdl.zip"
@@ -916,7 +921,7 @@ jobs:
         cd pjmedia/bin
         Invoke-Expression "$env:CI_RUNNER ./pjmedia-test-x86_64-x64-vc14-Release.exe $env:CI_MODE --log-no-cache vid_dev_test vid_port_test"
         $status = $LASTEXITCODE
-        Stop-Process -Id $shots.Id
+        Stop-Process -Id $shots.Id -ErrorAction SilentlyContinue
         exit $status
       shell: powershell
     - name: check that SDL drew the camera pattern
