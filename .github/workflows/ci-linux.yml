@@ -21,6 +21,10 @@ env:
   # Setting CI_RUNNER to empty should disable cirunner
   CI_RUNNER: python ${{ github.workspace }}/cirunner/cirunner.py -t 3600 -o ${{ github.workspace }}/artifacts --
   MAKE_FAST: make -j 3
+  # Added to -fsanitize=address in the Default jobs. GCC's "undefined" group
+  # leaves out float-cast-overflow. Fatal, so a new report fails the job.
+  UBSAN_FLAGS: -fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=undefined,float-cast-overflow
+  UBSAN_OPTIONS: print_stacktrace=1
 jobs:
   # Draft PRs run the build only jobs. Skipping this job skips every test job
   # that needs it.
@@ -143,7 +147,7 @@ jobs:
         cp config_site_test.h config_site.h
         echo "#define PJMEDIA_HAS_RTCP_XR 1" >> config_site.h
     - name: configure
-      run: CFLAGS="-g -fPIC -fsanitize=address" CXXFLAGS="-g -fPIC -fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure --enable-libwebrtc-aec3
+      run: CFLAGS="-g -fPIC -fsanitize=address $UBSAN_FLAGS" CXXFLAGS="-g -fPIC -fsanitize=address $UBSAN_FLAGS" LDFLAGS="-rdynamic -fsanitize=address $UBSAN_FLAGS" ./configure --enable-libwebrtc-aec3
     - name: make
       run: $MAKE_FAST
     - name: swig bindings
@@ -201,7 +205,7 @@ jobs:
     - name: config site
       run: cd pjlib/include/pj && cp config_site_test.h config_site.h
     - name: configure
-      run: CFLAGS="-g -fsanitize=address" CXXFLAGS="-fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure
+      run: CFLAGS="-g -fsanitize=address $UBSAN_FLAGS" CXXFLAGS="-fsanitize=address $UBSAN_FLAGS" LDFLAGS="-rdynamic -fsanitize=address $UBSAN_FLAGS" ./configure
     - name: make
       run: $MAKE_FAST
     - name: pjlib-test
@@ -235,7 +239,7 @@ jobs:
     - name: config site
       run: cd pjlib/include/pj && cp config_site_test.h config_site.h
     - name: configure
-      run: CFLAGS="-g -fsanitize=address" CXXFLAGS="-fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure --enable-libwebrtc-aec3
+      run: CFLAGS="-g -fsanitize=address $UBSAN_FLAGS" CXXFLAGS="-fsanitize=address $UBSAN_FLAGS" LDFLAGS="-rdynamic -fsanitize=address $UBSAN_FLAGS" ./configure --enable-libwebrtc-aec3
     - name: make
       run: $MAKE_FAST
     - name: pjmedia-test
