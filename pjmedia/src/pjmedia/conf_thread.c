@@ -2447,7 +2447,6 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
          */
         if (found) {
             pjmedia_conf_op_param prm;
-            pjmedia_conf_op_cb cancel_cb = conf->cb;
             op_entry *entry;
 
             /* A callback may modify the queue. Notify it only after the scan,
@@ -2458,6 +2457,12 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
             for (entry = cancelled_ops.next; entry != &cancelled_ops;
                  entry = entry->next)
             {
+                pjmedia_conf_op_cb cancel_cb;
+
+                pj_mutex_lock(conf->mutex);
+                cancel_cb = conf->cb;
+                pj_mutex_unlock(conf->mutex);
+
                 if (cancel_cb) {
                     pjmedia_conf_op_info op_info = { 0 };
 

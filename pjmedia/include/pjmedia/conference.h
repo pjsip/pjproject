@@ -857,13 +857,14 @@ PJ_INLINE(void) pjmedia_conf_remove_port_param_default(
  * @param slot          The port index to be removed.
  * @param prm           The removal parameters, or NULL for defaults.
  *
- * @return              PJ_SUCCESS on success. With an expected port,
- *                      PJ_ENOTFOUND if the slot is empty, the port has
- *                      been detached, the slot holds a different port, or
- *                      removal is already in progress. For a slot that is
- *                      still eligible for removal, PJ_EBUSY if detach or
- *                      replace is pending. Retry after pending operations
- *                      complete, as notified by #pjmedia_conf_set_op_cb().
+ * @return              PJ_SUCCESS on success. With an expected port, an
+ *                      empty slot or removal in progress yields
+ *                      PJ_ENOTFOUND. Otherwise, a pending detach or
+ *                      replace yields PJ_EBUSY before the address check.
+ *                      Retry after pending operations complete, as notified
+ *                      by #pjmedia_conf_set_op_cb(). Once the address can
+ *                      be checked, a detached or different port yields
+ *                      PJ_ENOTFOUND.
  */
 PJ_DECL(pj_status_t) pjmedia_conf_remove_port2(
                                     pjmedia_conf *conf,
