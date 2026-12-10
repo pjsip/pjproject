@@ -226,7 +226,7 @@ def measure(screen, x, runs):
     mid, left, right = median(mids), median(lefts), median(rights)
     if abs(left - right) > SIZE_TOL:
         return None
-    box =(round(mid - left), round(top), round(left + right), round(8 * bar))
+    box = (round(mid - left), round(top), round(left + right), round(8 * bar))
     left, top, w, h = box
     if left < 0 or top < 0 or left + w > screen.w or top + h > screen.h:
         return None
