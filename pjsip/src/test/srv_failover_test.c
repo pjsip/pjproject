@@ -305,6 +305,7 @@ static int server_thread(void *arg)
                 }
             }
 
+#if PJ_HAS_TCP
             /* After the reads, as the new connection may have the handle
              * of one closed above
              */
@@ -325,6 +326,7 @@ static int server_thread(void *arg)
                         pj_sock_close(c);
                 }
             }
+#endif
         }
         pj_mutex_unlock(g.mutex);
 
@@ -352,8 +354,12 @@ static pj_status_t open_sock(int type, int backlog, pj_uint16_t *port,
                        sizeof(reuse));
     pj_sockaddr_in_init(&addr, &lo, *port);
     status = pj_sock_bind(*sock, &addr, sizeof(addr));
+#if PJ_HAS_TCP
     if (status == PJ_SUCCESS && type == pj_SOCK_STREAM())
         status = pj_sock_listen(*sock, backlog);
+#else
+    PJ_UNUSED_ARG(backlog);
+#endif
     if (status == PJ_SUCCESS)
         status = pj_sock_getsockname(*sock, &addr, &addr_len);
     if (status != PJ_SUCCESS) {
@@ -366,6 +372,7 @@ static pj_status_t open_sock(int type, int backlog, pj_uint16_t *port,
     return PJ_SUCCESS;
 }
 
+#if PJ_HAS_TCP
 /* Windows refuses a connection to a closed port only after retrying it for
  * about two seconds.
  */
@@ -393,6 +400,7 @@ static unsigned get_refusal_delay(void)
     pj_sock_close(sock);
     return pj_elapsed_msec(&t0, &t1);
 }
+#endif
 
 /* Set the server mode, closing or reopening its sockets as needed */
 static pj_status_t set_mode(struct fake_srv *srv, int mode)
@@ -426,6 +434,7 @@ static pj_status_t set_mode(struct fake_srv *srv, int mode)
     } else {
         if (srv->udp == PJ_INVALID_SOCKET)
             status = open_sock(pj_SOCK_DGRAM(), 0, &srv->udp_port, &srv->udp);
+#if PJ_HAS_TCP
         if (status == PJ_SUCCESS && srv->tcp == PJ_INVALID_SOCKET) {
             /* On the UDP port, as servers usually are, when free */
             if (srv->tcp_port == 0)
@@ -439,8 +448,10 @@ static pj_status_t set_mode(struct fake_srv *srv, int mode)
         }
         if (status == PJ_SUCCESS && srv->mode == MODE_HANGING)
             status = pj_sock_listen(srv->tcp, 8);
+#endif
     }
 
+#if PJ_HAS_TCP
     /* Fill the backlog, which is never accepted, so that the next
      * connection attempt hangs as if the server were unreachable. On Linux
      * a zero backlog holds one connection.
@@ -457,6 +468,7 @@ static pj_status_t set_mode(struct fake_srv *srv, int mode)
         if (status == PJ_SUCCESS)
             status = pj_sock_connect(srv->filler[0], &addr, sizeof(addr));
     }
+#endif
 
     srv->mode = mode;
     srv->hits = 0;
@@ -1037,6 +1049,7 @@ static int late_mark_test(void)
     return rc;
 }
 
+#if PJ_HAS_TCP
 /* A refused connection is remembered only when another server answers:
  * when none does, the local network may be the cause.
  */
@@ -1074,6 +1087,7 @@ static int refused_test(void)
     }
     return rc;
 }
+#endif
 
 /* The original request is kept until the callback, then released */
 static int release_test(void)
@@ -1811,8 +1825,10 @@ int srv_failover_test(void)
                               &g.thread);
     PJ_TEST_SUCCESS(status, NULL, { rc = -3009; goto on_return; });
 
+#if PJ_HAS_TCP
     g.refusal_msec = get_refusal_delay();
     PJ_LOG(3,(THIS_FILE, "  a closed port refuses in %u ms", g.refusal_msec));
+#endif
 
 #if defined(PJSIP_HAS_TLS_TRANSPORT) && PJSIP_HAS_TLS_TRANSPORT
     {
