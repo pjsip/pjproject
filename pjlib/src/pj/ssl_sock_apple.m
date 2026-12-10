@@ -569,12 +569,47 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
     return PJ_SUCCESS;
 }
 
+/* Map the error of a failed trust evaluation to the verification status,
+ * or return 0 if it has no specific mapping.
+ */
+static pj_uint32_t trust_error_to_verify_status(CFErrorRef error)
+{
+    if (!error || !CFEqual(CFErrorGetDomain(error), kCFErrorDomainOSStatus))
+        return 0;
+
+    switch (CFErrorGetCode(error)) {
+    case errSecCertificateExpired:
+    case errSecCertificateNotValidYet:
+        return PJ_SSL_CERT_EVALIDITY_PERIOD;
+    case errSecHostNameMismatch:
+        return PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
+    case errSecNotTrusted:
+    case errSecInvalidRoot:
+    case errSecTrustSettingDeny:
+        return PJ_SSL_CERT_EUNTRUSTED;
+    case errSecCreateChainFailed:
+        return PJ_SSL_CERT_EISSUER_NOT_FOUND;
+    case errSecInvalidExtendedKeyUsage:
+    case errSecInvalidKeyUsageForPolicy:
+    case errSecCertificatePolicyNotAllowed:
+    /* Over Apple's limit for a TLS server certificate */
+    case errSecCertificateValidityPeriodTooLong:
+        return PJ_SSL_CERT_EINVALID_PURPOSE;
+    case errSecCertificateRevoked:
+        return PJ_SSL_CERT_EREVOKED;
+    case errSecIncompleteCertRevocationCheck:
+        return PJ_SSL_CERT_ECRL_FAILURE;
+    default:
+        return 0;
+    }
+}
+
 static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust = assock->trust;
     bool result;
-    CFErrorRef error;
+    CFErrorRef error = NULL;
     pj_status_t status = PJ_SUCCESS;
     OSStatus err = noErr;
     
@@ -659,10 +694,24 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
     result = SecTrustEvaluateWithError(trust, &error);
     if (!result) {
         pj_ssl_sock_t *ssock = &assock->base;
+        pj_uint32_t verify_status = trust_error_to_verify_status(error);
         SecTrustResultType trust_result;
-        
-        err = SecTrustGetTrustResult(trust, &trust_result);
-        if (err == noErr) {
+
+        if (error) {
+            CFStringRef desc = CFErrorCopyDescription(error);
+            char buf[256];
+
+            if (desc && cfstr_to_cstr(desc, buf, sizeof(buf))) {
+                PJ_LOG(4, (THIS_FILE, "Certificate trust evaluation failed: "
+                           "%s (%ld)", buf, (long)CFErrorGetCode(error)));
+            }
+            if (desc)
+                CFRelease(desc);
+        }
+
+        if (verify_status) {
+            ssock->verify_status |= verify_status;
+        } else if (SecTrustGetTrustResult(trust, &trust_result) == noErr) {
 #if SSL_DEBUG
             PJ_LOG(3, (THIS_FILE, "SSL trust evaluation: %d", trust_result));
 #endif
@@ -676,16 +725,10 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
                     ssock->verify_status |= PJ_SSL_CERT_EUNTRUSTED;
                     break;
 
+                /* An expired or a not yet valid certificate has its own
+                 * error code, mapped above.
+                 */
                 case kSecTrustResultRecoverableTrustFailure:
-                    /* Doc: "If you receive this result, you can retry
-                     * after changing settings. For example, if trust is
-                     * denied because the certificate has expired, ..."
-                     * But this error can also mean another (recoverable)
-                     * failure, though.
-                     */
-                    ssock->verify_status |= PJ_SSL_CERT_EVALIDITY_PERIOD;
-                    break;
-        
                 case kSecTrustResultOtherError:
                     ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
                     break;
@@ -695,7 +738,7 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             }
         }
 
-        if (error) 
+        if (error)
             CFRelease(error);
 
         /* Evaluation failed */
