@@ -604,6 +604,32 @@ static pj_uint32_t trust_error_to_verify_status(CFErrorRef error)
     }
 }
 
+/* Evaluate the trust again without the server name, and return the
+ * verification status of any other failure.
+ */
+static pj_uint32_t verify_without_name(SecTrustRef trust)
+{
+    SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
+    CFErrorRef error = NULL;
+    bool result = false;
+    pj_uint32_t verify_status = 0;
+
+    if (policy && SecTrustSetPolicies(trust, policy) == noErr)
+        result = SecTrustEvaluateWithError(trust, &error);
+    if (!result) {
+        verify_status = trust_error_to_verify_status(error);
+        if (!verify_status)
+            verify_status = PJ_SSL_CERT_EUNKNOWN;
+    }
+
+    if (error)
+        CFRelease(error);
+    if (policy)
+        CFRelease(policy);
+
+    return verify_status;
+}
+
 static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
@@ -708,6 +734,12 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             if (desc)
                 CFRelease(desc);
         }
+
+        /* Only one error is reported, and a name mismatch outranks an
+         * expired or a not yet valid certificate.
+         */
+        if (verify_status == PJ_SSL_CERT_EIDENTITY_NOT_MATCH)
+            verify_status |= verify_without_name(trust);
 
         if (verify_status) {
             ssock->verify_status |= verify_status;
