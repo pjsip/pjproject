@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -457,6 +457,27 @@ static int block5h (int dh, int sh)
     return (rh) ;
 }
 
+/* Remove DC from the high band output. After the decoder loses track of
+ * the encoder (lost packets, or a new source), the high band predictor can
+ * settle on a constant offset with silent input, which the QMF turns into
+ * a steady tone at 8 kHz. Only the output is filtered, the predictor state
+ * is left as is, so the decoder still tracks the encoder.
+ */
+static int dcblock_h(g722_dec_t *dec, int rh)
+{
+    int y;
+
+    /* One pole high pass, pole at 1-1/256, state in Q8 */
+    dec->dch_acc += (rh - dec->dch_x1) * 256;
+    dec->dch_acc -= (dec->dch_acc + 128) >> 8;
+    dec->dch_x1 = rh;
+
+    y = (dec->dch_acc + 128) >> 8;
+    SATURATE(y, 16383, -16384);
+
+    return y;
+}
+
 static void rx_qmf(g722_dec_t *dec, int rl, int rh, int *xout1, int *xout2)
 {
     int i;
@@ -536,7 +557,7 @@ PJ_DEF(pj_status_t) g722_dec_decode( g722_dec_t *dec,
         dec->shigh = block4h (dec, dhigh) ;
         /* rhigh <= output high band pcm */
 
-        rx_qmf(dec, rlow, rhigh, &pcm1, &pcm2);
+        rx_qmf(dec, rlow, dcblock_h(dec, rhigh), &pcm1, &pcm2);
         out[i*2]   = (pj_int16_t)pcm1;
         out[i*2+1] = (pj_int16_t)pcm2;
     }
