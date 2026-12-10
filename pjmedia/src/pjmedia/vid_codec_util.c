@@ -807,7 +807,8 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
 
         if (pj_stricmp(&fmtp->param[i].name, &MAX_FS) == 0) {
             /* pj_strtoul3() yields ULONG_MAX on overflow */
-            pj_strtoul3(&fmtp->param[i].val, &ul, 10);
+            if (pj_strtoul3(&fmtp->param[i].val, &ul, 10) == PJ_EINVAL)
+                continue;
             if (ul > VPX_MAX_FS)
                 ul = VPX_MAX_FS;
             vpx_fmtp->max_fs = PJ_MAX((unsigned)ul, vpx_fmtp->max_fs);
