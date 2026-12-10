@@ -283,25 +283,31 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
  * secure random generator. The nonce is what stops a captured digest
  * response from being replayed or precomputed, so pj_rand(), which an
  * application seeds from the clock at best and not at all at worst, is
- * not strong enough to generate it.
+ * not strong enough to generate it. Platforms with no OS generator fall
+ * back to pj_rand(); a generator that exists but fails is an error.
  */
-static void create_challenge_random(char *buf)
+static pj_status_t create_challenge_random(char *buf)
 {
     pj_uint8_t bytes[CHALLENGE_RAND_LEN / 2];
     pj_status_t status;
     unsigned i;
 
     status = pj_csrand_bytes(bytes, sizeof(bytes));
-    if (status != PJ_SUCCESS) {
-        PJ_PERROR(3,(THIS_FILE, status,
-                     "Warning: no secure random generator, using the simple "
-                     "generator for the digest challenge"));
+    if (status == PJ_ENOTSUP) {
+        PJ_LOG(3,(THIS_FILE, "Warning: simple random generator is used for "
+                             "generating the digest challenge"));
         pj_create_random_string(buf, CHALLENGE_RAND_LEN);
-        return;
+        return PJ_SUCCESS;
+    } else if (status != PJ_SUCCESS) {
+        PJ_PERROR(3,(THIS_FILE, status,
+                     "Failed generating the digest challenge"));
+        return status;
     }
 
     for (i=0; i<PJ_ARRAY_SIZE(bytes); ++i)
         pj_val_to_hex_digit(bytes[i], buf + i*2);
+
+    return PJ_SUCCESS;
 }
 
 
@@ -322,6 +328,7 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
     pjsip_www_authenticate_hdr *hdr;
     char nonce_buf[CHALLENGE_RAND_LEN];
     pj_str_t random;
+    pj_status_t status;
     const pjsip_auth_algorithm *algorithm =
             pjsip_auth_get_algorithm_by_type(algorithm_type);
 
@@ -349,13 +356,17 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
     if (nonce) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.nonce, nonce);
     } else {
-        create_challenge_random(nonce_buf);
+        status = create_challenge_random(nonce_buf);
+        if (status != PJ_SUCCESS)
+            return status;
         pj_strdup(tdata->pool, &hdr->challenge.digest.nonce, &random);
     }
     if (opaque) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.opaque, opaque);
     } else {
-        create_challenge_random(nonce_buf);
+        status = create_challenge_random(nonce_buf);
+        if (status != PJ_SUCCESS)
+            return status;
         pj_strdup(tdata->pool, &hdr->challenge.digest.opaque, &random);
     }
     if (qop) {
