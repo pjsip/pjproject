@@ -456,7 +456,11 @@ static pj_status_t vpx_codec_open(pjmedia_vid_codec *codec,
     cfg.rc_end_usage = VPX_CBR;
     cfg.g_threads = 4;
     cfg.g_lag_in_frames = 0;
-    cfg.g_error_resilient = 0;
+    /* VP8: keep each frame decodable without the previous frame's entropy
+     * context. Not for VP9, where it hurts loss recovery on older receivers.
+     */
+    cfg.g_error_resilient = (param->enc_fmt.id == PJMEDIA_FORMAT_VP8)?
+                            VPX_ERROR_RESILIENT_DEFAULT : 0;
     cfg.rc_undershoot_pct = 95;
     cfg.rc_min_quantizer = 4;
     cfg.rc_max_quantizer = 56;
@@ -810,6 +814,20 @@ static pj_status_t vpx_codec_decode_(pjmedia_vid_codec *codec,
         si.is_kf)
     {
         vpx_data->need_keyframe = PJ_FALSE;
+    }
+
+    /* libvpx may flag a decoded frame as corrupt (its data was damaged or
+     * cut short); treat it like lost input.
+     */
+    if (!vpx_data->need_keyframe) {
+        int corrupted = 0;
+
+        if (vpx_codec_control(&vpx_data->dec, VP8D_GET_FRAME_CORRUPTED,
+                              &corrupted) == VPX_CODEC_OK && corrupted)
+        {
+            PJ_LOG(4, (THIS_FILE, "Decoded frame is corrupt"));
+            vpx_data->need_keyframe = PJ_TRUE;
+        }
     }
 
     /* Frames decoded against references lost earlier are corrupt; keep
