@@ -465,6 +465,34 @@ static void no_neg_on_rx_response(pjsip_rx_data *rdata)
     }
 }
 
+/* Callee of inv_target_hdr_test(): answer in an unreliable 183 */
+static pj_bool_t target_hdr_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata,
+                                         create_sdp(rdata->tp_info.pool,
+                                                    oa_sdp[0].answer),
+                                         0, &inv_test.uas),
+                    NULL, {pjsip_dlg_dec_lock(dlg); return PJ_TRUE;});
+
+    /* Keep the session readable after it disconnects */
+    pjsip_inv_add_ref(inv_test.uas);
+    pjsip_dlg_dec_lock(dlg);
+
+    PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas, rdata, 183, NULL,
+                                             NULL, &tdata),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    return PJ_TRUE);
+    return PJ_TRUE;
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     if (rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
@@ -480,6 +508,9 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test"))
             return no_neg_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_target_hdr_test"))
+            return target_hdr_on_rx_invite(rdata);
 
         if (!is_user_equal(rdata->msg_info.from, "inv_offer_answer_test"))
             return PJ_FALSE;
@@ -1398,6 +1429,152 @@ on_error:
     return rc;
 }
 
+/*
+ * A Content-Type header in an INVITE with an SDP offer, such as one taken
+ * from the target URI, must not hide the offer. The callee answers in an
+ * unreliable 183 and then in a 200 with a changed answer, which the caller
+ * negotiates again with its original offer.
+ */
+static int inv_target_hdr_test(void)
+{
+    struct test_vec
+    {
+        const char     *title;
+        const char     *uri_hdr;            /* Header in the target URI */
+        const char     *ctype;              /* Content-Type header type,
+                                               subtype to add          */
+        const char     *ctype_sub;
+    } test_vec[] =
+    {
+        { "Content-Type in the target URI",
+          "?Content-Type=text/plain", NULL, NULL },
+        { "multipart Content-Type in the target URI",
+          "?Content-Type=multipart/mixed", NULL, NULL },
+        { "Content-Type header in the INVITE",
+          "", "text", "plain" },
+        { "multipart Content-Type header in the INVITE",
+          "", "multipart", "mixed" },
+    };
+    pj_str_t local = pj_str("sip:inv_target_hdr_test@127.0.0.1");
+    char target_buf[160];
+    unsigned i, j;
+    int rc = 0;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(test_vec) && rc == 0; ++i) {
+        const struct test_vec *t = &test_vec[i];
+        const pjmedia_sdp_session *sdp;
+        pjmedia_sdp_session *answer;
+        pjsip_dialog *dlg;
+        pjsip_tx_data *tdata;
+        pj_str_t target;
+        unsigned port;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", t->title));
+
+        pj_bzero(&inv_test, sizeof(inv_test));
+
+        pj_ansi_snprintf(target_buf, sizeof(target_buf), "%.*s%s",
+                         (int)contact_uri.slen, contact_uri.ptr,
+                         t->uri_hdr);
+        target = pj_str(target_buf);
+
+        PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                             &local, &target, &target,
+                                             &dlg),
+                        NULL, return -700);
+        PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg,
+                                             create_sdp(dlg->pool,
+                                                        oa_sdp[0].offer),
+                                             0, &inv_test.uac),
+                        NULL, return -701);
+        pjsip_inv_add_ref(inv_test.uac);
+
+        PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), NULL,
+                        { rc = -710; goto on_error; });
+        if (t->ctype) {
+            pjsip_ctype_hdr *ctype = pjsip_ctype_hdr_create(tdata->pool);
+
+            pjsip_media_type_init2(&ctype->media, (char*)t->ctype,
+                                   (char*)t->ctype_sub);
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)ctype);
+        } else {
+            PJ_TEST_TRUE(pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE,
+                                            NULL) == NULL,
+                         "Content-Type taken from the target URI",
+                         { pjsip_tx_data_dec_ref(tdata);
+                           rc = -711; goto on_error; });
+        }
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -712; goto on_error; });
+
+        for (j = 0; j < 100 && (!inv_test.uas ||
+                                inv_test.uac->state !=
+                                    PJSIP_INV_STATE_EARLY); ++j)
+        {
+            flush_events(20);
+        }
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_EARLY,
+                   "caller got no 183", { rc = -720; goto on_error; });
+        PJ_TEST_NOT_NULL(inv_test.uas, NULL, { rc = -721; goto on_error; });
+
+        /* 200 with a changed answer */
+        PJ_TEST_SUCCESS(pjsip_inv_answer(inv_test.uas, 200, NULL, NULL,
+                                         &tdata),
+                        NULL, { rc = -730; goto on_error; });
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(inv_test.uas->neg,
+                                                         &sdp),
+                        NULL, { pjsip_tx_data_dec_ref(tdata);
+                                rc = -731; goto on_error; });
+        answer = pjmedia_sdp_session_clone(tdata->pool, sdp);
+        answer->origin.version++;
+        answer->media[0]->desc.port += 2;
+        port = answer->media[0]->desc.port;
+        PJ_TEST_SUCCESS(pjsip_create_sdp_body(tdata->pool, answer,
+                                              &tdata->msg->body),
+                        NULL, { pjsip_tx_data_dec_ref(tdata);
+                                rc = -732; goto on_error; });
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                        { rc = -733; goto on_error; });
+
+        for (j = 0; j < 100 && inv_test.uac->state !=
+                                   PJSIP_INV_STATE_CONFIRMED; ++j)
+        {
+            flush_events(20);
+        }
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_CONFIRMED, NULL,
+                   { rc = -740; goto on_error; });
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_remote(inv_test.uac->neg,
+                                                          &sdp),
+                        NULL, { rc = -741; goto on_error; });
+        PJ_TEST_EQ(sdp->media[0]->desc.port, port,
+                   "changed answer not negotiated",
+                   { rc = -742; goto on_error; });
+
+on_error:
+        if (inv_test.uac->state == PJSIP_INV_STATE_NULL) {
+            /* INVITE not sent */
+            pjsip_inv_terminate(inv_test.uac, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        } else if (inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED &&
+                   pjsip_inv_end_session(inv_test.uac,
+                                         PJSIP_SC_REQUEST_TERMINATED,
+                                         NULL, &tdata) == PJ_SUCCESS &&
+                   tdata)
+        {
+            pjsip_inv_send_msg(inv_test.uac, tdata);
+        }
+        flush_events(100);
+        pjsip_inv_dec_ref(inv_test.uac);
+        if (inv_test.uas) {
+            pjsip_inv_dec_ref(inv_test.uas);
+            inv_test.uas = NULL;
+        }
+        flush_events(100);
+    }
+
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -1463,6 +1640,10 @@ int inv_offer_answer_test(void)
         goto on_return;
 
     rc = inv_no_neg_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_target_hdr_test();
     if (rc != 0)
         goto on_return;
 

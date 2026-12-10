@@ -256,7 +256,19 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_uac2(
                     status = PJSIP_EINVALIDURI;
                     goto on_error;
                 }
-                pj_list_push_back(&dlg->inv_hdr, hdr);
+
+                /* The stack sets these from the message body, as in
+                 * pjsip_inv_process_hparam() (RFC 3261 section 19.1.5).
+                 */
+                if (hdr->type == PJSIP_H_CONTENT_TYPE ||
+                    hdr->type == PJSIP_H_CONTENT_LENGTH)
+                {
+                    PJ_LOG(4,(dlg->obj_name, "Ignoring %.*s header in the "
+                              "target URI", (int)param->name.slen,
+                              param->name.ptr));
+                } else {
+                    pj_list_push_back(&dlg->inv_hdr, hdr);
+                }
             }
 
             param = param->next;
