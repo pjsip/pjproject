@@ -204,9 +204,9 @@ def measure(screen, x, runs):
     top = top1 - bar
     # Across each inner bar, find the middle of the pattern, where the
     # colour turns to that of the bar in reverse order, and the halves'
-    # widths. Take the narrower half, as the outer end of either may run
-    # into the background.
-    mids, halves = [], []
+    # widths. Take the median width of each half, as the outer end of a bar
+    # may run into the background.
+    mids, lefts, rights = [], [], []
     for n in range(1, 7):
         y = int(top + (n + 0.5) * bar)
         if screen.label(x, y) != n:
@@ -219,11 +219,12 @@ def measure(screen, x, runs):
         left = x - screen.extent(x, y, -1, 0, n)
         right = end + k + screen.extent(end + k, y, 1, 0, 7 - n) + 1
         mids.append(mid)
-        halves.append(min(mid - left, right - mid))
+        lefts.append(mid - left)
+        rights.append(right - mid)
     if max(mids) - min(mids) > 2:
         return None
-    mid, half = median(mids), median(halves)
-    box = (round(mid - half), round(top), round(2 * half), round(8 * bar))
+    mid, left, right = median(mids), median(lefts), median(rights)
+    box = (round(mid - left), round(top), round(left + right), round(8 * bar))
     left, top, w, h = box
     if left < 0 or top < 0 or left + w > screen.w or top + h > screen.h:
         return None

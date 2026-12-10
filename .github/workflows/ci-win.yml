@@ -900,6 +900,7 @@ jobs:
         msbuild pjproject-vs14.sln /t:pjmedia_test /m /p:PlatformToolset=v143 /p:Configuration=Release /p:Platform=x64 /p:UseEnv=true
       shell: cmd
     - name: vid_dev_test and vid_port_test
+      id: test
       # Take a screenshot every second for the SDL check below, with the
       # test's windows on top, as the runner's console window or a dialog
       # may cover them
@@ -919,7 +920,8 @@ jobs:
         exit $status
       shell: powershell
     - name: check that SDL drew the camera pattern
-      if: ${{ !cancelled() && hashFiles('artifacts/screenshots/*.bmp') != '' }}
+      # Whenever the test ran, so that missing screenshots fail the job
+      if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
       run: python tests/videodev/vid_pattern.py check artifacts/screenshots artifacts/camera
     - name: upload the screenshots that show the camera pattern
       if: ${{ !cancelled() }}
