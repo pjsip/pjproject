@@ -77,8 +77,10 @@ def find_colorbars(shot):
                 runs[-1][2] = x
             else:
                 runs.append([n, x, x])
-        # Drop single samples that match no bar, from the bars' edges
-        runs = [r for r in runs if r[0] >= 0 or r[2] > r[1]]
+        # Drop up to two samples in a row that match no bar, from the
+        # bars' edges, which blend over twice as many pixels on a Retina
+        # screen
+        runs = [r for r in runs if r[0] >= 0 or r[2] - r[1] > COL_STEP]
         for i in range(len(runs) - 7):
             if [r[0] for r in runs[i:i + 8]] != list(range(8)):
                 continue
