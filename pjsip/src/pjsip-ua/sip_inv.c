@@ -1424,12 +1424,15 @@ PJ_DEF(pjsip_tdata_sdp_info*) pjsip_tdata_get_sdp_info2(
         return (pjsip_tdata_sdp_info *)tdata->mod_data[mod_inv.mod.id];
     }
     /*
-     * tdata won't usually have a Content-Type header at this point
-     * but we'll check just the same,
+     * The body's own content type is the one sent, a Content-Type header
+     * only counts for a body without one.
      */
-    ctype_hdr = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE, NULL);
-    if (ctype_hdr) {
-        msg_media_type = &ctype_hdr->media;
+    if (tdata->msg->body && tdata->msg->body->content_type.type.slen == 0) {
+        ctype_hdr = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE,
+                                       NULL);
+        if (ctype_hdr) {
+            msg_media_type = &ctype_hdr->media;
+        }
     }
 
     sdp_info = pjsip_get_sdp_info(tdata->pool,
@@ -2866,14 +2869,20 @@ static pj_status_t inv_check_sdp_in_incoming_msg( pjsip_inv_session *inv,
                 return PJ_SUCCESS;
             }
 
+            /* Retrieve original SDP offer from INVITE request */
+            tdata_sdp_info = pjsip_tdata_get_sdp_info(tsx->last_tx);
+            reoffer_sdp = tdata_sdp_info->sdp;
+            if (!reoffer_sdp) {
+                PJ_LOG(4,(inv->obj_name, "No SDP offer in the request, "
+                          "message body in %s response is ignored",
+                          (st_code/10==18? "early" : "final" )));
+                return PJ_SUCCESS;
+            }
+
             PJ_LOG(4,(inv->obj_name, "Received %s response "
                       "after SDP negotiation has been done in early "
                       "media. Renegotiating SDP..",
                       (st_code/10==18? "early" : "final" )));
-
-            /* Retrieve original SDP offer from INVITE request */
-            tdata_sdp_info = pjsip_tdata_get_sdp_info(tsx->last_tx);
-            reoffer_sdp = tdata_sdp_info->sdp;
 
             /* Feed the original offer to negotiator */
             status = pjmedia_sdp_neg_modify_local_offer2(inv->pool_prov, 
