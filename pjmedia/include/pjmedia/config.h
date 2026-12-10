@@ -265,7 +265,9 @@
  * are left alone.
  *
  * This is supported on x86 with SSE and on ARM with hardware floating
- * point (GCC/Clang). The WebRTC AEC3 echo canceller always disables
+ * point (GCC/Clang). On x86 it only affects SSE arithmetic, not the x87
+ * FPU, which GCC uses for scalar math in 32-bit builds unless
+ * -mfpmath=sse is given. The WebRTC AEC3 echo canceller always disables
  * denormals while it runs, regardless of this setting.
  *
  * Default: 1
