@@ -20,10 +20,9 @@
 
 /*
  * Disable denormal (subnormal) floats in the calling thread, see
- * PJMEDIA_DISABLE_DENORMALS: set flush-to-zero and denormals-are-zero
- * in MXCSR on x86, flush-to-zero in FPCR/FPSCR on ARM. Only these bits
- * are changed and restored, the rest of the register is left alone.
- * A no-op on other platforms.
+ * PJMEDIA_DISABLE_DENORMALS: set flush-to-zero in MXCSR on x86 and in
+ * FPCR/FPSCR on ARM. Only this bit is changed and restored, the rest of
+ * the register is left alone. A no-op on other platforms.
  */
 
 #include <pj/types.h>
@@ -34,8 +33,11 @@
 
 typedef unsigned pjmedia_denormal_reg;
 
-/* MXCSR flush-to-zero (bit 15) and denormals-are-zero (bit 6) */
-#   define PJMEDIA_DENORMAL_BITS        0x8040U
+/* MXCSR flush-to-zero (bit 15). Not denormals-are-zero (bit 6): setting
+ * it faults on CPUs without DAZ, e.g: Pentium III, and FTZ alone is
+ * enough.
+ */
+#   define PJMEDIA_DENORMAL_BITS        0x8000U
 
 PJ_INLINE(pjmedia_denormal_reg) pjmedia_denormal_get_reg(void)
 {

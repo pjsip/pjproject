@@ -248,9 +248,8 @@
  * processing threads. Once the signal becomes digital silence, the state
  * of recursive floating-point processing, such as echo cancellation,
  * filters and codecs, decays into denormals, which are many times slower
- * to process on most CPUs. This sets flush-to-zero (and
- * denormals-are-zero on x86), which only affects values far below any
- * audible level:
+ * to process on most CPUs. This sets flush-to-zero, which only affects
+ * values far below any audible level:
  *  - once in the clock thread of a sound port that uses
  *    #PJMEDIA_SND_PORT_USE_SW_CLOCK and of a master port that is not
  *    polled by the application (e.g: the null sound device),
