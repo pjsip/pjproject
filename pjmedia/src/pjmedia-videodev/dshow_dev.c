@@ -462,6 +462,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
         dev_count = 0;
     } else {
         while (IEnumMoniker_Next(enum_cat, 1, &moniker, &fetched) == S_OK) {
+            IMoniker_Release(moniker);
             dev_count++;
         }
     }
@@ -520,6 +521,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                         ddi->info.fmt_cnt = 0;
                         enum_dev_cap(filter, ddi->info.dir, NULL, NULL,
                                      0, 0, NULL, &ddi->info);
+                        IBaseFilter_Release(filter);
                     }
                 }
                 VariantClear(&var_name);

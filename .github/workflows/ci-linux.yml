@@ -859,6 +859,7 @@ jobs:
         import -display :99 -window root /tmp/x.png
         echo "DISPLAY=:99" >> $GITHUB_ENV
     - name: vid_dev_test and vid_port_test
+      id: test
       # Take a screenshot every second for the SDL check below. Pass the
       # environment with env, as sudo-rs on newer runners ignores sudo -E.
       run: |
@@ -878,7 +879,8 @@ jobs:
         kill $shots
         exit $status
     - name: check that SDL drew the camera pattern
-      if: ${{ !cancelled() && hashFiles('artifacts/screenshots/*.png') != '' }}
+      # Whenever the test ran, so that missing screenshots fail the job
+      if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
       run: |
         python3 tests/videodev/vid_pattern.py check artifacts/screenshots \
           artifacts/camera
