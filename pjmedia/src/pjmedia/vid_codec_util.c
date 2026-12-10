@@ -782,9 +782,9 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_apply_fmtp(
 }
 
 
-/* Largest "max-fs" accepted from an fmtp. The callers derive the resolution
- * from it as pj_isqrt(max-fs * 8) * 16, which is 16384 here, the VP8/VP9
- * frame dimension limit. Larger values only make max-fs * 8 wrap.
+/* Upper bound for "max-fs" from an fmtp. The callers derive the resolution
+ * from it as pj_isqrt(max-fs * 8) * 16; a larger value only makes the
+ * max-fs * 8 multiply wrap.
  */
 #define VPX_MAX_FS                  131072
 
@@ -803,12 +803,14 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
 
     for (i = 0; i < fmtp->cnt; ++i) {
         unsigned tmp;
+        unsigned long ul = 0;
 
         if (pj_stricmp(&fmtp->param[i].name, &MAX_FS) == 0) {
-            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
-            if (tmp > VPX_MAX_FS)
-                tmp = VPX_MAX_FS;
-            vpx_fmtp->max_fs = PJ_MAX(tmp, vpx_fmtp->max_fs);
+            /* pj_strtoul3() yields ULONG_MAX on overflow */
+            pj_strtoul3(&fmtp->param[i].val, &ul, 10);
+            if (ul > VPX_MAX_FS)
+                ul = VPX_MAX_FS;
+            vpx_fmtp->max_fs = PJ_MAX((unsigned)ul, vpx_fmtp->max_fs);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_FR) == 0) {
             tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             vpx_fmtp->max_fr = PJ_MAX(tmp, vpx_fmtp->max_fr);

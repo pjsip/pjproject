@@ -655,9 +655,11 @@ static int h264_sprop_size_test(void)
  */
 static int vpx_max_fs_test(void)
 {
-    /* 0x20000000 and above overflow max-fs * 8 */
+    /* 0x20000000 and above overflow max-fs * 8, the last one also
+     * overflows a 32-bit parse of max-fs itself
+     */
     static const char *out_of_range[] = { "536870912", "536870913",
-                                          "4294967295" };
+                                          "4294967295", "4294967304" };
     pjmedia_codec_fmtp fmtp;
     pjmedia_vid_codec_vpx_fmtp parsed;
     unsigned i, in_range_res;
