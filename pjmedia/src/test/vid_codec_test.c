@@ -684,17 +684,19 @@ static pj_status_t vp8_encode_frame(pjmedia_vid_codec *codec,
 
 /* A frame that loses its tail must produce no picture and one
  * KEYFRAME_MISSING event; following pictures are held back until a
- * keyframe arrives, then normal output resumes.
+ * keyframe arrives, then normal output resumes. A later frame cut short
+ * is flagged corrupt by libvpx and starts the hold again.
  */
 static int vp8_loss_test(pj_pool_t *pool)
 {
-    enum { MAX_PACKETS = 50, ENC_BUF_SIZE = 256 * 1024, SEQ_LEN = 6 };
+    enum { MAX_PACKETS = 50, ENC_BUF_SIZE = 256 * 1024, SEQ_LEN = 8 };
     static const pjmedia_frame_type expect_type[SEQ_LEN] = {
         PJMEDIA_FRAME_TYPE_VIDEO, PJMEDIA_FRAME_TYPE_VIDEO,
         PJMEDIA_FRAME_TYPE_NONE,  PJMEDIA_FRAME_TYPE_NONE,
-        PJMEDIA_FRAME_TYPE_VIDEO, PJMEDIA_FRAME_TYPE_VIDEO
+        PJMEDIA_FRAME_TYPE_VIDEO, PJMEDIA_FRAME_TYPE_VIDEO,
+        PJMEDIA_FRAME_TYPE_NONE,  PJMEDIA_FRAME_TYPE_NONE
     };
-    static const unsigned expect_events[SEQ_LEN] = { 0, 0, 1, 1, 1, 1 };
+    static const unsigned expect_events[SEQ_LEN] = { 0, 0, 1, 1, 1, 1, 1, 1 };
     pj_str_t codec_id_st;
     const pjmedia_vid_codec_info *codec_info;
     unsigned info_cnt = 1;
@@ -813,6 +815,9 @@ static int vp8_loss_test(pj_pool_t *pool)
             status = pjmedia_vid_codec_decode(codec, 1, &lost_frame,
                                               out_size, &out_frame);
         } else {
+            /* A frame cut short decodes, but libvpx flags it as corrupt. */
+            if (i == 6)
+                packets[enc_cnt - 1].size /= 2;
             status = pjmedia_vid_codec_decode(codec, enc_cnt, packets,
                                               out_size, &out_frame);
         }
