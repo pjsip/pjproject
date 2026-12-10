@@ -1643,11 +1643,13 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
     }
 
     /* Put "good" packet to jitter buffer. When RTP session is restarted,
-     * reset the jitter buffer first, the packet starts the new sequence.
+     * reset the jitter buffer and the last RTP timestamp first, the packet
+     * starts the new sequence.
      */
     pj_mutex_lock( c_strm->jb_mutex );
     if (seq_st.status.flag.restart) {
         pjmedia_jbuf_reset(c_strm->jb);
+        c_strm->rtp_rx_last_ts = 0;
         PJ_LOG(4,(c_strm->port.info.name.ptr, "Jitter buffer reset"));
     }
 
