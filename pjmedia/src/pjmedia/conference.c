@@ -1892,9 +1892,9 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
     /* If port is new, remove it synchronously */
     if (conf_port->is_new) {
         pj_bool_t found = PJ_FALSE;
-        op_entry deferred_replace; /* cancelled replace ops, released later */
+        op_entry cancelled_ops;
 
-        pj_list_init(&deferred_replace);
+        pj_list_init(&cancelled_ops);
 
         /* Find & cancel the add-op.
          * Also cancel all following ops involving the slot.
@@ -1911,6 +1911,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
                 ope->param.add_port.port == port)
             {
                 found = PJ_TRUE;
+                conf_port->removing = PJ_TRUE;
                 cancel_op = ope;
             } else if (found && ope->type == PJMEDIA_CONF_OP_CONNECT_PORTS &&
                        (ope->param.connect_ports.src == port ||
@@ -1940,46 +1941,9 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
 
             ope = ope->next;
 
-            /* Cancel op */
             if (cancel_op) {
-                pjmedia_conf_op_info op_info = { 0 };
-                pj_bool_t is_replace =
-                    (cancel_op->type == PJMEDIA_CONF_OP_REPLACE_PORT &&
-                     cancel_op->param.replace_port.new_port &&
-                     cancel_op->param.replace_port.new_port->grp_lock);
-
-                op_info.op_type = cancel_op->type;
-                op_info.op_param = cancel_op->param;
-
                 pj_list_erase(cancel_op);
-
-                /* Deliver the cancellation callback while the op (and, for a
-                 * replace, the queue reference on its new port) is still
-                 * intact, so the callback never sees a destroyed new_port.
-                 */
-                if (conf->cb) {
-                    pj_log_push_indent();
-                    op_info.conf = conf;
-                    op_info.user_data = conf->user_data;
-                    op_info.status = PJ_ECANCELLED;
-                    (*conf->cb)(&op_info);
-                    pj_log_pop_indent();
-                }
-
-                if (is_replace) {
-                    /* Defer releasing the new port's queue reference and
-                     * returning the entry to the free list until after the
-                     * mutex is released (see the found branch below), so the
-                     * final dec_ref never runs the port's on_destroy under
-                     * conf->mutex. The entry stays private to this thread on
-                     * deferred_replace until then, so reading its param is
-                     * race-free.
-                     */
-                    pj_list_push_back(&deferred_replace, cancel_op);
-                } else {
-                    cancel_op->type = PJMEDIA_CONF_OP_UNKNOWN;
-                    pj_list_push_back(conf->op_queue_free, cancel_op);
-                }
+                pj_list_push_back(&cancelled_ops, cancel_op);
             }
         }
 
@@ -1988,44 +1952,46 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
          */
         if (found) {
             pjmedia_conf_op_param prm;
+            pjmedia_conf_op_cb cancel_cb = conf->cb;
+            op_entry *entry;
 
-            /* Mark the port as removing before releasing the mutex, so
-             * other threads can no longer queue any operation on it
-             * (e.g: connect/disconnect) nor remove it again while it is
-             * being destroyed below.
+            /* A callback may modify the queue. Notify it only after the scan,
+             * and keep the replace port alive until after its notification.
              */
-            conf_port->removing = PJ_TRUE;
-
-            /* Release mutex to avoid deadlock */
             pj_mutex_unlock(conf->mutex);
 
-            /* Now outside the mutex, release the queue references held by any
-             * cancelled replace ops, then return their entries to the free
-             * list. Releasing here (not inside the scan) keeps the final
-             * dec_ref - which may run the new port's on_destroy - off the
-             * conference mutex.
-             */
-            if (!pj_list_empty(&deferred_replace)) {
-                op_entry *d;
-                for (d = deferred_replace.next; d != &deferred_replace;
-                     d = d->next)
+            for (entry = cancelled_ops.next; entry != &cancelled_ops;
+                 entry = entry->next)
+            {
+                if (cancel_cb) {
+                    pjmedia_conf_op_info op_info = { 0 };
+
+                    op_info.conf = conf;
+                    op_info.user_data = conf->user_data;
+                    op_info.op_type = entry->type;
+                    op_info.status = PJ_ECANCELLED;
+                    op_info.op_param = entry->param;
+                    pj_log_push_indent();
+                    (*cancel_cb)(&op_info);
+                    pj_log_pop_indent();
+                }
+                if (entry->type == PJMEDIA_CONF_OP_REPLACE_PORT &&
+                    entry->param.replace_port.new_port &&
+                    entry->param.replace_port.new_port->grp_lock)
                 {
-                    if (d->param.replace_port.new_port &&
-                        d->param.replace_port.new_port->grp_lock)
-                    {
-                        pj_grp_lock_dec_ref(
-                            d->param.replace_port.new_port->grp_lock);
-                    }
+                    pj_grp_lock_dec_ref(
+                            entry->param.replace_port.new_port->grp_lock);
                 }
-                pj_mutex_lock(conf->mutex);
-                while (!pj_list_empty(&deferred_replace)) {
-                    op_entry *e = deferred_replace.next;
-                    pj_list_erase(e);
-                    e->type = PJMEDIA_CONF_OP_UNKNOWN;
-                    pj_list_push_back(conf->op_queue_free, e);
-                }
-                pj_mutex_unlock(conf->mutex);
             }
+
+            pj_mutex_lock(conf->mutex);
+            while (!pj_list_empty(&cancelled_ops)) {
+                entry = cancelled_ops.next;
+                pj_list_erase(entry);
+                entry->type = PJMEDIA_CONF_OP_UNKNOWN;
+                pj_list_push_back(conf->op_queue_free, entry);
+            }
+            pj_mutex_unlock(conf->mutex);
 
             /* The port has never been active (its add-op has just been
              * cancelled above), so it has no connection and the clock

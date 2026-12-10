@@ -825,8 +825,6 @@ typedef struct pjmedia_conf_remove_port_param
     /**
      * Expected media port in the slot. The bridge compares port addresses,
      * so the caller must keep this port alive while calling the function.
-     * See #pjmedia_conf_remove_port() for the lifetime of resources used by
-     * the port after a successful call.
      *
      * The default is NULL, which selects removal by slot alone.
      */
@@ -852,6 +850,8 @@ PJ_INLINE(void) pjmedia_conf_remove_port_param_default(
  * Passing NULL for \a prm or its port field selects removal by slot alone.
  * If an expected port is supplied, the bridge checks that the slot still
  * holds that port as part of the removal request.
+ * Removal may complete asynchronously. See #pjmedia_conf_remove_port()
+ * for completion notification and how long to keep the port's resources.
  *
  * @param conf          The conference bridge.
  * @param slot          The port index to be removed.
@@ -860,10 +860,10 @@ PJ_INLINE(void) pjmedia_conf_remove_port_param_default(
  * @return              PJ_SUCCESS on success. With an expected port,
  *                      PJ_ENOTFOUND if the slot is empty, the port has
  *                      been detached, the slot holds a different port, or
- *                      removal is already in progress. PJ_EBUSY if any
- *                      detach or replace is pending for the slot. Retry
- *                      after the pending operations complete, as notified
- *                      via the callback set by #pjmedia_conf_set_op_cb().
+ *                      removal is already in progress. For a slot that is
+ *                      still eligible for removal, PJ_EBUSY if detach or
+ *                      replace is pending. Retry after pending operations
+ *                      complete, as notified by #pjmedia_conf_set_op_cb().
  */
 PJ_DECL(pj_status_t) pjmedia_conf_remove_port2(
                                     pjmedia_conf *conf,
