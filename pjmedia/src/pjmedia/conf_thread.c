@@ -582,7 +582,7 @@ static void handle_op_queue(pjmedia_conf *conf)
         }
 
         /* The slot's port is settled again once a detach/replace op has run.
-         * pjmedia_conf_remove_own_port() relies on this to compare the port.
+         * pjmedia_conf_remove_port2() relies on this to compare the port.
          */
         if (type == PJMEDIA_CONF_OP_DETACH_PORT ||
             type == PJMEDIA_CONF_OP_REPLACE_PORT)
@@ -2346,13 +2346,12 @@ PJ_DEF(unsigned) pjmedia_conf_get_connect_count(pjmedia_conf *conf)
 }
 
 
-/*
- * Remove the specified port. With own_port, only if the slot still holds it.
- */
-static pj_status_t remove_port(pjmedia_conf *conf,
-                               unsigned port,
-                               const pjmedia_port *own_port)
+PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
+                                    pjmedia_conf *conf,
+                                    unsigned port,
+                                    const pjmedia_conf_remove_port_param *prm)
 {
+    const pjmedia_port *expected_port = prm ? prm->port : NULL;
     struct conf_port *conf_port;
     op_entry *ope;
     pj_status_t status = PJ_SUCCESS;
@@ -2367,24 +2366,22 @@ static pj_status_t remove_port(pjmedia_conf *conf,
 
     conf_port = conf->ports[port];
 
-    /* A queued or running detach/replace op changes the slot's port before
-     * this removal would run, and only the clock thread writes it then.
-     */
-    if (own_port &&
-        (!conf_port || conf_port->removing || conf_port->pending_swaps ||
-         conf_port->port != own_port))
-    {
-        pj_mutex_unlock(conf->mutex);
-        PJ_LOG(5,(THIS_FILE, "Port %d no longer holds the port to remove",
-                  port));
-        pj_log_pop_indent();
-        return PJ_ENOTFOUND;
-    }
-
     /* Port must be valid and not being removed. */
     if (!conf_port || conf_port->removing) {
-        status = PJ_EINVAL;
+        status = expected_port ? PJ_ENOTFOUND : PJ_EINVAL;
         goto on_return;
+    }
+
+    if (expected_port) {
+        /* The clock thread can change the port while a swap is pending. */
+        if (conf_port->pending_swaps) {
+            status = PJ_EBUSY;
+            goto on_return;
+        }
+        if (conf_port->port != expected_port) {
+            status = PJ_ENOTFOUND;
+            goto on_return;
+        }
     }
 
     /* If port is new, remove it synchronously */
@@ -2578,7 +2575,7 @@ static pj_status_t remove_port(pjmedia_conf *conf,
 on_return:
     pj_mutex_unlock(conf->mutex);
 
-    if (status != PJ_SUCCESS) {
+    if (status != PJ_SUCCESS && status != PJ_ENOTFOUND && status != PJ_EBUSY) {
         PJ_PERROR(3,(THIS_FILE, status, "Remove port %d failed", port));
     }
 
@@ -2591,17 +2588,7 @@ on_return:
 PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
                                               unsigned port )
 {
-    return remove_port(conf, port, NULL);
-}
-
-
-PJ_DEF(pj_status_t) pjmedia_conf_remove_own_port(pjmedia_conf *conf,
-                                                 unsigned slot,
-                                                 const pjmedia_port *port)
-{
-    PJ_ASSERT_RETURN(port, PJ_EINVAL);
-
-    return remove_port(conf, slot, port);
+    return pjmedia_conf_remove_port2(conf, port, NULL);
 }
 
 

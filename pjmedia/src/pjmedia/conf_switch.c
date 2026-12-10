@@ -744,13 +744,12 @@ PJ_DEF(unsigned) pjmedia_conf_get_connect_count(pjmedia_conf *conf)
 }
 
 
-/*
- * Remove the specified port. With own_port, only if the slot still holds it.
- */
-static pj_status_t remove_port(pjmedia_conf *conf,
-                               unsigned port,
-                               const pjmedia_port *own_port)
+PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
+                                    pjmedia_conf *conf,
+                                    unsigned port,
+                                    const pjmedia_conf_remove_port_param *prm)
 {
+    const pjmedia_port *expected_port = prm ? prm->port : NULL;
     struct conf_port *conf_port;
     unsigned i;
 
@@ -765,7 +764,9 @@ static pj_status_t remove_port(pjmedia_conf *conf,
     pj_mutex_lock(conf->mutex);
 
     conf_port = conf->ports[port];
-    if (own_port && (conf_port == NULL || conf_port->port != own_port)) {
+    if (expected_port &&
+        (conf_port == NULL || conf_port->port != expected_port))
+    {
         pj_mutex_unlock(conf->mutex);
         return PJ_ENOTFOUND;
     }
@@ -844,17 +845,7 @@ static pj_status_t remove_port(pjmedia_conf *conf,
 PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
                                               unsigned port )
 {
-    return remove_port(conf, port, NULL);
-}
-
-
-PJ_DEF(pj_status_t) pjmedia_conf_remove_own_port(pjmedia_conf *conf,
-                                                 unsigned slot,
-                                                 const pjmedia_port *port)
-{
-    PJ_ASSERT_RETURN(port, PJ_EINVAL);
-
-    return remove_port(conf, slot, port);
+    return pjmedia_conf_remove_port2(conf, port, NULL);
 }
 
 
