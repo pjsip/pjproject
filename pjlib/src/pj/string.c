@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -702,4 +702,70 @@ PJ_DEF(int) pj_ansi_strxcat(char *dst, const char *src, pj_size_t dst_size)
         return (int)dst_len + rc;
     } else
         return -PJ_ETOOBIG;
+}
+
+/* Fold an ASCII upper case letter to lower case without branching, so that
+ * the constant time comparisons below do not leak the compared bytes through
+ * their control flow. Unlike pj_tolower() this is not locale dependent.
+ */
+static pj_uint8_t ct_tolower(pj_uint8_t c)
+{
+    /* (25 - (c - 'A')) borrows, hence has its top bit set, exactly when c is
+     * outside ['A','Z'], so the shift yields 0 for an upper case letter.
+     */
+    pj_uint32_t not_upper;
+
+    not_upper = ((pj_uint32_t)25 -
+                 (pj_uint32_t)(pj_uint8_t)(c - 'A')) >> 31;
+
+    return (pj_uint8_t)(c + ((not_upper ^ 1u) << 5));
+}
+
+
+PJ_DEF(pj_bool_t) pj_memeq_ct(const void *buf1, const void *buf2,
+                              pj_size_t size)
+{
+    const volatile pj_uint8_t *p1 = (const volatile pj_uint8_t*)buf1;
+    const volatile pj_uint8_t *p2 = (const volatile pj_uint8_t*)buf2;
+    volatile pj_uint8_t diff = 0;
+    pj_size_t i;
+
+    PJ_ASSERT_RETURN(size==0 || (buf1 && buf2), PJ_FALSE);
+
+    for (i=0; i<size; ++i)
+        diff |= (pj_uint8_t)(p1[i] ^ p2[i]);
+
+    return (pj_bool_t)(diff == 0);
+}
+
+
+PJ_DEF(pj_bool_t) pj_strieq_ct(const pj_str_t *str1, const pj_str_t *str2)
+{
+    const volatile pj_uint8_t *p1;
+    const volatile pj_uint8_t *p2;
+    volatile pj_uint8_t diff = 0;
+    pj_size_t i, len;
+
+    PJ_ASSERT_RETURN(str1 && str2, PJ_FALSE);
+    PJ_ASSERT_RETURN(str1->slen >= 0 && str2->slen >= 0, PJ_FALSE);
+
+    /* The length is not a secret, so bailing out early on a length mismatch
+     * leaks nothing about the content.
+     */
+    if (str1->slen != str2->slen)
+        return PJ_FALSE;
+
+    len = (pj_size_t)str1->slen;
+    if (len == 0)
+        return PJ_TRUE;
+
+    PJ_ASSERT_RETURN(str1->ptr && str2->ptr, PJ_FALSE);
+
+    p1 = (const volatile pj_uint8_t*)str1->ptr;
+    p2 = (const volatile pj_uint8_t*)str2->ptr;
+
+    for (i=0; i<len; ++i)
+        diff |= (pj_uint8_t)(ct_tolower(p1[i]) ^ ct_tolower(p2[i]));
+
+    return (pj_bool_t)(diff == 0);
 }

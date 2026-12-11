@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -904,6 +904,41 @@ PJ_INLINE(int) pj_memcmp(const void *buf1, const void *buf2, pj_size_t size)
 {
     return memcmp(buf1, buf2, size);
 }
+
+/**
+ * Compare buffers for equality in constant time, i.e. the execution time
+ * depends only on @a size and not on the content of the buffers. Use this
+ * instead of #pj_memcmp() when comparing secrets such as authentication tags
+ * or credential digests, so that a peer cannot learn the expected value from
+ * how long the comparison takes.
+ *
+ * The buffer length itself is not hidden, and unlike #pj_memcmp() this
+ * function only reports equality, not ordering.
+ *
+ * @param buf1      The first buffer.
+ * @param buf2      The second buffer.
+ * @param size      The size to compare.
+ *
+ * @return PJ_TRUE if the buffers are equal, PJ_FALSE otherwise.
+ */
+PJ_DECL(pj_bool_t) pj_memeq_ct(const void *buf1, const void *buf2,
+                               pj_size_t size);
+
+/**
+ * Compare strings for case-insensitive equality in constant time, i.e. the
+ * execution time depends only on the string length and not on the content of
+ * the strings. Use this instead of #pj_stricmp() when comparing secrets such
+ * as credential digests in hexadecimal form.
+ *
+ * Only ASCII letters are case folded, and the string length is not hidden:
+ * strings of different length are reported unequal immediately.
+ *
+ * @param str1      The first string.
+ * @param str2      The second string.
+ *
+ * @return PJ_TRUE if the strings are equal, PJ_FALSE otherwise.
+ */
+PJ_DECL(pj_bool_t) pj_strieq_ct(const pj_str_t *str1, const pj_str_t *str2);
 
 /**
  * Find character in the buffer.

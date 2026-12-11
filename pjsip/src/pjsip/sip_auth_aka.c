@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -137,7 +137,10 @@ PJ_DEF(pj_status_t) pjsip_auth_create_aka_response(
     /* Compute XMAC */
     f1(k, chal_rand, sqn, amf, xmac, op);
 
-    if (pj_memcmp(chal_mac, xmac, PJSIP_AKA_MACLEN) != 0) {
+    /* Compare MACs in constant time, since XMAC is derived from the
+     * shared secret K.
+     */
+    if (!pj_memeq_ct(chal_mac, xmac, PJSIP_AKA_MACLEN)) {
         return PJSIP_EAUTHINNONCE;
     }
 
