@@ -21,6 +21,7 @@
 #include <pjmedia/vid_codec.h>
 #include <pjmedia/vid_codec_util.h>
 #include <pjmedia/port.h>
+#include <pj/math.h>
 
 
 #if defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)
@@ -649,6 +650,49 @@ static int h264_sprop_size_test(void)
     return 0;
 }
 
+/* An out-of-range "max-fs" must not make the resolution that the
+ * apply_fmtp() functions derive from it wrap.
+ */
+static int vpx_max_fs_test(void)
+{
+    /* 0x20000000 and above overflow max-fs * 8, the last one also
+     * overflows a 32-bit parse of max-fs itself
+     */
+    static const char *out_of_range[] = { "536870912", "536870913",
+                                          "4294967295", "4294967304" };
+    pjmedia_codec_fmtp fmtp;
+    pjmedia_vid_codec_vpx_fmtp parsed;
+    unsigned i, in_range_res;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  VPX max-fs range test"));
+
+    pj_bzero(&fmtp, sizeof(fmtp));
+    fmtp.cnt = 1;
+    fmtp.param[0].name = pj_str("max-fs");
+
+    /* 1080p, well within range */
+    fmtp.param[0].val = pj_str("8160");
+    status = pjmedia_vid_codec_vpx_parse_fmtp(&fmtp, &parsed);
+    if (status != PJ_SUCCESS)
+        return -640;
+    if (parsed.max_fs != 8160)
+        return -650;
+    in_range_res = pj_isqrt(parsed.max_fs * 8) * 16;
+
+    /* A larger max-fs must not derive a smaller resolution */
+    for (i = 0; i < PJ_ARRAY_SIZE(out_of_range); ++i) {
+        fmtp.param[0].val = pj_str((char*)out_of_range[i]);
+        status = pjmedia_vid_codec_vpx_parse_fmtp(&fmtp, &parsed);
+        if (status != PJ_SUCCESS)
+            return -660;
+        if (pj_isqrt(parsed.max_fs * 8) * 16 < in_range_res)
+            return -670;
+    }
+
+    return 0;
+}
+
 #if PJMEDIA_HAS_VPX_CODEC && PJMEDIA_HAS_VPX_CODEC_VP8
 typedef struct vp8_loss_test_data
 {
@@ -947,6 +991,10 @@ int vid_codec_test(void)
         goto on_return;
 
     rc = h264_sprop_size_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = vpx_max_fs_test();
     if (rc != 0)
         goto on_return;
 
