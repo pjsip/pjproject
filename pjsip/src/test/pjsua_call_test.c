@@ -1124,18 +1124,25 @@ static void on_call_sdp_created(pjsua_call_id call_id,
         }
     }
 
+    /* Also make the offerer the DTLS client, so the answerer only checks the
+     * certificate after it has answered and updated its media.
+     */
     if (g_ctx.tamper_dtls_fprint && rem_sdp == NULL) {
         unsigned i;
 
         for (i = 0; i < sdp->media_count; ++i) {
-            pjmedia_sdp_attr *fp;
+            pjmedia_sdp_attr *a;
 
-            fp = pjmedia_sdp_media_find_attr2(sdp->media[i], "fingerprint",
-                                              NULL);
-            if (fp && fp->value.slen) {
-                char *last = &fp->value.ptr[fp->value.slen - 1];
+            a = pjmedia_sdp_media_find_attr2(sdp->media[i], "fingerprint",
+                                             NULL);
+            if (a && a->value.slen) {
+                char *last = &a->value.ptr[a->value.slen - 1];
                 *last = (char)(*last == '0' ? '1' : '0');
             }
+
+            a = pjmedia_sdp_media_find_attr2(sdp->media[i], "setup", NULL);
+            if (a)
+                pj_strdup2(pool, &a->value, "active");
         }
     }
 
@@ -5415,12 +5422,33 @@ static pj_bool_t media_is_error(pjsua_call_id call_id)
            ci.media[0].status == PJSUA_CALL_MEDIA_ERROR;
 }
 
+/* Wrap the media transport in an adapter, as an application may */
+static pjmedia_transport *create_adapter_tp(pjsua_call_id call_id,
+                                            unsigned media_idx,
+                                            pjmedia_transport *base_tp,
+                                            unsigned flags)
+{
+    pjmedia_transport *adapter;
+
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(media_idx);
+
+    if (pjmedia_tp_adapter_create(pjsua_get_pjmedia_endpt(), NULL, base_tp,
+                                  (flags & PJSUA_MED_TP_CLOSE_MEMBER) != 0,
+                                  &adapter) != PJ_SUCCESS)
+    {
+        return NULL;
+    }
+    return adapter;
+}
+
 /* In a DTLS-SRTP call, the callee rejects the certificate of the caller,
- * which does not match the fingerprint in the offer. The application must
- * see the call media in error, in the call info and the media state
- * callback, instead of active media that carries nothing.
+ * which does not match the fingerprint in the offer. The call info must
+ * show the call media in error, also when an adapter of the application
+ * wraps the media transport, instead of active media that carries nothing.
  */
-static int test_dtls_fprint_mismatch_media_error(void)
+static int test_dtls_fprint_mismatch_media_error(pj_bool_t use_adapter,
+                                                 int err_base)
 {
     pjsua_acc_config acc_cfg;
     pjmedia_srtp_use prev_use_srtp;
@@ -5433,15 +5461,15 @@ static int test_dtls_fprint_mismatch_media_error(void)
     int rc = 0;
 
     PJ_LOG(3, (THIS_FILE, "  DTLS-SRTP fingerprint mismatch shows as media "
-               "error"));
+               "error%s", use_adapter ? ", with a transport adapter" : ""));
 
     pool = pjsua_pool_create("dtlsfp", 1000, 1000);
     if (!pool)
-        return -19200;
+        return err_base;
 
     status = pjsua_acc_get_config(g_ctx.acc_id, pool, &acc_cfg);
     if (status != PJ_SUCCESS) {
-        rc = -19201;
+        rc = err_base - 1;
         goto on_return;
     }
 
@@ -5455,26 +5483,29 @@ static int test_dtls_fprint_mismatch_media_error(void)
     acc_cfg.srtp_opt.keying[0] = PJMEDIA_SRTP_KEYING_DTLS_SRTP;
     status = pjsua_acc_modify(g_ctx.acc_id, &acc_cfg);
     if (status != PJ_SUCCESS) {
-        rc = -19202;
+        rc = err_base - 2;
         goto on_return;
     }
     acc_modified = PJ_TRUE;
 
     g_ctx.tamper_dtls_fprint = PJ_TRUE;
+    if (use_adapter)
+        pjsua_var.ua_cfg.cb.on_create_media_transport = &create_adapter_tp;
 
-    rc = establish_self_call(&caller, &callee, -19210);
+    rc = establish_self_call(&caller, &callee, err_base - 10);
     if (rc != 0)
         goto on_return;
 
     if (!wait_until(&media_is_error, callee, 8000)) {
         PJ_LOG(1, (THIS_FILE, "    callee media not reported in error"));
-        rc = -19220;
+        rc = err_base - 20;
         goto on_return;
     }
 
 on_return:
     g_ctx.tamper_dtls_fprint = PJ_FALSE;
     drain_all_calls();
+    pjsua_var.ua_cfg.cb.on_create_media_transport = NULL;
     if (acc_modified) {
         acc_cfg.use_srtp = prev_use_srtp;
         acc_cfg.srtp_secure_signaling = prev_secure_signaling;
@@ -8816,7 +8847,10 @@ int pjsua_call_test(void)
 
 #if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
     defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0)
-    rc = test_dtls_fprint_mismatch_media_error();
+    rc = test_dtls_fprint_mismatch_media_error(PJ_FALSE, -19200);
+    if (rc != 0) goto on_return;
+
+    rc = test_dtls_fprint_mismatch_media_error(PJ_TRUE, -19300);
     if (rc != 0) goto on_return;
 #endif
 

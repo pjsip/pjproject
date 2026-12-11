@@ -2319,10 +2319,12 @@ static void on_srtp_nego_complete(pjmedia_transport *tp,
         call_med->dir = PJMEDIA_DIR_NONE;
 
         /* The transport was created with the provisional media, which the
-         * call media has been copied from.
+         * call media has been copied from. An adapter of the application may
+         * wrap it, so match its member transport.
          */
         if (call_med->idx < call->med_cnt &&
-            call->media[call_med->idx].tp == tp)
+            call->media[call_med->idx].tp_orig ==
+                pjmedia_transport_srtp_get_member(tp))
         {
             call->media[call_med->idx].state = PJSUA_CALL_MEDIA_ERROR;
             call->media[call_med->idx].dir = PJMEDIA_DIR_NONE;
