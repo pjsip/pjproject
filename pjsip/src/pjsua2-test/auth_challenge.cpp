@@ -782,8 +782,7 @@ void AuthChallengeTests::digestToPj()
 void AuthChallengeTests::credAuthOtherParam()
 {
     std::cout << "\n=== AUTH TEST: credAuthOtherParam ===\n";
-#if PJSIP_HAS_DIGEST_AKA_AUTH && defined(PJ_HAS_SSL_SOCK) && \
-    PJ_HAS_SSL_SOCK != 0 && PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL
+#if PJSIP_HAS_DIGEST_AKA_AUTH
     init_state(ACTION_SYNC_RESPOND);
     g_mock_chal = "Digest realm=\"test\", nonce=\"testnonce\", "
                   "algorithm=AKAv1-MD5";
@@ -812,6 +811,6 @@ void AuthChallengeTests::credAuthOtherParam()
 
     std::cout << "  credAuthOtherParam: PASSED\n";
 #else
-    std::cout << "  credAuthOtherParam: SKIPPED (needs AKA and OpenSSL)\n";
+    std::cout << "  credAuthOtherParam: SKIPPED (needs AKA)\n";
 #endif
 }

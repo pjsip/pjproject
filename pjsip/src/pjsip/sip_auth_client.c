@@ -532,18 +532,19 @@ PJ_DEF(const pjsip_auth_algorithm *) pjsip_auth_get_algorithm_by_iana_name(
         return &pjsip_auth_algorithms[PJSIP_AUTH_ALGORITHM_MD5];
     }
 
-#ifdef HAVE_NO_OPENSSL
-    i = PJSIP_AUTH_ALGORITHM_MD5;
-    if (pj_stricmp(iana_name, &pjsip_auth_algorithms[i].iana_name) == 0) {
-        return &pjsip_auth_algorithms[i];
-    }
-#else
     for (i = PJSIP_AUTH_ALGORITHM_NOT_SET + 1; i < PJSIP_AUTH_ALGORITHM_COUNT; i++) {
         if (pj_stricmp(iana_name, &pjsip_auth_algorithms[i].iana_name) == 0) {
+#ifdef HAVE_NO_OPENSSL
+            /* Only MD5 and the AKA algorithms work without OpenSSL. */
+            if (!pjsip_auth_is_algorithm_supported(
+                                        (pjsip_auth_algorithm_type)i))
+            {
+                return NULL;
+            }
+#endif
             return &pjsip_auth_algorithms[i];
         }
     }
-#endif
     return NULL;
 }
 
@@ -1774,7 +1775,8 @@ static pj_status_t reinit_req_impl(pjsip_auth_clt_sess *sess,
         algorithm = pjsip_auth_get_algorithm_by_iana_name(&hchal->challenge.digest.algorithm);
         if (!algorithm) {
             AUTH_TRACE_((THIS_FILE, "Skipped header for algorithm %.*s",
-                (int)algorithm->iana_name.slen, algorithm->iana_name.ptr));
+                (int)hchal->challenge.digest.algorithm.slen,
+                hchal->challenge.digest.algorithm.ptr));
             last_auth_err = PJSIP_EINVALIDALGORITHM;
             hdr = hdr->next;
             continue;
