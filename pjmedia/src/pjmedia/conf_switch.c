@@ -744,12 +744,12 @@ PJ_DEF(unsigned) pjmedia_conf_get_connect_count(pjmedia_conf *conf)
 }
 
 
-/*
- * Remove the specified port.
- */
-PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
-                                              unsigned port )
+PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
+                                    pjmedia_conf *conf,
+                                    unsigned port,
+                                    const pjmedia_conf_remove_port_param *prm)
 {
+    const pjmedia_port *expected_port = prm ? prm->port : NULL;
     struct conf_port *conf_port;
     unsigned i;
 
@@ -763,8 +763,15 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
 
     pj_mutex_lock(conf->mutex);
 
-    /* Port must be valid. */
     conf_port = conf->ports[port];
+    if (expected_port &&
+        (conf_port == NULL || conf_port->port != expected_port))
+    {
+        pj_mutex_unlock(conf->mutex);
+        return PJ_ENOTFOUND;
+    }
+
+    /* Port must be valid. */
     if (conf_port == NULL) {
         pj_mutex_unlock(conf->mutex);
         return PJ_EINVAL;
@@ -832,6 +839,13 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
     }
 
     return PJ_SUCCESS;
+}
+
+
+PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
+                                              unsigned port )
+{
+    return pjmedia_conf_remove_port2(conf, port, NULL);
 }
 
 

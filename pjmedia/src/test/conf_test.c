@@ -806,6 +806,59 @@ static void reset_ops(pjmedia_conf *conf)
     g_ops.conf = conf;
 }
 
+typedef struct remove_retry
+{
+    pjmedia_conf       *conf;
+    const pjmedia_port *port;
+    const pjmedia_port *stale_port;
+    unsigned            slot;
+    unsigned            notifications;
+    pj_status_t         status;
+    pj_status_t         completion_status;
+} remove_retry;
+
+static void retry_remove(void *data)
+{
+    remove_retry *retry = (remove_retry *)data;
+    pjmedia_conf_remove_port_param prm;
+
+    if (retry->conf) {
+        pjmedia_conf_remove_port_param_default(&prm);
+        prm.port = retry->port;
+        retry->status = pjmedia_conf_remove_port2(retry->conf, retry->slot,
+                                                 &prm);
+    }
+}
+
+static void retry_remove_on_op(const pjmedia_conf_op_info *info)
+{
+    remove_retry *retry = (remove_retry *)info->user_data;
+
+    ++retry->notifications;
+    if (info->op_type == PJMEDIA_CONF_OP_ADD_PORT &&
+        info->status == PJ_ECANCELLED &&
+        info->op_param.add_port.port == retry->slot)
+    {
+        retry_remove(retry);
+        if (pjmedia_conf_set_op_cb(info->conf, NULL) != PJ_SUCCESS)
+            retry->status = PJ_EBUG;
+    } else if (info->op_type == PJMEDIA_CONF_OP_REPLACE_PORT &&
+               info->status == PJ_SUCCESS &&
+               info->op_param.replace_port.port == retry->slot)
+    {
+        if (retry->status == PJ_EPENDING) {
+            retry_remove(retry);
+        } else {
+            pjmedia_conf_remove_port_param prm;
+
+            pjmedia_conf_remove_port_param_default(&prm);
+            prm.port = retry->stale_port;
+            retry->completion_status = pjmedia_conf_remove_port2(
+                                                retry->conf, retry->slot, &prm);
+        }
+    }
+}
+
 /* Every operation callback carries pjmedia_conf_param::user_data: the
  * queued operations, the cancelled operations and the synchronous removal
  * of a port whose add-op is still queued, and the removals on destroy.
@@ -902,6 +955,218 @@ on_return:
 #endif
 
 
+/* Check expected-port removal across slot reuse and pending port changes.
+ */
+static int remove_port2_test(unsigned worker_threads)
+{
+    pj_pool_t *pool = NULL;
+    pjmedia_conf *conf = NULL;
+    pjmedia_conf_param param;
+    pjmedia_conf_remove_port_param remove_param;
+    pjmedia_conf_port_info info;
+    pjmedia_port *master, *old_port = NULL, *new_port = NULL;
+    pjmedia_port *repl_port = NULL, *owned_port;
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    remove_retry retry = { 0 }, in_flight = { 0 };
+#endif
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND && HAS_RESAMPLE
+    pjmedia_port *bad_port = NULL;
+#endif
+    unsigned old_slot = 0, new_slot = 0, port_cnt;
+    int rc = 0;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  conf remove port with parameters"));
+
+    pool = pj_pool_create(mem, "conf_own", 4000, 4000, NULL);
+    if (!pool) return -900;
+
+    conf_param(&param, worker_threads);
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    param.user_data = &retry;
+#endif
+    status = pjmedia_conf_create2(pool, &param, &conf);
+    if (status != PJ_SUCCESS) { rc = -901; goto on_return; }
+    master = pjmedia_conf_get_master_port(conf);
+    remove_param.port = master;
+    pjmedia_conf_remove_port_param_default(&remove_param);
+
+    status = pjmedia_null_port_create(pool, CLOCK_RATE, CHANNELS, SPF, BPS,
+                                      &old_port);
+    if (status != PJ_SUCCESS) { rc = -902; goto on_return; }
+    status = pjmedia_null_port_create(pool, CLOCK_RATE, CHANNELS, SPF, BPS,
+                                      &new_port);
+    if (status != PJ_SUCCESS) { rc = -903; goto on_return; }
+    status = pjmedia_null_port_create(pool, CLOCK_RATE, CHANNELS, SPF, BPS,
+                                      &repl_port);
+    if (status != PJ_SUCCESS) { rc = -918; goto on_return; }
+
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    retry.conf = conf;
+    retry.port = old_port;
+    retry.status = PJ_EPENDING;
+    status = pjmedia_conf_set_op_cb(conf, &retry_remove_on_op);
+    if (status != PJ_SUCCESS) { rc = -938; goto on_return; }
+#endif
+    status = pjmedia_conf_add_port(conf, pool, old_port, NULL, &old_slot);
+    if (status != PJ_SUCCESS) { rc = -904; goto on_return; }
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    retry.slot = old_slot;
+    status = pjmedia_conf_connect_port(conf, old_slot, 0, 0);
+    if (status != PJ_SUCCESS) { rc = -942; goto on_return; }
+#endif
+
+    /* Remove the port before its add operation completes, then reuse the slot. */
+    if (remove_param.port != NULL) { rc = -923; goto on_return; }
+    status = pjmedia_conf_remove_port2(conf, old_slot, &remove_param);
+    if (status != PJ_SUCCESS) { rc = -906; goto on_return; }
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    if (retry.status != PJ_ENOTFOUND) { rc = -905; goto on_return; }
+    if (retry.notifications != 1) { rc = -943; goto on_return; }
+#endif
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -907; goto on_return; }
+    status = pjmedia_conf_add_port(conf, pool, new_port, NULL, &new_slot);
+    if (status != PJ_SUCCESS) { rc = -908; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -909; goto on_return; }
+    if (new_slot != old_slot) {
+        PJ_LOG(1, (THIS_FILE, "   slot %u was not reused (got %u)",
+                   old_slot, new_slot));
+        rc = -910; goto on_return;
+    }
+    port_cnt = pjmedia_conf_get_port_count(conf);
+
+    remove_param.port = old_port;
+    status = pjmedia_conf_remove_port2(conf, old_slot, &remove_param);
+    if (status != PJ_ENOTFOUND) { rc = -911; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -912; goto on_return; }
+    if (pjmedia_conf_get_port_info(conf, new_slot, &info) != PJ_SUCCESS ||
+        pjmedia_conf_get_port_count(conf) != port_cnt)
+    {
+        PJ_LOG(1, (THIS_FILE, "   the stale owner removed the new port"));
+        rc = -913; goto on_return;
+    }
+    owned_port = new_port;
+
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    /* Check retries before the swaps, between callbacks, and during a swap. */
+    retry.port = old_port;
+    retry.stale_port = new_port;
+    retry.slot = new_slot;
+    retry.status = PJ_EPENDING;
+    retry.completion_status = PJ_EPENDING;
+    status = pjmedia_conf_set_op_cb(conf, &retry_remove_on_op);
+    if (status != PJ_SUCCESS) { rc = -944; goto on_return; }
+    status = pjmedia_conf_replace_port(conf, pool, new_slot, old_port);
+    if (status != PJ_SUCCESS) { rc = -919; goto on_return; }
+    status = pjmedia_conf_replace_port(conf, pool, new_slot, repl_port);
+    if (status != PJ_SUCCESS) { rc = -939; goto on_return; }
+    in_flight.conf = conf;
+    in_flight.port = repl_port;
+    in_flight.slot = new_slot;
+    in_flight.status = PJ_EPENDING;
+    status = pj_grp_lock_add_handler(old_port->grp_lock, NULL,
+                                     &in_flight, &retry_remove);
+    if (status != PJ_SUCCESS) { rc = -940; goto on_return; }
+    pjmedia_port_destroy(old_port);
+    old_port = NULL;
+    remove_param.port = new_port;
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_EBUSY) { rc = -920; goto on_return; }
+    remove_param.port = repl_port;
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_EBUSY) { rc = -930; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -921; goto on_return; }
+    if (retry.status != PJ_EBUSY || in_flight.status != PJ_EBUSY) {
+        rc = -941; goto on_return;
+    }
+    if (retry.completion_status != PJ_ENOTFOUND) {
+        rc = -945; goto on_return;
+    }
+    if (pjmedia_conf_get_port_count(conf) != port_cnt) {
+        PJ_LOG(1, (THIS_FILE, "   the replaced owner removed the new port"));
+        rc = -922; goto on_return;
+    }
+    owned_port = repl_port;
+
+    remove_param.port = new_port;
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_ENOTFOUND) { rc = -931; goto on_return; }
+
+    status = pjmedia_conf_detach_port(conf, new_slot);
+    if (status != PJ_SUCCESS) { rc = -932; goto on_return; }
+    remove_param.port = owned_port;
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_EBUSY) { rc = -933; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -934; goto on_return; }
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_ENOTFOUND) { rc = -935; goto on_return; }
+    status = pjmedia_conf_replace_port(conf, pool, new_slot, owned_port);
+    if (status != PJ_SUCCESS) { rc = -936; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -937; goto on_return; }
+
+#if HAS_RESAMPLE
+    /* A 10 ms frame at 11025 Hz requires a fractional sample count. */
+    status = pjmedia_null_port_create(pool, 11025, CHANNELS, 110, BPS,
+                                      &bad_port);
+    if (status != PJ_SUCCESS) { rc = -924; goto on_return; }
+    status = pjmedia_conf_set_op_cb(conf, &record_op);
+    if (status != PJ_SUCCESS) { rc = -925; goto on_return; }
+    reset_ops(conf);
+    status = pjmedia_conf_replace_port(conf, pool, new_slot, bad_port);
+    if (status != PJ_SUCCESS) { rc = -926; goto on_return; }
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_EBUSY) { rc = -927; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -928; goto on_return; }
+    if (g_ops.count != 1 || g_ops.types[0] != PJMEDIA_CONF_OP_REPLACE_PORT ||
+        g_ops.statuses[0] != PJMEDIA_ENOTCOMPATIBLE)
+    {
+        rc = -929; goto on_return;
+    }
+#endif
+#endif
+
+    /* The owner of the slot removes its port, but only once */
+    remove_param.port = owned_port;
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_SUCCESS) { rc = -914; goto on_return; }
+    status = pjmedia_conf_remove_port2(conf, new_slot, &remove_param);
+    if (status != PJ_ENOTFOUND) { rc = -915; goto on_return; }
+    status = pump(master, 1);
+    if (status != PJ_SUCCESS) { rc = -916; goto on_return; }
+    if (pjmedia_conf_get_port_info(conf, new_slot, &info) == PJ_SUCCESS) {
+        rc = -917; goto on_return;
+    }
+
+on_return:
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    in_flight.conf = NULL;
+#endif
+    if (conf)
+        pjmedia_conf_destroy(conf);
+    /* Null ports have their own pools, which the test pool does not free */
+    if (old_port)
+        pjmedia_port_destroy(old_port);
+    if (new_port)
+        pjmedia_port_destroy(new_port);
+    if (repl_port)
+        pjmedia_port_destroy(repl_port);
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND && HAS_RESAMPLE
+    if (bad_port)
+        pjmedia_port_destroy(bad_port);
+#endif
+    if (pool)
+        pj_pool_release(pool);
+    return rc;
+}
+
+
 int conf_test(void)
 {
     int rc;
@@ -930,6 +1195,14 @@ int conf_test(void)
         rc = master_capture_test(worker_threads[i]);
         if (rc != 0) {
             PJ_LOG(1,(THIS_FILE, "  conf master capture test failed"
+                              " (rc=%d, worker_threads=%u)",
+                      rc, worker_threads[i]));
+            return rc;
+        }
+
+        rc = remove_port2_test(worker_threads[i]);
+        if (rc != 0) {
+            PJ_LOG(1,(THIS_FILE, "  conf remove port2 test failed"
                               " (rc=%d, worker_threads=%u)",
                       rc, worker_threads[i]));
             return rc;
