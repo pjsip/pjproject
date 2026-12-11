@@ -586,6 +586,31 @@ static pj_status_t tonegen_destroy(pjmedia_port *port)
     return PJ_SUCCESS;
 }
 
+/* Fade lengths are measured per channel. Advance the gain only after all
+ * channels at the same sample instant have been scaled.
+ */
+static void fade_tone(short *samples, unsigned length, unsigned channels,
+                      pj_bool_t fade_in)
+{
+    unsigned i, ch, step, gain;
+
+    if (length == 0)
+        return;
+
+    step = 0xFFFF / length;
+    gain = fade_in ? 0 : 0xFFFF - step;
+    for (i = 0; i < length; ++i) {
+        for (ch = 0; ch < channels; ++ch) {
+            *samples = (short)((*samples * gain) >> 16);
+            ++samples;
+        }
+        if (fade_in)
+            gain += step;
+        else
+            gain -= step;
+    }
+}
+
 /*
  * Fill a frame with tones.
  */
@@ -595,6 +620,7 @@ static pj_status_t tonegen_get_frame(pjmedia_port *port,
     struct tonegen *tonegen = (struct tonegen*) port;
     short *dst, *end;
     unsigned clock_rate = PJMEDIA_PIA_SRATE(&tonegen->base.info);
+    unsigned channels = PJMEDIA_PIA_CCNT(&tonegen->base.info);
 
     PJ_ASSERT_RETURN(port->info.signature == SIGNATURE, PJ_EINVAL);
 
@@ -627,8 +653,7 @@ static pj_status_t tonegen_get_frame(pjmedia_port *port,
 
     if (tonegen->dig_samples>=(tonegen->digits[tonegen->cur_digit].on_msec+
                                tonegen->digits[tonegen->cur_digit].off_msec)*
-                               clock_rate / 1000 *
-                               PJMEDIA_PIA_CCNT(&port->info))
+                               clock_rate / 1000 * channels)
     {
         /* We have finished with current digit */
         tonegen->cur_digit++;
@@ -666,10 +691,8 @@ static pj_status_t tonegen_get_frame(pjmedia_port *port,
         unsigned required, cnt, on_samp, off_samp;
 
         required = (unsigned)(end - dst);
-        on_samp = dig->on_msec * clock_rate / 1000 *
-                  PJMEDIA_PIA_CCNT(&port->info);
-        off_samp = dig->off_msec * clock_rate / 1000 *
-                   PJMEDIA_PIA_CCNT(&port->info);
+        on_samp = dig->on_msec * clock_rate / 1000 * channels;
+        off_samp = dig->off_msec * clock_rate / 1000 * channels;
 
         /* Init tonegen */
         if (tonegen->dig_samples == 0 && 
@@ -691,48 +714,21 @@ static pj_status_t tonegen_get_frame(pjmedia_port *port,
             cnt = on_samp - tonegen->dig_samples;
             if (cnt > required)
                 cnt = required;
-            generate_tone(&tonegen->state,
-                          PJMEDIA_PIA_CCNT(&port->info),
-                          cnt, dst);
+            generate_tone(&tonegen->state, channels, cnt, dst);
 
             dst += cnt;
             tonegen->dig_samples += cnt;
             required -= cnt;
 
-            if ((dig->flags & PJMEDIA_TONE_ENABLE_FADE) && 
-                tonegen->dig_samples == cnt) 
-            {
-                /* Fade in */
-                short *samp = (dst - cnt);
-                short *samp_end;
-
-                if (cnt > tonegen->fade_in_len)
-                    cnt = tonegen->fade_in_len;
-                samp_end = samp + cnt;
-                if (cnt) {
-                    const unsigned step = 0xFFFF / cnt;
-                    unsigned scale = 0;
-
-                    for (; samp < samp_end; ++samp) {
-                        (*samp) = (short)(((*samp) * scale) >> 16);
-                        scale += step;
-                    }
-                }
-            } else if ((dig->flags & PJMEDIA_TONE_ENABLE_FADE) &&
-                        tonegen->dig_samples==on_samp) 
-            {
-                /* Fade out */
-                if (cnt > tonegen->fade_out_len)
-                    cnt = tonegen->fade_out_len;
-                if (cnt) {
-                    short *samp = (dst - cnt);
-                    const unsigned step = 0xFFFF / cnt;
-                    unsigned scale = 0xFFFF - step;
-
-                    for (; samp < dst; ++samp) {
-                        (*samp) = (short)(((*samp) * scale) >> 16);
-                        scale -= step;
-                    }
+            if (dig->flags & PJMEDIA_TONE_ENABLE_FADE) {
+                unsigned length = cnt / channels;
+                if (tonegen->dig_samples == cnt) {
+                    length = PJ_MIN(length, tonegen->fade_in_len);
+                    fade_tone(dst - cnt, length, channels, PJ_TRUE);
+                } else if (tonegen->dig_samples == on_samp) {
+                    length = PJ_MIN(length, tonegen->fade_out_len);
+                    fade_tone(dst - length * channels, length, channels,
+                              PJ_FALSE);
                 }
             }
 
