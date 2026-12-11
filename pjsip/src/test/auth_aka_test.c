@@ -107,7 +107,7 @@ static int run_case(pj_pool_t *pool, const struct test_case *tc)
     pj_bzero(&chal, sizeof(chal));
     chal.realm = pj_str(REALM);
     chal.algorithm = pj_str("AKAv1-MD5");
-    chal.nonce = pj_str(tc->nonce);
+    chal.nonce = pj_str((char*)tc->nonce);
 
     /* Build the credential, as an application would configure it. */
     pj_bzero(&cred, sizeof(cred));
