@@ -2490,6 +2490,29 @@ static pj_bool_t is_stream_media(const pjsua_call *call,
             type == PJMEDIA_TYPE_TEXT);
 }
 
+/* Save "a=mid" of a media line for trickle ICE, which only covers the
+ * media of the initial INVITE. The SDP may not outlive the transaction
+ * (e.g. a remote SDP is parsed in the receive buffer), so copy it to the
+ * dialog pool.
+ */
+static void save_rem_mid(pjsua_call_media *call_med,
+                         const pjmedia_sdp_media *m)
+{
+    pjsua_call *call = call_med->call;
+    pjsip_dialog *dlg = call->inv? call->inv->dlg : call->async_call.dlg;
+    const pjmedia_sdp_attr *a;
+
+    if (call_med->rem_mid.slen || !call->trickle_ice.enabled || !dlg ||
+        (call->inv && call->inv->state >= PJSIP_INV_STATE_CONFIRMED))
+    {
+        return;
+    }
+
+    a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
+    if (a)
+        pj_strdup(dlg->pool, &call_med->rem_mid, &a->value);
+}
+
 pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
                                      pjsip_role_e role,
                                      int security_level,
@@ -2912,14 +2935,8 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
              * attribute, so remote SDP must be received first before remote
              * SDP in SIP INFO can be processed.
              */
-            if (rem_sdp && call_med->rem_mid.slen == 0) {
-                const pjmedia_sdp_media *m = rem_sdp->media[mi];
-                pjmedia_sdp_attr *a;
-
-                a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
-                if (a)
-                    call_med->rem_mid = a->value;
-            }
+            if (rem_sdp)
+                save_rem_mid(call_med, rem_sdp->media[mi]);
 
         } else {
             /* By convention, the media is disabled if transport is NULL 
@@ -3361,13 +3378,7 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
          * so remote SDP must be received first before remote SDP in SIP INFO
          * can be processed.
          */
-        if (call_med->rem_mid.slen == 0) {
-            pjmedia_sdp_attr *a;
-
-            a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
-            if (a)
-                call_med->rem_mid = a->value;
-        }
+        save_rem_mid(call_med, m);
     }
 
     /* Add NAT info in the SDP */
