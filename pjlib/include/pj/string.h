@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -864,7 +864,8 @@ PJ_INLINE(void*) pj_memset(void *dst, int c, pj_size_t size)
 }
 
 /**
- * Copy buffer.
+ * Copy buffer. Unlike memcpy(), either buffer may be NULL when \a size
+ * is zero.
  *
  * @param dst       The destination buffer.
  * @param src       The source buffer.
@@ -874,11 +875,12 @@ PJ_INLINE(void*) pj_memset(void *dst, int c, pj_size_t size)
  */
 PJ_INLINE(void*) pj_memcpy(void *dst, const void *src, pj_size_t size)
 {
-    return memcpy(dst, src, size);
+    return size ? memcpy(dst, src, size) : dst;
 }
 
 /**
- * Move memory.
+ * Move memory. Unlike memmove(), either buffer may be NULL when \a size
+ * is zero.
  *
  * @param dst       The destination buffer.
  * @param src       The source buffer.
@@ -888,7 +890,7 @@ PJ_INLINE(void*) pj_memcpy(void *dst, const void *src, pj_size_t size)
  */
 PJ_INLINE(void*) pj_memmove(void *dst, const void *src, pj_size_t size)
 {
-    return memmove(dst, src, size);
+    return size ? memmove(dst, src, size) : dst;
 }
 
 /**
