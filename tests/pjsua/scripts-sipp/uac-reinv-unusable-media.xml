@@ -18,12 +18,15 @@
 <!--                                                                    -->
 <!--                                                                    -->
 
-<!-- Audio call, then re-offers that pjsua cannot use: a re-INVITE and an -->
-<!-- UPDATE whose connection address the media cannot use (an IPv4       -->
-<!-- address with address type IP6, #5504), and a re-INVITE offering only -->
-<!-- a stream pjsua does not enable (text, #5505). pjsua must reject them -->
-<!-- with 488 and keep the session, rather than answer 200 and then drop  -->
-<!-- the media. A valid re-INVITE afterwards must still succeed.          -->
+<!-- Audio call with two audio lines, then re-offers that pjsua cannot   -->
+<!-- use: a re-INVITE and an UPDATE whose connection address the media    -->
+<!-- cannot use (an IPv4 address with address type IP6, #5504), and a     -->
+<!-- re-INVITE offering only a stream pjsua does not enable (text, #5505). -->
+<!-- pjsua must reject them with 488 and keep the audio stream (the test  -->
+<!-- driver sends DTMF on it after each), rather than answer 200 and then -->
+<!-- drop the media. Then a re-INVITE moving the second audio line to an  -->
+<!-- address its transport cannot use must be answered with that line     -->
+<!-- declined, keeping the first one.                                     -->
 
 <scenario name="UAC">
 
@@ -49,6 +52,9 @@
       c=IN IP4 127.0.0.1
       t=0 0
       m=audio 4000 RTP/AVP 0 101
+      a=rtpmap:101 telephone-event/8000
+      a=sendrecv
+      m=audio 4002 RTP/AVP 0 101
       a=rtpmap:101 telephone-event/8000
       a=sendrecv
     ]]>
@@ -101,9 +107,14 @@
       v=0
       o=Tester 234 124 IN IP4 127.0.0.1
       s=Tester
-      c=IN IP6 127.0.0.1
+      c=IN IP4 127.0.0.1
       t=0 0
       m=audio 4000 RTP/AVP 0 101
+      c=IN IP6 127.0.0.1
+      a=rtpmap:101 telephone-event/8000
+      a=sendrecv
+      m=audio 4002 RTP/AVP 0 101
+      c=IN IP6 127.0.0.1
       a=rtpmap:101 telephone-event/8000
       a=sendrecv
     ]]>
@@ -132,7 +143,7 @@
     ]]>
   </send>
 
-  <pause milliseconds="500"/>
+  <pause milliseconds="2000"/>
 
   <!-- UPDATE with an unusable connection address -->
   <send retrans="500">
@@ -153,9 +164,14 @@
       v=0
       o=Tester 234 125 IN IP4 127.0.0.1
       s=Tester
-      c=IN IP6 127.0.0.1
+      c=IN IP4 127.0.0.1
       t=0 0
       m=audio 4000 RTP/AVP 0 101
+      c=IN IP6 127.0.0.1
+      a=rtpmap:101 telephone-event/8000
+      a=sendrecv
+      m=audio 4002 RTP/AVP 0 101
+      c=IN IP6 127.0.0.1
       a=rtpmap:101 telephone-event/8000
       a=sendrecv
     ]]>
@@ -164,7 +180,7 @@
   <recv response="488" rtd="true">
   </recv>
 
-  <pause milliseconds="500"/>
+  <pause milliseconds="2000"/>
 
   <!-- re-INVITE offering only a stream pjsua does not enable -->
   <send retrans="500">
@@ -191,6 +207,7 @@
       a=rtpmap:0 PCMU/8000
       a=rtpmap:8 PCMA/8000
       a=sendrecv
+      m=audio 0 RTP/AVP 0
     ]]>
   </send>
 
@@ -217,9 +234,9 @@
     ]]>
   </send>
 
-  <pause milliseconds="500"/>
+  <pause milliseconds="2000"/>
 
-  <!-- valid re-INVITE: the session must still be usable -->
+  <!-- re-INVITE moving the second line to an address its transport cannot use -->
   <send retrans="500">
     <![CDATA[
 
@@ -243,13 +260,22 @@
       m=audio 4000 RTP/AVP 0 101
       a=rtpmap:101 telephone-event/8000
       a=sendrecv
+      m=audio 4002 RTP/AVP 0 101
+      c=IN IP6 ::1
+      a=rtpmap:101 telephone-event/8000
+      a=sendrecv
     ]]>
   </send>
 
   <recv response="100" optional="true">
   </recv>
 
+  <!-- The first line is accepted, the second one is declined -->
   <recv response="200" rtd="true">
+    <action>
+      <ereg regexp="m=audio [1-9][0-9]* .*m=audio 0 "
+            search_in="body" check_it="true" assign_to="1"/>
+    </action>
   </recv>
 
   <send>
@@ -269,7 +295,7 @@
     ]]>
   </send>
 
-  <pause milliseconds="500"/>
+  <pause milliseconds="2000"/>
 
   <send retrans="500">
     <![CDATA[
@@ -290,6 +316,9 @@
 
   <recv response="200" crlf="true">
   </recv>
+
+  <!-- The variable only carries the check above. -->
+  <Reference variables="1"/>
 
   <!-- definition of the response time repartition table (unit is ms)   -->
   <ResponseTimeRepartition value="10, 20, 30, 40, 50, 100, 150, 200"/>

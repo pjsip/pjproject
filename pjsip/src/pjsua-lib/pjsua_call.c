@@ -7489,14 +7489,14 @@ static pj_status_t create_sdp_of_call_hold(pjsua_call *call,
     return PJ_SUCCESS;
 }
 
-/* Check that the answer keeps some media when the offer has any, and that
- * the stream of each media line it accepts can use the remote address in
- * the offer, e.g. not an IPv4 address with address type IP6. Otherwise the
- * media update after the answer would drop the current media.
+/* Decline each media line of the answer whose stream cannot use the remote
+ * address in the offer, e.g. an IPv4 address with address type IP6, and
+ * check that the answer keeps some media when the offer has any. Otherwise
+ * the media update after the answer would drop the current media.
  */
 static pj_status_t check_offer_answer(pjsua_call *call,
                                       const pjmedia_sdp_session *offer,
-                                      const pjmedia_sdp_session *answer)
+                                      pjmedia_sdp_session *answer)
 {
     pj_bool_t offer_has_media = PJ_FALSE;
     pj_bool_t answer_has_media = PJ_FALSE;
@@ -7504,7 +7504,7 @@ static pj_status_t check_offer_answer(pjsua_call *call,
 
     for (mi = 0; mi < answer->media_count && mi < offer->media_count; ++mi) {
         const pjmedia_sdp_media *om = offer->media[mi];
-        const pjmedia_sdp_media *am = answer->media[mi];
+        pjmedia_sdp_media *am = answer->media[mi];
         pjmedia_stream_info_common si;
         pj_bool_t active;
         pj_status_t status;
@@ -7518,7 +7518,6 @@ static pj_status_t check_offer_answer(pjsua_call *call,
         {
             continue;
         }
-        answer_has_media = PJ_TRUE;
 
         status = pjmedia_stream_info_common_from_sdp(&si,
                                                      call->inv->pool_prov,
@@ -7529,20 +7528,17 @@ static pj_status_t check_offer_answer(pjsua_call *call,
          * negotiator.
          */
         if (status != PJ_SUCCESS && status != PJMEDIA_SDPNEG_EINVANSTP) {
-            PJ_PERROR(2,(THIS_FILE, status,
-                         "Call %d: rejecting offer, media %d unusable",
+            PJ_PERROR(3,(THIS_FILE, status,
+                         "Call %d: declining unusable media %d",
                          call->index, mi));
-            return status;
+            pjmedia_sdp_media_deactivate(call->inv->pool_prov, am);
+            continue;
         }
+        answer_has_media = PJ_TRUE;
     }
 
-    if (offer_has_media && !answer_has_media) {
-        PJ_LOG(2,(THIS_FILE, "Call %d: rejecting offer, no usable media",
-                  call->index));
-        return PJMEDIA_SDPNEG_ENOMEDIA;
-    }
-
-    return PJ_SUCCESS;
+    return (offer_has_media && !answer_has_media) ? PJMEDIA_SDPNEG_ENOMEDIA :
+                                                     PJ_SUCCESS;
 }
 
 /*
@@ -7558,6 +7554,9 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
     const pjmedia_sdp_session *offer = param->offer;
     pjsua_call_setting opt;
     pjsua_call_setting prev_opt;
+    int prev_audio_idx;
+    pj_bool_t prev_rem_offerer;
+    unsigned prev_rem_aud_cnt, prev_rem_vid_cnt, prev_rem_txt_cnt;
     pj_bool_t async = PJ_FALSE;
     pj_bool_t app_answer = PJ_FALSE;
 
@@ -7642,6 +7641,11 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
 
     app_answer = has_pending_local_answer(call->inv);
     prev_opt = call->opt;
+    prev_audio_idx = call->audio_idx;
+    prev_rem_offerer = call->rem_offerer;
+    prev_rem_aud_cnt = call->rem_aud_cnt;
+    prev_rem_vid_cnt = call->rem_vid_cnt;
+    prev_rem_txt_cnt = call->rem_txt_cnt;
 
     /* Re-init media for the new remote offer before creating SDP. When the
      * app answers the re-INVITE itself (async), it may accept media that
@@ -7728,13 +7732,25 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
         modify_sdp_of_call_hold(call, call->inv->pool_prov, answer, PJ_TRUE);
     }
 
-    /* Leaving the offer unanswered gets the request rejected with 488 and
-     * keeps the current media, as RFC 3261 requires for a failed re-INVITE.
+    /* Reject an offer without usable media by leaving it unanswered, which
+     * gets the request rejected with 488 and keeps the current media, as
+     * RFC 3261 requires for a failed re-INVITE. Answer it as before when
+     * there is no current media to keep or the call setting disables all
+     * media.
      */
     if (param->rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
-        check_offer_answer(call, offer, answer) != PJ_SUCCESS)
+        check_offer_answer(call, offer, answer) != PJ_SUCCESS &&
+        call->med_cnt > 0 && !(call->opt.flag & PJSUA_CALL_REINIT_MEDIA) &&
+        call->opt.aud_cnt + call->opt.vid_cnt + call->opt.txt_cnt > 0)
     {
+        PJ_LOG(2,(THIS_FILE, "Call %d: rejecting offer, no usable media",
+                  call->index));
         call->opt = prev_opt;
+        call->audio_idx = prev_audio_idx;
+        call->rem_offerer = prev_rem_offerer;
+        call->rem_aud_cnt = prev_rem_aud_cnt;
+        call->rem_vid_cnt = prev_rem_vid_cnt;
+        call->rem_txt_cnt = prev_rem_txt_cnt;
         pjsua_media_prov_revert(call->index);
         goto on_return;
     }
