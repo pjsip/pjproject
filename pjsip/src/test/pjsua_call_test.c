@@ -301,6 +301,9 @@ static struct
     /* Set by on_call_rx_offer when it sees a re-INVITE offer that really
      * carries a=rtcp-mux, i.e. proof the attribute survived to the peer. */
     pj_bool_t     rx_offer_had_rtcp_mux;
+    /* When set, on_call_sdp_created alters the DTLS fingerprint of every
+     * offer, so it no longer matches the certificate of the offerer. */
+    pj_bool_t     tamper_dtls_fprint;
 
     /* Per-call audio stream lifecycle counters, maintained by
      * on_stream_created2()/on_stream_destroyed(). A stream restart shows up
@@ -1118,6 +1121,21 @@ static void on_call_sdp_created(pjsua_call_id call_id,
                 continue;
             mm->attr[mm->attr_count++] =
                 pjmedia_sdp_attr_create(pool, "rtcp-mux", NULL);
+        }
+    }
+
+    if (g_ctx.tamper_dtls_fprint && rem_sdp == NULL) {
+        unsigned i;
+
+        for (i = 0; i < sdp->media_count; ++i) {
+            pjmedia_sdp_attr *fp;
+
+            fp = pjmedia_sdp_media_find_attr2(sdp->media[i], "fingerprint",
+                                              NULL);
+            if (fp && fp->value.slen) {
+                char *last = &fp->value.ptr[fp->value.slen - 1];
+                *last = (char)(*last == '0' ? '1' : '0');
+            }
         }
     }
 
@@ -5385,6 +5403,92 @@ on_return:
 }
 
 
+#if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
+    defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0)
+
+static pj_bool_t media_is_error(pjsua_call_id call_id)
+{
+    pjsua_call_info ci;
+
+    return pjsua_call_get_info(call_id, &ci) == PJ_SUCCESS &&
+           ci.media_cnt > 0 &&
+           ci.media[0].status == PJSUA_CALL_MEDIA_ERROR;
+}
+
+/* In a DTLS-SRTP call, the callee rejects the certificate of the caller,
+ * which does not match the fingerprint in the offer. The application must
+ * see the call media in error, in the call info and the media state
+ * callback, instead of active media that carries nothing.
+ */
+static int test_dtls_fprint_mismatch_media_error(void)
+{
+    pjsua_acc_config acc_cfg;
+    pjmedia_srtp_use prev_use_srtp;
+    int prev_secure_signaling;
+    pjsua_srtp_opt prev_srtp_opt;
+    pj_bool_t acc_modified = PJ_FALSE;
+    pj_pool_t *pool;
+    pjsua_call_id caller = PJSUA_INVALID_ID, callee = PJSUA_INVALID_ID;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  DTLS-SRTP fingerprint mismatch shows as media "
+               "error"));
+
+    pool = pjsua_pool_create("dtlsfp", 1000, 1000);
+    if (!pool)
+        return -19200;
+
+    status = pjsua_acc_get_config(g_ctx.acc_id, pool, &acc_cfg);
+    if (status != PJ_SUCCESS) {
+        rc = -19201;
+        goto on_return;
+    }
+
+    prev_use_srtp = acc_cfg.use_srtp;
+    prev_secure_signaling = acc_cfg.srtp_secure_signaling;
+    prev_srtp_opt = acc_cfg.srtp_opt;
+
+    acc_cfg.use_srtp = PJMEDIA_SRTP_MANDATORY;
+    acc_cfg.srtp_secure_signaling = 0;
+    acc_cfg.srtp_opt.keying_count = 1;
+    acc_cfg.srtp_opt.keying[0] = PJMEDIA_SRTP_KEYING_DTLS_SRTP;
+    status = pjsua_acc_modify(g_ctx.acc_id, &acc_cfg);
+    if (status != PJ_SUCCESS) {
+        rc = -19202;
+        goto on_return;
+    }
+    acc_modified = PJ_TRUE;
+
+    g_ctx.tamper_dtls_fprint = PJ_TRUE;
+
+    rc = establish_self_call(&caller, &callee, -19210);
+    if (rc != 0)
+        goto on_return;
+
+    if (!wait_until(&media_is_error, callee, 8000)) {
+        PJ_LOG(1, (THIS_FILE, "    callee media not reported in error"));
+        rc = -19220;
+        goto on_return;
+    }
+
+on_return:
+    g_ctx.tamper_dtls_fprint = PJ_FALSE;
+    drain_all_calls();
+    if (acc_modified) {
+        acc_cfg.use_srtp = prev_use_srtp;
+        acc_cfg.srtp_secure_signaling = prev_secure_signaling;
+        acc_cfg.srtp_opt = prev_srtp_opt;
+        pjsua_acc_modify(g_ctx.acc_id, &acc_cfg);
+    }
+    pj_pool_release(pool);
+
+    return rc;
+}
+
+#endif  /* PJMEDIA_HAS_SRTP && PJMEDIA_SRTP_HAS_DTLS */
+
+
 /* Narrowing the media direction while answering a re-INVITE must restart the
  * running stream.
  *
@@ -8709,6 +8813,12 @@ int pjsua_call_test(void)
 
     rc = test_rtcp_mux_no_spurious_restart();
     if (rc != 0) goto on_return;
+
+#if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
+    defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0)
+    rc = test_dtls_fprint_mismatch_media_error();
+    if (rc != 0) goto on_return;
+#endif
 
     rc = test_dir_narrowing_restarts_stream();
     if (rc != 0) goto on_return;

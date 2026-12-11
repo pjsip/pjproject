@@ -702,6 +702,36 @@ static pj_status_t dtls_peer_create_sdp(pj_pool_t *pool, dtls_peer *peer)
     return pjmedia_sdp_parse(pool, buf, len, &peer->sdp);
 }
 
+/* Poll until the peer's DTLS nego completes, or for msec */
+static void dtls_poll(pjmedia_endpt *endpt, dtls_peer *peer, unsigned msec)
+{
+    pj_time_val now, end;
+
+    pj_gettickcount(&end);
+    end.sec += msec / 1000;
+    end.msec += msec % 1000;
+    pj_time_val_normalize(&end);
+    do {
+        pj_time_val timeout = {0, 10};
+        pj_ioqueue_poll(pjmedia_endpt_get_ioqueue(endpt), &timeout);
+        pj_gettickcount(&now);
+    } while ((!peer || peer->nego_status == PJ_EPENDING) &&
+             PJ_TIME_VAL_LT(now, end));
+}
+
+static pj_bool_t dtls_srtp_active(dtls_peer *peer)
+{
+    pjmedia_transport_info info;
+    pjmedia_srtp_info *srtp_info;
+
+    pjmedia_transport_info_init(&info);
+    pjmedia_transport_get_info(peer->tp, &info);
+    srtp_info = (pjmedia_srtp_info*)
+                pjmedia_transport_info_get_spc_info(
+                                    &info, PJMEDIA_TRANSPORT_TYPE_SRTP);
+    return srtp_info && srtp_info->active;
+}
+
 typedef enum dtls_fprint_case
 {
     DTLS_FPRINT_VALID,
@@ -721,9 +751,6 @@ static int scenario_dtls_fprint(pj_pool_t *pool, pjmedia_endpt *endpt,
 {
     dtls_peer a, b;
     pjmedia_sdp_session *offer;
-    pjmedia_transport_info info;
-    pjmedia_srtp_info *srtp_info;
-    pj_time_val now, end;
     pj_status_t status;
     int rc = 0;
 
@@ -786,34 +813,128 @@ static int scenario_dtls_fprint(pj_pool_t *pool, pjmedia_endpt *endpt,
         goto on_return;
 
     /* Let the handshake complete before media_start() */
-    pj_gettickcount(&end);
-    end.sec += 10;
-    do {
-        pj_time_val timeout = {0, 10};
-        pj_ioqueue_poll(pjmedia_endpt_get_ioqueue(endpt), &timeout);
-        pj_gettickcount(&now);
-    } while (b.nego_status == PJ_EPENDING && PJ_TIME_VAL_LT(now, end));
+    dtls_poll(endpt, &b, 10000);
 
     status = pjmedia_transport_media_start(b.tp, pool, b.sdp, offer, 0);
-
-    pjmedia_transport_info_init(&info);
-    pjmedia_transport_get_info(b.tp, &info);
-    srtp_info = (pjmedia_srtp_info*)
-                pjmedia_transport_info_get_spc_info(
-                                    &info, PJMEDIA_TRANSPORT_TYPE_SRTP);
 
     if (fp_case == DTLS_FPRINT_TAMPERED) {
         CHECK(b.nego_status == PJMEDIA_SRTP_DTLS_EFPNOTMATCH,
               "DTLS nego reports the fingerprint mismatch");
         CHECK(status != PJ_SUCCESS,
               "media_start() fails after the fingerprint mismatch");
-        CHECK(srtp_info && !srtp_info->active,
-              "SRTP not started with unverified keys");
+        CHECK(!dtls_srtp_active(&b), "SRTP not started with unverified keys");
+
+        /* B aborts the handshake on A's certificate (with an alert) */
+        dtls_poll(endpt, NULL, 500);
+        CHECK(a.nego_status != PJ_SUCCESS,
+              "handshake aborted on the mismatching certificate");
     } else {
         CHECK(b.nego_status == PJ_SUCCESS, "DTLS nego verified");
         CHECK(status == PJ_SUCCESS, "media_start() succeeds");
-        CHECK(srtp_info && srtp_info->active, "SRTP started");
+        CHECK(dtls_srtp_active(&b), "SRTP started");
     }
+
+on_return:
+    if (b.tp)
+        pjmedia_transport_close(b.tp);
+    if (a.tp)
+        pjmedia_transport_close(a.tp);
+    return rc;
+}
+
+/* A verified call is re-offered with a fingerprint that does not match the
+ * certificate the offerer presents in the new handshake, as with a man in
+ * the middle. The answerer must abort that handshake on the certificate
+ * and tear down the SRTP session, instead of going on with the keys of the
+ * earlier association.
+ */
+static int scenario_dtls_reoffer_fprint(pj_pool_t *pool,
+                                        pjmedia_endpt *endpt)
+{
+    dtls_peer a, b;
+    pjmedia_sdp_session *offer;
+    pjmedia_sdp_attr *fp;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+
+    status = dtls_peer_create(endpt, "dtlsA", &a);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create(endpt, "dtlsB", &b);
+    CHECK(status == PJ_SUCCESS, "create DTLS-SRTP transports");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* Verified call: A offers, B answers as the DTLS client */
+    status = pjmedia_transport_media_create(a.tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &a);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(a.tp, pool, a.sdp, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_create(b.tp, pool, 0, a.sdp, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(b.tp, pool, b.sdp, a.sdp, 0);
+    if (status == PJ_SUCCESS) {
+        dtls_poll(endpt, &b, 10000);
+        status = pjmedia_transport_media_start(b.tp, pool, b.sdp, a.sdp, 0);
+    }
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_start(a.tp, pool, a.sdp, b.sdp, 0);
+    CHECK(status == PJ_SUCCESS && b.nego_status == PJ_SUCCESS &&
+          dtls_srtp_active(&b), "verified call with SRTP started");
+    if (status != PJ_SUCCESS || !dtls_srtp_active(&b))
+        goto on_return;
+
+    /* A restarts its media and re-offers. The offer B receives carries a
+     * fingerprint that A's certificate does not match.
+     */
+    a.nego_status = b.nego_status = PJ_EPENDING;
+    status = pjmedia_transport_media_stop(a.tp);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_create(a.tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &a);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(a.tp, pool, a.sdp, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "create re-offer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    offer = pjmedia_sdp_session_clone(pool, a.sdp);
+    fp = pjmedia_sdp_media_find_attr2(offer->media[0], "fingerprint", NULL);
+    CHECK(fp && fp->value.slen, "re-offer has a=fingerprint");
+    if (!fp || !fp->value.slen)
+        goto on_return;
+    fp->value.ptr[fp->value.slen-1] =
+        (char)(fp->value.ptr[fp->value.slen-1] == '0' ? '1' : '0');
+
+    /* B answers on its running transport and starts a new handshake */
+    status = dtls_peer_create_sdp(pool, &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(b.tp, pool, b.sdp, offer, 0);
+    CHECK(status == PJ_SUCCESS, "answer re-offer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    dtls_poll(endpt, &b, 10000);
+
+    CHECK(b.nego_status == PJMEDIA_SRTP_DTLS_EFPNOTMATCH,
+          "DTLS nego reports the fingerprint mismatch");
+    CHECK(!dtls_srtp_active(&b), "SRTP of the earlier association stopped");
+
+    dtls_poll(endpt, NULL, 500);
+    CHECK(a.nego_status != PJ_SUCCESS,
+          "handshake aborted on the mismatching certificate");
+
+    status = pjmedia_transport_media_start(b.tp, pool, b.sdp, offer, 0);
+    CHECK(status != PJ_SUCCESS,
+          "media_start() fails after the fingerprint mismatch");
+    CHECK(!dtls_srtp_active(&b), "SRTP not restarted");
 
 on_return:
     if (b.tp)
@@ -855,6 +976,7 @@ int transport_srtp_test(void)
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_VALID);
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_TAMPERED);
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_EMPTY);
+    rc |= scenario_dtls_reoffer_fprint(pool, endpt);
 #endif
 
     pj_pool_release(pool);

@@ -379,13 +379,48 @@ static pj_status_t GET_SSL_STATUS(dtls_srtp *ds)
 }
 
 
-/* SSL cert verification callback. */
+static pj_status_t match_cert_fingerprint(dtls_srtp *ds, X509 *cert);
+
+/* SSL cert verification callback. The certificate is usually self-signed,
+ * so it is only matched against the fingerprint in the remote SDP. That is
+ * done here when answering, as the fingerprint of the offer is then known,
+ * so a mismatch aborts the handshake with a bad_certificate alert
+ * (RFC 8122 section 6.2). As offerer, the fingerprint may still be the one
+ * of an earlier answer, so the peer certificate is matched after the
+ * handshake instead.
+ */
 static int verify_cb(int preverify_ok, X509_STORE_CTX *x509_ctx)
 {
+    SSL *ssl;
+    dtls_srtp_channel *ch;
+    dtls_srtp *ds;
+    X509 *cert;
+    pj_status_t status;
+
     PJ_UNUSED_ARG(preverify_ok);
-    PJ_UNUSED_ARG(x509_ctx);
-    /* Just skip it for now (as usually it's a self-signed cert) */
-    return 1;
+
+    if (X509_STORE_CTX_get_error_depth(x509_ctx) != 0)
+        return 1;
+
+    ssl = (SSL*)X509_STORE_CTX_get_ex_data(x509_ctx,
+                                       SSL_get_ex_data_X509_STORE_CTX_idx());
+    ch = ssl ? (dtls_srtp_channel*)SSL_get_app_data(ssl) : NULL;
+    if (!ch)
+        return 1;
+
+    ds = ch->dtls_srtp;
+    if (ds->srtp->offerer_side || !ds->rem_fingerprint.slen)
+        return 1;
+
+    cert = X509_STORE_CTX_get_current_cert(x509_ctx);
+    status = cert ? match_cert_fingerprint(ds, cert) :
+                    PJMEDIA_SRTP_DTLS_EPEERNOCERT;
+    if (status == PJ_SUCCESS)
+        return 1;
+
+    ds->rem_fprint_status[ch->channel] = status;
+    X509_STORE_CTX_set_error(x509_ctx, X509_V_ERR_CERT_REJECTED);
+    return 0;
 }
 
 /* Get fingerprint from TLS cert, output is formatted for SDP a=fingerprint,
@@ -650,6 +685,9 @@ static pj_status_t ssl_create(dtls_srtp *ds, unsigned idx)
 #endif
 
     /* SSL verification options, must be mutual auth */
+    ds->channel[idx].dtls_srtp = ds;
+    ds->channel[idx].channel = idx;
+    SSL_set_app_data(ds->ossl_ssl[idx], &ds->channel[idx]);
     mode = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
     SSL_set_verify(ds->ossl_ssl[idx], mode, &verify_cb);
 
@@ -779,10 +817,9 @@ on_return:
     return status;
 }
 
-/* Match remote fingerprint: SDP vs actual */
-static pj_status_t ssl_match_fingerprint(dtls_srtp *ds, unsigned idx)
+/* Match a certificate against the fingerprint in the remote SDP */
+static pj_status_t match_cert_fingerprint(dtls_srtp *ds, X509 *cert)
 {
-    X509 *rem_cert;
     pj_bool_t is_sha256;
     char buf[128];
     pj_size_t buf_len = sizeof(buf);
@@ -799,6 +836,23 @@ static pj_status_t ssl_match_fingerprint(dtls_srtp *ds, unsigned idx)
         return PJ_ENOTSUP;
     }
 
+    status = ssl_get_fingerprint(cert, is_sha256, buf, &buf_len);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    /* Do they match? */
+    if (pj_stricmp2(&ds->rem_fingerprint, buf))
+        return PJMEDIA_SRTP_DTLS_EFPNOTMATCH;
+
+    return PJ_SUCCESS;
+}
+
+/* Match remote fingerprint: SDP vs actual */
+static pj_status_t ssl_match_fingerprint(dtls_srtp *ds, unsigned idx)
+{
+    X509 *rem_cert;
+    pj_status_t status;
+
     DTLS_LOCK(ds);
     if (!ds->ossl_ssl[idx]) {
         DTLS_UNLOCK(ds);
@@ -813,16 +867,30 @@ static pj_status_t ssl_match_fingerprint(dtls_srtp *ds, unsigned idx)
     if (!rem_cert)
         return PJMEDIA_SRTP_DTLS_EPEERNOCERT;
 
-    status = ssl_get_fingerprint(rem_cert, is_sha256, buf, &buf_len);
+    status = match_cert_fingerprint(ds, rem_cert);
     X509_free(rem_cert);
-    if (status != PJ_SUCCESS)
-        return status;
 
-    /* Do they match? */
-    if (pj_stricmp2(&ds->rem_fingerprint, buf))
-        return PJMEDIA_SRTP_DTLS_EFPNOTMATCH;
+    return status;
+}
 
-    return PJ_SUCCESS;
+/* The remote certificate does not match the fingerprint in the remote SDP:
+ * tear down the media session (RFC 5763 section 5), so that no keys of this
+ * association nor of an earlier one stay in use.
+ */
+static void on_fprint_mismatch(dtls_srtp *ds, unsigned idx,
+                               pj_status_t status)
+{
+    pj_perror(4, ds->base.name, status,
+              "Fingerprint specified in remote SDP doesn't match "
+              "to actual remote certificate fingerprint!");
+
+    if (idx == RTP_CHANNEL) {
+        pjmedia_transport_srtp_stop(&ds->srtp->base);
+    } else {
+        pj_lock_acquire(ds->srtp->mutex);
+        destroy_srtp_ctx(ds->srtp, &ds->srtp->srtp_rtcp);
+        pj_lock_release(ds->srtp->mutex);
+    }
 }
 
 
@@ -979,9 +1047,7 @@ static pj_status_t ssl_flush_wbio(dtls_srtp *ds, unsigned idx)
     if (status == PJ_EPENDING) {
         status = PJ_SUCCESS;
     } else if (status != PJ_SUCCESS) {
-        pj_perror(4, ds->base.name, status,
-                  "Fingerprint specified in remote SDP doesn't match "
-                  "to actual remote certificate fingerprint!");
+        on_fprint_mismatch(ds, idx, status);
         goto on_return;
     }
 
@@ -1375,12 +1441,35 @@ static pj_status_t ssl_on_recv_packet(dtls_srtp *ds, unsigned idx,
      * a fresh handshake.
      */
     if (ssl_err == SSL_ERROR_SSL || ssl_err == SSL_ERROR_SYSCALL) {
+        pj_status_t fprint_status;
+        pj_bool_t rejected;
+
         PJ_LOG(3,(ds->base.name,
                   "DTLS-SRTP %s fatal SSL error (ssl_err=%d), resetting "
                   "session", CHANNEL_TO_STRING(idx), ssl_err));
         DTLS_LOCK(ds);
+        fprint_status = ds->rem_fprint_status[idx];
+        rejected = !ds->nego_completed[idx] &&
+                   fprint_status != PJ_SUCCESS &&
+                   fprint_status != PJ_EPENDING;
         dtls_media_stop_channel(ds, idx);
+
+        /* The peer certificate was rejected in the handshake (see
+         * verify_cb()), which stays final for this offer/answer.
+         */
+        if (rejected)
+            ds->rem_fprint_status[idx] = fprint_status;
         DTLS_UNLOCK(ds);
+
+        if (rejected) {
+            on_fprint_mismatch(ds, idx, fprint_status);
+            if (idx == RTP_CHANNEL &&
+                ds->srtp->setting.cb.on_srtp_nego_complete)
+            {
+                (*ds->srtp->setting.cb.on_srtp_nego_complete)
+                                            (&ds->srtp->base, fprint_status);
+            }
+        }
         return PJ_SUCCESS;
     }
 
@@ -2034,14 +2123,7 @@ static pj_status_t dtls_media_start( pjmedia_transport *tp,
         if (fp_status == PJ_SUCCESS || fp_status == PJ_EPENDING)
             continue;
 
-        pj_perror(4, ds->base.name, fp_status,
-                  "Fingerprint specified in remote SDP doesn't match "
-                  "to actual remote certificate fingerprint!");
-        if (i == RTCP_CHANNEL) {
-            pj_lock_acquire(ds->srtp->mutex);
-            destroy_srtp_ctx(ds->srtp, &ds->srtp->srtp_rtcp);
-            pj_lock_release(ds->srtp->mutex);
-        }
+        on_fprint_mismatch(ds, i, fp_status);
         if (status == PJ_SUCCESS)
             status = fp_status;
     }
@@ -2059,9 +2141,7 @@ static pj_status_t dtls_media_start( pjmedia_transport *tp,
         status = ds->rem_fprint_status[idx];
         DTLS_UNLOCK(ds);
         if (status != PJ_SUCCESS) {
-            pj_perror(4, ds->base.name, status,
-                      "Fingerprint specified in remote SDP doesn't match "
-                      "to actual remote certificate fingerprint!");
+            on_fprint_mismatch(ds, idx, status);
             goto on_return;
         }
 
