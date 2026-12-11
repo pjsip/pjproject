@@ -273,13 +273,14 @@ static void udp_on_read_complete( pj_ioqueue_key_t *key,
                                      &rdata->pkt_info.src_addr, 
                                      &rdata->pkt_info.src_addr_len);
 
-        /* As above, a datagram too large for the buffer */
         if (status == PJ_STATUS_FROM_OS(OSERR_EMSGSIZE)) {
+            /* As above, a datagram too large for the buffer. IOCP fails a
+             * read forced to be async with it too, leaving nothing pending,
+             * so process it and read again (async again past the limit).
+             */
             bytes_read = sizeof(rdata->pkt_info.packet);
-            status = PJ_SUCCESS;
-        }
 
-        if (status == PJ_SUCCESS) {
+        } else if (status == PJ_SUCCESS) {
             /* Continue loop. */
             pj_assert(i < MAX_IMMEDIATE_PACKET);
 
