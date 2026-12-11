@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -223,7 +223,7 @@ PJ_DEF(pj_status_t) pjsip_pres_parse_pidf2(char *body, unsigned body_len,
     if (pidf == NULL)
         return PJSIP_SIMPLE_EBADPIDF;
 
-    pres_status->info_cnt = 0;
+    pj_bzero(pres_status, sizeof(*pres_status));
 
     pidf_tuple = pjpidf_pres_get_first_tuple(pidf);
     while (pidf_tuple && pres_status->info_cnt < PJSIP_PRES_STATUS_MAX_INFO) {
@@ -281,6 +281,7 @@ PJ_DEF(pj_status_t) pjsip_pres_parse_xpidf2(char *body, unsigned body_len,
     if (xpidf == NULL)
         return PJSIP_SIMPLE_EBADXPIDF;
 
+    pj_bzero(pres_status, sizeof(*pres_status));
     pres_status->info_cnt = 1;
     
     pj_strdup(pool,
