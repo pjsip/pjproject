@@ -16,6 +16,16 @@ add_library(pj_g7221
 
 target_include_directories(pj_g7221 PRIVATE common)
 
+# The fixed-point basic ops shift negative values by design; UBSan's shift
+# check stays on for the rest of the tree. Applied whenever the compiler
+# takes it, as UBSan can be enabled in many places (per-configuration flags,
+# add_compile_options(), toolchain files); without -fsanitize it is a no-op.
+include(CheckCCompilerFlag)
+check_c_compiler_flag(-fno-sanitize=shift PJ_G7221_HAS_NO_SANITIZE_SHIFT)
+if(PJ_G7221_HAS_NO_SANITIZE_SHIFT)
+  target_compile_options(pj_g7221 PRIVATE -fno-sanitize=shift)
+endif()
+
 # HACK: Allow inclusion using `g7221` prefix. This is done
 # by linking headers to the binary tree under that prefix,
 # then adding the destination to include directories.
