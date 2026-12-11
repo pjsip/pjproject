@@ -160,7 +160,10 @@ static int sleep_duration_test(void)
 
             /* Check if it's within range. */
             diff = (unsigned)PJ_ABS(msec - duration[i]);
-            if (diff <= slip || attempt >= max_attempts)
+            max_diff = diff>max_diff ? diff : max_diff;
+
+            /* Load can only make a sleep run long, so retry only that. */
+            if (msec <= duration[i] + (long)slip || attempt >= max_attempts)
                 break;
 
             PJ_LOG(3,(THIS_FILE,
@@ -170,7 +173,6 @@ static int sleep_duration_test(void)
         }
 
         avg_diff = ((avg_diff * i) + diff) / (i+1);
-        max_diff = diff>max_diff ? diff : max_diff;
         if (diff > slip) {
             slip_exceeded = PJ_TRUE;
             PJ_LOG(3,(THIS_FILE,
@@ -230,7 +232,10 @@ static int sleep_duration_test(void)
 
             /* Check if it's within range. */
             diff = (unsigned)PJ_ABS(msec - duration[i]);
-            if (diff <= slip || attempt >= max_attempts)
+            max_diff = diff>max_diff ? diff : max_diff;
+
+            /* Load can only make a sleep run long, so retry only that. */
+            if (msec <= duration[i] + (long)slip || attempt >= max_attempts)
                 break;
 
             PJ_LOG(3,(THIS_FILE,
@@ -240,7 +245,6 @@ static int sleep_duration_test(void)
         }
 
         avg_diff = ((avg_diff * i) + diff) / (i+1);
-        max_diff = diff>max_diff ? diff : max_diff;
         if (diff > slip) {
             slip_exceeded = PJ_TRUE;
             PJ_LOG(3,(THIS_FILE,
