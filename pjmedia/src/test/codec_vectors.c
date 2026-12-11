@@ -235,6 +235,10 @@ static int read_ITU_format(FILE  *fp_bitstream,
     nsamp = (short)fread(in_array, 2, 2 + 16*number_of_16bit_words_per_frame,
                          fp_bitstream);
 
+    /* A short read is the end of the file: in_array holds no full frame */
+    if (nsamp < 2 + 16*number_of_16bit_words_per_frame)
+        return 0;
+
     j = 0;
     bit = in_array[j++];
     if (bit != frame_start) {
