@@ -837,7 +837,6 @@ PJ_DEF(pjsip_msg *) pjsip_parse_rdata( char *buf, pj_size_t size,
 PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size, 
                                   pj_bool_t is_datagram, pj_size_t *msg_size)
 {
-#if PJ_HAS_TCP
     const char *volatile hdr_end;
     const char *volatile body_start;
     const char *pos;
@@ -945,12 +944,6 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     /* Enough packet received? */
     *msg_size = (body_start - buf) + content_length;
     return (*msg_size) <= size ? PJ_SUCCESS : PJSIP_EPARTIALMSG;
-#else
-    PJ_UNUSED_ARG(buf);
-    PJ_UNUSED_ARG(is_datagram);
-    *msg_size = size;
-    return PJ_SUCCESS;
-#endif
 }
 
 /* Public function to parse URI */
