@@ -103,12 +103,17 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
                 (int)dig->realm.slen, dig->realm.ptr,
                 (int)dig->algorithm.slen, dig->algorithm.ptr));
         /*
-         * Check that the response algorithm is supported.
+         * Check that the response algorithm is supported. The AKA
+         * algorithms are not, as a server.
          * Since we sent the challenge it should be but
          * we check anyway in case a client responds with a bad
          * one.
          */
         if (!response_algorithm ||
+            response_algorithm->algorithm_type ==
+                                        PJSIP_AUTH_ALGORITHM_AKAV1_MD5 ||
+            response_algorithm->algorithm_type ==
+                                        PJSIP_AUTH_ALGORITHM_AKAV2_MD5 ||
             !pjsip_auth_is_algorithm_supported(
                                         response_algorithm->algorithm_type))
         {
@@ -118,7 +123,6 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
         /*
          * Cred info type must be plain password or digest and if it's digest,
          * the algorithm must match the algorithm in the header.
-         * We don't support the AKAv1-MD5 algorithm as a server.
          */
         if (!(PJSIP_CRED_DATA_IS_PASSWD(cred_info) ||
               (PJSIP_CRED_DATA_IS_DIGEST(cred_info) &&

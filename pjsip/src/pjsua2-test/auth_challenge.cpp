@@ -32,6 +32,8 @@
  *   8. Deferred respond after the account unregistered: nothing is sent.
  *   9. Deferred respond/respond(creds) after the account was deleted: the
  *      challenge is released.
+ *  10. MD5 and AKA challenges for one realm, password credential only: the
+ *      MD5 response is sent.
  */
 
 #include <iostream>
@@ -60,7 +62,8 @@ using namespace pj;
 /*****************************************************************************
  * Mock registrar (C-level module on pjsua's endpoint)
  *
- *   - First REGISTER without Authorization -> 401 + WWW-Authenticate
+ *   - First REGISTER without Authorization -> 401 + WWW-Authenticate,
+ *     and a second WWW-Authenticate if g_mock_chal2 is set
  *   - REGISTER with Authorization present  -> 200 OK
  *   - Any REGISTER while disabled          -> 200 OK, no challenge
  *****************************************************************************/
@@ -68,6 +71,7 @@ using namespace pj;
 static unsigned g_mock_req_count;
 static unsigned g_mock_auth_count;
 static const char *g_mock_chal;
+static const char *g_mock_chal2;
 static const char *g_mock_user;
 static std::string g_mock_auth_param;
 
@@ -113,6 +117,13 @@ static pj_bool_t mock_registrar_on_rx_request(pjsip_rx_data *rdata)
             pjsip_generic_string_hdr_create(rdata->tp_info.pool,
                                             &hname, &hvalue);
         pj_list_push_back(&hdr_list, hwww);
+        if (g_mock_chal2) {
+            const pj_str_t hvalue2 = pj_str((char*)g_mock_chal2);
+
+            hwww = pjsip_generic_string_hdr_create(rdata->tp_info.pool,
+                                                   &hname, &hvalue2);
+            pj_list_push_back(&hdr_list, hwww);
+        }
         code = 401;
     } else {
         const pj_str_t pname = pj_str((char*)"x-test");
@@ -138,6 +149,7 @@ static void reset_mock_registrar()
     g_mock_req_count  = 0;
     g_mock_auth_count = 0;
     g_mock_chal       = "Digest realm=\"test\", nonce=\"testnonce\"";
+    g_mock_chal2      = NULL;
     g_mock_user       = TEST_USER;
     g_mock_auth_param.clear();
     g_mock_enabled    = PJ_TRUE;
@@ -813,4 +825,39 @@ void AuthChallengeTests::credAuthOtherParam()
 #else
     std::cout << "  credAuthOtherParam: SKIPPED (needs AKA)\n";
 #endif
+}
+
+
+/*****************************************************************************
+ * Test 10: md5AndAkaChallenges
+ *
+ * Account has a password credential only. 401 with an MD5 challenge and
+ * an AKAv1-MD5 challenge for the same realm, with different nonces. The
+ * AKA challenge can't be answered, and must not remove the MD5 response.
+ *****************************************************************************/
+void AuthChallengeTests::md5AndAkaChallenges()
+{
+    std::cout << "\n=== AUTH TEST: md5AndAkaChallenges ===\n";
+    init_state(ACTION_SYNC_RESPOND);
+    g_mock_chal2 = "Digest realm=\"test\", nonce=\"akanonce\", "
+                   "algorithm=AKAv1-MD5";
+
+    AccountConfig cfg = make_acc_config(port, true);
+    std::unique_ptr<TestAccount> acc(new TestAccount);
+    acc->create(cfg);
+    acc->setRegistration(true);
+
+    poll_events(30000);
+
+    TEST_ASSERT(g_state.regDone == true);
+    TEST_ASSERT(g_state.regCode == 200);
+    TEST_ASSERT(g_mock_req_count == 2);
+    TEST_ASSERT(g_mock_auth_count == 1);
+
+    g_mock_enabled = PJ_FALSE;
+    g_state.deferEnabled = false;
+    acc.reset();
+    pjsua_handle_events(500);
+
+    std::cout << "  md5AndAkaChallenges: PASSED\n";
 }

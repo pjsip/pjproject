@@ -1643,6 +1643,27 @@ static pj_status_t process_auth( pj_pool_t *req_pool,
         hdr = hdr->next;
     }
 
+    /* Find credential to be used for the challenge. Do this before removing
+     * any sent header: with several challenges for one realm, that header
+     * may be the answer to another challenge, just added.
+     */
+    cred = auth_find_cred( sess, &hchal->challenge.common.realm,
+                           &hchal->scheme, challenge_algorithm_type);
+    if (!cred) {
+        const pj_str_t *realm = &hchal->challenge.common.realm;
+        AUTH_TRACE_((THIS_FILE, "No cred for for %.*s",
+            (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
+
+        PJ_LOG(4,(THIS_FILE,
+                  "Unable to set auth for %s: can not find credential for "
+                  "%.*s/%.*s %.*s",
+                  tdata->obj_name,
+                  (int)realm->slen, realm->ptr,
+                  (int)hchal->scheme.slen, hchal->scheme.ptr,
+                  (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
+        return PJSIP_ENOCREDENTIAL;
+    }
+
     /* If we have sent, see if server rejected because of stale nonce or
      * other causes.
      */
@@ -1694,24 +1715,6 @@ static pj_status_t process_auth( pj_pool_t *req_pool,
          * We will supply a new one.
          */
         pj_list_erase(sent_auth);
-    }
-
-    /* Find credential to be used for the challenge. */
-    cred = auth_find_cred( sess, &hchal->challenge.common.realm,
-                           &hchal->scheme, challenge_algorithm_type);
-    if (!cred) {
-        const pj_str_t *realm = &hchal->challenge.common.realm;
-        AUTH_TRACE_((THIS_FILE, "No cred for for %.*s",
-            (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
-
-        PJ_LOG(4,(THIS_FILE,
-                  "Unable to set auth for %s: can not find credential for "
-                  "%.*s/%.*s %.*s",
-                  tdata->obj_name,
-                  (int)realm->slen, realm->ptr,
-                  (int)hchal->scheme.slen, hchal->scheme.ptr,
-                  (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
-        return PJSIP_ENOCREDENTIAL;
     }
 
     /* Respond to authorization challenge. */
