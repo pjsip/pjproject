@@ -1449,13 +1449,13 @@ static pj_status_t ssl_on_recv_packet(dtls_srtp *ds, unsigned idx,
                   "session", CHANNEL_TO_STRING(idx), ssl_err));
         DTLS_LOCK(ds);
         fprint_status = ds->rem_fprint_status[idx];
-        rejected = !ds->nego_completed[idx] &&
-                   fprint_status != PJ_SUCCESS &&
+        rejected = fprint_status != PJ_SUCCESS &&
                    fprint_status != PJ_EPENDING;
         dtls_media_stop_channel(ds, idx);
 
-        /* The peer certificate was rejected in the handshake (see
-         * verify_cb()), which stays final for this offer/answer.
+        /* The peer certificate was rejected (see verify_cb()), also when
+         * in a renegotiation of a verified session, which stays final for
+         * this offer/answer.
          */
         if (rejected)
             ds->rem_fprint_status[idx] = fprint_status;
