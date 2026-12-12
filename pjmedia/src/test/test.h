@@ -74,6 +74,7 @@ int vid_dev_test(void);
 int vid_port_test(void);
 int vid_conf_test(void);
 int tone_detector_test(void);
+int tonegen_test(void);
 int txt_stream_test(void);
 int audio_stream_test(void);
 int transport_srtp_test(void);
