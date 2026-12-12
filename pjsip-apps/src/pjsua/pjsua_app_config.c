@@ -171,8 +171,8 @@ static void usage(void)
     puts  ("                      FORMAT is 'F1,F2,ON,OFF', where F1,F2 are");
     puts  ("                      frequencies, and ON,OFF=on/off duration in msec.");
     puts  ("                      This can be specified multiple times.");
-    puts  ("  --auto-play         Automatically play the file (to incoming calls only)");
-    puts  ("  --auto-play-hangup  Automatically hangup the file after file play completes");
+    puts  ("  --auto-play         Automatically play the file to calls");
+    puts  ("  --auto-play-hangup  Like --auto-play, but hang up all calls when the file ends");
     puts  ("  --auto-loop         Automatically loop incoming RTP to outgoing RTP");
     puts  ("  --auto-conf         Automatically put calls in conference with others");
     puts  ("  --rec-file=file     Open file recorder (extension can be .wav or .mp3)");
