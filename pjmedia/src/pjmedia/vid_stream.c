@@ -63,18 +63,11 @@
 /* Due to network MTU limitation, a picture bitstream may be splitted into
  * several chunks for RTP delivery. The chunk number may vary depend on the
  * picture resolution and MTU. This constant specifies the minimum chunk
- * number to be allocated to store a picture bitstream in decoding direction.
+ * number per frame used to size the jitter buffer in decoding direction.
  *
- * Derived from the true worst case instead of any particular PJMEDIA_MAX_MRU
- * value: a max-size video frame (PJMEDIA_MAX_VIDEO_ENC_FRAME_SIZE, 131072
- * bytes) split into PJMEDIA_MAX_VID_PAYLOAD_SIZE-sized packets (1336 bytes
- * with SRTP) needs ceil(131072/1336) = 99 packets, halved since this floor
- * bounds chunks_per_frm and rx_frame_cnt is 2x that. This only binds once
- * PJMEDIA_MAX_MRU rises enough that frame_size/PJMEDIA_MAX_MRU alone would
- * fall below it (above ~2672); below that, raising PJMEDIA_MAX_MRU doesn't
- * touch reassembly capacity at all. At the current default of 50, that
- * leaves rx_frame_cnt at 100 against a 99-packet worst case -- a thin
- * margin, not a designed one; raise it if this ever needs more headroom.
+ * The array that reassembles incoming frames (rx_frame_cnt) holds at least
+ * jb_max packets, so a frame that fits in the jitter buffer is never
+ * truncated, whatever the local encoding format.
  */
 #define MIN_CHUNKS_PER_FRM      50
 
@@ -1850,9 +1843,11 @@ PJ_DEF(pj_status_t) pjmedia_vid_stream_create(
         stream->dec_delay_cnt = jb_max * 4/5;
 
     /* Allocate array for temporary storage for assembly of incoming
-     * frames. Add more just in case.
+     * frames. chunks_per_frm follows the encoding format, which may be much
+     * smaller than the incoming one, so also make room for as many packets
+     * as the jitter buffer holds.
      */
-    stream->rx_frame_cnt = chunks_per_frm * 2;
+    stream->rx_frame_cnt = PJ_MAX((unsigned)chunks_per_frm * 2, jb_max);
     stream->rx_frames = pj_pool_calloc(pool, stream->rx_frame_cnt,
                                        sizeof(stream->rx_frames[0]));
 
