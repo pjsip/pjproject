@@ -135,6 +135,10 @@ struct g711_private
     pj_bool_t            vad_enabled;
     pjmedia_silence_det *vad;
     pj_timestamp         last_tx;
+    pj_uint64_t          rx_next;
+    unsigned             rx_len;
+    pj_uint8_t           rx_tail[FRAME_SIZE];
+    pj_uint8_t           rx_frame[FRAME_SIZE];
 };
 
 
@@ -429,6 +433,8 @@ static pj_status_t g711_open(pjmedia_codec *codec,
 {
     struct g711_private *priv = (struct g711_private*) codec->codec_data;
     priv->pt = attr->info.pt;
+    priv->rx_next = 0;
+    priv->rx_len = 0;
 #if !PLC_DISABLED
     priv->plc_enabled = (attr->setting.plc != 0);
 #endif
@@ -466,22 +472,67 @@ static pj_status_t  g711_parse( pjmedia_codec *codec,
                                 unsigned *frame_cnt,
                                 pjmedia_frame frames[])
 {
+    struct g711_private *priv = (struct g711_private*) codec->codec_data;
+    pj_uint64_t start;
     unsigned count = 0;
 
-    PJ_UNUSED_ARG(codec);
+    PJ_ASSERT_RETURN(ts && frame_cnt && frames && (pkt || !pkt_size),
+                     PJ_EINVAL);
 
-    PJ_ASSERT_RETURN(ts && frame_cnt && frames, PJ_EINVAL);
+    if (!pkt_size || !*frame_cnt) {
+        *frame_cnt = 0;
+        return PJ_SUCCESS;
+    }
 
-    while (pkt_size >= FRAME_SIZE && count < *frame_cnt) {
+    /* stream.c supplies 32-bit RTP timestamps. Extend contiguous packets
+     * across wrap before subtracting the number of buffered samples.
+     */
+    start = ts->u64;
+    if (start == (pj_uint32_t)priv->rx_next)
+        start = priv->rx_next;
+    if (start != priv->rx_next) {
+        pj_uint32_t back = (pj_uint32_t)(priv->rx_next - start);
+
+        /* Don't let a duplicate or late fragment replace newer audio.
+         * Bound the lookback so a timestamp restart can resynchronize.
+         */
+        if (priv->rx_next && (priv->rx_len || pkt_size % FRAME_SIZE) &&
+            back && back <= PJMEDIA_MAX_FRAME_DURATION_MS * 8)
+        {
+            *frame_cnt = 0;
+            return PJ_SUCCESS;
+        }
+        priv->rx_len = 0;
+    }
+    priv->rx_next = start + pkt_size;
+    start -= priv->rx_len;
+
+    while (pkt_size >= FRAME_SIZE - priv->rx_len && count < *frame_cnt) {
+        unsigned len = FRAME_SIZE - priv->rx_len;
+
+        /* Keep the completed frame valid while saving the new tail. */
+        if (priv->rx_len) {
+            pj_memcpy(priv->rx_frame, priv->rx_tail, priv->rx_len);
+            pj_memcpy(priv->rx_frame + priv->rx_len, pkt, len);
+            frames[count].buf = priv->rx_frame;
+            priv->rx_len = 0;
+        } else {
+            frames[count].buf = pkt;
+        }
         frames[count].type = PJMEDIA_FRAME_TYPE_AUDIO;
-        frames[count].buf = pkt;
         frames[count].size = FRAME_SIZE;
-        frames[count].timestamp.u64 = ts->u64 + SAMPLES_PER_FRAME * count;
+        frames[count].timestamp.u64 = start + SAMPLES_PER_FRAME * count;
 
-        pkt = ((char*)pkt) + FRAME_SIZE;
-        pkt_size -= FRAME_SIZE;
+        pkt = ((char*)pkt) + len;
+        pkt_size -= len;
 
         ++count;
+    }
+
+    /* Never buffer whole frames left over due to the output limit. */
+    if (pkt_size && pkt_size < FRAME_SIZE) {
+        pj_memcpy(priv->rx_tail + priv->rx_len, pkt, pkt_size);
+        priv->rx_len += (unsigned)pkt_size;
     }
 
     *frame_cnt = count;
