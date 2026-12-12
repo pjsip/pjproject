@@ -62,6 +62,8 @@ static void usage(void)
     puts  ("                      current credential to AKA mode (K is taken from");
     puts  ("                      --password).");
     puts  ("  --aka-amf=hex       Set AMF value for Digest AKA authentication");
+    puts  ("                      (not used to verify the challenge MAC;");
+    puts  ("                      the AMF is taken from AUTN)");
 #endif
 
     puts  ("  --contact=url       Optionally override the Contact information");

@@ -199,7 +199,10 @@ struct pjsip_cred_info
         struct {
             pj_str_t      k;    /**< Permanent subscriber key.          */
             pj_str_t      op;   /**< Operator variant key.              */
-            pj_str_t      amf;  /**< Authentication Management Field    */
+            pj_str_t      amf;  /**< Authentication Management Field.
+                                     Not used by
+                                     pjsip_auth_create_aka_response();
+                                     see \ref PJSIP_AUTH_AKA_API.    */
             pjsip_cred_cb cb;   /**< Callback to create AKA digest.     */
         } aka;
 
