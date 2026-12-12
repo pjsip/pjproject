@@ -339,6 +339,53 @@ pj_status_t init_inv_usage(const pjsip_inv_callback *cb)
     return wait_module_ready(pjsip_inv_usage_instance());
 }
 
+held_query_t held_query;
+
+static void hold_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                         const pjsip_host_info *target, void *token,
+                         pjsip_resolver_callback *cb)
+{
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(target);
+
+    held_query.started = PJ_TRUE;
+    held_query.token = token;
+    held_query.cb = cb;
+}
+
+pjsip_ext_resolver held_resolver = { &hold_resolve };
+
+void held_query_add_addr(pjsip_server_addresses *addr,
+                         pjsip_transport_type_e type)
+{
+    pjsip_server_address_record *e = &addr->entry[addr->count++];
+    int af = (type & PJSIP_TRANSPORT_IPV6) ? pj_AF_INET6() : pj_AF_INET();
+
+    e->type = type;
+    e->name = pj_str(af == pj_AF_INET6() ? "::1" : "127.0.0.1");
+    pj_sockaddr_init(af, &e->addr, &e->name, 9);
+    e->addr_len = pj_sockaddr_get_len(&e->addr);
+}
+
+void held_query_answer(pj_bool_t resolved)
+{
+    pjsip_server_addresses addr;
+
+    if (!held_query.cb)
+        return;
+
+    pj_bzero(&addr, sizeof(addr));
+    held_query_add_addr(&addr, PJSIP_TRANSPORT_UDP);
+
+    if (resolved)
+        (*held_query.cb)(PJ_SUCCESS, held_query.token, &addr);
+    else
+        (*held_query.cb)(PJ_ERESOLVE, held_query.token, NULL);
+    held_query.cb = NULL;
+}
+
+
 
 int test_main(int argc, char *argv[])
 {
