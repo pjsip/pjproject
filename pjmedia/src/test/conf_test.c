@@ -1167,6 +1167,88 @@ on_return:
 }
 
 
+static pj_bool_t g_master_glck_destroyed;
+
+static void on_master_glck_destroy(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+    g_master_glck_destroyed = PJ_TRUE;
+}
+
+/*
+ * Verify that the group lock pjmedia_splitcomb_set_channel() gives the master
+ * port is released once the splitcomb and the bridge are destroyed, whether
+ * the bridge is destroyed with pjmedia_conf_destroy() or by destroying its
+ * master port (#5543).
+ */
+static int master_grp_lock_test(unsigned worker_threads)
+{
+    pj_pool_t *pool = NULL;
+    pjmedia_conf *conf = NULL;
+    pjmedia_conf_param param;
+    pjmedia_port *master, *sc = NULL;
+    unsigned i;
+    int rc = 0;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  conf master port group lock release"));
+
+    pool = pj_pool_create(mem, "conf_glck", 4000, 4000, NULL);
+    if (!pool) return -500;
+
+    /* i=0: pjmedia_conf_destroy(), i=1: pjmedia_port_destroy(master) */
+    for (i = 0; i < 2; ++i) {
+        conf_param(&param, worker_threads);
+        status = pjmedia_conf_create2(pool, &param, &conf);
+        if (status != PJ_SUCCESS) { rc = -501; goto on_return; }
+        master = pjmedia_conf_get_master_port(conf);
+
+        status = pjmedia_splitcomb_create(pool, CLOCK_RATE, 2, SPF * 2, BPS,
+                                          0, &sc);
+        if (status != PJ_SUCCESS) { rc = -502; goto on_return; }
+        status = pjmedia_splitcomb_set_channel(sc, 0, 0, master);
+        if (status != PJ_SUCCESS || !master->grp_lock) {
+            rc = -503; goto on_return;
+        }
+
+        g_master_glck_destroyed = PJ_FALSE;
+        status = pj_grp_lock_add_handler(master->grp_lock, NULL, NULL,
+                                         &on_master_glck_destroy);
+        if (status != PJ_SUCCESS) { rc = -504; goto on_return; }
+
+        pjmedia_port_destroy(sc);
+        sc = NULL;
+        if (g_master_glck_destroyed) {
+            PJ_LOG(1,(THIS_FILE, "   group lock released while the bridge "
+                                 "still owns the master port"));
+            rc = -505; goto on_return;
+        }
+
+        if (i == 0)
+            pjmedia_conf_destroy(conf);
+        else
+            pjmedia_port_destroy(master);
+        conf = NULL;
+
+        if (!g_master_glck_destroyed) {
+            PJ_LOG(1,(THIS_FILE, "   master port group lock leaked (%s)",
+                      i == 0 ? "pjmedia_conf_destroy" :
+                               "pjmedia_port_destroy"));
+            rc = -506; goto on_return;
+        }
+    }
+
+on_return:
+    if (sc)
+        pjmedia_port_destroy(sc);
+    if (conf)
+        pjmedia_conf_destroy(conf);
+    if (pool)
+        pj_pool_release(pool);
+    return rc;
+}
+
+
 int conf_test(void)
 {
     int rc;
@@ -1203,6 +1285,14 @@ int conf_test(void)
         rc = remove_port2_test(worker_threads[i]);
         if (rc != 0) {
             PJ_LOG(1,(THIS_FILE, "  conf remove port2 test failed"
+                              " (rc=%d, worker_threads=%u)",
+                      rc, worker_threads[i]));
+            return rc;
+        }
+
+        rc = master_grp_lock_test(worker_threads[i]);
+        if (rc != 0) {
+            PJ_LOG(1,(THIS_FILE, "  conf master grp lock test failed"
                               " (rc=%d, worker_threads=%u)",
                       rc, worker_threads[i]));
             return rc;

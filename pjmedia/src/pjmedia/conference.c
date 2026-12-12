@@ -1009,6 +1009,19 @@ PJ_DEF(pj_status_t) pjmedia_conf_destroy( pjmedia_conf *conf )
         conf->cb = NULL;
     }
 
+    /* Release the initial reference of the master port's group lock (e.g.
+     * created by pjmedia_splitcomb_set_channel()), which belongs to the
+     * bridge as the port's owner. Clear on_destroy() first, as it would
+     * destroy the bridge again.
+     */
+    if (conf->master_port && conf->master_port->grp_lock) {
+        pj_grp_lock_t *grp_lock = conf->master_port->grp_lock;
+
+        conf->master_port->on_destroy = NULL;
+        conf->master_port->grp_lock = NULL;
+        pj_grp_lock_dec_ref(grp_lock);
+    }
+
     /* Destroy mutex */
     if (conf->mutex)
         pj_mutex_destroy(conf->mutex);
@@ -1042,6 +1055,10 @@ PJ_DEF(pj_status_t) pjmedia_conf_set_op_cb(pjmedia_conf *conf,
 static pj_status_t destroy_port(pjmedia_port *this_port)
 {
     pjmedia_conf *conf = (pjmedia_conf*) this_port->port_data.pdata;
+
+    /* A group lock, if any, is being destroyed: don't release it again */
+    this_port->grp_lock = NULL;
+
     return pjmedia_conf_destroy(conf);
 }
 
