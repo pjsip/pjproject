@@ -1992,10 +1992,12 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
         }
     }
 
-    /* Since SDP has been validated and the number of codecs with dynamic
-     * PTs won't exceed the available slots, this should never happen.
+    /* Each distinct dynamic PT in a media takes one slot and duplicate
+     * rtpmaps take none, so this should never happen.
      */
     pj_assert(result != -1);
+    if (result == -1)
+        return 0;
 
     if ((*pt_to_codec)[result] != -1) {
         PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s "
@@ -2116,6 +2118,19 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                 neg->pt_to_codec[i][pt - START_DYNAMIC_PT] = codec_idx;
                 if (codec_idx != UNKNOWN_CODEC)
                     neg->codec_to_pt[i][codec_idx] = (pj_int8_t)pt;
+                continue;
+            }
+
+            /* A duplicate rtpmap for an already handled PT follows the
+             * first one, like fmtp does, instead of taking another PT
+             * number, so the PT numbers can't run out.
+             */
+            if (pt_change[pt - START_DYNAMIC_PT] != 0) {
+                new_pt = pt_change[pt - START_DYNAMIC_PT];
+                if (new_pt != (pj_int8_t)pt) {
+                    rewrite_pt2(pool, (pj_str_t *)&attr->value,
+                                pt, new_pt);
+                }
                 continue;
             }
 
