@@ -40,18 +40,9 @@
 #include "modules/audio_processing/audio_buffer.h"
 #include "rtc_base/logging.h"
 
-#if defined(__SSE__) || defined(_M_X64) || defined(_M_AMD64) || \
-    (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
-#   include <xmmintrin.h>
-#   define AEC3_FP_MODE_X86     1
-#elif defined(__aarch64__) && defined(__GNUC__)
-#   define AEC3_FP_MODE_ARM64   1
-#elif defined(__arm__) && defined(__GNUC__) && defined(__ARM_FP)
-#   define AEC3_FP_MODE_ARM     1
-#endif
-
 using namespace webrtc;
 
+#include "denormal.h"
 #include "echo_internal.h"
 
 #define THIS_FILE               "echo_webrtc_aec3.cpp"
@@ -118,61 +109,18 @@ public:
 /* Once the far end goes silent, the AEC3 state decays into denormal
  * floats, which are many times slower to process. WebRTC APM disables
  * them around its processing, but this snapshot predates that, so do it
- * here for the duration of one call, then restore only the bits changed.
+ * here for the duration of one call, regardless of
+ * PJMEDIA_DISABLE_DENORMALS: the echo canceller may also be used from
+ * threads that pjmedia does not cover.
  */
 class DenormalDisabler
 {
 public:
-#if defined(AEC3_FP_MODE_X86) || defined(AEC3_FP_MODE_ARM64) || \
-    defined(AEC3_FP_MODE_ARM)
-    DenormalDisabler() : saved_(get_mode()) { set_mode(saved_ | FTZ_BITS); }
-    ~DenormalDisabler()
-    {
-        set_mode((get_mode() & ~FTZ_BITS) | (saved_ & FTZ_BITS));
-    }
+    DenormalDisabler()  { pjmedia_denormal_disable(&state_); }
+    ~DenormalDisabler() { pjmedia_denormal_restore(&state_); }
 
 private:
-#  if defined(AEC3_FP_MODE_X86)
-    typedef unsigned fp_mode;
-    /* MXCSR flush-to-zero (bit 15) and denormals-are-zero (bit 6) */
-    static const fp_mode FTZ_BITS = 0x8040;
-    static fp_mode get_mode() { return _mm_getcsr(); }
-    static void set_mode(fp_mode m) { _mm_setcsr(m); }
-#  elif defined(AEC3_FP_MODE_ARM64)
-    typedef pj_uint64_t fp_mode;
-    /* FPCR flush-to-zero (bit 24) */
-    static const fp_mode FTZ_BITS = 1ULL << 24;
-    static fp_mode get_mode()
-    {
-        fp_mode m;
-        __asm__ __volatile__("mrs %0, fpcr" : "=r"(m));
-        return m;
-    }
-    static void set_mode(fp_mode m)
-    {
-        __asm__ __volatile__("msr fpcr, %0" : : "r"(m));
-    }
-#  else
-    typedef pj_uint32_t fp_mode;
-    /* FPSCR flush-to-zero (bit 24) */
-    static const fp_mode FTZ_BITS = 1U << 24;
-    static fp_mode get_mode()
-    {
-        fp_mode m;
-        __asm__ __volatile__("vmrs %0, fpscr" : "=r"(m));
-        return m;
-    }
-    static void set_mode(fp_mode m)
-    {
-        __asm__ __volatile__("vmsr fpscr, %0" : : "r"(m));
-    }
-#  endif
-
-    fp_mode saved_;
-#else
-    DenormalDisabler() {}
-    ~DenormalDisabler() {}
-#endif
+    pjmedia_denormal_state state_;
 };
 
 /*
