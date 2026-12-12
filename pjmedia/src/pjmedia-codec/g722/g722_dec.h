@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -57,6 +57,10 @@ typedef struct g722_dec_t {
     int bph  [7];
     int sgh  [7];
     int nbh;
+
+    /* High band output DC blocker */
+    int dch_x1;
+    int dch_acc;
 
     /* QMF signal history */
     int xd[12];
