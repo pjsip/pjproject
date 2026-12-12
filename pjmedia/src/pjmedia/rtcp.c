@@ -901,7 +901,8 @@ static void parse_rtcp_fb(pjmedia_rtcp_session *sess,
 
     pj_get_timestamp(&ts_now);
 
-    if (pjmedia_rtcp_fb_parse_nack(pkt, size, &cnt, nack)==PJ_SUCCESS)
+    if (pjmedia_rtcp_fb_parse_nack(pkt, size, &cnt, nack)==PJ_SUCCESS &&
+        cnt > 0)
     {
         pjmedia_event_init(&ev, PJMEDIA_EVENT_RX_RTCP_FB, &ts_now, sess);
         ev.data.rx_rtcp_fb.cap.type = PJMEDIA_RTCP_FB_NACK;
