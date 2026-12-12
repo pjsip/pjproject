@@ -167,6 +167,13 @@ static void udp_on_read_complete( pj_ioqueue_key_t *key,
 #endif
     }
 
+    /* Winsock fails the read of a datagram too large for the buffer, after
+     * filling the buffer with its first part. Pass that on as a full buffer,
+     * for the transport manager to reject.
+     */
+    if (bytes_read == -PJ_STATUS_FROM_OS(OSERR_EMSGSIZE))
+        bytes_read = sizeof(rdata->pkt_info.packet);
+
     /*
      * The idea of the loop is to process immediate data received by
      * pj_ioqueue_recvfrom(), as long as i < MAX_IMMEDIATE_PACKET. When
@@ -266,7 +273,14 @@ static void udp_on_read_complete( pj_ioqueue_key_t *key,
                                      &rdata->pkt_info.src_addr, 
                                      &rdata->pkt_info.src_addr_len);
 
-        if (status == PJ_SUCCESS) {
+        if (status == PJ_STATUS_FROM_OS(OSERR_EMSGSIZE)) {
+            /* As above, a datagram too large for the buffer. IOCP fails a
+             * read forced to be async with it too, leaving nothing pending,
+             * so process it and read again (async again past the limit).
+             */
+            bytes_read = sizeof(rdata->pkt_info.packet);
+
+        } else if (status == PJ_SUCCESS) {
             /* Continue loop. */
             pj_assert(i < MAX_IMMEDIATE_PACKET);
 
