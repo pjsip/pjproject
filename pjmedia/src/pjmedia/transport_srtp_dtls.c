@@ -1608,6 +1608,16 @@ static pj_status_t dtls_on_recv(pjmedia_transport *tp, unsigned idx,
     {
         pj_status_t status;
 
+        /* The peer certificate has been rejected, which stays final for
+         * this offer/answer, so do not run the handshake again.
+         */
+        if (ds->rem_fprint_status[idx] != PJ_SUCCESS &&
+            ds->rem_fprint_status[idx] != PJ_EPENDING)
+        {
+            DTLS_UNLOCK(ds);
+            return PJ_SUCCESS;
+        }
+
         /* If the DTLS role is not yet known (SDP not yet processed), defer
          * until we have the remote fingerprint so certificate verification
          * is possible.  The remote will retransmit and we will handle it

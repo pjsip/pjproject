@@ -630,6 +630,7 @@ typedef struct dtls_peer
     pjmedia_transport   *tp;
     pjmedia_sdp_session *sdp;
     pj_status_t          nego_status;
+    unsigned             nego_cnt;
 } dtls_peer;
 
 
@@ -637,8 +638,10 @@ static void dtls_on_nego_complete(pjmedia_transport *tp, pj_status_t result)
 {
     dtls_peer *peer = (dtls_peer*)tp->user_data;
 
-    if (peer)
+    if (peer) {
         peer->nego_status = result;
+        ++peer->nego_cnt;
+    }
 }
 
 static pj_status_t dtls_peer_create(pjmedia_endpt *endpt, const char *name,
@@ -944,6 +947,95 @@ on_return:
     return rc;
 }
 
+/* B, as the DTLS server, rejects the certificate of A. When A retries with
+ * a new ClientHello, B must not run the handshake again, as the rejection
+ * stays final until the next offer/answer, so it is reported only once.
+ */
+static int scenario_dtls_retry_after_reject(pj_pool_t *pool,
+                                            pjmedia_endpt *endpt)
+{
+    dtls_peer a, b;
+    pjmedia_srtp_dtls_nego_param pa, pb;
+    pjmedia_transport_info info;
+    char fp[128], bad_fp[128];
+    pj_size_t fp_len = sizeof(fp);
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+
+    status = dtls_peer_create(endpt, "dtlsA", &a);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create(endpt, "dtlsB", &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_srtp_dtls_get_fingerprint(a.tp, "SHA-256",
+                                                             fp, &fp_len);
+    CHECK(status == PJ_SUCCESS, "create DTLS-SRTP transports");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* Both use the same certificate, so B gets a tampered fingerprint */
+    pj_memcpy(bad_fp, fp, fp_len);
+    bad_fp[fp_len-1] = (char)(bad_fp[fp_len-1] == '0' ? '1' : '0');
+
+    pj_bzero(&pa, sizeof(pa));
+    pj_bzero(&pb, sizeof(pb));
+
+    pjmedia_transport_info_init(&info);
+    pjmedia_transport_get_info(a.tp, &info);
+    pj_sockaddr_cp(&pb.rem_addr, &info.sock_info.rtp_addr_name);
+    pj_sockaddr_cp(&pb.rem_rtcp, &info.sock_info.rtp_addr_name);
+    pj_strset(&pb.rem_fingerprint, bad_fp, fp_len);
+    pb.is_role_active = PJ_FALSE;
+
+    pjmedia_transport_info_init(&info);
+    pjmedia_transport_get_info(b.tp, &info);
+    pj_sockaddr_cp(&pa.rem_addr, &info.sock_info.rtp_addr_name);
+    pj_sockaddr_cp(&pa.rem_rtcp, &info.sock_info.rtp_addr_name);
+    pj_strset(&pa.rem_fingerprint, fp, fp_len);
+    pa.is_role_active = PJ_TRUE;
+
+    /* Start the member transports directly, as there is no offer/answer */
+    status = pjmedia_transport_media_start(
+                    pjmedia_transport_srtp_get_member(a.tp), pool,
+                    NULL, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_start(
+                    pjmedia_transport_srtp_get_member(b.tp), pool,
+                    NULL, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_srtp_dtls_start_nego(b.tp, &pb);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_srtp_dtls_start_nego(a.tp, &pa);
+    CHECK(status == PJ_SUCCESS, "start DTLS nego");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    dtls_poll(endpt, &b, 10000);
+    CHECK(b.nego_status == PJMEDIA_SRTP_DTLS_EFPNOTMATCH,
+          "DTLS nego reports the fingerprint mismatch");
+
+    /* A gets the alert and retries */
+    for (i = 0; i < 2; ++i) {
+        dtls_poll(endpt, NULL, 1000);
+        status = pjmedia_transport_srtp_dtls_start_nego(a.tp, &pa);
+        CHECK(status == PJ_SUCCESS, "restart DTLS nego");
+    }
+    dtls_poll(endpt, NULL, 1000);
+
+    CHECK(b.nego_cnt == 1, "rejection not repeated on a retry");
+    CHECK(!dtls_srtp_active(&b), "SRTP not started");
+
+on_return:
+    if (b.tp)
+        pjmedia_transport_close(b.tp);
+    if (a.tp)
+        pjmedia_transport_close(a.tp);
+    return rc;
+}
+
 #endif  /* PJMEDIA_SRTP_HAS_DTLS */
 
 
@@ -977,6 +1069,7 @@ int transport_srtp_test(void)
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_TAMPERED);
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_EMPTY);
     rc |= scenario_dtls_reoffer_fprint(pool, endpt);
+    rc |= scenario_dtls_retry_after_reject(pool, endpt);
 #endif
 
     pj_pool_release(pool);
