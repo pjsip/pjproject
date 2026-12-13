@@ -324,8 +324,127 @@ static int rxovf_send(pj_pool_t *pool, pj_sock_t sock,
     return 0;
 }
 
+/* Send n_tiny datagrams too small to be processed, then an oversized request
+ * and a normal one, all before the endpoint polls, so that the transport's
+ * read loop meets the oversized datagram at read n_tiny + 1: a pending read,
+ * an immediate one (where Winsock fails with WSAEMSGSIZE), or the one forced
+ * async past MAX_IMMEDIATE_PACKET (50). Either way the oversized request must
+ * get exactly one 513, and the transport must go on to answer the normal one.
+ */
+static int rxovf_burst(pj_pool_t *pool, pj_sock_t sock,
+                       const pj_sockaddr_in *dst, unsigned n_tiny)
+{
+    enum { TIMEOUT_MSEC = 5000, LINGER_MSEC = 300 };
+    const char *fmt =
+        "NOTIFY sip:rxovf@127.0.0.1 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-burst-%s-%u;rport\r\n"
+        "Max-Forwards: 70\r\n"
+        "From: <sip:tester@127.0.0.1>;tag=rxovf\r\n"
+        "To: <sip:rxovf@127.0.0.1>\r\n"
+        "Call-ID: " RXOVF_CALL_ID "burst-%s-%u\r\n"
+        "CSeq: 1 NOTIFY\r\n"
+        "Event: dialog\r\n"
+        "Subscription-State: active;expires=60\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n";
+    const pj_size_t big_len = PJSIP_MAX_PKT_LEN + 200;
+    char *big;
+    char small[512];
+    char reply[2048];
+    int len, small_len;
+    pj_ssize_t sent;
+    unsigned i, n_513 = 0, n_200 = 0, n_other = 0;
+    pj_bool_t lingering = PJ_FALSE;
+    pj_time_val deadline, now;
+
+    PJ_LOG(3,(THIS_FILE, "  burst: %u tiny datagrams, then an oversized and "
+                         "a normal request", n_tiny));
+
+    big = (char*) pj_pool_alloc(pool, big_len + 1);
+    len = pj_ansi_snprintf(big, big_len + 1, fmt, "big", n_tiny,
+                           "big", n_tiny);
+    PJ_TEST_TRUE(len > 0 && (pj_size_t)len < big_len, NULL, return -410);
+    pj_memset(big + len, 'x', big_len - len);
+
+    small_len = pj_ansi_snprintf(small, sizeof(small), fmt, "small", n_tiny,
+                                 "small", n_tiny);
+    PJ_TEST_TRUE(small_len > 0 && small_len < (int)sizeof(small), NULL,
+                 return -420);
+
+    for (i = 0; i < n_tiny; ++i) {
+        sent = 4;
+        PJ_TEST_SUCCESS(pj_sock_sendto(sock, "\r\n\r\n", &sent, 0, dst,
+                                       sizeof(*dst)),
+                        NULL, return -430);
+    }
+    sent = (pj_ssize_t)big_len;
+    PJ_TEST_SUCCESS(pj_sock_sendto(sock, big, &sent, 0, dst, sizeof(*dst)),
+                    NULL, return -440);
+    sent = small_len;
+    PJ_TEST_SUCCESS(pj_sock_sendto(sock, small, &sent, 0, dst, sizeof(*dst)),
+                    NULL, return -450);
+
+    pj_gettimeofday(&deadline);
+    deadline.msec += TIMEOUT_MSEC;
+    pj_time_val_normalize(&deadline);
+
+    for (;;) {
+        flush_events(10);
+
+        /* Drain every response that has arrived */
+        for (;;) {
+            pj_fd_set_t rset;
+            pj_time_val zero = { 0, 0 };
+            pj_ssize_t received;
+
+            PJ_FD_ZERO(&rset);
+            PJ_FD_SET(sock, &rset);
+            if (pj_sock_select((int)sock + 1, &rset, NULL, NULL, &zero) <= 0 ||
+                !PJ_FD_ISSET(sock, &rset))
+            {
+                break;
+            }
+            received = sizeof(reply) - 1;
+            PJ_TEST_SUCCESS(pj_sock_recv(sock, reply, &received, 0),
+                            NULL, return -460);
+            reply[received > 0 ? received : 0] = '\0';
+            if (pj_ansi_strncmp(reply, "SIP/2.0 513", 11) == 0)
+                ++n_513;
+            else if (pj_ansi_strncmp(reply, "SIP/2.0 200", 11) == 0)
+                ++n_200;
+            else
+                ++n_other;
+        }
+
+        pj_gettimeofday(&now);
+        if (!lingering && n_513 && n_200) {
+            /* Both answered: wait a little longer for any duplicate */
+            deadline = now;
+            deadline.msec += LINGER_MSEC;
+            pj_time_val_normalize(&deadline);
+            lingering = PJ_TRUE;
+        } else if (PJ_TIME_VAL_GTE(now, deadline)) {
+            break;
+        }
+    }
+
+    if (n_513 != 1 || n_200 != 1 || n_other != 0) {
+        PJ_LOG(3,(THIS_FILE, "   error: got %u 513, %u 200 and %u other "
+                             "responses, expected one 513 and one 200",
+                  n_513, n_200, n_other));
+        return -470;
+    }
+
+    return 0;
+}
+
 int transport_udp_rx_overflow_test(void)
 {
+    /* Tiny datagrams before the oversized one: 0 puts it on a pending read,
+     * 1-50 on an immediate read, 51 on the read forced async past
+     * MAX_IMMEDIATE_PACKET, 52-53 on an immediate read once that completes.
+     */
+    static const unsigned burst_tiny[] = { 0, 1, 2, 49, 50, 51, 52, 53 };
     const char *OK = "SIP/2.0 200";
     const char *TOO_LARGE = "SIP/2.0 513";
     pj_pool_t *pool;
@@ -334,6 +453,7 @@ int transport_udp_rx_overflow_test(void)
     pj_sockaddr_in dst;
     pj_str_t s;
     pj_bool_t mod_registered = PJ_FALSE;
+    unsigned i;
     int rc = 0;
 
     pool = pjsip_endpt_create_pool(endpt, "udprxovf", 2 * PJSIP_MAX_PKT_LEN,
@@ -374,6 +494,13 @@ int transport_udp_rx_overflow_test(void)
                     PJSIP_MAX_PKT_LEN + 200, TOO_LARGE);
     if (rc != 0)
         goto on_return;
+
+    /* The oversized datagram at and around the immediate-read limit */
+    for (i = 0; i < PJ_ARRAY_SIZE(burst_tiny); ++i) {
+        rc = rxovf_burst(pool, sock, &dst, burst_tiny[i]);
+        if (rc != 0)
+            goto on_return;
+    }
 
 on_return:
     if (sock != PJ_INVALID_SOCKET)
