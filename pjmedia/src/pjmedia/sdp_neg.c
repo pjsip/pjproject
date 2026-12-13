@@ -1992,12 +1992,15 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
         }
     }
 
-    /* Each distinct dynamic PT in a media takes one slot and duplicate
-     * rtpmaps take none, so this should never happen.
+    /* Only a media with more rtpmaps than dynamic PT numbers, e.g. with
+     * different codecs on one PT, can take all of them. Keep the PT.
      */
-    pj_assert(result != -1);
-    if (result == -1)
+    if (result == -1) {
+        PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s, "
+                              "no PT number left", (int)codec->slen,
+                              codec->ptr));
         return 0;
+    }
 
     if ((*pt_to_codec)[result] != -1) {
         PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s "
@@ -2007,6 +2010,23 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
     }
 
     return START_DYNAMIC_PT + result;
+}
+
+/* Check whether an rtpmap attribute maps the same codec as a parsed one. */
+static pj_bool_t rtpmap_same_codec(const pjmedia_sdp_attr *attr,
+                                   const pjmedia_sdp_rtpmap *rtpmap)
+{
+    pjmedia_sdp_rtpmap r;
+    unsigned ch1, ch2;
+
+    if (pjmedia_sdp_attr_get_rtpmap(attr, &r) != PJ_SUCCESS)
+        return PJ_FALSE;
+
+    ch1 = r.param.slen ? (unsigned)pj_strtoul(&r.param) : 1;
+    ch2 = rtpmap->param.slen ? (unsigned)pj_strtoul(&rtpmap->param) : 1;
+
+    return pj_stricmp(&r.enc_name, &rtpmap->enc_name) == 0 &&
+           r.clock_rate == rtpmap->clock_rate && ch1 == ch2;
 }
 
 /*
@@ -2027,6 +2047,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         pj_str_t *dyn_codecs;
         pj_bool_t pt_used[DYNAMIC_PT_SIZE];
         pj_int8_t pt_change[DYNAMIC_PT_SIZE];
+        const pjmedia_sdp_attr *pt_rtpmap[DYNAMIC_PT_SIZE];
         pjmedia_sdp_media *sdp_m = sess->media[i];
 
         if (sdp_m->desc.port == 0) {
@@ -2057,9 +2078,11 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         /* Initialize arrays to keep track of:
          * - which PT numbers have been used, to avoid duplicates
          * - the change of PT numbers
+         * - the last rtpmap handled for each PT number
          */
         pj_bzero(pt_used, PJ_ARRAY_SIZE(pt_used) * sizeof(pj_bool_t));
         pj_bzero(pt_change, PJ_ARRAY_SIZE(pt_change));
+        pj_bzero(pt_rtpmap, sizeof(pt_rtpmap));
 
         for (j = 0; j < sdp_m->attr_count; ++j) {
             const pjmedia_sdp_attr *attr;
@@ -2121,11 +2144,13 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                 continue;
             }
 
-            /* A duplicate rtpmap for an already handled PT follows the
-             * first one, like fmtp does, instead of taking another PT
-             * number, so the PT numbers can't run out.
+            /* A duplicate rtpmap, i.e. the same codec as the last one on
+             * this PT, follows it, like fmtp does, instead of taking
+             * another PT number, so the PT numbers can't run out.
              */
-            if (pt_change[pt - START_DYNAMIC_PT] != 0) {
+            if (pt_change[pt - START_DYNAMIC_PT] != 0 &&
+                rtpmap_same_codec(pt_rtpmap[pt - START_DYNAMIC_PT], &rtpmap))
+            {
                 new_pt = pt_change[pt - START_DYNAMIC_PT];
                 if (new_pt != (pj_int8_t)pt) {
                     rewrite_pt2(pool, (pj_str_t *)&attr->value,
@@ -2189,6 +2214,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
              */
             pt_used[new_pt - START_DYNAMIC_PT] = PJ_TRUE;
             pt_change[pt - START_DYNAMIC_PT] = new_pt;
+            pt_rtpmap[pt - START_DYNAMIC_PT] = attr;
 
             /* Update the mapping. */
             neg->pt_to_codec[i][new_pt - START_DYNAMIC_PT] = codec_idx;
