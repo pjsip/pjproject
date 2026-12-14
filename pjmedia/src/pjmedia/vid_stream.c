@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -65,9 +65,10 @@
  * picture resolution and MTU. This constant specifies the minimum chunk
  * number per frame used to size the jitter buffer in decoding direction.
  *
- * The array that reassembles incoming frames (rx_frame_cnt) holds at least
- * jb_max packets, so a frame that fits in the jitter buffer is never
- * truncated, whatever the local encoding format.
+ * The array that reassembles incoming frames (rx_frames) has at least
+ * one entry per jitter buffer slot (jb_max), so its size never makes
+ * decode_frame() drop packets of a frame, whatever the local encoding
+ * format.
  */
 #define MIN_CHUNKS_PER_FRM      50
 
