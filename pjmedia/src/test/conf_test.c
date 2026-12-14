@@ -1221,6 +1221,8 @@ static int master_grp_lock_test(unsigned worker_threads)
         if (g_master_glck_destroyed) {
             PJ_LOG(1,(THIS_FILE, "   group lock released while the bridge "
                                  "still owns the master port"));
+            /* The group lock handler has destroyed the bridge */
+            conf = NULL;
             rc = -505; goto on_return;
         }
 

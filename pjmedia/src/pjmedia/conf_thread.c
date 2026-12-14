@@ -1379,17 +1379,15 @@ PJ_DEF(pj_status_t) pjmedia_conf_destroy( pjmedia_conf *conf )
         conf->cb = NULL;
     }
 
-    /* Release the initial reference of the master port's group lock (e.g.
-     * created by pjmedia_splitcomb_set_channel()), which belongs to the
-     * bridge as the port's owner. Clear on_destroy() first, as it would
-     * destroy the bridge again.
+    /* As the master port's owner, release the bridge's reference to the
+     * port's group lock (e.g. created by pjmedia_splitcomb_set_channel()).
+     * Other holders, such as a splitcomb, must be destroyed before the
+     * bridge. Clear on_destroy() first, as it would destroy the bridge again.
      */
     if (conf->master_port && conf->master_port->grp_lock) {
-        pj_grp_lock_t *grp_lock = conf->master_port->grp_lock;
-
         conf->master_port->on_destroy = NULL;
-        conf->master_port->grp_lock = NULL;
-        pj_grp_lock_dec_ref(grp_lock);
+        if (pjmedia_port_dec_ref(conf->master_port) == PJ_EGONE)
+            conf->master_port->grp_lock = NULL;
     }
 
     /* Destroy slist */
