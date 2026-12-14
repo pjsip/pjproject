@@ -959,6 +959,72 @@ static int simple_uri_test(void)
     return 0;
 }
 
+
+/* Pairs of URIs that must not be reported as equal, in either direction. */
+static struct uri_cmp_test
+{
+    const char *uri1;
+    const char *uri2;
+} uri_cmp_test_array[] =
+{
+    /* RFC 3261 section 19.1.4: a header component present in one URI must be
+     * present in the other one too.
+     */
+    { "sip:user@example.com", "sip:user@example.com?Subject=hi" },
+
+    /* RFC 3966 section 4: 'ext' and 'isub' take part in the comparison. */
+    { "tel:+15551234", "tel:+15551234;ext=99" },
+    { "tel:+15551234", "tel:+15551234;isub=99" }
+};
+
+
+static int uri_cmp_test(void)
+{
+    unsigned i;
+    pj_pool_t *pool;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  comparison test"));
+
+    pool = pjsip_endpt_create_pool(endpt, "", POOL_SIZE, POOL_SIZE);
+    if (!pool)
+        return -80;
+
+    for (i=0; i<PJ_ARRAY_SIZE(uri_cmp_test_array) && rc==0; ++i) {
+        const char *s1 = uri_cmp_test_array[i].uri1;
+        const char *s2 = uri_cmp_test_array[i].uri2;
+        pj_size_t len1 = pj_ansi_strlen(s1);
+        pj_size_t len2 = pj_ansi_strlen(s2);
+        char *buf1 = (char*) pj_pool_alloc(pool, len1+1);
+        char *buf2 = (char*) pj_pool_alloc(pool, len2+1);
+        pjsip_uri *uri1, *uri2;
+
+        pj_memcpy(buf1, s1, len1+1);
+        pj_memcpy(buf2, s2, len2+1);
+
+        uri1 = pjsip_parse_uri(pool, buf1, len1, 0);
+        uri2 = pjsip_parse_uri(pool, buf2, len2, 0);
+        if (!uri1 || !uri2) {
+            PJ_LOG(3,(THIS_FILE, "   error parsing '%s' or '%s'", s1, s2));
+            rc = -81;
+            break;
+        }
+
+        if (pjsip_uri_cmp(PJSIP_URI_IN_OTHER, uri1, uri2) == PJ_SUCCESS) {
+            PJ_LOG(3,(THIS_FILE, "   '%s' must not match '%s'", s1, s2));
+            rc = -82;
+        } else if (pjsip_uri_cmp(PJSIP_URI_IN_OTHER, uri2, uri1) == PJ_SUCCESS)
+        {
+            PJ_LOG(3,(THIS_FILE, "   '%s' must not match '%s'", s2, s1));
+            rc = -83;
+        }
+    }
+
+    pjsip_endpt_release_pool(endpt, pool);
+    return rc;
+}
+
+
 #if INCLUDE_BENCHMARKS
 static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
 {
@@ -1073,6 +1139,10 @@ int uri_test(void)
     pj_status_t status;
 
     status = simple_uri_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = uri_cmp_test();
     if (status != PJ_SUCCESS)
         return status;
 

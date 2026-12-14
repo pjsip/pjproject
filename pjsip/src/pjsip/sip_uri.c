@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -395,8 +395,6 @@ static pj_status_t pjsip_url_compare( pjsip_uri_context_e context,
                                       const pjsip_sip_uri *url1, 
                                       const pjsip_sip_uri *url2)
 {
-    const pjsip_param *p1;
-
     /*
      * Compare two SIP URL's according to Section 19.1.4 of RFC 3261.
      */
@@ -486,25 +484,14 @@ static pj_status_t pjsip_url_compare( pjsip_uri_context_e context,
         return PJSIP_ECMPOTHERPARAM;
 
     /* URI header components are never ignored. Any present header component
-     * MUST be present in both URIs and match for the URIs to match. 
-     * The matching rules are defined for each header field in Section 20.
+     * MUST be present in both URIs and match for the URIs to match, so a
+     * header component found in only one of them makes them unequal. The
+     * matching rules are defined for each header field in Section 20; it
+     * seems too much to follow them here, so the values are compared string
+     * to string.
      */
-    p1 = url1->header_param.next;
-    while (p1 != &url1->header_param) {
-        const pjsip_param *p2;
-        p2 = pjsip_param_find(&url2->header_param, &p1->name);
-        if (p2) {
-            /* It seems too much to compare two header params according to
-             * the rule of each header. We'll just compare them string to
-             * string..
-             */
-            if (pj_stricmp(&p1->value, &p2->value) != 0)
-                return PJSIP_ECMPHEADERPARAM;
-        } else {
-            return PJSIP_ECMPHEADERPARAM;
-        }
-        p1 = p1->next;
-    }
+    if (pjsip_param_cmp(&url1->header_param, &url2->header_param, 0) != 0)
+        return PJSIP_ECMPHEADERPARAM;
 
     /* Equal!! Pheuww.. */
     return PJ_SUCCESS;
