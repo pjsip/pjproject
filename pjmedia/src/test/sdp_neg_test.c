@@ -3318,8 +3318,11 @@ static int sdp_neg_dup_rtpmap_test(pj_pool_t *pool)
         pj_memcpy(b1, offer_hdr, sizeof(offer_hdr));
         len = sizeof(offer_hdr) - 1;
         for (i = 0; i < DUP_CNT; ++i) {
-            len += pj_ansi_snprintf(b1 + len, size - len,
-                                    "a=rtpmap:127 x-%u/8000\r\n", i);
+            int n = pj_ansi_snprintf(b1 + len, size - len,
+                                     "a=rtpmap:127 x-%u/8000\r\n", i);
+            PJ_TEST_TRUE(n > 0 && (pj_size_t)n < size - len, NULL,
+                         return -4197);
+            len += n;
         }
         b2 = (char*)pj_pool_alloc(pool, pj_ansi_strlen(answers[0]) + 1);
         pj_memcpy(b2, answers[0], pj_ansi_strlen(answers[0]) + 1);
