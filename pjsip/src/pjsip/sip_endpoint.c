@@ -996,9 +996,10 @@ on_return:
 /*
  * Answer an oversized request with 513 Message Too Large.
  *
- * The transport layer gives up on a stream message larger than
- * PJSIP_MAX_PKT_LEN without ever parsing it, so rdata reaches us with an empty
- * msg_info and the sender is left waiting for a response that never comes.
+ * The transport layer gives up on a message larger than PJSIP_MAX_PKT_LEN
+ * (a stream message it cannot complete, or a datagram the buffer has cut
+ * short) without ever parsing it, so rdata reaches us with an empty msg_info
+ * and the sender is left waiting for a response that never comes.
  * It is the body that overflows in practice while the header block still fits
  * the buffer, so parse the headers back into rdata and answer through the
  * normal stateless path - RFC 3261 section 21.5.7 defines 513 for exactly

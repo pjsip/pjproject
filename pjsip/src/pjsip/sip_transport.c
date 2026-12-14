@@ -2363,6 +2363,30 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
                 /* Exhaust all data. */
                 return rdata->pkt_info.len;
             }
+
+        } else if (rdata->pkt_info.len >= PJSIP_MAX_PKT_LEN) {
+            /* A datagram that fills the buffer may have been truncated.
+             * Accept it only if its Content-Length shows it is complete.
+             */
+            pj_size_t msg_size;
+
+            if (pjsip_find_msg(current_pkt, remaining_len, PJ_FALSE,
+                               &msg_size) != PJ_SUCCESS)
+            {
+                mgr->on_rx_msg(mgr->endpt, PJSIP_ERXOVERFLOW, rdata);
+
+                if (mgr->tp_drop_data_cb) {
+                    pjsip_tp_dropped_data dd;
+                    pj_bzero(&dd, sizeof(dd));
+                    dd.tp = tr;
+                    dd.data = current_pkt;
+                    dd.len = remaining_len;
+                    dd.status = PJSIP_ERXOVERFLOW;
+                    (*mgr->tp_drop_data_cb)(&dd);
+                }
+
+                return rdata->pkt_info.len;
+            }
         }
 
         /* Update msg_info. */

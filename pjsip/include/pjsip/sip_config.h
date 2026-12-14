@@ -390,6 +390,11 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 /**
  * Maximum packet length. We set it more than MTU since a SIP PDU
  * containing presence information can be quite large (>1500).
+ *
+ * An incoming message that does not fit is dropped, and a request whose
+ * headers fit is answered with 513 Message Too Large. A datagram that fills
+ * the receive buffer is treated as not fitting, unless its Content-Length
+ * shows that it is complete.
  */
 #ifndef PJSIP_MAX_PKT_LEN
 #   define PJSIP_MAX_PKT_LEN            4000
