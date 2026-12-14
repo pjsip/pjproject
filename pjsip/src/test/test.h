@@ -36,6 +36,24 @@ extern pjsip_endpoint *endpt;
  */
 pj_status_t init_ua_layer(const pjsip_ua_init_param *prm);
 pj_status_t init_inv_usage(const pjsip_inv_callback *cb);
+
+/* An external resolver that holds the query until the test answers it */
+typedef struct held_query_t
+{
+    pj_bool_t                started;
+    void                    *token;
+    pjsip_resolver_callback *cb;
+} held_query_t;
+extern held_query_t held_query;
+extern pjsip_ext_resolver held_resolver;
+
+/* Add a loopback address of this type, port 9, to the answer */
+void held_query_add_addr(pjsip_server_addresses *addr,
+                         pjsip_transport_type_e type);
+
+/* Answer the held query, if any, with the UDP loopback or with a failure */
+void held_query_answer(pj_bool_t resolved);
+
 extern pj_caching_pool caching_pool;
 
 /* Check if we are using ASan */

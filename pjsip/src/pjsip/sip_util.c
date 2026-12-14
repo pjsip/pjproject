@@ -1155,6 +1155,9 @@ PJ_DEF(void) pjsip_restore_strict_route_set(pjsip_tx_data *tdata)
 }
 
 
+/* Defined in sip_transaction.c */
+pj_bool_t pjsip_tsx_layer_is_tx_cancelled(pjsip_tx_data *tdata);
+
 /* Transport callback for sending stateless request. 
  * This is one of the most bizzare function in pjsip, so
  * good luck if you happen to debug this function!!
@@ -1232,6 +1235,14 @@ static void stateless_send_transport_cb( void *token,
              */
             pjsip_tx_data_dec_ref(tdata);
             return;
+        }
+
+        /* Don't connect for, nor send, the request of a transaction that
+         * has ended meanwhile.
+         */
+        if (pjsip_tsx_layer_is_tx_cancelled(tdata)) {
+            sent = -PJ_ECANCELLED;
+            continue;
         }
 
         /* Keep current server address information handy. */
