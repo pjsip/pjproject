@@ -4726,6 +4726,16 @@ static pj_status_t apply_med_update(pjsua_call_media *call_med,
         status = PJMEDIA_EUNSUPMEDIATYPE;
     }
 
+    /* A declined line needs no stream, e.g. one declined because the
+     * stream cannot use its remote address.
+     */
+    if (status != PJ_SUCCESS && local_sdp->media[mi]->desc.port == 0) {
+        stop_media_stream(call, mi, PJ_FALSE);
+        call_med->state = PJSUA_CALL_MEDIA_NONE;
+        call_med->dir = PJMEDIA_DIR_NONE;
+        return PJ_SUCCESS;
+    }
+
     if (status != PJ_SUCCESS) {
         PJ_PERROR(1,(THIS_FILE, status,
                      "pjmedia_stream_info_from_sdp() failed "

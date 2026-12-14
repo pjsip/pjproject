@@ -7489,6 +7489,46 @@ static pj_status_t create_sdp_of_call_hold(pjsua_call *call,
     return PJ_SUCCESS;
 }
 
+/* Decline each media line of the answer whose stream cannot use the remote
+ * address in the offer, e.g. an IPv4 address with address type IP6, instead
+ * of accepting a line whose stream the media update would fail to create.
+ */
+static void decline_unusable_media(pjsua_call *call,
+                                   const pjmedia_sdp_session *offer,
+                                   pjmedia_sdp_session *answer)
+{
+    unsigned mi;
+
+    for (mi = 0; mi < answer->media_count && mi < offer->media_count; ++mi) {
+        const pjmedia_sdp_media *om = offer->media[mi];
+        pjmedia_sdp_media *am = answer->media[mi];
+        pjmedia_stream_info_common si;
+        pj_bool_t active;
+        pj_status_t status;
+
+        if (om->desc.port == 0 || am->desc.port == 0 ||
+            pj_stricmp(&om->desc.media, &am->desc.media) != 0)
+        {
+            continue;
+        }
+
+        status = pjmedia_stream_info_common_from_sdp(&si,
+                                                     call->inv->pool_prov,
+                                                     pjsua_var.med_endpt,
+                                                     answer, offer, mi,
+                                                     &active);
+        /* A transport mismatch only gets the line declined by the
+         * negotiator.
+         */
+        if (status != PJ_SUCCESS && status != PJMEDIA_SDPNEG_EINVANSTP) {
+            PJ_PERROR(3,(THIS_FILE, status,
+                         "Call %d: declining unusable media %d",
+                         call->index, mi));
+            pjmedia_sdp_media_deactivate(call->inv->pool_prov, am);
+        }
+    }
+}
+
 /*
  * Called when session received new offer.
  */
@@ -7669,6 +7709,9 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
     if (call->local_hold) {
         modify_sdp_of_call_hold(call, call->inv->pool_prov, answer, PJ_TRUE);
     }
+
+    if (param->rdata->msg_info.msg->type == PJSIP_REQUEST_MSG)
+        decline_unusable_media(call, offer, answer);
 
     status = pjsip_inv_set_sdp_answer(call->inv, answer);
     if (status != PJ_SUCCESS) {
