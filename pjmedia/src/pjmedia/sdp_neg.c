@@ -599,8 +599,8 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_send_local_offer( pj_pool_t *pool,
         pjmedia_sdp_session *new_offer;
 
         /* If in STATE_DONE, set the active SDP as the offer. */
-        PJ_ASSERT_RETURN(neg->active_local_sdp && neg->last_sent,
-                         PJMEDIA_SDPNEG_ENOACTIVE);
+        if (!neg->active_local_sdp || !neg->last_sent)
+            return PJMEDIA_SDPNEG_ENOACTIVE;
 
         /* Retain initial SDP */
         if (neg->initial_sdp) {

@@ -458,6 +458,8 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
         inv->timer->refresh_tdata = tdata;
 
         status = pjsip_inv_send_msg(inv, tdata);        
+    } else if (tdata) {
+        pjsip_tx_data_dec_ref(tdata);
     }
 
     /*
