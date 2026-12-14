@@ -171,7 +171,9 @@ PJ_DECL(pj_status_t) pjsip_tsx_layer_init_module(pjsip_endpoint *endpt);
 PJ_DECL(pjsip_module*) pjsip_tsx_layer_instance(void);
 
 /**
- * Unregister and destroy transaction layer module.
+ * Unregister transaction layer module. Its memory is freed when the
+ * endpoint is destroyed, so it can only be initialized again on a new
+ * endpoint.
  *
  * @return          PJ_SUCCESS on success.
  */

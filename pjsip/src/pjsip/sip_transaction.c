@@ -63,6 +63,7 @@ static pj_status_t mod_tsx_layer_load(pjsip_endpoint *endpt);
 static pj_status_t mod_tsx_layer_start(void);
 static pj_status_t mod_tsx_layer_stop(void);
 static pj_status_t mod_tsx_layer_unload(void);
+static void tsx_layer_destroy(pjsip_endpoint *endpt);
 static pj_bool_t   mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata);
 static pj_bool_t   mod_tsx_layer_on_rx_response(pjsip_rx_data *rdata);
 
@@ -88,6 +89,7 @@ static struct mod_tsx_layer
     pj_hash_table_t     *htable2;
     cancelled_tx         cancelled;     /* Under the mutex */
     pj_bool_t            released;      /* See mod_tsx_layer_unload() */
+    int                  cancelled_id;  /* Module id, kept until destroyed */
 } mod_tsx_layer = 
 {   {
         NULL, NULL,                     /* List's prev and next.    */
@@ -101,7 +103,12 @@ static struct mod_tsx_layer
         mod_tsx_layer_on_rx_request,    /* on_rx_request()          */
         mod_tsx_layer_on_rx_response,   /* on_rx_response()         */
         NULL
-    }
+    },
+    NULL, NULL, NULL,                   /* pool, endpt, mutex       */
+    NULL, NULL,                         /* htable, htable2          */
+    { NULL, NULL, NULL, NULL },         /* cancelled                */
+    PJ_FALSE,                           /* released                 */
+    -1                                  /* cancelled_id             */
 };
 
 /* In tdata->mod_data[], the request of a terminated transaction */
@@ -574,6 +581,15 @@ PJ_DEF(pj_status_t) pjsip_tsx_layer_init_module(pjsip_endpoint *endpt)
         pjsip_endpt_release_pool(endpt, pool);
         return status;
     }
+    mod_tsx_layer.cancelled_id = mod_tsx_layer.mod.id;
+
+    /* Free the layer with the endpoint, not on unload: a send callback may
+     * still lock its mutex meanwhile.
+     */
+    status = pjsip_endpt_atexit(endpt, &tsx_layer_destroy);
+    if (status != PJ_SUCCESS) {
+        return status;
+    }
 
     /* Register mod_stateful_util module (sip_util_statefull.c) */
     status = pjsip_endpt_register_module(endpt, &mod_stateful_util);
@@ -595,15 +611,16 @@ PJ_DEF(pjsip_module*) pjsip_tsx_layer_instance(void)
 
 
 /*
- * Unregister and destroy transaction layer module.
+ * Unregister transaction layer module, freed with the endpoint.
  */
 PJ_DEF(pj_status_t) pjsip_tsx_layer_destroy(void)
 {
     /* Are we registered? */
-    PJ_ASSERT_RETURN(mod_tsx_layer.endpt!=NULL, PJ_EINVALIDOP);
+    PJ_ASSERT_RETURN(mod_tsx_layer.endpt!=NULL && mod_tsx_layer.mod.id>=0,
+                     PJ_EINVALIDOP);
 
     /* Unregister from endpoint. 
-     * Clean-ups will be done in the unload() module callback.
+     * Transactions are released in the unload() module callback.
      */
     return pjsip_endpt_unregister_module( mod_tsx_layer.endpt, 
                                           &mod_tsx_layer.mod);
@@ -858,6 +875,8 @@ static void tsx_layer_destroy(pjsip_endpoint *endpt)
 {
     PJ_UNUSED_ARG(endpt);
 
+    mod_tsx_layer.cancelled_id = -1;
+
     /* Destroy mutex. */
     pj_mutex_destroy(mod_tsx_layer.mutex);
 
@@ -899,23 +918,11 @@ static pj_status_t mod_tsx_layer_unload(void)
         pj_grp_lock_dec_ref(tsx->grp_lock);
     }
 
-    /* Only self destroy when there's no transaction in the table.
-     * Transaction may refuse to destroy when it has pending
-     * transmission. If we destroy the module now, application will
-     * crash when the pending transaction finally got error response
-     * from transport and when it tries to unregister itself.
+    /* The layer is freed with the endpoint (see init). A transaction with
+     * a pending transmission still needs it: keep the module registered.
      */
-    if (pj_hash_count(mod_tsx_layer.htable) != 0) {
-        pj_status_t status;
-        status = pjsip_endpt_atexit(mod_tsx_layer.endpt, &tsx_layer_destroy);
-        if (status != PJ_SUCCESS) {
-            PJ_PERROR(3,(THIS_FILE, status,
-                    "Failed to register transaction layer module destroy."));
-        }
+    if (pj_hash_count(mod_tsx_layer.htable) != 0)
         return PJ_EBUSY;
-    }
-
-    tsx_layer_destroy(mod_tsx_layer.endpt);
 
     return PJ_SUCCESS;
 }
@@ -927,7 +934,7 @@ static pj_status_t mod_tsx_layer_unload(void)
  */
 pj_bool_t pjsip_tsx_layer_is_tx_cancelled(pjsip_tx_data *tdata)
 {
-    int id = mod_tsx_layer.mod.id;
+    int id = mod_tsx_layer.cancelled_id;
     pj_bool_t cancelled;
 
     if (id < 0)
@@ -1280,6 +1287,9 @@ static pj_status_t tsx_create( pjsip_module *tsx_user,
     pj_pool_t *pool;
     pjsip_transaction *tsx;
     pj_status_t status;
+
+    /* No new transaction once the layer is unloaded */
+    PJ_ASSERT_RETURN(mod_tsx_layer.mod.id >= 0, PJ_EINVALIDOP);
 
     pool = pjsip_endpt_create_pool( mod_tsx_layer.endpt, "tsx", 
                                     PJSIP_POOL_TSX_LEN, PJSIP_POOL_TSX_INC );
@@ -2350,13 +2360,10 @@ static void send_msg_callback( pjsip_send_state *send_state,
     if (tsx->pending_tx != tdata) {
         pj_bool_t ours = PJ_FALSE;
 
-        /* Once unloaded, the module id is invalid and the list empty */
-        if (mod_tsx_layer.mod.id >= 0) {
-            pj_mutex_lock(mod_tsx_layer.mutex);
-            if (!mod_tsx_layer.released)
-                ours = remove_cancelled_tx(tdata, tsx);
-            pj_mutex_unlock(mod_tsx_layer.mutex);
-        }
+        pj_mutex_lock(mod_tsx_layer.mutex);
+        if (!mod_tsx_layer.released)
+            ours = remove_cancelled_tx(tdata, tsx);
+        pj_mutex_unlock(mod_tsx_layer.mutex);
 
         *cont = PJ_FALSE;
         pj_grp_lock_release(tsx->grp_lock);

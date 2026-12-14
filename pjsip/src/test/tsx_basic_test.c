@@ -962,6 +962,33 @@ static int tsx_create_and_send_req(void *arg)
     return send_req((const char*)arg, NULL);
 }
 
+static pj_bool_t held_tx_sent;
+
+static pj_status_t held_on_tx_request(pjsip_tx_data *tdata)
+{
+    PJ_UNUSED_ARG(tdata);
+    held_tx_sent = PJ_TRUE;
+    return PJ_SUCCESS;
+}
+
+/* Sees whether the request goes out after the transaction layer is gone */
+static pjsip_module mod_tx_watch =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-tx-watch", 12 },             /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TSX_LAYER-4,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &held_on_tx_request,                /* on_tx_request()      */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
 static int tsx_send_req_held(void *arg)
 {
     pjsip_tx_data *tdata;
@@ -969,6 +996,9 @@ static int tsx_send_req_held(void *arg)
     pj_status_t status;
 
     pj_bzero(&held_query, sizeof(held_query));
+    status = pjsip_endpt_register_module(endpt, &mod_tx_watch);
+    if (status != PJ_SUCCESS)
+        return status;
     status = pjsip_endpt_set_ext_resolver(endpt, &held_resolver);
     if (status != PJ_SUCCESS)
         return status;
@@ -993,7 +1023,6 @@ static int tsx_send_req_held(void *arg)
 }
 
 static pj_bool_t watched_tsx_destroyed;
-static pj_bool_t held_tx_sent;
 static pj_bool_t held_tsx_alive_at_answer;
 
 static void on_watched_tsx_destroy(void *arg)
@@ -1013,7 +1042,6 @@ static int tsx_send_req_held_watch(void *arg)
 
     pj_bzero(&held_query, sizeof(held_query));
     watched_tsx_destroyed = PJ_FALSE;
-    held_tx_sent = PJ_FALSE;
     status = pjsip_endpt_set_ext_resolver(endpt, &held_resolver);
     if (status != PJ_SUCCESS)
         return status;
@@ -1052,13 +1080,6 @@ static pj_status_t held_on_stop(void)
 {
     held_tsx_alive_at_answer = !watched_tsx_destroyed;
     held_query_answer(PJ_TRUE);
-    return PJ_SUCCESS;
-}
-
-static pj_status_t held_on_tx_request(pjsip_tx_data *tdata)
-{
-    PJ_UNUSED_ARG(tdata);
-    held_tx_sent = PJ_TRUE;
     return PJ_SUCCESS;
 }
 
@@ -1208,6 +1229,7 @@ int tsx_destroy_test()
             return -10;
         }
 
+        held_tx_sent = PJ_FALSE;
         rc = td->func(td->arg);
         if (rc != PJ_SUCCESS) {
             destroy_endpt();
@@ -1240,6 +1262,12 @@ int tsx_destroy_test()
                 pj_log_add_indent(-INDENT*2);
                 return rc;
             }
+        } else if (held_tx_sent) {
+            PJ_LOG(3,(THIS_FILE, "the request of the ended transaction "
+                      "was sent"));
+            init_endpt();
+            pj_log_add_indent(-INDENT*2);
+            return -38;
         } else {
             rc = check_tsx_test_state(&state);
             if (rc != PJ_SUCCESS) {
