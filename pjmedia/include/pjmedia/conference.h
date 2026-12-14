@@ -516,9 +516,11 @@ PJ_DECL(pj_status_t) pjmedia_conf_create2(pj_pool_t *pool,
  * Destroy conference bridge. This will also remove any port, thus application
  * might get notified from the callback set from #pjmedia_conf_set_op_cb().
  *
- * Components holding a reference to the master port, such as a splitcomb
- * whose channel was set to it with #pjmedia_splitcomb_set_channel(), must
- * be destroyed before the bridge.
+ * Anything holding a reference to the master port must release it before
+ * the bridge is destroyed: destroy a splitcomb whose channel was set to it
+ * with #pjmedia_splitcomb_set_channel(), and if it was added to another
+ * bridge with #pjmedia_conf_add_port(), remove it from that bridge and let
+ * the removal complete (see #pjmedia_conf_set_op_cb()).
  *
  * @param conf              The conference bridge.
  *

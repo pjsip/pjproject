@@ -1176,18 +1176,31 @@ static void on_master_glck_destroy(void *arg)
 }
 
 /*
- * Verify that the group lock pjmedia_splitcomb_set_channel() gives the master
- * port is released once the splitcomb and the bridge are destroyed, whether
- * the bridge is destroyed with pjmedia_conf_destroy() or by destroying its
- * master port (#5543).
+ * Verify that the group lock the master port gets from another component is
+ * released once that component has let go of it and the bridge is destroyed
+ * (#5543). Rounds:
+ *  0: splitcomb channel, bridge destroyed with pjmedia_conf_destroy()
+ *  1: splitcomb channel, bridge destroyed by destroying its master port
+ *  2: added to and removed from another bridge, pjmedia_conf_destroy(). Not
+ *     on the switch board, which gives ports added to it no group lock.
  */
 static int master_grp_lock_test(unsigned worker_threads)
 {
+    static const char *round_name[] = {
+        "splitcomb, pjmedia_conf_destroy",
+        "splitcomb, pjmedia_port_destroy",
+        "other bridge, pjmedia_conf_destroy"
+    };
+#if PJMEDIA_CONF_BACKEND == PJMEDIA_CONF_SWITCH_BOARD_BACKEND
+    const unsigned rounds = 2;
+#else
+    const unsigned rounds = 3;
+#endif
     pj_pool_t *pool = NULL;
-    pjmedia_conf *conf = NULL;
+    pjmedia_conf *conf = NULL, *conf2 = NULL;
     pjmedia_conf_param param;
     pjmedia_port *master, *sc = NULL;
-    unsigned i;
+    unsigned i, slot = 0;
     int rc = 0;
     pj_status_t status;
 
@@ -1196,17 +1209,22 @@ static int master_grp_lock_test(unsigned worker_threads)
     pool = pj_pool_create(mem, "conf_glck", 4000, 4000, NULL);
     if (!pool) return -500;
 
-    /* i=0: pjmedia_conf_destroy(), i=1: pjmedia_port_destroy(master) */
-    for (i = 0; i < 2; ++i) {
+    for (i = 0; i < rounds; ++i) {
         conf_param(&param, worker_threads);
         status = pjmedia_conf_create2(pool, &param, &conf);
         if (status != PJ_SUCCESS) { rc = -501; goto on_return; }
         master = pjmedia_conf_get_master_port(conf);
 
-        status = pjmedia_splitcomb_create(pool, CLOCK_RATE, 2, SPF * 2, BPS,
-                                          0, &sc);
-        if (status != PJ_SUCCESS) { rc = -502; goto on_return; }
-        status = pjmedia_splitcomb_set_channel(sc, 0, 0, master);
+        if (i < 2) {
+            status = pjmedia_splitcomb_create(pool, CLOCK_RATE, 2, SPF * 2,
+                                              BPS, 0, &sc);
+            if (status != PJ_SUCCESS) { rc = -502; goto on_return; }
+            status = pjmedia_splitcomb_set_channel(sc, 0, 0, master);
+        } else {
+            status = pjmedia_conf_create2(pool, &param, &conf2);
+            if (status != PJ_SUCCESS) { rc = -507; goto on_return; }
+            status = pjmedia_conf_add_port(conf2, pool, master, NULL, &slot);
+        }
         if (status != PJ_SUCCESS || !master->grp_lock) {
             rc = -503; goto on_return;
         }
@@ -1216,40 +1234,55 @@ static int master_grp_lock_test(unsigned worker_threads)
                                          &on_master_glck_destroy);
         if (status != PJ_SUCCESS) { rc = -504; goto on_return; }
 
-        pjmedia_port_destroy(sc);
-        sc = NULL;
+        if (sc) {
+            pjmedia_port_destroy(sc);
+            sc = NULL;
+        } else {
+            /* Removal completes on the other bridge's next clock tick */
+            status = pjmedia_conf_remove_port(conf2, slot);
+            if (status == PJ_SUCCESS)
+                status = pump(pjmedia_conf_get_master_port(conf2), 2);
+            if (status != PJ_SUCCESS) { rc = -508; goto on_return; }
+        }
         if (g_master_glck_destroyed) {
             PJ_LOG(1,(THIS_FILE, "   group lock released while the bridge "
-                                 "still owns the master port"));
+                                 "still owns the master port (%s)",
+                      round_name[i]));
             /* The group lock handler has destroyed the bridge */
             conf = NULL;
             rc = -505; goto on_return;
         }
 
-        if (i == 0)
-            pjmedia_conf_destroy(conf);
-        else
+        if (i == 1)
             pjmedia_port_destroy(master);
+        else
+            pjmedia_conf_destroy(conf);
         conf = NULL;
 
         if (!g_master_glck_destroyed) {
             PJ_LOG(1,(THIS_FILE, "   master port group lock leaked (%s)",
-                      i == 0 ? "pjmedia_conf_destroy" :
-                               "pjmedia_port_destroy"));
+                      round_name[i]));
             rc = -506; goto on_return;
+        }
+
+        if (conf2) {
+            pjmedia_conf_destroy(conf2);
+            conf2 = NULL;
         }
     }
 
 on_return:
     if (sc)
         pjmedia_port_destroy(sc);
+    /* Before conf, as it may still hold conf's master port */
+    if (conf2)
+        pjmedia_conf_destroy(conf2);
     if (conf)
         pjmedia_conf_destroy(conf);
     if (pool)
         pj_pool_release(pool);
     return rc;
 }
-
 
 int conf_test(void)
 {
