@@ -591,7 +591,9 @@ pjmedia_sdp_neg_modify_local_offer2( pj_pool_t *pool,
  * @param offer         Pointer to receive active local SDP to be
  *                      offered to remote.
  *
- * @return              PJ_SUCCESS if local offer can be created.
+ * @return              PJ_SUCCESS if local offer can be created, or
+ *                      PJMEDIA_SDPNEG_ENOACTIVE if there is no active
+ *                      local SDP (e.g: no negotiation has succeeded yet).
  */
 PJ_DECL(pj_status_t) 
 pjmedia_sdp_neg_send_local_offer( pj_pool_t *pool,

@@ -3135,8 +3135,9 @@ static int sdp_neg_bundle_only_relaxed_test(pj_pool_t *pool)
 
 
 /* A failed initial negotiation leaves the negotiator DONE with no active
- * SDP. The active SDP getters must then report PJMEDIA_SDPNEG_ENOACTIVE
- * (not assert), and a later offer/answer must still succeed.
+ * SDP. The active SDP getters and pjmedia_sdp_neg_send_local_offer() must
+ * then report PJMEDIA_SDPNEG_ENOACTIVE (not assert), and a later
+ * offer/answer must still succeed.
  */
 static int sdp_neg_no_active_test(pj_pool_t *pool)
 {
@@ -3166,7 +3167,7 @@ static int sdp_neg_no_active_test(pj_pool_t *pool)
         "m=audio 5000 RTP/AVP 0\r\n";
 
     pjmedia_sdp_session *offer, *bad_answer, *good_answer;
-    const pjmedia_sdp_session *active_local, *active_remote;
+    const pjmedia_sdp_session *active_local, *active_remote, *new_offer;
     pjmedia_sdp_neg *neg;
     char b1[sizeof(offer_str)], b2[sizeof(bad_answer_str)],
          b3[sizeof(good_answer_str)];
@@ -3198,6 +3199,14 @@ static int sdp_neg_no_active_test(pj_pool_t *pool)
             PJMEDIA_SDPNEG_ENOACTIVE)
     {
         return -4020;
+    }
+
+    if (pjmedia_sdp_neg_send_local_offer(pool, neg, &new_offer) !=
+            PJMEDIA_SDPNEG_ENOACTIVE ||
+        new_offer != NULL ||
+        pjmedia_sdp_neg_get_state(neg) != PJMEDIA_SDP_NEG_STATE_DONE)
+    {
+        return -4025;
     }
 
     if (pjmedia_sdp_neg_modify_local_offer2(pool, neg, 0, offer) !=
