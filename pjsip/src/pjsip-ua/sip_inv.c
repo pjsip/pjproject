@@ -642,12 +642,14 @@ static pj_status_t inv_send_ack(pjsip_inv_session *inv, pjsip_event *e)
               pjsip_rx_data_get_info(rdata)));
 
     /* Check if we have cached ACK request and if we have sent it.
-     * Must not use the cached ACK if it's still marked as pending
-     * by transport (#1011).
+     * Must not use the cached ACK while an earlier send of it is still in
+     * progress, e.g. pending in the transport (#1011) or completing its
+     * destination resolution on another thread. That send holds a
+     * reference, so only ours is left once it is done.
      */
     if (inv->last_ack && rdata->msg_info.cseq->cseq == inv->last_ack_cseq &&
-        inv->last_ack->tp_info.transport != NULL &&
-        !inv->last_ack->is_pending)
+        pj_atomic_get(inv->last_ack->ref_cnt) == 1 &&
+        inv->last_ack->tp_info.transport != NULL)
     {
         pjsip_tx_data_add_ref(inv->last_ack);
 
