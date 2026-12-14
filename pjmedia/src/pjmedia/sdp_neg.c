@@ -2047,7 +2047,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         pj_str_t *dyn_codecs;
         pj_bool_t pt_used[DYNAMIC_PT_SIZE];
         pj_int8_t pt_change[DYNAMIC_PT_SIZE];
-        const pjmedia_sdp_attr *pt_rtpmap[DYNAMIC_PT_SIZE];
+        pjmedia_sdp_attr *pt_rtpmap[DYNAMIC_PT_SIZE];
         pjmedia_sdp_media *sdp_m = sess->media[i];
 
         if (sdp_m->desc.port == 0) {
@@ -2085,7 +2085,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         pj_bzero(pt_rtpmap, sizeof(pt_rtpmap));
 
         for (j = 0; j < sdp_m->attr_count; ++j) {
-            const pjmedia_sdp_attr *attr;
+            pjmedia_sdp_attr *attr;
             pjmedia_sdp_rtpmap rtpmap;
             unsigned pt;
             pjmedia_codec_id codec_id;
