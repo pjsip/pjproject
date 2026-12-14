@@ -532,18 +532,19 @@ PJ_DEF(const pjsip_auth_algorithm *) pjsip_auth_get_algorithm_by_iana_name(
         return &pjsip_auth_algorithms[PJSIP_AUTH_ALGORITHM_MD5];
     }
 
-#ifdef HAVE_NO_OPENSSL
-    i = PJSIP_AUTH_ALGORITHM_MD5;
-    if (pj_stricmp(iana_name, &pjsip_auth_algorithms[i].iana_name) == 0) {
-        return &pjsip_auth_algorithms[i];
-    }
-#else
     for (i = PJSIP_AUTH_ALGORITHM_NOT_SET + 1; i < PJSIP_AUTH_ALGORITHM_COUNT; i++) {
         if (pj_stricmp(iana_name, &pjsip_auth_algorithms[i].iana_name) == 0) {
+#ifdef HAVE_NO_OPENSSL
+            /* Only MD5 and the AKA algorithms work without OpenSSL. */
+            if (!pjsip_auth_is_algorithm_supported(
+                                        (pjsip_auth_algorithm_type)i))
+            {
+                return NULL;
+            }
+#endif
             return &pjsip_auth_algorithms[i];
         }
     }
-#endif
     return NULL;
 }
 
@@ -1642,6 +1643,27 @@ static pj_status_t process_auth( pj_pool_t *req_pool,
         hdr = hdr->next;
     }
 
+    /* Find credential to be used for the challenge. Do this before removing
+     * any sent header: with several challenges for one realm, that header
+     * may be the answer to another challenge, just added.
+     */
+    cred = auth_find_cred( sess, &hchal->challenge.common.realm,
+                           &hchal->scheme, challenge_algorithm_type);
+    if (!cred) {
+        const pj_str_t *realm = &hchal->challenge.common.realm;
+        AUTH_TRACE_((THIS_FILE, "No cred for for %.*s",
+            (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
+
+        PJ_LOG(4,(THIS_FILE,
+                  "Unable to set auth for %s: can not find credential for "
+                  "%.*s/%.*s %.*s",
+                  tdata->obj_name,
+                  (int)realm->slen, realm->ptr,
+                  (int)hchal->scheme.slen, hchal->scheme.ptr,
+                  (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
+        return PJSIP_ENOCREDENTIAL;
+    }
+
     /* If we have sent, see if server rejected because of stale nonce or
      * other causes.
      */
@@ -1693,24 +1715,6 @@ static pj_status_t process_auth( pj_pool_t *req_pool,
          * We will supply a new one.
          */
         pj_list_erase(sent_auth);
-    }
-
-    /* Find credential to be used for the challenge. */
-    cred = auth_find_cred( sess, &hchal->challenge.common.realm,
-                           &hchal->scheme, challenge_algorithm_type);
-    if (!cred) {
-        const pj_str_t *realm = &hchal->challenge.common.realm;
-        AUTH_TRACE_((THIS_FILE, "No cred for for %.*s",
-            (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
-
-        PJ_LOG(4,(THIS_FILE,
-                  "Unable to set auth for %s: can not find credential for "
-                  "%.*s/%.*s %.*s",
-                  tdata->obj_name,
-                  (int)realm->slen, realm->ptr,
-                  (int)hchal->scheme.slen, hchal->scheme.ptr,
-                  (int)hchal->challenge.digest.algorithm.slen, hchal->challenge.digest.algorithm.ptr));
-        return PJSIP_ENOCREDENTIAL;
     }
 
     /* Respond to authorization challenge. */
@@ -1774,7 +1778,8 @@ static pj_status_t reinit_req_impl(pjsip_auth_clt_sess *sess,
         algorithm = pjsip_auth_get_algorithm_by_iana_name(&hchal->challenge.digest.algorithm);
         if (!algorithm) {
             AUTH_TRACE_((THIS_FILE, "Skipped header for algorithm %.*s",
-                (int)algorithm->iana_name.slen, algorithm->iana_name.ptr));
+                (int)hchal->challenge.digest.algorithm.slen,
+                hchal->challenge.digest.algorithm.ptr));
             last_auth_err = PJSIP_EINVALIDALGORITHM;
             hdr = hdr->next;
             continue;

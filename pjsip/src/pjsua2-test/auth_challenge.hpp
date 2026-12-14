@@ -47,6 +47,7 @@ public:
     void deferredRespondAfterDelete(bool with_creds);
     void digestToPj();
     void credAuthOtherParam();
+    void md5AndAkaChallenges();
 
 private:
     AuthTestEndpoint ep;

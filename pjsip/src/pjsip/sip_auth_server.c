@@ -232,8 +232,12 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
     algorithm = pjsip_auth_get_algorithm_by_iana_name(
             &h_auth->credential.digest.algorithm);
 
-    /* Check that algorithm is supported. */
-    if (!algorithm || !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type)) {
+    /* Check that algorithm is supported. AKA is not, as a server. */
+    if (!algorithm ||
+        algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_AKAV1_MD5 ||
+        algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_AKAV2_MD5 ||
+        !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type))
+    {
         *status_code = auth_srv->is_proxy ? 407 : 401;
         return PJSIP_EINVALIDALGORITHM;
     }
