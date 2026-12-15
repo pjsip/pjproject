@@ -1,5 +1,8 @@
 # pjsua2maui - pjsip on .net maui 
 
+The app runs on Android, iOS, Mac Catalyst and Windows. It needs the .NET 10
+SDK; the solution is `pjsua2maui.slnx`.
+
 ## STEPS FOR BUILDING:
 
 ### Android
@@ -60,7 +63,7 @@ then start the android emulator, go to ``` pjsip-apps/src/swig/csharp/pjsua2maui
 
 dotnet workload restore
 dotnet restore
-dotnet build -t:Run -c Debug -f net9.0-android  
+dotnet build -t:Run -c Debug -f net10.0-android  
 
 ```
 or, for run in device:
@@ -125,7 +128,7 @@ For simulator:
 ```bash
 dotnet workload restore
 dotnet restore
-dotnet build -t:Run -c Debug -f net9.0-ios -p:_DeviceName=:v2:udid=UDID_OF_YOUR_EMULATOR
+dotnet build -t:Run -c Debug -f net10.0-ios -p:_DeviceName=:v2:udid=UDID_OF_YOUR_EMULATOR
 ```
 
 For device:
@@ -133,18 +136,70 @@ For device:
 ```bash
 dotnet workload restore
 dotnet restore
-dotnet build -t:Run -c Debug -f net9.0-ios -p:_DeviceName=:v2:udid=UDID_OF_YOUR_DEVICE
+dotnet build -t:Run -c Debug -f net10.0-ios -p:_DeviceName=:v2:udid=UDID_OF_YOUR_DEVICE
 ```
 
 For the codesign, here are the steps:
 
 ```bash
-dotnet publish -c Debug -f net9.0-ios -p:RuntimeIdentifier=ios-arm64
+dotnet publish -c Debug -f net10.0-ios -p:RuntimeIdentifier=ios-arm64
 ```
-Open the resulting .ipa file in Xcode: ``` pjsip-apps/src/swig/csharp/pjsua2maui/pjsua2maui/bin/Debug/net9.0-ios/ios-arm64/publish/pjsua2maui.ipa ```
+Open the resulting .ipa file in Xcode: ``` pjsip-apps/src/swig/csharp/pjsua2maui/pjsua2maui/bin/Debug/net10.0-ios/ios-arm64/publish/pjsua2maui.ipa ```
 
 Drag it to your connected device under "Devices and Simulators."
 Xcode will handle the signing and deployment.
+
+### Mac Catalyst
+
+Use the same ``` config_site.h ``` as for iOS, and configure pjsip for Mac
+Catalyst (on an Intel Mac, use `x86_64` instead of `arm64` in `ARCH` and in
+the target):
+
+```bash
+SDK=`xcrun --sdk macosx --show-sdk-path`
+DEVPATH="`xcrun --sdk macosx --show-sdk-platform-path`/Developer" \
+IPHONESDK=$SDK ARCH="-arch arm64" \
+MIN_IOS="-target arm64-apple-ios15.0-macabi -iframework $SDK/System/iOSSupport/System/Library/Frameworks -isystem $SDK/System/iOSSupport/usr/include" \
+./configure-iphone
+```
+
+after running make, run the make on ``` pjsip-apps/src/swig/csharp ``` folder,
+which puts the bindings in ``` Platforms/MacCatalyst ```.
+
+then go to ``` pjsip-apps/src/swig/csharp/pjsua2maui/pjsua2maui ``` and run:
+
+```bash
+dotnet workload restore
+dotnet restore
+dotnet build -t:Run -c Debug -f net10.0-maccatalyst
+```
+
+### Windows
+
+Build the bindings with CMake (see below), with SWIG in the PATH:
+
+```bat
+cmake -B build-win -A x64 -DPJ_BUILD_SWIG_CSHARP=ON
+cmake --build build-win --config Release
+```
+
+and copy them into the project:
+
+```bat
+xcopy /Y /I build-win\pjsip-apps\src\swig\csharp\cs\*.cs pjsip-apps\src\swig\csharp\pjsua2maui\pjsua2maui\Platforms\Windows\pjsua2\
+xcopy /Y /I build-win\pjsip-apps\src\swig\csharp\lib\pjsua2.dll pjsip-apps\src\swig\csharp\pjsua2maui\pjsua2maui\Platforms\Windows\Native\x64\
+```
+
+then go to ``` pjsip-apps/src/swig/csharp/pjsua2maui/pjsua2maui ``` and run:
+
+```bat
+dotnet workload restore
+dotnet restore
+dotnet build -t:Run -c Debug -f net10.0-windows10.0.19041.0
+```
+
+On Windows, the incoming video is shown in a window of its own rather than in
+the call page.
 
 ### Building pjsip with CMake instead
 

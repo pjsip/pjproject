@@ -1,5 +1,6 @@
 ﻿#if MACCATALYST
 using libpjsua2.maui;
+using Microsoft.Maui.ApplicationModel;
 using Microsoft.Maui.Handlers;
 using pjsua2maui.Controls;
 using pjsua2maui.Models;
@@ -18,12 +19,9 @@ public partial class VideoViewHandler : ViewHandler<Controls.VideoView, UIView>,
 
     protected override UIView CreatePlatformView()
     {
-        // Cria uma UIView nativa que servirá de tela para o PJSIP desenhar o vídeo
         var uiView = new UIView();
-        
-        // Garante que o fundo seja preto para o contraste do vídeo
-        uiView.BackgroundColor = UIColor.Black; 
-        
+        uiView.BackgroundColor = UIColor.Black;
+
         return uiView;
     }
 
@@ -31,29 +29,26 @@ public partial class VideoViewHandler : ViewHandler<Controls.VideoView, UIView>,
     {
         if (InCall != null &&
             InCall.vidWin != null &&
-            InCall.vidPrev != null)
+            InCall.vidPrev != null &&
+            Show)
         {
-            nint windHandle = 0;
-            VideoWindowHandle vidWH = new VideoWindowHandle();
-
-            if (Show)
-            {
-                var nativeView = PlatformView;
-                // Captures the native pointer of Apple UIView .
-                // Depending of the way the Pjsip Wrapper was built, 
-                // he can asks for the View or Layer pointer (nativeView.Layer.Handle).
-                // testing with view handle:
-                IntPtr winPtr = nativeView.Handle;
-                // Changes if the pure View results in a black screen:
-                // IntPtr winPtr = nativeView.Layer.Handle;
-                windHandle = (nint)winPtr;
-            }
-
-            vidWH.handle.window = windHandle;
+            // As on iOS, embed the renderer's own view: the Apple renderers
+            // do not take a window from setWindow()
+            VideoWindowInfo winInfo = InCall.vidWin.getInfo();
+            IntPtr winPtr = winInfo.winHandle.handle.window;
+            UIView inView = (UIView)ObjCRuntime.Runtime.GetNSObject(winPtr);
+            if (inView == null)
+                return;
 
             try
             {
-                InCall.vidWin.setWindow(vidWH);
+                MainThread.BeginInvokeOnMainThread(() => {
+                    var videoView = PlatformView;
+
+                    videoView.AddSubview(inView);
+                    inView.ContentMode = UIViewContentMode.ScaleAspectFit;
+                    inView.Frame = videoView.Bounds;
+                });
             }
             catch (Exception ex)
             {

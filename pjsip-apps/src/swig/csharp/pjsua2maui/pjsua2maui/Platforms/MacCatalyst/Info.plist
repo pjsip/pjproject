@@ -6,12 +6,6 @@
     <!-- Please consult https://developer.apple.com/documentation/bundleresources/information_property_list/itsappusesnonexemptencryption -->
     <!-- <key>ITSAppUsesNonExemptEncryption</key> -->
     <!-- Please indicate <true/> or <false/> here. -->
-	<!-- App Sandbox must be enabled to distribute a MacCatalyst app through the Mac App Store. -->
-	<key>com.apple.security.app-sandbox</key>
-	<true/>
-	<!-- When App Sandbox is enabled, this value is required to open outgoing network connections. -->
-	<key>com.apple.security.network.client</key>
-	<true/>
     <!-- Specify the category for your app here. -->
     <!-- Please consult https://developer.apple.com/documentation/bundleresources/information_property_list/lsapplicationcategorytype -->
     <!-- <key>LSApplicationCategoryType</key> -->
@@ -20,8 +14,6 @@
 	<array>
 		<integer>2</integer>
 	</array>
-	<key>MinimumOSVersion</key>
-	<string>12.2</string>
 	<key>CFBundleDisplayName</key>
 	<string>pjsua2maui</string>
 	<key>CFBundleIdentifier</key>
@@ -32,30 +24,14 @@
 	<string>LaunchScreen</string>
 	<key>CFBundleName</key>
 	<string>pjsua2maui</string>
-	<key>NSCameraUsageDescription</key>
-	<string>Camera permission required</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Mic permission required</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>This app needs access to the microphone to make voip calls.</string>
-	<key>NSCameraUsageDescription </string>
+	<key>NSCameraUsageDescription</key>
 	<string>This app needs access to the camera to make voip video calls.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>voip</string>
 		<string>audio</string>
-	</array>
-	<key>UIRequiredDeviceCapabilities</key>
-	<array>
-		<string>microphone</string>
-		<string>video-camera</string>
-		<string>opengles-1</string>
-		<string>wifi</string>
-	</array>
-	<key>UIRequiredDeviceCapabilities</key>
-	<array>
-		<string>arm64</string>
-		<string>x64</string>
 	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

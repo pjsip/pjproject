@@ -2,7 +2,6 @@
 using System;
 using Microsoft.Maui.Handlers;
 using Grid = Microsoft.UI.Xaml.Controls.Grid;
-using WinRT;
 using pjsua2maui.Controls;
 using pjsua2maui.Models;
 using libpjsua2.maui;
@@ -20,7 +19,6 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
 
     protected override Grid CreatePlatformView()
     {
-        // using a native WinUI3 Grid as a canvas/container to video
         var videoGrid = new Grid();
         return videoGrid;
     }
@@ -31,25 +29,11 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
             InCall.vidWin != null &&
             InCall.vidPrev != null)
         {
-            nint windHandle = 0;
-            VideoWindowHandle vidWH = new VideoWindowHandle();
-
-            if (Show)
-            {
-                var gridView = PlatformView;
-
-                // Captura o ponteiro nativo (HWND/IUnknown) do elemento visual do WinUI 3
-                // O PJSIP no Windows espera receber o ponteiro correspondente ao controle ou à janela de desenho.
-                IntPtr winPtr = gridView.As<IInspectable>().ThisPtr;
-
-                windHandle = (nint)winPtr;
-            }
-
-            vidWH.handle.window = windHandle;
-
             try
             {
-                InCall.vidWin.setWindow(vidWH);
+                // WinUI 3 elements have no HWND to render into, so show the
+                // renderer's own window instead of embedding it
+                InCall.vidWin.Show(Show);
             }
             catch (Exception ex)
             {

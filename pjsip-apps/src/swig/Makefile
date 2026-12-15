@@ -4,12 +4,10 @@ ifneq ($(findstring android,$(TARGET_NAME)),)
     # no python for android
     LANG = java csharp
 else
-	ifneq ($(findstring macabi,$(APP_CFLAGS)),)
-    	LANG = csharp
-	else ifneq ($(findstring ios,$(TARGET_NAME)),)
-  		LANG = csharp
+    ifneq ($(findstring ios,$(TARGET_NAME)),)
+  	LANG = csharp
     else
-  		LANG = python java
+  	LANG = python java
     endif
 endif
 
@@ -24,16 +22,7 @@ all: symbols.i
 	
 all clean dep depend distclean print realclean install uninstall: $(LANG)
 
-csharp:
-ifeq ($(CMD_is_lang),)
-	$(MAKE) $(MAKE_FLAGS) --no-print-directory -C $@ $(MAKECMDGOALS)
-	$(MAKE) $(MAKE_FLAGS) --no-print-directory -C $@/pjsua2maui $(MAKECMDGOALS)
-else
-	$(MAKE) $(MAKE_FLAGS) --no-print-directory -C $@
-	$(MAKE) $(MAKE_FLAGS) --no-print-directory -C $@/pjsua2maui
-endif
-
-java python :
+java python csharp:
 ifeq ($(CMD_is_lang),)
 	$(MAKE) $(MAKE_FLAGS) --no-print-directory -C $@ $(MAKECMDGOALS)
 else

@@ -106,9 +106,6 @@ configure.out
 **/Platforms/MacCatalyst/lib/*
 **/Platforms/Windows/Native/*
 **/Platforms/Windows/pjsua2/*
-workload-install.ps1
-
-**/problems-report.html
 
 # Apple XCFramework distribution build output
 /out/

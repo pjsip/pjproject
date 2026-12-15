@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <TargetFrameworks>net10.0-android</TargetFrameworks>
-    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('linux'))">$(TargetFrameworks);net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('osx'))">$(TargetFrameworks);net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
     <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net10.0-windows10.0.19041.0</TargetFrameworks>
     <RuntimeIdentifiers Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">android-x86;android-x64;android-arm;android-arm64</RuntimeIdentifiers>
     <RuntimeIdentifiers Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">ios-arm64;iossimulator-x64;iossimulator-arm64</RuntimeIdentifiers>
@@ -43,7 +43,7 @@
     <RuntimeIdentifiers Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">win-x64;win-arm64</RuntimeIdentifiers>
   </PropertyGroup>
 
-  <PropertyGroup> 
+  <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
     <Platform Condition="'$(Platform)' == '' Or '$(Platform)' == 'AnyCPU'">x64</Platform>
     <RuntimeIdentifier Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows' And '$(Platform)' == 'x64'">win-x64</RuntimeIdentifier>
     <RuntimeIdentifier Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows' And '$(Platform)' == 'ARM64'">win-arm64</RuntimeIdentifier>
@@ -154,12 +154,12 @@
 
   <!-- Windows Native Linking -->
   <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
-    <None Condition="$(RuntimeIdentifier.Contains('x64')) Or '$(Platform)' == 'x64' Or '$(PlatformTarget)' == 'x64'" Include="Platforms\Windows\Native\x64\pjsua2.dll">
+    <None Condition="($(RuntimeIdentifier.Contains('x64')) Or '$(Platform)' == 'x64' Or '$(PlatformTarget)' == 'x64') And Exists('Platforms\Windows\Native\x64\pjsua2.dll')" Include="Platforms\Windows\Native\x64\pjsua2.dll">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <Visible>True</Visible>
       <TargetPath>%(Filename)%(Extension)</TargetPath>
     </None>
-    <None Condition="$(RuntimeIdentifier.Contains('arm64')) Or '$(Platform)' == 'ARM64' Or '$(PlatformTarget)' == 'ARM64'" Include="Platforms\Windows\Native\ARM64\pjsua2.dll">
+    <None Condition="($(RuntimeIdentifier.Contains('arm64')) Or '$(Platform)' == 'ARM64' Or '$(PlatformTarget)' == 'ARM64') And Exists('Platforms\Windows\Native\ARM64\pjsua2.dll')" Include="Platforms\Windows\Native\ARM64\pjsua2.dll">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <Visible>True</Visible>
       <TargetPath>%(Filename)%(Extension)</TargetPath>

@@ -8,6 +8,12 @@ else
 	OS=ios
     endif
 endif
+# Mac Catalyst is configured as iOS, with a -macabi target in CFLAGS
+ifneq ($(findstring macabi,$(APP_CFLAGS)),)
+    MAUI_APPLE_DIR=MacCatalyst
+else
+    MAUI_APPLE_DIR=iOS
+endif
 SWIG_FLAGS=-I../../../../pjlib/include \
 		   -I../../../../pjlib-util/include \
 		   -I../../../../pjmedia/include \
@@ -37,9 +43,9 @@ ifeq ($(OS),android)
 else
     ifeq ($(OS),ios)
         LIBPJSUA2_DIR=$(PROJ_NAME)/$(PROJ_NAME).iOS/lib/$(ARCH)
-        MAUI_LIBPJSUA2_DIR=$(MAUI_PROJ_NAME)/$(MAUI_PROJ_NAME)/Platforms/iOS/lib/$(ARCH)
+        MAUI_LIBPJSUA2_DIR=$(MAUI_PROJ_NAME)/$(MAUI_PROJ_NAME)/Platforms/$(MAUI_APPLE_DIR)/lib/$(ARCH)
         SWIG_FLAGS += -dllimport "__Internal"
-        MAUI_OUT_DIR=$(MAUI_PROJ_NAME)/$(MAUI_PROJ_NAME)/Platforms/iOS/pjsua2
+        MAUI_OUT_DIR=$(MAUI_PROJ_NAME)/$(MAUI_PROJ_NAME)/Platforms/$(MAUI_APPLE_DIR)/pjsua2
     else
         LIBPJSUA2_DIR=$(PROJ_NAME)/lib
 
