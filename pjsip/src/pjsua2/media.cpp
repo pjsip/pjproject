@@ -330,7 +330,21 @@ static pj_status_t get_frame(pjmedia_port *port, pjmedia_frame *frame)
     }
 
     frame_.size = (unsigned)frame->size;
-    mport->onFrameRequested(frame_);
+    try {
+        mport->onFrameRequested(frame_);
+    } catch (Error &err) {
+        PJ_LOG(1,(THIS_FILE, "onFrameRequested() error: %s",
+                  err.info().c_str()));
+        frame->type = PJMEDIA_FRAME_TYPE_NONE;
+        frame->size = 0;
+        goto on_return;
+    } catch (...) {
+        PJ_LOG(1,(THIS_FILE, "onFrameRequested() threw an unknown "
+                  "exception"));
+        frame->type = PJMEDIA_FRAME_TYPE_NONE;
+        frame->size = 0;
+        goto on_return;
+    }
     frame->type = frame_.type;
     frame->size = PJ_MIN(frame_.buf.size(), frame_.size);
 
@@ -359,10 +373,19 @@ static pj_status_t put_frame(pjmedia_port *port, pjmedia_frame *frame)
     if ((mport = pdata->mport) == NULL)
         goto on_return;
 
-    frame_.type = frame->type;
-    frame_.buf.assign((char *)frame->buf, ((char *)frame->buf) + frame->size);
-    frame_.size = (unsigned)frame->size;
-    mport->onFrameReceived(frame_);
+    try {
+        frame_.type = frame->type;
+        frame_.buf.assign((char *)frame->buf,
+                          ((char *)frame->buf) + frame->size);
+        frame_.size = (unsigned)frame->size;
+        mport->onFrameReceived(frame_);
+    } catch (Error &err) {
+        PJ_LOG(1,(THIS_FILE, "onFrameReceived() error: %s",
+                  err.info().c_str()));
+    } catch (...) {
+        PJ_LOG(1,(THIS_FILE, "onFrameReceived() threw an unknown "
+                  "exception"));
+    }
 
 on_return:
     pj_grp_lock_release(port->grp_lock);
