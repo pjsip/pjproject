@@ -688,10 +688,11 @@ on_error:
     if (ssock != PJ_INVALID_SOCKET)
         pj_sock_close(ssock);
 
-    if (ioque != NULL)
-        pj_ioqueue_destroy(ioque);
+    /* The IOCP key is only freed once its group lock is destroyed */
     if (grp_lock)
         pj_grp_lock_dec_ref(grp_lock);
+    if (ioque != NULL)
+        pj_ioqueue_destroy(ioque);
     pj_pool_release(pool);
     return status;
 }
