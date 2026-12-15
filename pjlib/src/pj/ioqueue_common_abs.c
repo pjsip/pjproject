@@ -412,6 +412,11 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
             h->fd_type == pj_SOCK_DGRAM()) 
         {
             pj_bool_t has_lock;
+            /* Unregistration clears the callback once the key is unlocked */
+            void (*on_write_complete)(pj_ioqueue_key_t *key,
+                                      pj_ioqueue_op_key_t *op_key,
+                                      pj_ssize_t bytes_sent) =
+                                        h->cb.on_write_complete;
 
             write_op->op = PJ_IOQUEUE_OP_NONE;
 
@@ -469,10 +474,9 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
              * layers need the callback to release resources (e.g.,
              * pjsip_tx_data_dec_ref). See #4878.
              */
-            if (h->cb.on_write_complete) {
-                (*h->cb.on_write_complete)(h,
-                                           (pj_ioqueue_op_key_t*)write_op,
-                                           write_op->written);
+            if (on_write_complete) {
+                (*on_write_complete)(h, (pj_ioqueue_op_key_t*)write_op,
+                                     write_op->written);
             }
 
             if (has_lock) {
@@ -718,7 +722,13 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
 
         struct accept_operation *accept_op;
         pj_bool_t has_lock;
-        
+        /* Unregistration clears the callback once the key is unlocked */
+        void (*on_accept_complete)(pj_ioqueue_key_t *key,
+                                   pj_ioqueue_op_key_t *op_key,
+                                   pj_sock_t sock,
+                                   pj_status_t status) =
+                                        h->cb.on_accept_complete;
+
         /* Get one accept operation from the list. */
         accept_op = h->accept_list.next;
         pj_list_erase(accept_op);
@@ -751,10 +761,9 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
         }
 
         /* Call callback. */
-        if (h->cb.on_accept_complete && !IS_CLOSING(h)) {
-            (*h->cb.on_accept_complete)(h, 
-                                        (pj_ioqueue_op_key_t*)accept_op,
-                                        *accept_op->accept_fd, rc);
+        if (on_accept_complete && !IS_CLOSING(h)) {
+            (*on_accept_complete)(h, (pj_ioqueue_op_key_t*)accept_op,
+                                  *accept_op->accept_fd, rc);
         }
 
         if (has_lock) {
