@@ -88,9 +88,195 @@ on_return:
     return rc;
 }
 
+/* Header parameter handler for a redirection target, in sip_inv.c */
+void pjsip_inv_process_hparam(pjsip_inv_session *sess,
+                              const pj_str_t *hname,
+                              const pj_str_t *hvalue,
+                              pjsip_tx_data *tdata);
+
+static unsigned count_hdrs(const pjsip_hdr *list)
+{
+    const pjsip_hdr *hdr;
+    unsigned cnt = 0;
+
+    for (hdr = list->next; hdr != list; hdr = hdr->next)
+        ++cnt;
+    return cnt;
+}
+
+/*
+ * Header fields of a target URI that RFC 3261 section 19.1.5 says not to
+ * honor, by full or compact name, and names that aren't a token, must not
+ * reach the first INVITE of a dialog (e.g. from the Refer-To of a call
+ * transfer) nor the request to a redirection target. Other header fields
+ * are kept.
+ */
+static const struct {
+    const char *uri_hdr;        /* As in the target URI */
+    const char *name;           /* Unescaped */
+    const char *value;
+} ignored_hdrs[] = {
+    { "Route=%3Csip:192.0.2.9%3Blr%3E", "Route", "<sip:192.0.2.9;lr>" },
+    { "Record-Route=%3Csip:192.0.2.9%3Blr%3E", "Record-Route",
+      "<sip:192.0.2.9;lr>" },
+    { "v=SIP/2.0/UDP%20192.0.2.9", "v", "SIP/2.0/UDP 192.0.2.9" },
+    { "f=%3Csip:eve%40192.0.2.9%3E", "f", "<sip:eve@192.0.2.9>" },
+    { "t=%3Csip:eve%40192.0.2.9%3E", "t", "<sip:eve@192.0.2.9>" },
+    { "i=injected", "i", "injected" },
+    { "CSeq=1%20INVITE", "CSeq", "1 INVITE" },
+    { "m=%3Csip:192.0.2.9%3E", "m", "<sip:192.0.2.9>" },
+    { "k=injected", "k", "injected" },
+    { "c=text/plain", "c", "text/plain" },
+    { "User-Agent=injected", "User-Agent", "injected" },
+    { "Route%20=%3Csip:192.0.2.9%3Blr%3E", "Route ", "<sip:192.0.2.9;lr>" },
+    { "X%3A%20y%0D%0ARoute=%3Csip:192.0.2.9%3Blr%3E", "X: y\r\nRoute",
+      "<sip:192.0.2.9;lr>" },
+};
+
+static int target_hdr_test(void)
+{
+    const pj_str_t local = pj_str("sip:dlg_core_test@127.0.0.1");
+    const pj_str_t subject = pj_str("Subject");
+    const pj_str_t subject_val = pj_str("hello");
+    const pj_str_t crlf_val = pj_str("hi\r\nRoute: <sip:192.0.2.9;lr>");
+    char buf[640];
+    pj_str_t target;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+    pjsip_hdr *hdr;
+    pj_uint32_t dlg_set_cnt;
+    unsigned i, cnt;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(init_ua_layer(NULL), NULL, return -100);
+
+    pj_ansi_strxcpy(buf, "sip:bob@127.0.0.1", sizeof(buf));
+    for (i = 0; i < PJ_ARRAY_SIZE(ignored_hdrs); ++i) {
+        PJ_TEST_TRUE(pj_ansi_strxcat(buf, i ? "&" : "?", sizeof(buf)) > 0 &&
+                     pj_ansi_strxcat(buf, ignored_hdrs[i].uri_hdr,
+                                     sizeof(buf)) > 0,
+                     NULL, return -101);
+    }
+    PJ_TEST_TRUE(pj_ansi_strxcat(buf, "&Subject=hello", sizeof(buf)) > 0,
+                 NULL, return -102);
+    target = pj_str(buf);
+
+    dlg_set_cnt = pjsip_ua_get_dlg_set_count();
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
+                                         &target, &target, &dlg),
+                    NULL, return -110);
+    /* Without a session, the unlock below destroys the dialog */
+    pjsip_dlg_inc_lock(dlg);
+    for (hdr = dlg->inv_hdr.next; hdr != &dlg->inv_hdr; hdr = hdr->next) {
+        if (pj_stricmp(&hdr->name, &subject) != 0) {
+            PJ_LOG(3,(THIS_FILE, "  \"%.*s\" header taken from the target "
+                      "URI", (int)hdr->name.slen, hdr->name.ptr));
+            rc = -120;
+        }
+    }
+    if (rc == 0) {
+        PJ_TEST_EQ(count_hdrs(&dlg->inv_hdr), 1,
+                   "Subject header not taken from the target URI",
+                   rc = -130);
+    }
+    pjsip_dlg_dec_lock(dlg);
+    PJ_TEST_EQ(pjsip_ua_get_dlg_set_count(), dlg_set_cnt,
+               "the dialog was not destroyed", rc = -140);
+    if (rc != 0)
+        return rc;
+
+    target = pj_str("sip:bob@127.0.0.1");
+    PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt, &pjsip_invite_method,
+                                               &target, &local, &target,
+                                               NULL, NULL, -1, NULL, &tdata),
+                    NULL, return -150);
+    cnt = count_hdrs(&tdata->msg->hdr);
+    for (i = 0; i < PJ_ARRAY_SIZE(ignored_hdrs); ++i) {
+        pj_str_t name = pj_str((char*)ignored_hdrs[i].name);
+        pj_str_t value = pj_str((char*)ignored_hdrs[i].value);
+
+        pjsip_inv_process_hparam(NULL, &name, &value, tdata);
+        if (count_hdrs(&tdata->msg->hdr) != cnt) {
+            PJ_LOG(3,(THIS_FILE, "  \"%s\" header taken from the "
+                      "redirection target", ignored_hdrs[i].name));
+            rc = -160;
+            break;
+        }
+    }
+    if (rc == 0) {
+        pjsip_inv_process_hparam(NULL, &subject, &crlf_val, tdata);
+        PJ_TEST_EQ(count_hdrs(&tdata->msg->hdr), cnt,
+                   "header with a CRLF in its value taken from the "
+                   "redirection target", rc = -165);
+    }
+    if (rc == 0) {
+        pjsip_inv_process_hparam(NULL, &subject, &subject_val, tdata);
+        PJ_TEST_NOT_NULL(pjsip_msg_find_hdr_by_name(tdata->msg, &subject,
+                                                    NULL),
+                         "Subject header not taken from the redirection "
+                         "target", rc = -170);
+    }
+    pjsip_tx_data_dec_ref(tdata);
+
+    return rc;
+}
+
+/*
+ * The header fields of the target URI of a request, except one with a name
+ * that isn't a token or a line break in its value, are added to it.
+ */
+static int request_hdr_test(void)
+{
+    const pj_str_t local = pj_str("sip:dlg_core_test@127.0.0.1");
+    const pj_str_t target = pj_str("sip:bob@127.0.0.1"
+                                   "?Route%20=%3Csip:192.0.2.9%3Blr%3E"
+                                   "&X%3A%20y%0D%0ARoute=%3Csip:192.0.2.9"
+                                   "%3Blr%3E"
+                                   "&Subject=hi%0D%0ARoute:%20%3Csip:"
+                                   "192.0.2.9%3Blr%3E"
+                                   "&Priority=urgent");
+    pjsip_tx_data *tdata;
+    char buf[1500];
+    pj_ssize_t len;
+    int rc = 0;
+
+    buf[0] = '\0';
+    PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt,
+                                               &pjsip_options_method,
+                                               &target, &local, &local,
+                                               NULL, NULL, -1, NULL, &tdata),
+                    NULL, return -200);
+    len = pjsip_msg_print(tdata->msg, buf, sizeof(buf) - 1);
+    PJ_TEST_GT(len, 0, NULL, { rc = -210; goto on_return; });
+    buf[len] = '\0';
+
+    PJ_TEST_EQ(pj_ansi_strstr(buf, "Route"), NULL,
+               "Route header taken from the target URI",
+               { rc = -220; goto on_return; });
+    PJ_TEST_NOT_NULL(pj_ansi_strstr(buf, "\r\nPriority: urgent\r\n"),
+                     "Priority header not taken from the target URI",
+                     rc = -230);
+
+on_return:
+    if (rc != 0)
+        PJ_LOG(3,(THIS_FILE, "  Request:\n%s", buf));
+    pjsip_tx_data_dec_ref(tdata);
+    return rc;
+}
+
 int dlg_core_test(void)
 {
-    return tag_hval_zero_test();
+    int rc;
+
+    rc = tag_hval_zero_test();
+    if (rc != 0)
+        return rc;
+
+    rc = target_hdr_test();
+    if (rc != 0)
+        return rc;
+
+    return request_hdr_test();
 }
 
 /* An external resolver that holds the query until the test answers it */
