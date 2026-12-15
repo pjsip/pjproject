@@ -1281,15 +1281,14 @@
  *
  * Raising this value below 2672 is free: vid_stream.c's video jitter
  * buffer byte size stays flat, since its slot count shrinks by the same
- * factor this macro grows. Above that, the reassembly capacity it derives
- * would drop below one max-size video frame, so vid_stream.c raises its
- * MIN_CHUNKS_PER_FRM floor to compensate once the shrunk capacity would no
- * longer hold a full frame, which pins the count and makes jitter buffer
- * memory scale with this macro from then on. This default (3000) sits
- * just above that free threshold, keeping the added cost to ~15% of a
- * video stream's jitter buffer instead of the 2x an unconstrained 4000
- * would cost. See vid_stream.c's MIN_CHUNKS_PER_FRM comment for the exact
- * capacity margin this leaves.
+ * factor this macro grows. Above that, vid_stream.c's MIN_CHUNKS_PER_FRM
+ * floor pins the slot count, which makes jitter buffer memory scale with
+ * this macro from then on. This default (3000) sits just above that free
+ * threshold, keeping the added cost to ~15% of a video stream's jitter
+ * buffer instead of the 2x an unconstrained 4000 would cost. The array
+ * that reassembles incoming video frames has at least one entry per
+ * jitter buffer slot, so its size never makes vid_stream.c drop packets
+ * of a frame.
  *
  * 3000 also matches pjnath's PJ_TURN_MAX_PKT_LEN default, so it stops
  * pjsua_media.c's ICE TURN transport buffer from being silently lowered
