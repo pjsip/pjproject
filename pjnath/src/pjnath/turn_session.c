@@ -479,7 +479,7 @@ PJ_DEF(pj_status_t) pj_turn_session_shutdown(pj_turn_session *sess)
 }
 
 PJ_DEF(pj_status_t) pj_turn_session_shutdown2(pj_turn_session *sess,
-					      pj_status_t last_err)
+                                              pj_status_t last_err)
 {
     PJ_ASSERT_RETURN(sess, PJ_EINVAL);
 

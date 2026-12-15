@@ -5305,7 +5305,7 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
 
 on_return:
     if (status == PJ_SUCCESS)
-	pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
+        pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
 }
 
 

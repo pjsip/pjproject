@@ -9572,13 +9572,13 @@ PJ_DECL(pj_status_t) pjsua_recorder_create(const pj_str_t *filename,
  * @return           PJ_SUCCESS on success.
  */
 PJ_DECL(pj_status_t) pjsua_tone_detector_create(
-				   void (*cb)(pjmedia_port *port,
-					      void *usr_data,
-					      const pjmedia_tone_detect_event *event),
-				   void *usr_data,
-				   const unsigned *freqs,
-				   unsigned n_freqs,
-				   pjsua_recorder_id *p_id);
+                            void (*cb)(pjmedia_port *port,
+                                       void *usr_data,
+                                       const pjmedia_tone_detect_event *event),
+                            void *usr_data,
+                            const unsigned *freqs,
+                            unsigned n_freqs,
+                            pjsua_recorder_id *p_id);
 
 /**
  * Destroy a tone detector previously created with

@@ -715,7 +715,7 @@ pj_status_t pjsua_aud_channel_update(pjsua_call_media *call_med,
     PJ_UNUSED_ARG(remote_sdp);
 
     PJ_LOG(4,(THIS_FILE,"Audio channel update for index %d for call %d...",
-		                call_med->idx, call_med->call->index));
+              call_med->idx, call_med->call->index));
     pj_log_push_indent();
 
     si->rtcp_sdes_bye_disabled = pjsua_var.media_cfg.no_rtcp_sdes_bye;
@@ -1625,13 +1625,13 @@ PJ_DEF(pj_status_t) pjsua_player_destroy(pjsua_player_id id)
  * Uses the recorder slot table for bookkeeping.
  */
 PJ_DEF(pj_status_t) pjsua_tone_detector_create(
-				   void (*cb)(pjmedia_port *port,
-					      void *usr_data,
-					      const pjmedia_tone_detect_event *event),
-				   void *usr_data,
-				   const unsigned *freqs,
-				   unsigned n_freqs,
-				   pjsua_recorder_id *p_id)
+                            void (*cb)(pjmedia_port *port,
+                                       void *usr_data,
+                                       const pjmedia_tone_detect_event *event),
+                            void *usr_data,
+                            const unsigned *freqs,
+                            unsigned n_freqs,
+                            pjsua_recorder_id *p_id)
 {
     unsigned slot, file_id;
     pj_pool_t *pool = NULL;
@@ -1641,7 +1641,7 @@ PJ_DEF(pj_status_t) pjsua_tone_detector_create(
 
     PJ_ASSERT_RETURN(cb != NULL && freqs != NULL, PJ_EINVAL);
     PJ_ASSERT_RETURN(n_freqs >= 1 && n_freqs <= PJMEDIA_TONE_DETECT_MAX_FREQS,
-		     PJ_EINVAL);
+                     PJ_EINVAL);
 
     PJ_LOG(4,(THIS_FILE, "Creating tone detector.."));
     pj_log_push_indent();
@@ -1649,43 +1649,43 @@ PJ_DEF(pj_status_t) pjsua_tone_detector_create(
     PJSUA_LOCK();
 
     if (pjsua_var.rec_cnt >= PJ_ARRAY_SIZE(pjsua_var.recorder)) {
-	status = PJ_ETOOMANY;
-	goto on_return;
+        status = PJ_ETOOMANY;
+        goto on_return;
     }
 
     for (file_id=0; file_id<PJ_ARRAY_SIZE(pjsua_var.recorder); ++file_id) {
-	if (pjsua_var.recorder[file_id].port == NULL)
-	    break;
+        if (pjsua_var.recorder[file_id].port == NULL)
+            break;
     }
 
     if (file_id == PJ_ARRAY_SIZE(pjsua_var.recorder)) {
-	pj_assert(0);
-	status = PJ_EBUG;
-	goto on_return;
+        pj_assert(0);
+        status = PJ_EBUG;
+        goto on_return;
     }
 
     pool = pjsua_pool_create("tone_det", 1000, 1000);
     if (!pool) {
-	status = PJ_ENOMEM;
-	goto on_return;
+        status = PJ_ENOMEM;
+        goto on_return;
     }
 
     status = pjmedia_tone_detector_port_create(pool,
-					    pjsua_var.media_cfg.clock_rate,
-					    pjsua_var.mconf_cfg.channel_count,
-					    pjsua_var.mconf_cfg.samples_per_frame,
-					    pjsua_var.mconf_cfg.bits_per_sample,
-					    freqs, n_freqs,
-					    &port, cb, usr_data);
+                                        pjsua_var.media_cfg.clock_rate,
+                                        pjsua_var.mconf_cfg.channel_count,
+                                        pjsua_var.mconf_cfg.samples_per_frame,
+                                        pjsua_var.mconf_cfg.bits_per_sample,
+                                        freqs, n_freqs,
+                                        &port, cb, usr_data);
     if (status != PJ_SUCCESS) {
-	pjsua_perror(THIS_FILE, "Unable to create tone detector port", status);
-	goto on_return;
+        pjsua_perror(THIS_FILE, "Unable to create tone detector port", status);
+        goto on_return;
     }
 
     status = pjmedia_conf_add_port(pjsua_var.mconf, pool, port, &port_name, &slot);
     if (status != PJ_SUCCESS) {
-	pjmedia_port_destroy(port);
-	goto on_return;
+        pjmedia_port_destroy(port);
+        goto on_return;
     }
 
     pjsua_var.recorder[file_id].port = port;
