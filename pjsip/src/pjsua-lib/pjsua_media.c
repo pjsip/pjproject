@@ -2189,9 +2189,23 @@ pj_status_t pjsua_call_media_init(pjsua_call_media *call_med,
 {
     pj_status_t status = PJ_SUCCESS;
 
+#if defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)
+    /* A media line re-offered as video keeps its transport, so set the
+     * default video devices here (a new transport does it below).
+     */
+    if (type == PJMEDIA_TYPE_VIDEO && call_med->type != PJMEDIA_TYPE_VIDEO &&
+        call_med->tp)
+    {
+        status = pjsua_vid_channel_init(call_med);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
+#endif
+
     /*
      * Note: this function may be called when the media already exists
-     * (e.g. in reinvites, updates, etc.)
+     * (e.g. in reinvites, updates, etc.). The stream of a previous type,
+     * if any, is stopped later by the media update.
      */
     call_med->type = type;
 
@@ -3543,8 +3557,14 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
 
     pj_log_push_indent();
 
+    /* A re-offer may have changed the slot's media type (see
+     * pjsua_call_media_init()) while the stream of the previous type is
+     * still running, so stop any stream the slot has, whatever its type.
+     */
     call_med->prev_type = call_med->type;
-    if (call_med->type == PJMEDIA_TYPE_AUDIO) {
+    if (call_med->type == PJMEDIA_TYPE_AUDIO || call_med->strm.a.stream ||
+        call_med->strm.a.conf_slot != PJSUA_INVALID_ID)
+    {
         /* Pass the preserve-slot request via a transient flag rather than a
          * new argument, so the alternate audio backend (alt_pjsua_aud.c) keeps
          * the same pjsua_aud_stop_stream() signature. */
@@ -3553,11 +3573,11 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
     }
 
 #if PJMEDIA_HAS_VIDEO
-    else if (call_med->type == PJMEDIA_TYPE_VIDEO) {
+    if (call_med->type == PJMEDIA_TYPE_VIDEO || call_med->strm.v.stream) {
         pjsua_vid_stop_stream(call_med);
     }
 #endif
-    else if (call_med->type == PJMEDIA_TYPE_TEXT) {
+    if (call_med->type == PJMEDIA_TYPE_TEXT || call_med->strm.t.stream) {
         pjsua_txt_stop_stream(call_med);
     }
 
@@ -3586,21 +3606,15 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
         prov_med->prev_local_addr = call_med->prev_local_addr;
         prov_med->prev_rem_addr   = call_med->prev_rem_addr;
 
-        /* Stream */
-        if (call_med->type == PJMEDIA_TYPE_AUDIO) {
-            prov_med->strm.a.conf_slot = call_med->strm.a.conf_slot;
-            prov_med->strm.a.stream    = call_med->strm.a.stream;
-        }
+        /* Streams, of every type, as any of them may have been stopped */
+        prov_med->strm.a.conf_slot  = call_med->strm.a.conf_slot;
+        prov_med->strm.a.stream     = call_med->strm.a.stream;
 #if PJMEDIA_HAS_VIDEO
-        else if (call_med->type == PJMEDIA_TYPE_VIDEO) {
-            prov_med->strm.v.cap_win_id = call_med->strm.v.cap_win_id;
-            prov_med->strm.v.rdr_win_id = call_med->strm.v.rdr_win_id;
-            prov_med->strm.v.stream     = call_med->strm.v.stream;
-        }
+        prov_med->strm.v.cap_win_id = call_med->strm.v.cap_win_id;
+        prov_med->strm.v.rdr_win_id = call_med->strm.v.rdr_win_id;
+        prov_med->strm.v.stream     = call_med->strm.v.stream;
 #endif
-        else if (call_med->type == PJMEDIA_TYPE_TEXT) {
-            prov_med->strm.t.stream     = call_med->strm.t.stream;
-        }
+        prov_med->strm.t.stream     = call_med->strm.t.stream;
     }
 
     pj_log_pop_indent();
@@ -4057,9 +4071,16 @@ static pj_bool_t is_media_changed(const pjsua_call *call,
     if (med_idx >= call->med_cnt)
         return PJ_TRUE;
 
-    /* Compare media type */
-    if (call_med->type != new_si_->type)
+    /* Compare media type. The slot may already have the new type (see
+     * pjsua_call_media_init()), so also check for a stream of another type.
+     */
+    if (call_med->type != new_si_->type ||
+        (call_med->strm.a.stream && new_si_->type != PJMEDIA_TYPE_AUDIO) ||
+        (call_med->strm.v.stream && new_si_->type != PJMEDIA_TYPE_VIDEO) ||
+        (call_med->strm.t.stream && new_si_->type != PJMEDIA_TYPE_TEXT))
+    {
         return PJ_TRUE;
+    }
 
     /* Audio update checks */
     if (call_med->type == PJMEDIA_TYPE_AUDIO) {

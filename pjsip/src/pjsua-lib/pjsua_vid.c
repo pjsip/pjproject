@@ -1474,7 +1474,7 @@ void pjsua_vid_stop_stream(pjsua_call_media *call_med)
     pjmedia_vid_stream_info prev_vid_si;
     unsigned num_locks = 0;
 
-    pj_assert(call_med->type == PJMEDIA_TYPE_VIDEO);
+    pj_assert(call_med->type == PJMEDIA_TYPE_VIDEO || strm);
 
     if (!strm)
         return;
