@@ -298,13 +298,13 @@ static int tel_uri_cmp( pjsip_uri_context_e context,
     } else if (url2->context.slen)
         return -1;
 
-    /* Compare extension. */
-    if (url1->ext_param.slen) {
-        result = pjsip_tel_nb_cmp(&url1->ext_param, &url2->ext_param);
-        if (result != 0)
-            return result;
-    } else if (url2->ext_param.slen)
-        return -1;
+    /* Compare extension. pjsip_tel_nb_cmp() is called unconditionally, so
+     * that an extension holding visual separators only, e.g. ';ext=-',
+     * equals an absent one in either order.
+     */
+    result = pjsip_tel_nb_cmp(&url1->ext_param, &url2->ext_param);
+    if (result != 0)
+        return result;
 
     /* Compare isub bytes by bytes. */
     if (url1->isub_param.slen) {

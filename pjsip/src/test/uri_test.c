@@ -971,10 +971,13 @@ static struct uri_cmp_test
      * present in the other one too.
      */
     { "sip:user@example.com", "sip:user@example.com?Subject=hi" },
+    { "sip:user@example.com?Subject=hi", "sip:user@example.com?Subject=ho" },
 
     /* RFC 3966 section 4: 'ext' and 'isub' take part in the comparison. */
     { "tel:+15551234", "tel:+15551234;ext=99" },
-    { "tel:+15551234", "tel:+15551234;isub=99" }
+    { "tel:+15551234;ext=99", "tel:+15551234;ext=98" },
+    { "tel:+15551234", "tel:+15551234;isub=99" },
+    { "tel:+15551234;isub=99", "tel:+15551234;isub=98" }
 };
 
 
