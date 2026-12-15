@@ -130,8 +130,8 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
                              pj_size_t len, pj_size_t *remainder);
 static pj_status_t send_raw(pj_websock *ws, const void *data,
                             pj_ssize_t len);
-static pj_status_t send_raw_ctl(pj_websock *ws, const void *data,
-                                pj_ssize_t len);
+static pj_status_t send_raw_ctl(pj_websock *ws, pj_websock_opcode opcode,
+                                const void *payload, pj_size_t payload_len);
 static pj_status_t send_close_frame(pj_websock *ws,
                                     pj_uint16_t status_code,
                                     const pj_str_t *reason);
@@ -546,15 +546,20 @@ static pj_status_t send_raw(pj_websock *ws, const void *data,
  * even when a user data send is in flight.
  * Caller MUST hold ws->grp_lock.
  */
-static pj_status_t send_raw_ctl(pj_websock *ws, const void *data,
-                                pj_ssize_t len)
+static pj_status_t send_raw_ctl(pj_websock *ws, pj_websock_opcode opcode,
+                                const void *payload, pj_size_t payload_len)
 {
+    const void *data = ws->ctl_buf;
+    pj_ssize_t len;
     pj_status_t status;
 
     if (ws->ctl_send_pending) {
         PJ_LOG(4, (THIS_FILE, "Control send still pending, returning EBUSY"));
         return PJ_EBUSY;
     }
+
+    len = (pj_ssize_t)encode_frame(ws->ctl_buf, opcode, PJ_TRUE,
+                                   payload, payload_len);
 
 #if PJ_HAS_SSL_SOCK
     if (ws->is_ssl && ws->ssl_sock) {
@@ -618,7 +623,14 @@ static pj_bool_t ssl_on_data_read(pj_ssl_sock_t *ssock, void *data,
 {
     pj_websock *ws = (pj_websock*)pj_ssl_sock_get_user_data(ssock);
     on_transport_data(ws, data, size, status, remainder);
-    return (ws->destroying) ? PJ_FALSE : PJ_TRUE;
+
+    /* Stop reading once destroyed or replaced by a reconnect */
+    if (ws->ssl_sock != ssock)
+        return PJ_FALSE;
+
+    /* Same once closed, but on error let the SSL socket reset itself */
+    return (status == PJ_SUCCESS && ws->state == PJ_WEBSOCK_STATE_CLOSED) ?
+           PJ_FALSE : PJ_TRUE;
 }
 
 static pj_bool_t ssl_on_data_sent(pj_ssl_sock_t *ssock,
@@ -653,7 +665,10 @@ static pj_bool_t asock_on_data_read(pj_activesock_t *asock, void *data,
 {
     pj_websock *ws = (pj_websock*)pj_activesock_get_user_data(asock);
     on_transport_data(ws, data, size, status, remainder);
-    return (ws->destroying) ? PJ_FALSE : PJ_TRUE;
+
+    /* Stop reading once closed, destroyed, or replaced by a reconnect */
+    return (ws->state == PJ_WEBSOCK_STATE_CLOSED || ws->asock != asock) ?
+           PJ_FALSE : PJ_TRUE;
 }
 
 static pj_bool_t asock_on_data_sent(pj_activesock_t *asock,
@@ -1122,7 +1137,6 @@ static pj_status_t send_close_frame(pj_websock *ws,
 {
     pj_uint8_t payload[125];
     pj_size_t plen = 0;
-    pj_size_t frame_len;
 
     /* Encode close payload: 2-byte status code + reason */
     payload[0] = (pj_uint8_t)((status_code >> 8) & 0xFF);
@@ -1137,22 +1151,16 @@ static pj_status_t send_close_frame(pj_websock *ws,
         plen += rlen;
     }
 
-    frame_len = encode_frame(ws->ctl_buf, PJ_WEBSOCK_OP_CLOSE, PJ_TRUE,
-                             payload, plen);
-    return send_raw_ctl(ws, ws->ctl_buf, (pj_ssize_t)frame_len);
+    return send_raw_ctl(ws, PJ_WEBSOCK_OP_CLOSE, payload, plen);
 }
 
 static pj_status_t send_pong(pj_websock *ws, const void *data,
                              pj_size_t len)
 {
-    pj_size_t frame_len;
-
     if (len > 125)
         len = 125;
 
-    frame_len = encode_frame(ws->ctl_buf, PJ_WEBSOCK_OP_PONG, PJ_TRUE,
-                             data, len);
-    return send_raw_ctl(ws, ws->ctl_buf, (pj_ssize_t)frame_len);
+    return send_raw_ctl(ws, PJ_WEBSOCK_OP_PONG, data, len);
 }
 
 
@@ -1162,7 +1170,6 @@ static pj_status_t send_pong(pj_websock *ws, const void *data,
 static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te)
 {
     pj_websock *ws = (pj_websock*)te->user_data;
-    pj_size_t frame_len;
     pj_time_val delay;
 
     PJ_UNUSED_ARG(th);
@@ -1176,9 +1183,7 @@ static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te)
 
     PJ_LOG(5, (THIS_FILE, "Sending PING"));
 
-    frame_len = encode_frame(ws->ctl_buf, PJ_WEBSOCK_OP_PING, PJ_TRUE,
-                             NULL, 0);
-    send_raw_ctl(ws, ws->ctl_buf, (pj_ssize_t)frame_len);
+    send_raw_ctl(ws, PJ_WEBSOCK_OP_PING, NULL, 0);
 
     /* Reschedule */
     delay.sec = ws->ping_interval;
@@ -1302,7 +1307,13 @@ PJ_DEF(pj_status_t) pj_websock_connect(
     PJ_ASSERT_RETURN(ws && url, PJ_EINVAL);
     PJ_ASSERT_RETURN(ws->state == PJ_WEBSOCK_STATE_CLOSED, PJ_EINVALIDOP);
 
+    /* Close the socket of the previous connection, if any */
+    pj_grp_lock_acquire(ws->grp_lock);
+    close_transport(ws);
+    pj_grp_lock_release(ws->grp_lock);
+
     ws->state = PJ_WEBSOCK_STATE_CONNECTING;
+    ws->rx_partial = PJ_FALSE;
     ws->handshake_done = PJ_FALSE;
     ws->frag_len = 0;
     ws->send_pending = PJ_FALSE;
@@ -1486,7 +1497,6 @@ PJ_DEF(pj_status_t) pj_websock_send(pj_websock *ws,
     pj_size_t max_payload;
 
     PJ_ASSERT_RETURN(ws, PJ_EINVAL);
-    PJ_ASSERT_RETURN(ws->state == PJ_WEBSOCK_STATE_OPEN, PJ_EINVALIDOP);
 
     /* Check that payload fits in tx buffer (header overhead is at most 14) */
     max_payload = ws->tx_buf_size - MAX_FRAME_HDR_LEN;
@@ -1497,6 +1507,18 @@ PJ_DEF(pj_status_t) pj_websock_send(pj_websock *ws,
     }
 
     pj_grp_lock_acquire(ws->grp_lock);
+
+    /* Not an assertion: the peer or another thread may close it anytime */
+    if (ws->state != PJ_WEBSOCK_STATE_OPEN) {
+        pj_grp_lock_release(ws->grp_lock);
+        return PJ_EINVALIDOP;
+    }
+
+    /* The previous frame is still being sent from tx_buf */
+    if (ws->send_pending) {
+        pj_grp_lock_release(ws->grp_lock);
+        return PJ_EBUSY;
+    }
 
     frame_len = encode_frame(ws->tx_buf, opcode, PJ_TRUE, data, len);
 

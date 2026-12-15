@@ -274,7 +274,8 @@ PJ_DECL(pj_status_t) pj_websock_connect(
  * @param data      Pointer to the payload data.
  * @param len       Length of the payload data.
  *
- * @return          PJ_SUCCESS on success, or the appropriate error code.
+ * @return          PJ_SUCCESS on success, PJ_EINVALIDOP if the WebSocket
+ *                  is not open, or the appropriate error code.
  */
 PJ_DECL(pj_status_t) pj_websock_send(pj_websock *ws,
                                      pj_websock_opcode opcode,
