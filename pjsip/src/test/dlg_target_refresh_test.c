@@ -58,6 +58,9 @@
  * mismatch. A forged ACK with a spoofed CSeq method reaches the
  * target-refresh block directly, where dlg_target_refresh_allowed() is
  * still applied as a fallback (ignore, since ACK can't be answered).
+ *
+ * Case 6 checks that the header fields of a Contact are not kept in the
+ * remote target.
  */
 
 static char contact_buf[80];
@@ -141,6 +144,11 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
         PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, 200, NULL,
                                                   &tdata),
                         NULL, { pj_assert(0); return PJ_FALSE; });
+        /* Don't retransmit the 200, as nothing here stops that on the ACK:
+         * its Contact would set the UAC's target again (Case 6).
+         */
+        pjsip_rdata_get_tsx(rdata)->handle_200resp = 0;
+
         PJ_TEST_SUCCESS(pjsip_dlg_send_response(dlg, pjsip_rdata_get_tsx(rdata),
                                                 tdata),
                         NULL, { pj_assert(0); return PJ_FALSE; });
@@ -615,6 +623,40 @@ int dlg_target_refresh_test(void)
               "secure dialog target was downgraded by a non-SIPS Contact "
               "in a forged ACK (request-line ACK, CSeq method INVITE)",
               { rc = -150; goto on_return; });
+
+    /*
+     * Case 6: the header fields of a Contact are not kept in the remote
+     * target, whose requests would get them (RFC 3261 Table 1), from a
+     * target refresh request and from a 2xx response.
+     */
+    dlg_tr_test.uas_dlg->secure = PJ_FALSE;
+    uac_dlg->secure = PJ_FALSE;
+    dlg_tr_test.uas_response_contact = NULL;
+    /* Past the CSeq of the forged ACK of Case 5, taken by the UAS dialog */
+    uac_dlg->local.cseq = 100000;
+
+    PJ_TEST_SUCCESS(send_update_with_contact(uac_dlg,
+                        "<sip:mia@127.0.0.1:44458"
+                        "?Route=%3Csip:192.0.2.8%3Blr%3E>"),
+                    NULL, { rc = -160; goto on_return; });
+    flush_events(500);
+    target_after = print_target(dlg_tr_test.uas_dlg, legit_buf,
+                                sizeof(legit_buf));
+    PJ_TEST_EQ(pj_strcmp2(&target_after, "<sip:mia@127.0.0.1:44458>"), 0,
+              "the header fields of a target refresh request's Contact "
+              "were kept in the target",
+              { rc = -161; goto on_return; });
+
+    dlg_tr_test.uas_response_contact =
+        "<sip:ned@127.0.0.1:44459?Route=%3Csip:192.0.2.8%3Blr%3E>";
+    PJ_TEST_SUCCESS(send_update_with_contact(uac_dlg, contact_buf),
+                    NULL, { rc = -162; goto on_return; });
+    flush_events(500);
+    target_after = print_target(uac_dlg, legit_buf, sizeof(legit_buf));
+    PJ_TEST_EQ(pj_strcmp2(&target_after, "<sip:ned@127.0.0.1:44459>"), 0,
+              "the header fields of a 2xx response's Contact were kept in "
+              "the target",
+              { rc = -163; goto on_return; });
 
 on_return:
     pjsip_dlg_dec_session(uac_dlg, &mod_dlg_tr_test);

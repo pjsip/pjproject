@@ -25,6 +25,7 @@
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_event.h>
 #include <pjsip/sip_multipart.h>
+#include <pjsip/sip_parser.h>
 #include <pjsip/sip_transaction.h>
 #include <pjmedia/sdp.h>
 #include <pjmedia/sdp_neg.h>
@@ -3805,15 +3806,38 @@ void pjsip_inv_process_hparam(pjsip_inv_session *sess,
         PJSIP_H_CALL_INFO_UNIMP
     };
 
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t j;
     unsigned i;
     pjsip_hdr *hdr;
 
     PJ_UNUSED_ARG(sess);
     PJ_UNUSED_ARG(verify_hdrs);
 
+    /* The header is added as is, so the name must be a token and the value
+     * must not break the line.
+     */
+    for (j = 0; j < hname->slen; ++j) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC, (pj_uint8_t)hname->ptr[j]))
+            break;
+    }
+    if (hname->slen <= 0 || j < hname->slen ||
+        (hvalue->slen > 0 &&
+         (pj_memchr(hvalue->ptr, '\r', hvalue->slen) ||
+          pj_memchr(hvalue->ptr, '\n', hvalue->slen) ||
+          pj_memchr(hvalue->ptr, '\0', hvalue->slen))))
+    {
+        PJ_LOG(4, (THIS_FILE, "Invalid redirection header ignored"));
+        return;
+    }
+
     /* Check if we should reject/ignore the header. */
     for (i = 0; i < PJ_ARRAY_SIZE(ignored_hdrs); i++) {
-        if (!pj_stricmp2(hname, pjsip_hdr_names[ignored_hdrs[i]].name)) {
+        const pjsip_hdr_name_info_t *info = &pjsip_hdr_names[ignored_hdrs[i]];
+
+        if (!pj_stricmp2(hname, info->name) ||
+            (info->sname && !pj_stricmp2(hname, info->sname)))
+        {
             PJ_LOG(4, (THIS_FILE, "Redirection header %.*s ignored",
                                   (int)hname->slen,
                                   hname->ptr));
