@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024-2025 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -121,7 +121,7 @@ void pjsua_txt_stop_stream(pjsua_call_media *call_med)
     pjmedia_rtcp_stat stat;
     pjmedia_txt_stream_info prev_txt_si;
 
-    pj_assert(call_med->type == PJMEDIA_TYPE_TEXT);
+    pj_assert(call_med->type == PJMEDIA_TYPE_TEXT || strm);
 
     if (!strm)
         return;
