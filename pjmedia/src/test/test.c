@@ -128,6 +128,9 @@ int test_main(int argc, char *argv[])
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, audio_stream_test, PJ_TEST_EXCLUSIVE);
 #endif
+#if HAS_AI_PORT_TEST
+    UT_ADD_TEST(&test_app.ut_app, ai_port_test, 0);
+#endif
 #if HAS_TRANSPORT_SRTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, transport_srtp_test, PJ_TEST_EXCLUSIVE);
