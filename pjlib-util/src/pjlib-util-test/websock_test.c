@@ -45,6 +45,13 @@ static struct echo_server_t
     pj_thread_t    *thread;
     pj_bool_t       quit;
     pj_pool_t      *pool;
+    pj_bool_t       close_first;  /* Send Close before echoing data frames */
+    pj_bool_t       check_only;   /* Check the frames instead of echoing: all
+                                   * payload bytes must be the same */
+    volatile pj_bool_t hold;      /* Stop reading */
+    volatile pj_bool_t send_pings;/* Send two pings while on hold */
+    volatile unsigned checked_cnt;/* Number of data frames checked */
+    volatile unsigned bad_cnt;    /* Number of corrupted frames */
     pj_bool_t       send_masked;  /* Send masked frames (protocol violation) */
 } g_server;
 
@@ -212,6 +219,23 @@ static int server_thread(void *p)
         handshake_done = PJ_FALSE;
 
         while (!srv->quit) {
+            while (srv->hold && !srv->quit) {
+                if (srv->send_pings) {
+                    pj_size_t ping_len;
+                    pj_ssize_t slen;
+
+                    ping_len = server_encode_frame(out_buf, 0x9,
+                                                   (pj_uint8_t*)"aaaa", 4);
+                    ping_len += server_encode_frame(out_buf + ping_len, 0x9,
+                                                    (pj_uint8_t*)"bbbbbbbb",
+                                                    8);
+                    slen = (pj_ssize_t)ping_len;
+                    pj_sock_send(csock, out_buf, &slen, 0);
+                    srv->send_pings = PJ_FALSE;
+                }
+                pj_thread_sleep(10);
+            }
+
             timeout.sec = 5;
             timeout.msec = 0;
             PJ_FD_ZERO(&rset);
@@ -262,7 +286,18 @@ static int server_thread(void *p)
                 if (consumed == 0)
                     break; /* incomplete frame */
 
-                if (opcode == 0x8) {
+                if (srv->check_only && opcode != 0x8) {
+                    pj_size_t i;
+
+                    for (i = 1; i < plen; ++i) {
+                        if (frame_payload[i] != frame_payload[0])
+                            break;
+                    }
+                    if (i < plen)
+                        srv->bad_cnt++;
+                    if (opcode == PJ_WEBSOCK_OP_BIN)
+                        srv->checked_cnt++;
+                } else if (opcode == 0x8) {
                     /* Close frame: echo it back and disconnect */
                     out_len = server_encode_frame(out_buf, 0x8,
                                                   frame_payload, plen);
@@ -277,6 +312,15 @@ static int server_thread(void *p)
                     pj_sock_send(csock, out_buf, &slen, 0);
                 } else {
                     /* Text/Binary: echo back */
+                    if (srv->close_first) {
+                        out_len = server_encode_frame(out_buf, 0x8,
+                                                      (pj_uint8_t*)"\x03\xe8",
+                                                      2);
+                        slen = (pj_ssize_t)out_len;
+                        pj_sock_send(csock, out_buf, &slen, 0);
+                        /* The echo must arrive in a later read */
+                        pj_thread_sleep(100);
+                    }
                     out_len = server_encode_frame(out_buf, opcode,
                                                   frame_payload, plen);
                     slen = (pj_ssize_t)out_len;
@@ -381,8 +425,11 @@ typedef struct test_state_t
     /* Results */
     pj_status_t             connect_status;
     pj_bool_t               connected;
+    unsigned                connect_err_cnt;
     pj_bool_t               closed;
+    unsigned                close_cnt;
     pj_uint16_t             close_code;
+    const pj_str_t         *reconnect_url;  /* Reconnect in on_close */
 
     unsigned                rx_count;
     pj_websock_opcode       rx_opcode[MAX_RX_MSGS];
@@ -421,6 +468,27 @@ static void poll_events(test_state_t *st, unsigned timeout_ms)
     poll_events_ex(st, timeout_ms, PJ_FALSE);
 }
 
+/* Poll for the specified time and return the number of ioqueue events */
+static unsigned count_events(test_state_t *st, unsigned timeout_ms)
+{
+    pj_time_val end, now, poll_delay;
+    unsigned count = 0;
+
+    pj_gettimeofday(&end);
+    end.msec += timeout_ms;
+    pj_time_val_normalize(&end);
+
+    do {
+        poll_delay.sec = 0;
+        poll_delay.msec = 10;
+        if (pj_ioqueue_poll(st->ioq, &poll_delay) > 0)
+            ++count;
+        pj_gettimeofday(&now);
+    } while (PJ_TIME_VAL_LT(now, end));
+
+    return count;
+}
+
 /* ======== Callbacks ======== */
 
 static void on_connect(pj_websock *ws, pj_status_t status)
@@ -428,6 +496,8 @@ static void on_connect(pj_websock *ws, pj_status_t status)
     test_state_t *st = (test_state_t*)pj_websock_get_user_data(ws);
     st->connect_status = status;
     st->connected = (status == PJ_SUCCESS);
+    if (status != PJ_SUCCESS)
+        st->connect_err_cnt++;
     PJ_LOG(4, (THIS_FILE, "on_connect: status=%d", status));
 }
 
@@ -453,9 +523,18 @@ static void on_close(pj_websock *ws, pj_uint16_t status_code,
     test_state_t *st = (test_state_t*)pj_websock_get_user_data(ws);
     PJ_UNUSED_ARG(reason);
     st->closed = PJ_TRUE;
+    st->close_cnt++;
     st->close_code = status_code;
     st->done = PJ_TRUE;
     PJ_LOG(4, (THIS_FILE, "on_close: code=%d", status_code));
+
+    if (st->reconnect_url) {
+        const pj_str_t *url = st->reconnect_url;
+
+        st->reconnect_url = NULL;
+        st->connected = PJ_FALSE;
+        pj_websock_connect(ws, url, NULL);
+    }
 }
 
 
@@ -778,6 +857,12 @@ static int test_close(void)
         teardown_test_state(&st); return -530;
     });
 
+    /* Sending while closing must fail without asserting */
+    status = pj_websock_send(st.ws, PJ_WEBSOCK_OP_TEXT, "x", 1);
+    PJ_TEST_EQ(status, PJ_EINVALIDOP, "Send while closing", {
+        teardown_test_state(&st); return -535;
+    });
+
     poll_events(&st, 2000);
 
     PJ_TEST_TRUE(st.closed, "Close callback not received", {
@@ -791,8 +876,225 @@ static int test_close(void)
         teardown_test_state(&st); return -560;
     });
 
+    status = pj_websock_send(st.ws, PJ_WEBSOCK_OP_TEXT, "x", 1);
+    PJ_TEST_EQ(status, PJ_EINVALIDOP, "Send after close", {
+        teardown_test_state(&st); return -570;
+    });
+
+    /* The server disconnects now, this must not keep the ioqueue busy */
+    PJ_TEST_LT(count_events(&st, 300), 10U, "Busy loop after close", {
+        teardown_test_state(&st); return -580;
+    });
+
     teardown_test_state(&st);
     return 0;
+}
+
+
+/* ======== Test: nothing is delivered after the peer's Close ======== */
+static int test_rx_after_close(void)
+{
+    test_state_t st;
+    pj_str_t url;
+    char url_buf[64];
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  test_rx_after_close"));
+
+    PJ_TEST_SUCCESS(setup_test_state(&st), NULL, return -900);
+
+    pj_ansi_snprintf(url_buf, sizeof(url_buf),
+                     "ws://127.0.0.1:%d/rxclose", g_server.port);
+    pj_cstr(&url, url_buf);
+
+    status = pj_websock_connect(st.ws, &url, NULL);
+    PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING, NULL, {
+        teardown_test_state(&st); return -910;
+    });
+
+    poll_events_ex(&st, 2000, PJ_TRUE);
+    PJ_TEST_TRUE(st.connected, "WebSocket connect failed", {
+        teardown_test_state(&st); return -920;
+    });
+
+    g_server.close_first = PJ_TRUE;
+    status = pj_websock_send(st.ws, PJ_WEBSOCK_OP_TEXT, "hello", 5);
+    PJ_TEST_SUCCESS(status, NULL, {
+        g_server.close_first = PJ_FALSE;
+        teardown_test_state(&st); return -930;
+    });
+
+    poll_events(&st, 2000);
+    count_events(&st, 500);
+    g_server.close_first = PJ_FALSE;
+
+    PJ_TEST_EQ(st.close_cnt, 1U, NULL, {
+        teardown_test_state(&st); return -940;
+    });
+    PJ_TEST_EQ(st.rx_count, 0U, "Frame delivered after Close", {
+        teardown_test_state(&st); return -950;
+    });
+
+    teardown_test_state(&st);
+    return 0;
+}
+
+
+/* ======== Test: reconnect, also from the on_close callback ======== */
+static int test_reconnect(pj_bool_t in_callback)
+{
+    test_state_t st;
+    pj_str_t url;
+    char url_buf[64];
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  test_reconnect (in_callback=%d)", in_callback));
+
+    PJ_TEST_SUCCESS(setup_test_state(&st), NULL, return -1000);
+
+    pj_ansi_snprintf(url_buf, sizeof(url_buf),
+                     "ws://127.0.0.1:%d/reconnect", g_server.port);
+    pj_cstr(&url, url_buf);
+
+    status = pj_websock_connect(st.ws, &url, NULL);
+    PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING, NULL, {
+        teardown_test_state(&st); return -1010;
+    });
+
+    poll_events_ex(&st, 2000, PJ_TRUE);
+    PJ_TEST_TRUE(st.connected, "WebSocket connect failed", {
+        teardown_test_state(&st); return -1020;
+    });
+
+    if (in_callback)
+        st.reconnect_url = &url;
+
+    PJ_TEST_SUCCESS(pj_websock_close(st.ws, 1000, NULL), NULL, {
+        teardown_test_state(&st); return -1030;
+    });
+    poll_events(&st, 2000);
+    PJ_TEST_TRUE(st.closed, "Close callback not received", {
+        teardown_test_state(&st); return -1040;
+    });
+
+    st.done = PJ_FALSE;
+    if (!in_callback) {
+        /* Let the server's disconnection arrive first */
+        count_events(&st, 200);
+        st.connected = PJ_FALSE;
+        status = pj_websock_connect(st.ws, &url, NULL);
+        PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING, NULL, {
+            teardown_test_state(&st); return -1050;
+        });
+    }
+
+    poll_events_ex(&st, 2000, PJ_TRUE);
+    PJ_TEST_TRUE(st.connected, "Reconnect failed", {
+        teardown_test_state(&st); return -1060;
+    });
+
+    /* The old connection must not affect the new one */
+    count_events(&st, 200);
+    PJ_TEST_EQ(st.connect_err_cnt, 0U, NULL, {
+        teardown_test_state(&st); return -1065;
+    });
+    PJ_TEST_EQ(st.close_cnt, 1U, NULL, {
+        teardown_test_state(&st); return -1070;
+    });
+    status = pj_websock_send(st.ws, PJ_WEBSOCK_OP_TEXT, "hello", 5);
+    PJ_TEST_SUCCESS(status, NULL, {
+        teardown_test_state(&st); return -1080;
+    });
+    count_events(&st, 500);
+    PJ_TEST_EQ(st.rx_count, 1U, "No echo after reconnect", {
+        teardown_test_state(&st); return -1090;
+    });
+
+    teardown_test_state(&st);
+    return 0;
+}
+
+
+/* ======== Test: a busy send must not corrupt the frame in flight ======== */
+static int test_send_busy(void)
+{
+    enum { FRAME_SIZE = 4000, MAX_FRAMES = 5000 };
+    test_state_t st;
+    pj_str_t url;
+    char url_buf[64];
+    pj_uint8_t *buf;
+    unsigned i, sent = 0;
+    pj_status_t status = PJ_SUCCESS;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_send_busy"));
+
+    PJ_TEST_SUCCESS(setup_test_state(&st), NULL, return -1100);
+    buf = (pj_uint8_t*)pj_pool_alloc(st.pool, FRAME_SIZE);
+
+    pj_ansi_snprintf(url_buf, sizeof(url_buf),
+                     "ws://127.0.0.1:%d/busy", g_server.port);
+    pj_cstr(&url, url_buf);
+
+    status = pj_websock_connect(st.ws, &url, NULL);
+    PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING, NULL, {
+        teardown_test_state(&st); return -1110;
+    });
+
+    poll_events_ex(&st, 2000, PJ_TRUE);
+    PJ_TEST_TRUE(st.connected, "WebSocket connect failed", {
+        teardown_test_state(&st); return -1120;
+    });
+
+    g_server.checked_cnt = g_server.bad_cnt = 0;
+    g_server.check_only = PJ_TRUE;
+    g_server.hold = PJ_TRUE;
+
+    /* Fill the socket buffers until a frame is left pending */
+    for (i = 0; i < MAX_FRAMES; ++i) {
+        pj_memset(buf, 'A' + (i % 26), FRAME_SIZE);
+        status = pj_websock_send(st.ws, PJ_WEBSOCK_OP_BIN, buf, FRAME_SIZE);
+        if (status != PJ_SUCCESS)
+            break;
+        ++sent;
+    }
+
+    if (status == PJ_SUCCESS) {
+        PJ_LOG(3, (THIS_FILE, "    skipped, send is never pending"));
+    } else {
+        PJ_TEST_EQ(status, PJ_EBUSY, NULL, { rc = -1130; goto on_return; });
+
+        /* The same for control frames: only the first pong can be queued */
+        g_server.send_pings = PJ_TRUE;
+        count_events(&st, 300);
+    }
+
+    g_server.hold = PJ_FALSE;
+    for (i = 0; i < 100 && g_server.checked_cnt < sent; ++i)
+        count_events(&st, 100);
+
+    PJ_TEST_EQ(g_server.checked_cnt, sent, "Frames lost",
+               { rc = -1140; goto on_return; });
+
+    /* Data sent after the stall, also follows the pong */
+    PJ_TEST_SUCCESS(pj_websock_send(st.ws, PJ_WEBSOCK_OP_BIN, buf,
+                                    FRAME_SIZE), NULL,
+                    { rc = -1150; goto on_return; });
+    ++sent;
+    for (i = 0; i < 50 && g_server.checked_cnt < sent; ++i)
+        count_events(&st, 100);
+
+    PJ_TEST_EQ(g_server.checked_cnt, sent, "Frame lost after the stall",
+               { rc = -1160; goto on_return; });
+    PJ_TEST_EQ(g_server.bad_cnt, 0U, "Corrupted frame",
+               { rc = -1170; goto on_return; });
+
+on_return:
+    g_server.hold = PJ_FALSE;
+    g_server.check_only = PJ_FALSE;
+    g_server.send_pings = PJ_FALSE;
+    teardown_test_state(&st);
+    return rc;
 }
 
 
@@ -998,6 +1300,18 @@ int websock_test(void)
     if (rc) goto on_return;
 
     rc = test_close();
+    if (rc) goto on_return;
+
+    rc = test_rx_after_close();
+    if (rc) goto on_return;
+
+    rc = test_reconnect(PJ_FALSE);
+    if (rc) goto on_return;
+
+    rc = test_reconnect(PJ_TRUE);
+    if (rc) goto on_return;
+
+    rc = test_send_busy();
     if (rc) goto on_return;
 
     rc = test_masked_frame_rejected();
