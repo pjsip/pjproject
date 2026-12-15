@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -18,8 +18,11 @@
  */
 #include <pj/unicode.h>
 #include <pj/assert.h>
+#include <pj/errno.h>
+#include <pj/math.h>
 #include <pj/string.h>
 #include <windows.h>
+#include <limits.h>
 
 
 PJ_DEF(wchar_t*) pj_ansi_to_unicode(const char *s, int len,
@@ -55,5 +58,72 @@ PJ_DEF(char*) pj_unicode_to_ansi( const wchar_t *wstr, pj_ssize_t len,
     }
 
     return buf;
+}
+
+
+PJ_DEF(pj_status_t) pj_unicode_to_ansi2(const wchar_t *wstr, pj_ssize_t len,
+                                        char *buf, pj_size_t buf_size,
+                                        const pj_unicode_conv_param *prm,
+                                        pj_size_t *out_len)
+{
+    pj_unicode_conv_param default_prm;
+    pj_ssize_t i = 0;
+    pj_size_t used = 0;
+    pj_status_t status = PJ_SUCCESS;
+
+    if (out_len)
+        *out_len = 0;
+    PJ_ASSERT_RETURN(wstr && buf && buf_size > 0, PJ_EINVAL);
+
+    if (!prm) {
+        pj_unicode_conv_param_default(&default_prm);
+        prm = &default_prm;
+    }
+
+    /* One code point per call: ANSI code pages are stateless, so this
+     * gives a prefix of the full conversion without converting it whole.
+     * Stop at the end of the input (the NUL when len < 0, so the input is
+     * never scanned ahead) or when only the NUL slot is left: a space of 0
+     * would put WideCharToMultiByte() into size-query mode.
+     */
+    while ((len < 0 ? wstr[i] != 0 : i < len) && used < buf_size - 1) {
+        int units = 1;
+        int n;
+
+        /* A surrogate pair goes in one call: a lone half converts to a
+         * replacement character. wstr[i + 1] is in bounds: i + 1 < len, or
+         * at most the NUL when len < 0.
+         */
+        if (wstr[i] >= 0xD800 && wstr[i] <= 0xDBFF &&
+            (len < 0 || i + 1 < len) &&
+            wstr[i + 1] >= 0xDC00 && wstr[i + 1] <= 0xDFFF)
+        {
+            units = 2;
+        }
+        n = WideCharToMultiByte(CP_ACP, 0, wstr + i, units, buf + used,
+                                (int)PJ_MIN(buf_size - 1 - used, INT_MAX),
+                                NULL, NULL);
+        if (n <= 0) {
+            DWORD err = GetLastError();
+
+            if (err == ERROR_INSUFFICIENT_BUFFER)
+                status = PJ_ETOOSMALL;
+            else
+                status = PJ_RETURN_OS_ERROR(err);
+            break;
+        }
+        used += n;
+        i += units;
+    }
+    if (status == PJ_SUCCESS && (len < 0 ? wstr[i] != 0 : i < len))
+        status = PJ_ETOOSMALL;
+
+    if (status != PJ_SUCCESS && prm->on_overflow != PJ_UNICODE_CONV_TRUNCATE)
+        used = 0;
+    buf[used] = '\0';
+    if (out_len)
+        *out_len = used;
+
+    return status;
 }
 

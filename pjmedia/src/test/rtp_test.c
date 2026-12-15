@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -16,25 +16,164 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
  */
+#include "test.h"
+#include <pjmedia/errno.h>
 #include <pjmedia/rtp.h>
-#include <stdio.h>
+#include <pjmedia/rtcp_fb.h>
 
-int rtp_test()
+#define THIS_FILE   "rtp_test.c"
+
+static void ssrc_switch_rx(pjmedia_rtp_session *ses, pj_uint32_t ssrc,
+                           pj_uint16_t seq, pjmedia_rtp_status *st)
 {
-    pjmedia_rtp_session rtp;
-    FILE *fhnd = fopen("RTP.DAT", "wb");
-    const void *rtphdr;
-    int hdrlen;
+    pjmedia_rtp_hdr hdr;
 
-    if (!fhnd)
-        return -1;
+    pj_bzero(&hdr, sizeof(hdr));
+    hdr.v = 2;
+    hdr.pt = 0;
+    hdr.seq = pj_htons(seq);
+    hdr.ts = pj_htonl(seq * 160);
+    hdr.ssrc = pj_htonl(ssrc);
+    pjmedia_rtp_session_update2(ses, &hdr, st, PJ_TRUE);
+}
 
-    pjmedia_rtp_session_init (&rtp, 4, 0x12345678);
-    pjmedia_rtp_encode_rtp (&rtp, 4, 0, 0, 160, &rtphdr, &hdrlen);
-    if (fwrite (rtphdr, hdrlen, 1, fhnd) != 1) {
-        fclose(fhnd);
-        return -1;
+/*
+ * The peer switches SSRC A->B->A with a big sequence jump each time. The
+ * first packet of each new SSRC must report badssrc and the session must
+ * follow the new SSRC.
+ */
+static int rtp_ssrc_switch_test(void)
+{
+    enum { SSRC_A = 0x1111, SSRC_B = 0x2222 };
+    pjmedia_rtp_session ses;
+    pjmedia_rtp_status st;
+    pj_uint16_t seq;
+
+    PJ_LOG(3, (THIS_FILE, "  RTP SSRC switch test"));
+
+    pjmedia_rtp_session_init(&ses, 0, 0x12345678);
+
+    for (seq = 1000; seq < 1010; ++seq) {
+        ssrc_switch_rx(&ses, SSRC_A, seq, &st);
+        if (st.status.flag.badssrc || st.status.flag.bad)
+            return -100;
     }
-    fclose(fhnd);
+
+    ssrc_switch_rx(&ses, SSRC_B, 40000, &st);
+    if (!st.status.flag.badssrc || ses.peer_ssrc != SSRC_B)
+        return -110;
+    ssrc_switch_rx(&ses, SSRC_B, 40001, &st);
+    if (st.status.flag.badssrc)
+        return -120;
+
+    ssrc_switch_rx(&ses, SSRC_A, 1010, &st);
+    if (!st.status.flag.badssrc || ses.peer_ssrc != SSRC_A)
+        return -130;
+    ssrc_switch_rx(&ses, SSRC_A, 1011, &st);
+    if (st.status.flag.badssrc)
+        return -140;
+
     return 0;
+}
+
+/*
+ * An RTCP feedback message whose FCI list is empty must be rejected, so the
+ * caller is never handed an entry that was not parsed. A message carrying
+ * one entry must still be accepted.
+ */
+static int rtcp_fb_parse_test(void)
+{
+    /* V=2, FMT=1, PT=205 (RTPFB), length=2: 12 bytes, no FCI entry */
+    const pj_uint8_t nack0[] = { 0x81, 0xCD, 0x00, 0x02,
+                                 0x11, 0x22, 0x33, 0x44,
+                                 0x55, 0x66, 0x77, 0x88 };
+    /* The same, length=3 and one FCI entry: pid=0x1234, blp=0x5678 */
+    const pj_uint8_t nack1[] = { 0x81, 0xCD, 0x00, 0x03,
+                                 0x11, 0x22, 0x33, 0x44,
+                                 0x55, 0x66, 0x77, 0x88,
+                                 0x12, 0x34, 0x56, 0x78 };
+    /* V=2, FMT=2, PT=206 (PSFB), length=2: 12 bytes, no FCI entry */
+    const pj_uint8_t sli0[]  = { 0x82, 0xCE, 0x00, 0x02,
+                                 0x11, 0x22, 0x33, 0x44,
+                                 0x55, 0x66, 0x77, 0x88 };
+    pjmedia_rtcp_fb_nack nack[2];
+    pjmedia_rtcp_fb_sli sli[2];
+    unsigned cnt;
+
+    PJ_LOG(3, (THIS_FILE, "  RTCP-FB empty FCI list test"));
+
+    cnt = PJ_ARRAY_SIZE(nack);
+    if (pjmedia_rtcp_fb_parse_nack(nack0, sizeof(nack0), &cnt, nack) ==
+        PJ_SUCCESS)
+    {
+        return -200;
+    }
+
+    cnt = PJ_ARRAY_SIZE(sli);
+    if (pjmedia_rtcp_fb_parse_sli(sli0, sizeof(sli0), &cnt, sli) ==
+        PJ_SUCCESS)
+    {
+        return -210;
+    }
+
+    cnt = PJ_ARRAY_SIZE(nack);
+    if (pjmedia_rtcp_fb_parse_nack(nack1, sizeof(nack1), &cnt, nack) !=
+        PJ_SUCCESS)
+    {
+        return -220;
+    }
+    if (cnt != 1 || nack[0].pid != 0x1234 || nack[0].blp != 0x5678)
+        return -230;
+
+    return 0;
+}
+
+/*
+ * A packet shorter than the RTP header must be rejected before any of it
+ * is read. Each packet is placed at the end of the array, so a read past
+ * it is out of bounds, and its bytes don't carry a valid RTP version.
+ */
+int rtp_test(void)
+{
+    pjmedia_rtp_session ses;
+    const pjmedia_rtp_hdr *hdr;
+    pjmedia_rtp_dec_hdr dec_hdr;
+    const void *rtphdr, *payload;
+    unsigned payloadlen;
+    pj_uint8_t pkt[sizeof(pjmedia_rtp_hdr)];
+    int hdrlen, len, rc;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  RTP decode short packet test"));
+
+    pjmedia_rtp_session_init(&ses, 4, 0x12345678);
+    hdrlen = 0;
+    status = pjmedia_rtp_encode_rtp(&ses, 4, 0, 160, 160, &rtphdr, &hdrlen);
+    if (status != PJ_SUCCESS || hdrlen != (int)sizeof(pkt))
+        return -10;
+
+    /* A packet with only the header is valid */
+    pj_memcpy(pkt, rtphdr, hdrlen);
+    status = pjmedia_rtp_decode_rtp2(&ses, pkt, hdrlen, &hdr, &dec_hdr,
+                                     &payload, &payloadlen);
+    if (status != PJ_SUCCESS || payloadlen != 0)
+        return -20;
+
+    pj_bzero(pkt, sizeof(pkt));
+    for (len = 0; len < hdrlen; ++len) {
+        status = pjmedia_rtp_decode_rtp2(&ses, pkt + sizeof(pkt) - len, len,
+                                         &hdr, &dec_hdr, &payload,
+                                         &payloadlen);
+        if (status != PJMEDIA_RTP_EINLEN) {
+            PJ_LOG(3, (THIS_FILE, "    error: %d-byte packet: status %d",
+                       len, status));
+            return -30;
+        }
+    }
+
+    rc = rtp_ssrc_switch_test();
+    if (rc != 0)
+        return rc;
+
+    return rtcp_fb_parse_test();
 }

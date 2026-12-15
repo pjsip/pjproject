@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -555,8 +555,8 @@ static pj_status_t g722_codec_encode(pjmedia_codec *codec,
 
     pj_assert(g722_data && input && output);
 
-    PJ_ASSERT_RETURN((input->size >> 2) <= output_buf_len, 
-                     PJMEDIA_CODEC_EFRMTOOSHORT);
+    if ((input->size >> 2) > output_buf_len)
+        return PJMEDIA_CODEC_EFRMTOOSHORT;
 
     /* Detect silence */
     if (g722_data->vad_enabled) {

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -202,7 +202,13 @@ PJ_DECL(pj_status_t) pjsip_100rel_send_prack(pjsip_inv_session *inv,
  * @param inv           The invite session.
  * @param rdata         Incoming PRACK request.
  *
- * @return              PJ_SUCCESS on successful.
+ * @return              PJ_SUCCESS if the PRACK acknowledges the pending
+ *                      reliable response, PJ_EIGNORED if it acknowledges
+ *                      one that is no longer pending, or
+ *                      PJSIP_ERRNO_FROM_SIP_STATUS() of the status code to
+ *                      reject it with: 400 if the RAck header is missing,
+ *                      481 if it matches no reliable provisional response
+ *                      sent.
  */
 PJ_DECL(pj_status_t) pjsip_100rel_on_rx_prack(pjsip_inv_session *inv,
                                               pjsip_rx_data *rdata);

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -2075,7 +2075,7 @@ static void on_valid_pair(pj_ice_sess *ice)
 
     pj_gettimeofday(&t);
     PJ_TIME_VAL_SUB(t, ice_st->start_time);
-    msec = PJ_TIME_VAL_MSEC(t);
+    msec = (unsigned)PJ_TIME_VAL_MSEC(t);
 
     if (cb.on_valid_pair) {
         unsigned i;
@@ -2159,7 +2159,7 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
 
     pj_gettimeofday(&t);
     PJ_TIME_VAL_SUB(t, ice_st->start_time);
-    msec = PJ_TIME_VAL_MSEC(t);
+    msec = (unsigned)PJ_TIME_VAL_MSEC(t);
 
     if (cb.on_ice_complete) {
         if (status != PJ_SUCCESS) {
@@ -2717,11 +2717,17 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
             pj_assert(cand != NULL);
             cand->status = status;
             if (!ice_st->cfg.stun_tp[tp_idx].ignore_stun_error) {
-                sess_fail(ice_st, PJ_ICE_STRANS_OP_INIT,
+                sess_fail(ice_st, (ice_st->cb_called?
+                                   PJ_ICE_STRANS_OP_KEEP_ALIVE :
+                                   PJ_ICE_STRANS_OP_INIT),
                           "STUN keep-alive failed", status);
             } else {
                 PJ_LOG(4,(ice_st->obj_name, "STUN error is ignored"));
             }
+        } else if (cand->status != PJ_SUCCESS) {
+            PJ_LOG(4,(ice_st->obj_name, "Comp %d: STUN keep-alive recovered",
+                      comp->comp_id));
+            cand->status = PJ_SUCCESS;
         }
         break;
     }

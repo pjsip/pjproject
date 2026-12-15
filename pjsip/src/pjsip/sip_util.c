@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -24,6 +24,7 @@
 #include <pjsip/sip_transaction.h>
 #include <pjsip/sip_module.h>
 #include <pjsip/sip_errno.h>
+#include <pjsip/sip_parser.h>
 #include <pj/array.h>
 #include <pj/log.h>
 #include <pj/string.h>
@@ -183,6 +184,29 @@ PJ_DEF(pj_status_t) pjsip_target_assign_status( pjsip_target *target,
 
 
 
+/* A header param of the target URI is added as is, so its name must be a
+ * token and its value must not break the line.
+ */
+static pj_bool_t is_hparam_valid(const pjsip_param *hparam)
+{
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t i;
+
+    if (hparam->name.slen <= 0)
+        return PJ_FALSE;
+    for (i = 0; i < hparam->name.slen; ++i) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC,
+                          (pj_uint8_t)hparam->name.ptr[i]))
+        {
+            return PJ_FALSE;
+        }
+    }
+    return hparam->value.slen <= 0 ||
+           (!pj_memchr(hparam->value.ptr, '\r', hparam->value.slen) &&
+            !pj_memchr(hparam->value.ptr, '\n', hparam->value.slen) &&
+            !pj_memchr(hparam->value.ptr, '\0', hparam->value.slen));
+}
+
 /*
  * Initialize transmit data (msg) with the headers and optional body.
  * This will just put the headers in the message as it is. Be carefull
@@ -259,10 +283,15 @@ static void init_request_throw( pjsip_endpoint *endpt,
         while (hparam != &uri->header_param) {
             pjsip_generic_string_hdr *hdr;
 
-            hdr = pjsip_generic_string_hdr_create(tdata->pool, 
-                                                  &hparam->name,
-                                                  &hparam->value);
-            pjsip_msg_add_hdr(msg, (pjsip_hdr*)hdr);
+            if (is_hparam_valid(hparam)) {
+                hdr = pjsip_generic_string_hdr_create(tdata->pool,
+                                                      &hparam->name,
+                                                      &hparam->value);
+                pjsip_msg_add_hdr(msg, (pjsip_hdr*)hdr);
+            } else {
+                PJ_LOG(4,(THIS_FILE, "Invalid header in the target URI "
+                          "ignored"));
+            }
             hparam = hparam->next;
         }
     }
@@ -816,7 +845,8 @@ PJ_DEF(pj_status_t) pjsip_get_dest_info(const pjsip_uri *target_uri,
      * of the target scheme or transport type (see ticket #1740).
      */
     if (PJSIP_URI_SCHEME_IS_SIPS(target_uri) || 
-        (pjsip_cfg()->endpt.disable_tls_switch == 0 && request_uri &&
+        (PJSIP_URI_SCHEME_IS_SIP(target_uri) &&
+         pjsip_cfg()->endpt.disable_tls_switch == 0 && request_uri &&
          PJSIP_URI_SCHEME_IS_SIPS(request_uri)))
     {
         pjsip_uri *uri = (pjsip_uri*) target_uri;
@@ -912,6 +942,11 @@ PJ_DEF(pj_status_t) pjsip_get_request_dest(const pjsip_tx_data *tdata,
                       pjsip_msg_find_hdr(tdata->msg, PJSIP_H_ROUTE, NULL);
     if (first_route_hdr) {
         target_uri = first_route_hdr->name_addr.uri;
+        if (!PJSIP_URI_SCHEME_IS_SIP(target_uri) &&
+            !PJSIP_URI_SCHEME_IS_SIPS(target_uri))
+        {
+            return PJSIP_EINVALIDROUTEURI;
+        }
     } else {
         target_uri = tdata->msg->line.req.uri;
     }
@@ -958,6 +993,11 @@ PJ_DEF(pj_status_t) pjsip_process_route_set(pjsip_tx_data *tdata,
         pjsip_msg_find_hdr(tdata->msg, PJSIP_H_ROUTE, NULL);
     if (first_route_hdr) {
         topmost_route_uri = &first_route_hdr->name_addr;
+        if (!PJSIP_URI_SCHEME_IS_SIP(topmost_route_uri) &&
+            !PJSIP_URI_SCHEME_IS_SIPS(topmost_route_uri))
+        {
+            return PJSIP_EINVALIDROUTEURI;
+        }
         while (last_route_hdr->next != (void*)&tdata->msg->hdr) {
             pjsip_route_hdr *hdr;
             hdr = (pjsip_route_hdr*)
@@ -1039,9 +1079,12 @@ PJ_DEF(pj_status_t) pjsip_process_route_set(pjsip_tx_data *tdata,
         target_uri = new_request_uri = tdata->msg->line.req.uri;
     }
 
-    /* Fill up the destination host/port from the URI. */
-    status = pjsip_get_dest_info(target_uri, new_request_uri, tdata->pool,
-                                 dest_info);
+    /* Fill up the destination host/port from the URI. Pass the original
+     * Request-URI: a strict route must not bypass the switch to secure
+     * transport for a sips Request-URI (RFC 5630 section 5.1.1).
+     */
+    status = pjsip_get_dest_info(target_uri, tdata->msg->line.req.uri,
+                                 tdata->pool, dest_info);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -1053,7 +1096,8 @@ PJ_DEF(pj_status_t) pjsip_process_route_set(pjsip_tx_data *tdata,
         pjsip_transport_type_e tp_type = PJSIP_TRANSPORT_UNSPECIFIED;
 
         if (tdata->tp_sel.type == PJSIP_TPSELECTOR_TRANSPORT)
-            tp_type = tdata->tp_sel.u.transport->key.type;
+            tp_type = (pjsip_transport_type_e)
+                      tdata->tp_sel.u.transport->key.type;
         else if (tdata->tp_sel.type == PJSIP_TPSELECTOR_LISTENER)
             tp_type = tdata->tp_sel.u.listener->type;
 
@@ -1140,6 +1184,9 @@ PJ_DEF(void) pjsip_restore_strict_route_set(pjsip_tx_data *tdata)
 }
 
 
+/* Defined in sip_transaction.c */
+pj_bool_t pjsip_tsx_layer_is_tx_cancelled(pjsip_tx_data *tdata);
+
 /* Transport callback for sending stateless request. 
  * This is one of the most bizzare function in pjsip, so
  * good luck if you happen to debug this function!!
@@ -1217,6 +1264,14 @@ static void stateless_send_transport_cb( void *token,
              */
             pjsip_tx_data_dec_ref(tdata);
             return;
+        }
+
+        /* Don't connect for, nor send, the request of a transaction that
+         * has ended meanwhile.
+         */
+        if (pjsip_tsx_layer_is_tx_cancelled(tdata)) {
+            sent = -PJ_ECANCELLED;
+            continue;
         }
 
         /* Keep current server address information handy. */
@@ -1724,8 +1779,12 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_raw_to_uri(pjsip_endpoint *endpt,
     }
 
     /* Copy data (note: data_len may be zero!) */
-    tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
-    tdata->buf.end = tdata->buf.start + data_len + 1;
+    if (tdata->buf.start == NULL ||
+        (pj_size_t)(tdata->buf.end - tdata->buf.start) <= data_len)
+    {
+        tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
+        tdata->buf.end = tdata->buf.start + data_len + 1;
+    }
     if (data_len)
         pj_memcpy(tdata->buf.start, raw_data, data_len);
     tdata->buf.cur = tdata->buf.start + data_len;

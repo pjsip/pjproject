@@ -559,6 +559,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\src\test\audio_stream_test.c" />
     <ClCompile Include="..\src\test\codec_vectors.c" />
     <ClCompile Include="..\src\test\conf_test.c" />
     <ClCompile Include="..\src\test\jbuf_test.c" />
@@ -566,6 +567,8 @@
     <ClCompile Include="..\src\test\mips_test.c" />
     <ClCompile Include="..\src\test\rtp_test.c" />
     <ClCompile Include="..\src\test\tone_detector_test.c" />
+    <ClCompile Include="..\src\test\tonegen_test.c" />
+    <ClCompile Include="..\src\test\txt_stream_test.c" />
     <ClCompile Include="..\src\test\sdptest.c">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug-Dynamic|Win32'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug-Dynamic|x64'">true</ExcludedFromBuild>
@@ -588,6 +591,7 @@
     </ClCompile>
     <ClCompile Include="..\src\test\sdp_attr_test.c" />
     <ClCompile Include="..\src\test\sdp_neg_test.c" />
+    <ClCompile Include="..\src\test\transport_srtp_test.c" />
     <ClCompile Include="..\src\test\session_test.c">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug-Dynamic|Win32'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug-Dynamic|x64'">true</ExcludedFromBuild>
@@ -610,6 +614,7 @@
     </ClCompile>
     <ClCompile Include="..\src\test\test.c" />
     <ClCompile Include="..\src\test\vid_codec_test.c" />
+    <ClCompile Include="..\src\test\vid_conf_test.c" />
     <ClCompile Include="..\src\test\vid_dev_test.c" />
     <ClCompile Include="..\src\test\vid_port_test.c" />
     <ClCompile Include="..\src\test\wince_main.c">

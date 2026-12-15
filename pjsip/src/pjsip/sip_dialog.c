@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -19,11 +19,13 @@
 #include <pjsip/sip_dialog.h>
 #include <pjsip/sip_ua_layer.h>
 #include <pjsip/sip_errno.h>
+#include <pjsip/sip_event.h>
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_parser.h>
 #include <pjsip/sip_module.h>
 #include <pjsip/sip_util.h>
 #include <pjsip/sip_transaction.h>
+#include <pjsip/print_util.h>
 #include <pj/assert.h>
 #include <pj/os.h>
 #include <pj/string.h>
@@ -44,6 +46,83 @@ pj_bool_t pjsip_include_allow_hdr_in_dlg = PJSIP_INCLUDE_ALLOW_HDR_IN_DLG;
 
 /* Contact header string */
 static const pj_str_t HCONTACT = { "Contact", 7 };
+static const pj_str_t HRSEQ = { "RSeq", 4 };
+
+/* Header fields in the target URI not to be honored (RFC 3261 section
+ * 19.1.5), as for a redirection target in pjsip_inv_process_hparam().
+ */
+static const pjsip_hdr_e target_ignored_hdrs[] =
+{
+    PJSIP_H_ACCEPT, PJSIP_H_ACCEPT_ENCODING_UNIMP,
+    PJSIP_H_ACCEPT_LANGUAGE_UNIMP, PJSIP_H_ALLOW,
+    PJSIP_H_CALL_ID, PJSIP_H_CONTACT, PJSIP_H_CSEQ,
+    PJSIP_H_FROM, PJSIP_H_ORGANIZATION_UNIMP,
+    PJSIP_H_RECORD_ROUTE, PJSIP_H_ROUTE,
+    PJSIP_H_SUPPORTED, PJSIP_H_TO,
+    PJSIP_H_USER_AGENT_UNIMP, PJSIP_H_VIA,
+    PJSIP_H_CONTENT_LENGTH, PJSIP_H_CONTENT_TYPE,
+    PJSIP_H_PROXY_AUTHENTICATE, PJSIP_H_PROXY_AUTHORIZATION
+};
+
+static pj_bool_t is_target_hdr_ignored(const pjsip_dialog *dlg,
+                                       const pj_str_t *hname)
+{
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t j;
+    unsigned i;
+
+    /* A name that isn't a token, e.g. "Route " or one with a CRLF, would
+     * be printed as is.
+     */
+    for (j = 0; j < hname->slen; ++j) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC, (pj_uint8_t)hname->ptr[j]))
+            break;
+    }
+    if (hname->slen <= 0 || j < hname->slen) {
+        PJ_LOG(4,(dlg->obj_name, "Ignoring a header with an invalid name "
+                  "in the target URI"));
+        return PJ_TRUE;
+    }
+
+    for (i = 0; i < PJ_ARRAY_SIZE(target_ignored_hdrs); ++i) {
+        const pjsip_hdr_name_info_t *info =
+                                &pjsip_hdr_names[target_ignored_hdrs[i]];
+
+        if (pj_stricmp2(hname, info->name) == 0 ||
+            (info->sname && pj_stricmp2(hname, info->sname) == 0))
+        {
+            PJ_LOG(4,(dlg->obj_name, "Ignoring %.*s header in the target "
+                      "URI", (int)hname->slen, hname->ptr));
+            return PJ_TRUE;
+        }
+    }
+    return PJ_FALSE;
+}
+
+/* The header fields of a remote target would be added to the requests sent
+ * to it, while a dialog's Contact has none (RFC 3261 Table 1).
+ */
+static void remove_hdr_params(pjsip_uri *uri)
+{
+    if (PJSIP_URI_SCHEME_IS_SIP(uri) || PJSIP_URI_SCHEME_IS_SIPS(uri)) {
+        pjsip_sip_uri *sip_uri = (pjsip_sip_uri*) pjsip_uri_get_uri(uri);
+
+        pj_list_init(&sip_uri->header_param);
+    }
+}
+
+/* Remote target update carried by an incoming target refresh request,
+ * applied only once the request is accepted (RFC 6141 Section 4.6). The
+ * headers live in the transaction's pool. An entry with NULL tsx is free.
+ */
+typedef struct dlg_target_refresh
+{
+    PJ_DECL_LIST_MEMBER(struct dlg_target_refresh);
+    pjsip_transaction   *tsx;
+    pj_int32_t           cseq;
+    pjsip_contact_hdr   *contact;
+    pjsip_fromto_hdr    *info;
+} dlg_target_refresh;
 
 
 PJ_DEF(pj_bool_t) pjsip_method_creates_dialog(const pjsip_method *m)
@@ -106,6 +185,7 @@ static pj_status_t create_dialog( pjsip_user_agent *ua,
 
     pj_list_init(&dlg->inv_hdr);
     pj_list_init(&dlg->rem_cap_hdr);
+    pj_list_init(&dlg->rem_target_pending);
 
     /* Init client authentication session. */
     status = pjsip_auth_clt_init(&dlg->auth_sess, dlg->endpt,
@@ -223,7 +303,9 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_uac2(
 
         param = uri->header_param.next;
         while (param != &uri->header_param) {
-            if (param->value.ptr) {
+            if (param->value.ptr &&
+                !is_target_hdr_ignored(dlg, &param->name))
+            {
                 pjsip_hdr *hdr;
                 int c;
 
@@ -240,6 +322,7 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_uac2(
                     status = PJSIP_EINVALIDURI;
                     goto on_error;
                 }
+
                 pj_list_push_back(&dlg->inv_hdr, hdr);
             }
 
@@ -524,6 +607,7 @@ pj_status_t create_uas_dialog( pjsip_user_agent *ua,
 
     dlg->remote.contact = (pjsip_contact_hdr*)
                           pjsip_hdr_clone(dlg->pool, (pjsip_hdr*)contact_hdr);
+    remove_hdr_params(dlg->remote.contact->uri);
 
     /* Init remote's CSeq from CSeq header */
     dlg->remote.cseq = dlg->remote.first_cseq = rdata->msg_info.cseq->cseq;
@@ -557,6 +641,14 @@ pj_status_t create_uas_dialog( pjsip_user_agent *ua,
     rr = rdata->msg_info.record_route;
     while (rr != NULL) {
         pjsip_route_hdr *route;
+
+        /* RFC 3261 section 16.6: Record-Route must be a SIP/SIPS URI. */
+        if (!PJSIP_URI_SCHEME_IS_SIP(rr->name_addr.uri) &&
+            !PJSIP_URI_SCHEME_IS_SIPS(rr->name_addr.uri))
+        {
+            status = PJSIP_ERRNO_FROM_SIP_STATUS(PJSIP_SC_BAD_REQUEST);
+            goto on_error;
+        }
 
         /* Clone the Record-Route, change the type to Route header. */
         route = (pjsip_route_hdr*) pjsip_hdr_clone(dlg->pool, rr);
@@ -794,6 +886,7 @@ PJ_DEF(pj_status_t) pjsip_dlg_fork( const pjsip_dialog *first_dlg,
 
     /* Set remote target from the response. */
     dlg->target = (pjsip_uri*) pjsip_uri_clone(dlg->pool, contact->uri);
+    remove_hdr_params(dlg->target);
 
     /* Clone local info. */
     dlg->local.info = (pjsip_fromto_hdr*)
@@ -846,6 +939,18 @@ PJ_DEF(pj_status_t) pjsip_dlg_fork( const pjsip_dialog *first_dlg,
     for (hdr=msg->hdr.prev; hdr!=end_hdr; hdr=hdr->prev) {
         if (hdr->type == PJSIP_H_RECORD_ROUTE) {
             pjsip_route_hdr *r;
+            const pjsip_uri *uri = ((pjsip_rr_hdr*)hdr)->name_addr.uri;
+
+            /* RFC 3261 section 16.6: Record-Route must be a SIP/SIPS URI.
+             * The route set must only hold SIP/SIPS URIs, drop the rest.
+             */
+            if (!PJSIP_URI_SCHEME_IS_SIP(uri) &&
+                !PJSIP_URI_SCHEME_IS_SIPS(uri))
+            {
+                PJ_LOG(3,(dlg->obj_name, "Ignoring non-SIP URI in "
+                                         "Record-Route"));
+                continue;
+            }
             r = (pjsip_route_hdr*) pjsip_hdr_clone(dlg->pool, hdr);
             pjsip_routing_hdr_set_route(r);
             pj_list_push_back(&dlg->route_set, r);
@@ -854,7 +959,10 @@ PJ_DEF(pj_status_t) pjsip_dlg_fork( const pjsip_dialog *first_dlg,
 
     //dlg->route_set_frozen = PJ_TRUE;
 
-    /* Clone client authentication session. */
+    /* Clone client authentication session, replacing the empty one that
+     * create_dialog() initialized.
+     */
+    pjsip_auth_clt_deinit(&dlg->auth_sess);
     status = pjsip_auth_clt_clone(dlg->pool, &dlg->auth_sess,
                                   &first_dlg->auth_sess);
     if (status != PJ_SUCCESS)
@@ -1355,19 +1463,24 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_request( pjsip_dialog *dlg,
 static void send_ack_callback( pjsip_send_state *send_state,
                                pj_ssize_t sent, pj_bool_t *cont )
 {
-    if (sent > 0)
-        return;
+    pjsip_dialog *dlg = (pjsip_dialog*) send_state->token;
 
-    if (*cont) {
+    if (sent <= 0 && *cont) {
         PJ_PERROR(3,(THIS_FILE, (pj_status_t)-sent,
                      "Temporary failure in sending %s, "
                      "will try next server",
                      pjsip_tx_data_get_info(send_state->tdata)));
-    } else {
+        return;
+    }
+
+    if (sent <= 0) {
         PJ_PERROR(3,(THIS_FILE, (pj_status_t)-sent,
                      "Failed to send %s!",
                      pjsip_tx_data_get_info(send_state->tdata)));
     }
+
+    /* Done with the ACK, it no longer needs the dialog */
+    pj_grp_lock_dec_ref(dlg->grp_lock_);
 }
 
 /*
@@ -1468,11 +1581,18 @@ PJ_DEF(pj_status_t) pjsip_dlg_send_request( pjsip_dialog *dlg,
         /* Set transport selector */
         pjsip_tx_data_set_transport(tdata, &dlg->tp_sel);
 
+        /* Without a transaction nothing else keeps the dialog, whose
+         * memory the ACK uses, until the ACK is sent or fails.
+         */
+        pj_grp_lock_add_ref(dlg->grp_lock_);
+
         /* Send request */
         status = pjsip_endpt_send_request_stateless(dlg->endpt, tdata,
-                                                    NULL, &send_ack_callback);
-        if (status != PJ_SUCCESS)
+                                                    dlg, &send_ack_callback);
+        if (status != PJ_SUCCESS) {
+            pj_grp_lock_dec_ref(dlg->grp_lock_);
             goto on_error;
+        }
 
     }
 
@@ -1794,12 +1914,8 @@ PJ_DEF(pj_status_t) pjsip_dlg_respond(  pjsip_dialog *dlg,
  *    pjsip_dlg_on_rx_response(), where a response can't be rejected the
  *    way a request can (there's nothing to answer), and
  *  - the request-path target-refresh site in pjsip_dlg_on_rx_request(),
- *    as a fallback for the one case its own reject-with-400 check
- *    (right after the CSeq check) can't cover: a forged ACK carrying a
- *    mismatched CSeq method (see that check's comment for why), which
- *    also can't be answered.
- * Everywhere else on the request path, the earlier check rejects the
- * request outright with 400 instead (RFC 5630 Section 5.1.2).
+ *    as a second line behind its own reject-with-400 check (right after
+ *    the CSeq check, RFC 5630 Section 5.1.2).
  */
 static pj_bool_t dlg_target_refresh_allowed(const pjsip_dialog *dlg,
                                             const pjsip_contact_hdr *contact)
@@ -1815,6 +1931,114 @@ static pj_bool_t dlg_target_refresh_allowed(const pjsip_dialog *dlg,
 }
 
 
+static dlg_target_refresh *dlg_find_target_refresh(pjsip_dialog *dlg,
+                                                   pjsip_transaction *tsx)
+{
+    dlg_target_refresh *r = (dlg_target_refresh*)dlg->rem_target_pending.next;
+
+    while (r != (dlg_target_refresh*)&dlg->rem_target_pending) {
+        if (r->tsx == tsx)
+            return r;
+        r = r->next;
+    }
+    return NULL;
+}
+
+
+static pj_bool_t dlg_has_target_refresh(pjsip_dialog *dlg)
+{
+    dlg_target_refresh *r = (dlg_target_refresh*)dlg->rem_target_pending.next;
+
+    while (r != (dlg_target_refresh*)&dlg->rem_target_pending) {
+        if (r->tsx)
+            return PJ_TRUE;
+        r = r->next;
+    }
+    return PJ_FALSE;
+}
+
+
+/* Apply or drop the remote target update of an incoming target refresh
+ * request, according to the response sent (RFC 6141 Section 4.6): 2xx and
+ * reliable provisional responses update the target, error responses must
+ * not.
+ */
+static void dlg_on_target_refresh_tsx_state(pjsip_dialog *dlg,
+                                            pjsip_transaction *tsx,
+                                            const pjsip_event *e)
+{
+    dlg_target_refresh *r;
+    pj_bool_t accepted = PJ_FALSE;
+
+    r = dlg_find_target_refresh(dlg, tsx);
+    if (!r)
+        return;
+
+    if (e->body.tsx_state.type == PJSIP_EVENT_TX_MSG) {
+        const pjsip_msg *msg = e->body.tsx_state.src.tdata->msg;
+        int code = msg->line.status.code;
+
+        if (code < 200 && !pjsip_msg_find_hdr_by_name(msg, &HRSEQ, NULL))
+            return;
+
+        accepted = (code < 300);
+    } else if (tsx->state < PJSIP_TSX_STATE_COMPLETED) {
+        return;
+    }
+
+    r->tsx = NULL;
+
+    if (accepted) {
+        /* This request supersedes the older ones still pending, whatever
+         * the order they are answered in.
+         */
+        dlg_target_refresh *old;
+
+        old = (dlg_target_refresh*)dlg->rem_target_pending.next;
+        while (old != (dlg_target_refresh*)&dlg->rem_target_pending) {
+            if (old->tsx && old->cseq < r->cseq)
+                old->tsx = NULL;
+            old = old->next;
+        }
+    }
+
+    if (accepted &&
+        (dlg->remote.contact==NULL ||
+         pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI, dlg->remote.contact->uri,
+                       r->contact->uri)))
+    {
+        char buf[PJSIP_MAX_URL_SIZE];
+        pj_str_t tmp;
+        pj_ssize_t len;
+
+        PJ_LOG(4, (dlg->obj_name, "Updating remote contact in "
+                                  "target refresh"));
+
+        dlg->remote.contact = (pjsip_contact_hdr*)
+                              pjsip_hdr_clone(dlg->pool, r->contact);
+        remove_hdr_params(dlg->remote.contact->uri);
+        dlg->target = dlg->remote.contact->uri;
+
+        /* Update remote info as well. */
+        dlg->remote.info = (pjsip_fromto_hdr*)
+                           pjsip_hdr_clone(dlg->pool, r->info);
+
+        tmp.ptr = buf;
+        len = pjsip_uri_print(PJSIP_URI_IN_FROMTO_HDR,
+                              dlg->remote.info->uri, buf, sizeof(buf));
+        if (len < 1) {
+            tmp.slen = pj_ansi_strxcpy(buf, "<-error: uri too long->",
+                                       sizeof(buf));
+            if (tmp.slen < 0)
+                tmp.slen = pj_ansi_strlen(buf);
+        } else
+            tmp.slen = len;
+
+        pj_strdup(dlg->pool, &dlg->remote.info_str, &tmp);
+    }
+}
+
+
 /* This function is called by user agent upon receiving incoming request
  * message.
  */
@@ -1824,6 +2048,7 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg, pjsip_rx_data *rdata )
     pjsip_transaction *tsx = NULL;
     pj_grp_lock_t *tsx_lock = NULL;
     pj_bool_t processed = PJ_FALSE;
+    dlg_target_refresh *pending;
     unsigned i;
 
     PJ_LOG(5,(dlg->obj_name, "Received %s",
@@ -1872,9 +2097,8 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg, pjsip_rx_data *rdata )
      * spoofed CSeq method (e.g. "CSeq: n INVITE") -- ACK never creates a
      * UAS transaction, so it skips pjsip_tsx_create_uas()'s CSeq/request
      * line method match check, and an ACK can't be answered anyway. That
-     * variant is instead caught by dlg_target_refresh_allowed() at the
-     * target-refresh block below, which keys on the CSeq method and can
-     * only ignore (not reject) since there's nothing to respond to.
+     * variant never updates the target, as the target-refresh block below
+     * needs a transaction.
      */
     if (pjsip_cfg()->endpt.disable_secure_dlg_check == PJ_FALSE &&
         dlg->secure &&
@@ -1903,8 +2127,15 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg, pjsip_rx_data *rdata )
         }
     }
 
-    /* Update CSeq. */
-    dlg->remote.cseq = rdata->msg_info.cseq->cseq;
+    /* Update CSeq. ACK and CANCEL carry the CSeq number of the request
+     * they acknowledge or cancel (RFC 3261 Section 12.2.1.1), so they
+     * must not change it.
+     */
+    if (rdata->msg_info.msg->line.req.method.id != PJSIP_ACK_METHOD &&
+        rdata->msg_info.msg->line.req.method.id != PJSIP_CANCEL_METHOD)
+    {
+        dlg->remote.cseq = rdata->msg_info.cseq->cseq;
+    }
 
     /* Update To tag if necessary.
      * This only happens if UAS sends a new request before answering
@@ -1963,69 +2194,53 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg, pjsip_rx_data *rdata )
 
         /* Add transaction count. */
         ++dlg->tsx_count;
+
+        /* Free the entry of a transaction whose termination was not
+         * reported, if this one happens to reuse its address.
+         */
+        pending = dlg_find_target_refresh(dlg, tsx);
+        if (pending)
+            pending->tsx = NULL;
     }
 
-    /* Update the target URI if this is a target refresh request.
-     * We have passed the basic checking for the request, I think we
-     * should update the target URI regardless of whether the request
-     * is accepted or not (e.g. when re-INVITE is answered with 488,
-     * we would still need to update the target URI, otherwise our
-     * target URI would be wrong, wouldn't it).
+    /* Note the new remote target if this is a target refresh request. It
+     * is applied when the request is accepted, i.e. when a 2xx or reliable
+     * provisional response is sent, and dropped when the request is
+     * rejected (RFC 6141 Section 4.6), see
+     * dlg_on_target_refresh_tsx_state(). A request without a transaction
+     * in this dialog, such as ACK, cannot be accepted and never updates
+     * the target.
      */
-    /* A non-SIPS Contact on a secure dialog is normally already rejected
-     * above (right after the CSeq check), which keys on the request
-     * line's method. This block keys on the CSeq header's method
-     * instead -- normally identical, but not for a forged ACK carrying a
-     * mismatched CSeq method, since ACK skips the tsx-creation path that
-     * would otherwise enforce the two match (see the reject check above
-     * for details). dlg_target_refresh_allowed() catches that remaining
-     * case; it can only ignore the Contact here, not reject, since
-     * there's no response to send for an ACK (or once we've already
-     * decided, above, that this particular request doesn't warrant a
-     * reject).
-     */
-    if (pjsip_method_creates_dialog(&rdata->msg_info.cseq->method)) {
+    if (tsx && pjsip_method_creates_dialog(&rdata->msg_info.cseq->method)) {
         pjsip_contact_hdr *contact;
+        dlg_target_refresh *r;
 
         contact = (pjsip_contact_hdr*)
                   pjsip_msg_find_hdr(rdata->msg_info.msg, PJSIP_H_CONTACT,
                                      NULL);
+        /* A Contact equal to the current target is noted too when another
+         * update is pending, as that one may be applied first.
+         */
         if (contact && contact->uri &&
             (dlg->remote.contact==NULL ||
              pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI,
                            dlg->remote.contact->uri,
-                           contact->uri)) &&
+                           contact->uri) ||
+             dlg_has_target_refresh(dlg)) &&
             dlg_target_refresh_allowed(dlg, contact))
         {
-            pj_str_t tmp;
-            enum { TMP_LEN=PJSIP_MAX_URL_SIZE };
-            pj_ssize_t len;
-
-            PJ_LOG(4, (dlg->obj_name, "Updating remote contact in "
-                                      "target refresh"));
-
-            dlg->remote.contact = (pjsip_contact_hdr*)
-                                  pjsip_hdr_clone(dlg->pool, contact);
-            dlg->target = dlg->remote.contact->uri;
-
-            /* Update remote info as well. */
-            dlg->remote.info = (pjsip_fromto_hdr*)
-                               pjsip_hdr_clone(dlg->pool, rdata->msg_info.from);
-            pjsip_fromto_hdr_set_to(dlg->remote.info);
-        
-            /* Print the remote info. */
-            tmp.ptr = (char*) pj_pool_alloc(rdata->tp_info.pool, TMP_LEN);
-            len = pjsip_uri_print(PJSIP_URI_IN_FROMTO_HDR,
-                                  dlg->remote.info->uri, tmp.ptr, TMP_LEN);
-            if (len < 1) {
-                tmp.slen=pj_ansi_strxcpy(tmp.ptr, "<-error: uri too long->", TMP_LEN);
-                if (tmp.slen<0)
-                    tmp.slen = pj_ansi_strlen(tmp.ptr);
-            } else
-                tmp.slen = len;
-        
-            /* Save the remote info. */
-            pj_strdup(dlg->pool, &dlg->remote.info_str, &tmp);
+            r = dlg_find_target_refresh(dlg, NULL);
+            if (!r) {
+                r = PJ_POOL_ZALLOC_T(dlg->pool, dlg_target_refresh);
+                pj_list_push_back(&dlg->rem_target_pending, r);
+            }
+            r->tsx = tsx;
+            r->cseq = rdata->msg_info.cseq->cseq;
+            r->contact = (pjsip_contact_hdr*)
+                         pjsip_hdr_clone(tsx->pool, contact);
+            r->info = (pjsip_fromto_hdr*)
+                      pjsip_hdr_clone(tsx->pool, rdata->msg_info.from);
+            pjsip_fromto_hdr_set_to(r->info);
         }
     }
 
@@ -2160,6 +2375,18 @@ static void dlg_update_routeset(pjsip_dialog *dlg, const pjsip_rx_data *rdata)
     for (hdr=msg->hdr.prev; hdr!=end_hdr; hdr=hdr->prev) {
         if (hdr->type == PJSIP_H_RECORD_ROUTE) {
             pjsip_route_hdr *r;
+            const pjsip_uri *uri = ((pjsip_rr_hdr*)hdr)->name_addr.uri;
+
+            /* RFC 3261 section 16.6: Record-Route must be a SIP/SIPS URI.
+             * The route set must only hold SIP/SIPS URIs, drop the rest.
+             */
+            if (!PJSIP_URI_SCHEME_IS_SIP(uri) &&
+                !PJSIP_URI_SCHEME_IS_SIPS(uri))
+            {
+                PJ_LOG(3,(dlg->obj_name, "Ignoring non-SIP URI in "
+                                         "Record-Route"));
+                continue;
+            }
             r = (pjsip_route_hdr*) pjsip_hdr_clone(dlg->pool, hdr);
             pjsip_routing_hdr_set_route(r);
             pj_list_push_back(&dlg->route_set, r);
@@ -2186,6 +2413,39 @@ static void dlg_update_routeset(pjsip_dialog *dlg, const pjsip_rx_data *rdata)
         dlg->route_set_frozen = PJ_TRUE;
         PJ_LOG(5,(dlg->obj_name, "Route-set frozen"));
     }
+}
+
+
+/* Check if a response may establish or update the dialog. A provisional
+ * response without To tag does not (RFC 3261 Section 12.1), unless it is
+ * sent reliably: RFC 3262 Section 4 says it then must create the dialog.
+ * A 2xx without To tag is tolerated (#1096).
+ */
+static pj_bool_t dlg_res_can_establish(const pjsip_rx_data *rdata)
+{
+    const pj_str_t tag_100rel = { "100rel", 6 };
+    const pjsip_msg *msg = rdata->msg_info.msg;
+    const pjsip_require_hdr *req;
+
+    if (msg->line.status.code/100 == 2 || rdata->msg_info.to->tag.slen)
+        return PJ_TRUE;
+
+    /* Same check as pjsip_100rel_is_reliable() */
+    req = rdata->msg_info.require;
+    while (req) {
+        unsigned i;
+
+        for (i = 0; i < req->count; ++i) {
+            if (!pj_stricmp(&req->values[i], &tag_100rel))
+                return PJ_TRUE;
+        }
+        if ((const void*)req->next == (const void*)&msg->hdr)
+            break;
+        req = (const pjsip_require_hdr*)
+              pjsip_msg_find_hdr(msg, PJSIP_H_REQUIRE, req->next);
+    }
+
+    return PJ_FALSE;
 }
 
 
@@ -2225,18 +2485,21 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
      * New update:
      * We also need to update the dialog for 1xx responses, to handle the
      * case when 100rel is used, otherwise PRACK will be sent to the
-     * wrong target.
+     * wrong target. An unreliable 1xx without To tag is skipped, see
+     * dlg_res_can_establish().
      */
     if ((dlg->state == PJSIP_DIALOG_STATE_NULL &&
          pjsip_method_creates_dialog(&rdata->msg_info.cseq->method) &&
-         (res_code > 100 && res_code < 300))
+         (res_code > 100 && res_code < 300) &&
+         dlg_res_can_establish(rdata))
          ||
         (dlg->role==PJSIP_ROLE_UAC &&
          !dlg->uac_has_2xx &&
          res_code > 100 &&
          res_code/100 <= 2 &&
          pjsip_method_creates_dialog(&rdata->msg_info.cseq->method) &&
-         pj_stricmp(&dlg->remote.info->tag, &rdata->msg_info.to->tag)))
+         pj_stricmp(&dlg->remote.info->tag, &rdata->msg_info.to->tag) &&
+         dlg_res_can_establish(rdata)))
     {
         pjsip_contact_hdr *contact;
 
@@ -2277,6 +2540,7 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
         {
             dlg->remote.contact = (pjsip_contact_hdr*)
                                   pjsip_hdr_clone(dlg->pool, contact);
+            remove_hdr_params(dlg->remote.contact->uri);
             dlg->target = dlg->remote.contact->uri;
         }
 
@@ -2329,6 +2593,7 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
         {
             dlg->remote.contact = (pjsip_contact_hdr*)
                                   pjsip_hdr_clone(dlg->pool, contact);
+            remove_hdr_params(dlg->remote.contact->uri);
             dlg->target = dlg->remote.contact->uri;
         }
 
@@ -2466,6 +2731,12 @@ void pjsip_dlg_on_tsx_state( pjsip_dialog *dlg,
 
     /* Lock the dialog and increment session. */
     pjsip_dlg_inc_lock(dlg);
+
+    if (tsx->role == PJSIP_ROLE_UAS &&
+        !pj_list_empty(&dlg->rem_target_pending))
+    {
+        dlg_on_target_refresh_tsx_state(dlg, tsx, e);
+    }
 
     /* Pass to dialog usages. */
     for (i=0; i<dlg->usage_cnt; ++i) {

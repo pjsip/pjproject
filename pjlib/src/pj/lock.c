@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -259,25 +259,17 @@ PJ_DEF(void) pj_grp_lock_config_default(pj_grp_lock_config *cfg)
 static void grp_lock_set_owner_thread(pj_grp_lock_t *glock)
 {
     if (!glock->owner) {
-#if PJ_HAS_THREADS
         glock->owner = pj_thread_this();
-#else
-        glock->owner = (pj_thread_t *) -1;
-#endif
         glock->owner_cnt = 1;
     } else {
-#if PJ_HAS_THREADS
         pj_assert(glock->owner == pj_thread_this());
-#endif
         glock->owner_cnt++;
     }
 }
 
 static void grp_lock_unset_owner_thread(pj_grp_lock_t *glock)
 {
-#if PJ_HAS_THREADS
     pj_assert(glock->owner == pj_thread_this());
-#endif
     pj_assert(glock->owner_cnt > 0);
     if (--glock->owner_cnt <= 0) {
         glock->owner = NULL;
@@ -419,7 +411,8 @@ PJ_DEF(pj_status_t) pj_grp_lock_create( pj_pool_t *pool,
 
     PJ_UNUSED_ARG(cfg);
 
-    pool = pj_pool_create(pool->factory, "glck%p", 512, 512, NULL);
+    pool = pj_pool_create(pool->factory, "glck%p", PJ_GRP_LOCK_POOL_SIZE,
+                          PJ_GRP_LOCK_POOL_SIZE, NULL);
     if (!pool)
         return PJ_ENOMEM;
 
@@ -559,7 +552,7 @@ static pj_status_t grp_lock_add_ref(pj_grp_lock_t *glock)
 static pj_status_t grp_lock_dec_ref(pj_grp_lock_t *glock)
 {
     int cnt; /* for debugging */
-    if ((cnt=pj_atomic_dec_and_get(glock->ref_cnt)) == 0) {
+    if ((cnt=(int)pj_atomic_dec_and_get(glock->ref_cnt)) == 0) {
         grp_lock_destroy(glock);
         return PJ_EGONE;
     }
@@ -657,7 +650,7 @@ PJ_DEF(pj_status_t) pj_grp_lock_dec_ref(pj_grp_lock_t *glock)
 
 PJ_DEF(int) pj_grp_lock_get_ref(pj_grp_lock_t *glock)
 {
-    return pj_atomic_get(glock->ref_cnt);
+    return (int)pj_atomic_get(glock->ref_cnt);
 }
 
 PJ_DEF(pj_status_t) pj_grp_lock_chain_lock( pj_grp_lock_t *glock,

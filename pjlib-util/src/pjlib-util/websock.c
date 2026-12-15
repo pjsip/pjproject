@@ -584,6 +584,15 @@ static pj_bool_t ssl_on_connect_complete(pj_ssl_sock_t *ssock,
                                          pj_status_t status)
 {
     pj_websock *ws = (pj_websock*)pj_ssl_sock_get_user_data(ssock);
+
+    /* Close the failed socket, so a new connect does not leak it */
+    if (status != PJ_SUCCESS) {
+        pj_grp_lock_acquire(ws->grp_lock);
+        pj_ssl_sock_close(ssock);
+        ws->ssl_sock = NULL;
+        pj_grp_lock_release(ws->grp_lock);
+    }
+
     on_transport_connected(ws, status);
     return (status == PJ_SUCCESS) ? PJ_TRUE : PJ_FALSE;
 }
@@ -1367,6 +1376,7 @@ PJ_DEF(pj_status_t) pj_websock_connect(
         ssl_prm.ioqueue = ws->ioqueue;
         ssl_prm.timer_heap = ws->timer_heap;
         ssl_prm.server_name = ws->host;
+        ssl_prm.verify_server_name = PJ_TRUE;
         ssl_prm.sock_af = rem_addr.addr.sa_family;
         ssl_prm.sock_type = pj_SOCK_STREAM();
         ssl_prm.grp_lock = ws->grp_lock;

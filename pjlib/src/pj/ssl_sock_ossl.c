@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2009-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2009-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -95,6 +95,24 @@
 #      define USING_BORINGSSL 0
 #endif
 
+/* OpenSSL 1.1.1 session ticket API: SSL_CTX_set_num_tickets() and
+ * SSL_SESSION_set1_ticket_appdata().
+ */
+#if !USING_LIBRESSL && !USING_BORINGSSL && \
+    OPENSSL_VERSION_NUMBER >= 0x1010100fL
+#      define OSSL_HAS_TICKET_API 1
+#else
+#      define OSSL_HAS_TICKET_API 0
+#endif
+
+/* X509_STORE_get0_objects() is deprecated in OpenSSL 4.0 */
+#if !USING_LIBRESSL && !USING_BORINGSSL && \
+    OPENSSL_VERSION_NUMBER >= 0x40000000L
+#      define OSSL_HAS_STORE_GET1_OBJECTS 1
+#else
+#      define OSSL_HAS_STORE_GET1_OBJECTS 0
+#endif
+
 #if !USING_LIBRESSL && !defined(OPENSSL_NO_EC) \
         && OPENSSL_VERSION_NUMBER >= 0x1000200fL
 
@@ -163,7 +181,12 @@ static void update_certs_info(pj_ssl_sock_t* ssock,
 #  define OPENSSL_NO_SSL2           /* seems to be removed in 1.1.0 */
 # ifndef M_ASN1_STRING_data
 #  define M_ASN1_STRING_data(x)     ASN1_STRING_get0_data(x)
-#  define M_ASN1_STRING_length(x)   ASN1_STRING_length(x)
+#  if OPENSSL_VERSION_NUMBER >= 0x40100000L && !USING_LIBRESSL && \
+      !USING_BORINGSSL
+#    define M_ASN1_STRING_length(x) ((int)ASN1_STRING_get_length(x))
+#  else
+#    define M_ASN1_STRING_length(x) ASN1_STRING_length(x)
+#  endif
 # endif
 #  if defined(OPENSSL_API_COMPAT) && OPENSSL_API_COMPAT >= 0x10100000L || \
       defined(OPENSSL_NO_DEPRECATED)
@@ -189,10 +212,12 @@ static void update_certs_info(pj_ssl_sock_t* ssock,
 
 #ifdef _MSC_VER
 #  if OPENSSL_VERSION_NUMBER >= 0x10100000L
-#    pragma comment(lib, "libcrypto")
-#    pragma comment(lib, "libssl")
+#    if PJ_AUTO_LINK_SSL_LIBS
+#      pragma comment(lib, "libcrypto")
+#      pragma comment(lib, "libssl")
+#    endif
 #    pragma comment(lib, "crypt32")
-#  else
+#  elif PJ_AUTO_LINK_SSL_LIBS
 #    pragma comment(lib, "libeay32")
 #    pragma comment(lib, "ssleay32")
 #  endif
@@ -221,6 +246,9 @@ static void update_certs_info(pj_ssl_sock_t* ssock,
 /*
  * Secure socket structure definition.
  */
+/* Length of the client session cache context ID (SHA-256). */
+#define OSSL_SESS_CTX_ID_LEN    32
+
 typedef struct ossl_sock_t
 {
     pj_ssl_sock_t         base;
@@ -236,6 +264,10 @@ typedef struct ossl_sock_t
      * socket it holds the response stapled by the peer, if any.
      */
     pj_str_t              ocsp_resp;
+
+    /* Client session cache key for this socket, see sess_ctx_id_init(). */
+    pj_bool_t             sess_ctx_valid;
+    unsigned char         sess_ctx_id[OSSL_SESS_CTX_ID_LEN];
 } ossl_sock_t;
 
 
@@ -557,14 +589,15 @@ static pj_status_t io_write(pj_ssl_sock_t *ssock, circ_buf_t *cb,
 static int openssl_init_count;
 
 /* OpenSSL application data index */
-static int sslsock_idx;
+static int sslsock_idx = -1;
 
 /* Client TLS session cache for session resumption. TLS 1.3 delivers the
  * resumption ticket via a NewSessionTicket message after the handshake, so it
  * is captured asynchronously in new_session_cb() and stored here keyed by the
- * target server name, then re-injected on the next connection to the same
- * server. Entries are kept MRU-first; the least recently used is evicted when
- * the cache is full.
+ * target server name and the socket's context ID (see sess_ctx_id_init()),
+ * then re-injected on the next connection to the same server from a socket
+ * with the same context ID. Entries are kept MRU-first; the least recently
+ * used is evicted when the cache is full.
  */
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
 #  define OSSL_SESS_CACHE_ENABLED   1
@@ -575,6 +608,7 @@ static int sslsock_idx;
 #if OSSL_SESS_CACHE_ENABLED
 typedef struct ossl_sess_cache_entry {
     char          server_name[PJ_MAX_HOSTNAME];
+    unsigned char ctx_id[OSSL_SESS_CTX_ID_LEN];
     SSL_SESSION  *sess;
 } ossl_sess_cache_entry;
 
@@ -584,24 +618,31 @@ static pj_caching_pool       ossl_sess_cp;
 static pj_pool_t            *ossl_sess_pool;
 static pj_lock_t            *ossl_sess_cache_lock;
 
-/* Find the cache slot for the given server name. Returns -1 if not found.
- * Caller must hold ossl_sess_cache_lock.
+/* Find the cache slot for the given server name and context ID. Returns -1
+ * if not found. Caller must hold ossl_sess_cache_lock.
  */
-static int sess_cache_find(const char *name)
+static int sess_cache_find(const char *name, const unsigned char *ctx_id)
 {
     unsigned i;
     for (i = 0; i < ossl_sess_cache_cnt; ++i) {
-        if (pj_ansi_strcmp(ossl_sess_cache[i].server_name, name) == 0)
+        if (pj_ansi_strcmp(ossl_sess_cache[i].server_name, name) == 0 &&
+            pj_memcmp(ossl_sess_cache[i].ctx_id, ctx_id,
+                      OSSL_SESS_CTX_ID_LEN) == 0)
+        {
             return (int)i;
+        }
     }
     return -1;
 }
 
-/* Store a session for the given server name, taking ownership of the reference
- * held on sess (as handed to new_session_cb). Any previous session for the
- * same name is replaced. The new entry becomes MRU (front of the array).
+/* Store a session for the given server name and context ID, taking ownership
+ * of the reference held on sess (as handed to new_session_cb). Any previous
+ * session for the same key is replaced. The new entry becomes MRU (front of
+ * the array).
  */
-static pj_bool_t sess_cache_store(const pj_str_t *name, SSL_SESSION *sess)
+static pj_bool_t sess_cache_store(const pj_str_t *name,
+                                  const unsigned char *ctx_id,
+                                  SSL_SESSION *sess)
 {
     int idx;
     unsigned n;
@@ -620,7 +661,7 @@ static pj_bool_t sess_cache_store(const pj_str_t *name, SSL_SESSION *sess)
         pj_memcpy(nbuf, name->ptr, name->slen);
         nbuf[name->slen] = '\0';
 
-        idx = sess_cache_find(nbuf);
+        idx = sess_cache_find(nbuf, ctx_id);
         if (idx >= 0 && (unsigned)idx < ossl_sess_cache_cnt) {
             SSL_SESSION_free(ossl_sess_cache[idx].sess);
             for (n = (unsigned)idx; n + 1 < ossl_sess_cache_cnt; ++n)
@@ -641,6 +682,7 @@ static pj_bool_t sess_cache_store(const pj_str_t *name, SSL_SESSION *sess)
 
         pj_memcpy(ossl_sess_cache[0].server_name, name->ptr, name->slen);
         ossl_sess_cache[0].server_name[name->slen] = '\0';
+        pj_memcpy(ossl_sess_cache[0].ctx_id, ctx_id, OSSL_SESS_CTX_ID_LEN);
         ossl_sess_cache[0].sess = sess;
         ossl_sess_cache_cnt++;
     }
@@ -649,11 +691,13 @@ static pj_bool_t sess_cache_store(const pj_str_t *name, SSL_SESSION *sess)
     return PJ_TRUE;
 }
 
-/* Look up a cached session for the given server name. On success, returns the
- * session with its reference count incremented (caller must SSL_SESSION_free()
- * it) and promotes the entry to MRU. Returns NULL if not found.
+/* Look up a cached session for the given server name and context ID. On
+ * success, returns the session with its reference count incremented (caller
+ * must SSL_SESSION_free() it) and promotes the entry to MRU. Returns NULL if
+ * not found.
  */
-static SSL_SESSION *sess_cache_get(const pj_str_t *name)
+static SSL_SESSION *sess_cache_get(const pj_str_t *name,
+                                   const unsigned char *ctx_id)
 {
     char nbuf[PJ_MAX_HOSTNAME];
     SSL_SESSION *sess = NULL;
@@ -669,7 +713,7 @@ static SSL_SESSION *sess_cache_get(const pj_str_t *name)
     nbuf[name->slen] = '\0';
 
     pj_lock_acquire(ossl_sess_cache_lock);
-    idx = sess_cache_find(nbuf);
+    idx = sess_cache_find(nbuf, ctx_id);
     if (idx >= 0 && (unsigned)idx < ossl_sess_cache_cnt) {
         unsigned n;
         ossl_sess_cache_entry e = ossl_sess_cache[idx];
@@ -723,10 +767,146 @@ static int new_session_cb(SSL *ssl, SSL_SESSION *sess)
 {
     pj_ssl_sock_t *ssock = SSL_get_ex_data(ssl, sslsock_idx);
 
-    if (ssock && ssock->param.server_name.slen) {
-        return sess_cache_store(&ssock->param.server_name, sess) ? 1 : 0;
+    if (ssock && ssock->param.server_name.slen &&
+        ((ossl_sock_t *)ssock)->sess_ctx_valid)
+    {
+        return sess_cache_store(&ssock->param.server_name,
+                                ((ossl_sock_t *)ssock)->sess_ctx_id,
+                                sess) ? 1 : 0;
     }
     return 0;
+}
+
+/* Add a tagged, length-prefixed part to a context ID digest, so that
+ * different combinations of parts can't produce the same input.
+ */
+static int digest_part(EVP_MD_CTX *md, unsigned char tag,
+                       const void *data, unsigned int len)
+{
+    return EVP_DigestUpdate(md, &tag, sizeof(tag)) &&
+           EVP_DigestUpdate(md, &len, sizeof(len)) &&
+           (len == 0 || EVP_DigestUpdate(md, data, len));
+}
+
+/* SHA-256 of an X509 including its auxiliary trust settings, which a PEM
+ * "TRUSTED CERTIFICATE" in a CA list may carry.
+ */
+static int digest_x509_aux(X509 *x, unsigned char *dgst, unsigned int *dlen)
+{
+    unsigned char *buf, *p;
+    int len, ok;
+
+    len = i2d_X509_AUX(x, NULL);
+    if (len <= 0)
+        return 0;
+    buf = p = (unsigned char *)OPENSSL_malloc(len);
+    if (!buf)
+        return 0;
+    ok = (i2d_X509_AUX(x, &p) == len) &&
+         EVP_Digest(buf, len, dgst, dlen, EVP_sha256(), NULL);
+    OPENSSL_free(buf);
+    return ok;
+}
+
+/* Compute the socket's session cache context ID: a digest of the settings
+ * that decide which servers the client trusts and which certificate it
+ * presents. A cached session is only resumed by a socket with the same
+ * settings, as resumption skips certificate verification and keeps the
+ * identity the session was made with.
+ *
+ * Must be called once the SSL_CTX credentials are loaded, but before the
+ * certificate is wiped, as CA_path is needed. A socket with on_verify_cb
+ * gets no ID and doesn't use the cache, as the callback's policy can't be
+ * identified and it must run on every connection.
+ */
+static pj_bool_t sess_ctx_id_init(pj_ssl_sock_t *ssock)
+{
+    enum { PART_CERT = 1, PART_CA, PART_CRL, PART_CA_PATH, PART_VERIFY };
+    ossl_sock_t *ossock = (ossl_sock_t *)ssock;
+    const EVP_MD *sha256 = EVP_sha256();
+    STACK_OF(X509_OBJECT) *objs;
+    EVP_MD_CTX *md;
+    unsigned char dgst[EVP_MAX_MD_SIZE];
+    unsigned int len;
+    X509 *x;
+    int i, ok;
+
+    ossock->sess_ctx_valid = PJ_FALSE;
+
+    if (ssock->param.cb.on_verify_cb)
+        return PJ_FALSE;
+
+    md = EVP_MD_CTX_new();
+    ok = md && EVP_DigestInit_ex(md, sha256, NULL);
+
+    /* Own certificate. Without a private key it is never sent, so it
+     * counts as no certificate.
+     */
+    len = 0;
+    x = SSL_CTX_get0_certificate(ossock->ossl_ctx);
+    if (ok && x && SSL_CTX_get0_privatekey(ossock->ossl_ctx))
+        ok = X509_digest(x, sha256, dgst, &len);
+    if (ok)
+        ok = digest_part(md, PART_CERT, dgst, len);
+
+    /* Trusted CAs and CRLs */
+#if OSSL_HAS_STORE_GET1_OBJECTS
+    objs = X509_STORE_get1_objects(SSL_CTX_get_cert_store(ossock->ossl_ctx));
+    if (!objs)
+        ok = 0;
+#else
+    objs = X509_STORE_get0_objects(SSL_CTX_get_cert_store(ossock->ossl_ctx));
+#endif
+    for (i = 0; ok && objs && i < sk_X509_OBJECT_num(objs); ++i) {
+        X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
+
+        len = 0;
+        if (X509_OBJECT_get_type(obj) == X509_LU_X509) {
+            ok = digest_x509_aux(X509_OBJECT_get0_X509(obj), dgst, &len) &&
+                 digest_part(md, PART_CA, dgst, len);
+        } else if (X509_OBJECT_get_type(obj) == X509_LU_CRL) {
+#if USING_BORINGSSL
+            /* No CRL accessor, so don't use the cache */
+            ok = 0;
+#else
+            ok = X509_CRL_digest(X509_OBJECT_get0_X509_CRL(obj), sha256,
+                                 dgst, &len) &&
+                 digest_part(md, PART_CRL, dgst, len);
+#endif
+        }
+    }
+#if OSSL_HAS_STORE_GET1_OBJECTS
+    sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
+#endif
+
+    /* CA_path certificates are loaded on demand, so take the path itself. */
+    if (ok) {
+        const pj_str_t *path = ssock->cert ? &ssock->cert->CA_path : NULL;
+        ok = digest_part(md, PART_CA_PATH, path ? path->ptr : NULL,
+                         path ? (unsigned int)path->slen : 0);
+    }
+
+    /* Verification settings */
+    if (ok) {
+        ok = digest_part(md, PART_VERIFY, &ssock->param.verify_peer,
+                         sizeof(ssock->param.verify_peer));
+    }
+
+    len = 0;
+    if (ok)
+        ok = EVP_DigestFinal_ex(md, dgst, &len);
+    if (md)
+        EVP_MD_CTX_free(md);
+
+    if (!ok || len != OSSL_SESS_CTX_ID_LEN) {
+        PJ_LOG(4,(ssock->pool->obj_name, "Failed to compute TLS session "
+                  "cache ID, session reuse disabled"));
+        return PJ_FALSE;
+    }
+
+    pj_memcpy(ossock->sess_ctx_id, dgst, OSSL_SESS_CTX_ID_LEN);
+    ossock->sess_ctx_valid = PJ_TRUE;
+    return PJ_TRUE;
 }
 #endif  /* OSSL_SESS_CACHE_ENABLED */
 
@@ -863,26 +1043,20 @@ static pj_status_t init_ossl_lock()
 
 #endif
 
-/* Initialize OpenSSL */
-static pj_status_t init_openssl(void)
+/* pj_shutdown() clears the error strings and runs the cleanups registered
+ * by the initialization, so let it run again after the next pj_init().
+ */
+static void reset_openssl_init(void)
+{
+    openssl_init_count = 0;
+}
+
+/* Initialize OpenSSL, called by init_openssl() in the critical section */
+static pj_status_t init_openssl_locked(void)
 {
     pj_status_t status;
 
-    if (openssl_init_count == 1)
-        return PJ_SUCCESS;
-
-    /* Use count as a simple state: 0=not started, -1=in progress, 1=done.
-     * This prevents a race where a concurrent caller sees count=1 (done)
-     * while initialization is still in progress.
-     */
-    if (openssl_init_count == -1) {
-        /* Another thread is initializing. Spin briefly. */
-        int retry;
-        for (retry = 0; retry < 100 && openssl_init_count == -1; ++retry)
-            pj_thread_sleep(10);
-        return (openssl_init_count == 1) ? PJ_SUCCESS : PJ_EBUSY;
-    }
-
+    /* State: 0=not started, -1=in progress, 1=done */
     openssl_init_count = -1;
 
     PJ_LOG(4, (THIS_FILE, "OpenSSL version : %ld", OPENSSL_VERSION_NUMBER));
@@ -1082,10 +1256,15 @@ static pj_status_t init_openssl(void)
         SSL_CTX_free(ctx);
     }
 
-    /* Create OpenSSL application data index for SSL socket */
-    sslsock_idx = SSL_get_ex_new_index(0, "SSL socket", NULL, NULL, NULL);
+    /* Create OpenSSL application data index for SSL socket. OpenSSL keeps
+     * it across pj_shutdown(), so it is created once.
+     */
+    if (sslsock_idx == -1)
+        sslsock_idx = SSL_get_ex_new_index(0, "SSL socket", NULL, NULL,
+                                           NULL);
     if (sslsock_idx == -1) {
-        status = STATUS_FROM_SSL_ERR2("Init", NULL, -1, ERR_get_error(), 0);
+        status = STATUS_FROM_SSL_ERR2("Init", NULL, -1,
+                                      (int)ERR_get_error(), 0);
         PJ_LOG(1,(THIS_FILE,
                "Fatal error: failed to get application data index for "
                "SSL socket"));
@@ -1129,7 +1308,34 @@ static pj_status_t init_openssl(void)
     status = PJ_SUCCESS;
 #endif
 
+    if (pj_atexit(&reset_openssl_init) != PJ_SUCCESS) {
+        PJ_LOG(2, (THIS_FILE, "Warning! Unable to register OpenSSL init "
+                   "reset, SSL will not reinitialize after pj_shutdown()"));
+    }
+
     openssl_init_count = 1;
+    return status;
+}
+
+/* Initialize OpenSSL. The init state and the data it guards are only
+ * accessed in the critical section, so concurrent first calls neither run
+ * the initialization twice nor see it half done.
+ */
+static pj_status_t init_openssl(void)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    pj_enter_critical_section();
+    if (openssl_init_count == -1) {
+        /* Re-entered by this thread during initialization, e.g. from a
+         * log writer.
+         */
+        status = PJ_EBUSY;
+    } else if (openssl_init_count != 1) {
+        status = init_openssl_locked();
+    }
+    pj_leave_critical_section();
+
     return status;
 }
 
@@ -1153,6 +1359,82 @@ static int password_cb(char *buf, int num, int rwflag, void *user_data)
     return (int)cert->privkey_pass.slen;
 }
 
+
+/* Map an X509 verification error to PJ_SSL_CERT_* flags. */
+static pj_uint32_t verify_err_to_status(long err)
+{
+    pj_uint32_t status = 0;
+
+    switch (err) {
+    case X509_V_OK:
+        break;
+
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+        status = PJ_SSL_CERT_EISSUER_NOT_FOUND;
+        break;
+
+    case X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD:
+    case X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD:
+    case X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE:
+    case X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY:
+        status = PJ_SSL_CERT_EINVALID_FORMAT;
+        break;
+
+    case X509_V_ERR_CERT_NOT_YET_VALID:
+    case X509_V_ERR_CERT_HAS_EXPIRED:
+        status = PJ_SSL_CERT_EVALIDITY_PERIOD;
+        break;
+
+    case X509_V_ERR_UNABLE_TO_GET_CRL:
+    case X509_V_ERR_CRL_NOT_YET_VALID:
+    case X509_V_ERR_CRL_HAS_EXPIRED:
+    case X509_V_ERR_UNABLE_TO_DECRYPT_CRL_SIGNATURE:
+    case X509_V_ERR_CRL_SIGNATURE_FAILURE:
+    case X509_V_ERR_ERROR_IN_CRL_LAST_UPDATE_FIELD:
+    case X509_V_ERR_ERROR_IN_CRL_NEXT_UPDATE_FIELD:
+        status = PJ_SSL_CERT_ECRL_FAILURE;
+        break;
+
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+    case X509_V_ERR_CERT_UNTRUSTED:
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+        status = PJ_SSL_CERT_EUNTRUSTED;
+        break;
+
+    case X509_V_ERR_CERT_SIGNATURE_FAILURE:
+    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+    case X509_V_ERR_SUBJECT_ISSUER_MISMATCH:
+    case X509_V_ERR_AKID_SKID_MISMATCH:
+    case X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH:
+    case X509_V_ERR_KEYUSAGE_NO_CERTSIGN:
+        status = PJ_SSL_CERT_EISSUER_MISMATCH;
+        break;
+
+    case X509_V_ERR_CERT_REVOKED:
+        status = PJ_SSL_CERT_EREVOKED;
+        break;
+
+    case X509_V_ERR_INVALID_PURPOSE:
+    case X509_V_ERR_CERT_REJECTED:
+    case X509_V_ERR_INVALID_CA:
+        status = PJ_SSL_CERT_EINVALID_PURPOSE;
+        break;
+
+    case X509_V_ERR_CERT_CHAIN_TOO_LONG: /* not really used */
+    case X509_V_ERR_PATH_LENGTH_EXCEEDED:
+        status = PJ_SSL_CERT_ECHAIN_TOO_LONG;
+        break;
+
+    /* Unknown errors */
+    case X509_V_ERR_OUT_OF_MEM:
+    default:
+        status = (pj_uint32_t)PJ_SSL_CERT_EUNKNOWN;
+        break;
+    }
+
+    return status;
+}
 
 /* SSL certificate verification result callback.
  * Note that this callback seems to be always called from library worker
@@ -1187,73 +1469,20 @@ static int verify_cb(int preverify_ok, X509_STORE_CTX *x509_ctx)
 
     /* Store verification status */
     err = X509_STORE_CTX_get_error(x509_ctx);
-    switch (err) {
-    case X509_V_OK:
-        break;
+    ssock->verify_status |= verify_err_to_status(err);
 
-    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
-        ssock->verify_status |= PJ_SSL_CERT_EISSUER_NOT_FOUND;
-        break;
-
-    case X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD:
-    case X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD:
-    case X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE:
-    case X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY:
-        ssock->verify_status |= PJ_SSL_CERT_EINVALID_FORMAT;
-        break;
-
-    case X509_V_ERR_CERT_NOT_YET_VALID:
-    case X509_V_ERR_CERT_HAS_EXPIRED:
-        ssock->verify_status |= PJ_SSL_CERT_EVALIDITY_PERIOD;
-        break;
-
-    case X509_V_ERR_UNABLE_TO_GET_CRL:
-    case X509_V_ERR_CRL_NOT_YET_VALID:
-    case X509_V_ERR_CRL_HAS_EXPIRED:
-    case X509_V_ERR_UNABLE_TO_DECRYPT_CRL_SIGNATURE:
-    case X509_V_ERR_CRL_SIGNATURE_FAILURE:
-    case X509_V_ERR_ERROR_IN_CRL_LAST_UPDATE_FIELD:
-    case X509_V_ERR_ERROR_IN_CRL_NEXT_UPDATE_FIELD:
-        ssock->verify_status |= PJ_SSL_CERT_ECRL_FAILURE;
-        break;  
-
-    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
-    case X509_V_ERR_CERT_UNTRUSTED:
-    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
-    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
-        ssock->verify_status |= PJ_SSL_CERT_EUNTRUSTED;
-        break;  
-
-    case X509_V_ERR_CERT_SIGNATURE_FAILURE:
-    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
-    case X509_V_ERR_SUBJECT_ISSUER_MISMATCH:
-    case X509_V_ERR_AKID_SKID_MISMATCH:
-    case X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH:
-    case X509_V_ERR_KEYUSAGE_NO_CERTSIGN:
-        ssock->verify_status |= PJ_SSL_CERT_EISSUER_MISMATCH;
-        break;
-
-    case X509_V_ERR_CERT_REVOKED:
-        ssock->verify_status |= PJ_SSL_CERT_EREVOKED;
-        break;  
-
-    case X509_V_ERR_INVALID_PURPOSE:
-    case X509_V_ERR_CERT_REJECTED:
-    case X509_V_ERR_INVALID_CA:
-        ssock->verify_status |= PJ_SSL_CERT_EINVALID_PURPOSE;
-        break;
-
-    case X509_V_ERR_CERT_CHAIN_TOO_LONG: /* not really used */
-    case X509_V_ERR_PATH_LENGTH_EXCEEDED:
-        ssock->verify_status |= PJ_SSL_CERT_ECHAIN_TOO_LONG;
-        break;
-
-    /* Unknown errors */
-    case X509_V_ERR_OUT_OF_MEM:
-    default:
-        ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
-        break;
+#if OSSL_HAS_TICKET_API
+    /* Also keep it in the session, as a resumed session only restores the
+     * last chain error (see ssl_do_handshake()).
+     */
+    {
+        SSL_SESSION *sess = SSL_get_session(ossl_ssl);
+        if (sess) {
+            SSL_SESSION_set1_ticket_appdata(sess, &ssock->verify_status,
+                                            sizeof(ssock->verify_status));
+        }
     }
+#endif
 
     /* Invoke app's verification callback */
     if (ssock->param.cb.on_verify_cb) {
@@ -1517,7 +1746,7 @@ static pj_status_t init_ossl_ctx(pj_ssl_sock_t *ssock)
          */
         if (!ssock->param.enable_session_reuse) {
             ssl_opt |= SSL_OP_NO_TICKET;
-#ifdef SSL_CTX_set_num_tickets
+#if OSSL_HAS_TICKET_API
             /* Set the number of TLSv1.3 session tickets issued to 0. */
             SSL_CTX_set_num_tickets(ctx, 0);
 #endif
@@ -1983,6 +2212,11 @@ static pj_status_t init_ossl_ctx(pj_ssl_sock_t *ssock)
     }
 #endif
 
+#if OSSL_SESS_CACHE_ENABLED
+    if (!ssock->is_server && ssock->param.enable_session_reuse)
+        sess_ctx_id_init(ssock);
+#endif
+
     /* Early sensitive data cleanup after OpenSSL context setup. However,
      * this cannot be done for listener sockets, as the data will still
      * be needed by accepted sockets.
@@ -2071,9 +2305,10 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
 #if OSSL_SESS_CACHE_ENABLED
     /* Client: resume a cached session for this server, if any. */
     if (!ssock->is_server && ssock->param.enable_session_reuse &&
-        ssock->param.server_name.slen)
+        ssock->param.server_name.slen && ossock->sess_ctx_valid)
     {
-        SSL_SESSION *sess = sess_cache_get(&ssock->param.server_name);
+        SSL_SESSION *sess = sess_cache_get(&ssock->param.server_name,
+                                           ossock->sess_ctx_id);
         if (sess) {
             SSL_set_session(ossock->ossl_ssl, sess);
             SSL_SESSION_free(sess);
@@ -2157,6 +2392,8 @@ static void ssl_free_cert(pj_ssl_cert_t *cert)
         X509_free(cert->direct.cert);
         cert->direct.cert = NULL;
     }
+#else
+    PJ_UNUSED_ARG(cert);
 #endif
 }
 
@@ -2263,14 +2500,12 @@ static void ssl_reset_sock_state(pj_ssl_sock_t *ssock)
 
 static void ssl_ciphers_populate()
 {
-    if (ssl_cipher_num == 0 || ssl_curves_num == 0) {
-        pj_status_t status = init_openssl();
-        if (status != PJ_SUCCESS) {
-            PJ_PERROR(1, ("ossl", status, "Failed to initialize OpenSSL"));
-            return;
-        }
-        shutdown_openssl();
+    pj_status_t status = init_openssl();
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(1, ("ossl", status, "Failed to initialize OpenSSL"));
+        return;
     }
+    shutdown_openssl();
 }
 
 static pj_ssl_cipher ssl_get_cipher(pj_ssl_sock_t *ssock)
@@ -2387,13 +2622,13 @@ static pj_status_t set_curves_list(pj_ssl_sock_t *ssock)
     }
 
     if( SSL_is_server(ossock->ossl_ssl) ) {
-        ret = SSL_set1_curves(ossock->ossl_ssl, curves,
-                              ssock->param.curves_num);
+        ret = (int)SSL_set1_curves(ossock->ossl_ssl, curves,
+                                   ssock->param.curves_num);
         if (ret < 1)
             return GET_SSL_STATUS(ssock);
     } else {
-        ret = SSL_CTX_set1_curves(ossock->ossl_ctx, curves,
-                                  ssock->param.curves_num);
+        ret = (int)SSL_CTX_set1_curves(ossock->ossl_ctx, curves,
+                                       ssock->param.curves_num);
         if (ret < 1)
             return GET_SSL_STATUS(ssock);
     }
@@ -2412,11 +2647,11 @@ static pj_status_t set_sigalgs(pj_ssl_sock_t *ssock)
     if (ssock->param.sigalgs.ptr && ssock->param.sigalgs.slen) {
 #if !USING_BORINGSSL
         if (ssock->is_server) {
-            ret = SSL_set1_client_sigalgs_list(ossock->ossl_ssl,
-                                               ssock->param.sigalgs.ptr);
+            ret = (int)SSL_set1_client_sigalgs_list(ossock->ossl_ssl,
+                                                    ssock->param.sigalgs.ptr);
         } else {
-            ret = SSL_set1_sigalgs_list(ossock->ossl_ssl,
-                                        ssock->param.sigalgs.ptr);
+            ret = (int)SSL_set1_sigalgs_list(ossock->ossl_ssl,
+                                             ssock->param.sigalgs.ptr);
         }
 #else
         ret = SSL_set1_sigalgs_list(ossock->ossl_ssl,
@@ -2478,6 +2713,17 @@ static pj_bool_t parse_ossl_asn1_time(pj_time_val *tv, pj_bool_t *gmt,
     utc = ASN1_STRING_type(tm) == V_ASN1_UTCTIME;
     p = (char*)M_ASN1_STRING_data(tm);
     len = M_ASN1_STRING_length(tm);
+
+    /* A UTCTime holds at least "YYMMDDHHMMZ" and a GeneralizedTime at least
+     * "YYYYMMDDHHMMZ". OpenSSL keeps the raw ASN.1 bytes without checking the
+     * time format, so a crafted peer certificate can present a shorter field;
+     * reject it rather than read before the buffer or past its end below.
+     */
+    if ((int)len < (utc ? 11 : 13)) {
+        pj_bzero(tv, sizeof(*tv));
+        *gmt = PJ_FALSE;
+        return PJ_FALSE;
+    }
     end = p + len - 1;
 
     /* GMT */
@@ -2505,15 +2751,15 @@ static pj_bool_t parse_ossl_asn1_time(pj_time_val *tv, pj_bool_t *gmt,
     }
 
     /* encode parts to pj_time_val */
-    pt.year = parts[0];
+    pt.year = (int)parts[0];
     if (utc)
         pt.year += (pt.year < 50)? 2000:1900;
-    pt.mon = parts[1] - 1;
-    pt.day = parts[2];
-    pt.hour = parts[3];
-    pt.min = parts[4];
-    pt.sec = parts[5];
-    pt.msec = parts[6];
+    pt.mon = (int)(parts[1] - 1);
+    pt.day = (int)parts[2];
+    pt.hour = (int)parts[3];
+    pt.min = (int)parts[4];
+    pt.sec = (int)parts[5];
+    pt.msec = (int)parts[6];
 
     pj_time_encode(&pt, tv);
 
@@ -2521,26 +2767,45 @@ static pj_bool_t parse_ossl_asn1_time(pj_time_val *tv, pj_bool_t *gmt,
 }
 
 
-/* Get Common Name field string from a general name string */
-static void get_cn_from_gen_name(const pj_str_t *gen_name, pj_str_t *cn)
+/* Get Common Name field string from a X509 name.
+ *
+ * The CN must be read via the X.509 API instead of being scraped from the
+ * one-line display form produced by X509_NAME_oneline(), as any RDN value
+ * may itself contain the "/CN=" sequence and would then be mistaken for
+ * the Common Name.
+ */
+static void get_cn_from_x509_name(pj_pool_t *pool, const X509_NAME *name,
+                                  pj_str_t *cn)
 {
-    pj_str_t CN_sign = {"/CN=", 4};
-    char *p, *q;
+    int idx, len;
+    const X509_NAME_ENTRY *entry;
+    const ASN1_STRING *data;
+    unsigned char *utf8 = NULL;
 
     pj_bzero(cn, sizeof(pj_str_t));
 
-    if (!gen_name->slen)
+    if (!name)
         return;
 
-    p = pj_strstr(gen_name, &CN_sign);
-    if (!p)
+    /* The casts are for older OpenSSL, which takes non-const args */
+    idx = X509_NAME_get_index_by_NID((X509_NAME*)name, NID_commonName, -1);
+    if (idx < 0)
         return;
 
-    p += 4; /* shift pointer to value part */
-    pj_strset(cn, p, gen_name->slen - (p - gen_name->ptr));
-    q = pj_strchr(cn, '/');
-    if (q)
-        cn->slen = q - p;
+    entry = X509_NAME_get_entry((X509_NAME*)name, idx);
+    data = entry? X509_NAME_ENTRY_get_data((X509_NAME_ENTRY*)entry) : NULL;
+    if (!data)
+        return;
+
+    len = ASN1_STRING_to_UTF8(&utf8, (ASN1_STRING*)data);
+    if (len < 0)
+        return;
+
+    /* Reject embedded NUL, it indicates a spoofing attempt */
+    if (len > 0 && (int)pj_ansi_strlen((char*)utf8) == len)
+        pj_strdup2(pool, cn, (char*)utf8);
+
+    OPENSSL_free(utf8);
 }
 
 
@@ -2581,11 +2846,11 @@ static void get_cert_info(pj_pool_t *pool, pj_ssl_cert_info *ci, X509 *x,
     pj_bzero(ci, sizeof(pj_ssl_cert_info));
 
     /* Version */
-    ci->version = X509_get_version(x) + 1;
+    ci->version = (unsigned)(X509_get_version(x) + 1);
 
     /* Issuer */
     pj_strdup2(pool, &ci->issuer.info, buf);
-    get_cn_from_gen_name(&ci->issuer.info, &ci->issuer.cn);
+    get_cn_from_x509_name(pool, X509_get_issuer_name(x), &ci->issuer.cn);
 
     /* Serial number */
     pj_memcpy(ci->serial_no, serial_no, sizeof(ci->serial_no));
@@ -2594,7 +2859,7 @@ static void get_cert_info(pj_pool_t *pool, pj_ssl_cert_info *ci, X509 *x,
     pj_strdup2(pool, &ci->subject.info, 
                X509_NAME_oneline(X509_get_subject_name(x),
                                  buf, sizeof(buf)));
-    get_cn_from_gen_name(&ci->subject.info, &ci->subject.cn);
+    get_cn_from_x509_name(pool, X509_get_subject_name(x), &ci->subject.cn);
 
     /* Validity */
     parse_ossl_asn1_time(&ci->validity.start, &ci->validity.gmt,
@@ -2637,7 +2902,12 @@ static void get_cert_info(pj_pool_t *pool, pj_ssl_cert_info *ci, X509 *x,
                 case GEN_IPADD:
                     p = (unsigned char*)M_ASN1_STRING_data(name->d.ip);
                     len = M_ASN1_STRING_length(name->d.ip);
-                    type = PJ_SSL_CERT_NAME_IP;
+                    /* Ignore malformed IP address */
+                    if (len == sizeof(pj_in_addr) ||
+                        len == sizeof(pj_in6_addr))
+                    {
+                        type = PJ_SSL_CERT_NAME_IP;
+                    }
                     break;
                 default:
                     break;
@@ -2904,6 +3174,30 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
     /* Check if handshake has been completed */
     if (SSL_is_init_finished(ossock->ossl_ssl)) {
 
+        /* A resumed session skips chain verification, so verify_cb() is not
+         * called. Take the result stored in the session instead.
+         */
+        if (ssock->ssl_state != SSL_STATE_ESTABLISHED &&
+            SSL_session_reused(ossock->ossl_ssl))
+        {
+#if OSSL_HAS_TICKET_API
+            SSL_SESSION *sess = SSL_get_session(ossock->ossl_ssl);
+            void *data = NULL;
+            size_t len = 0;
+            pj_uint32_t vs;
+
+            if (sess &&
+                SSL_SESSION_get0_ticket_appdata(sess, &data, &len) &&
+                data && len == sizeof(vs))
+            {
+                pj_memcpy(&vs, data, sizeof(vs));
+                ssock->verify_status |= vs;
+            }
+#endif
+            ssock->verify_status |= verify_err_to_status(
+                                    SSL_get_verify_result(ossock->ossl_ssl));
+        }
+
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
         if (ssock->is_server && ssock->ssl_state != SSL_STATE_ESTABLISHED) {
             enum {BUF_SIZE = 64};
@@ -3069,6 +3363,32 @@ static pj_status_t ssl_renegotiate(pj_ssl_sock_t *ssock)
     }
     
     return status;
+}
+
+
+PJ_DEF(pj_status_t) pj_ssl_rand_bytes(void *buf, pj_size_t len)
+{
+    unsigned char *p = (unsigned char *)buf;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(buf || len == 0, PJ_EINVAL);
+
+    /* Make sure OpenSSL library has been initialized */
+    status = init_openssl();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    /* RAND_bytes() takes an int length */
+    while (len > 0) {
+        int n = (int)PJ_MIN(len, 65536);
+
+        if (RAND_bytes(p, n) != 1)
+            return PJ_EUNKNOWN;
+        p += n;
+        len -= n;
+    }
+
+    return PJ_SUCCESS;
 }
 
 

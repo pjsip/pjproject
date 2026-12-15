@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -35,7 +35,7 @@
 
 #include <pjlib.h>
 
-#define LOOP            16
+#define LOOP            PJTEST_TIMER_LOOP
 #define MIN_COUNT       250
 #define MAX_COUNT       (LOOP * MIN_COUNT)
 #define MIN_DELAY       2
@@ -210,17 +210,21 @@ static int test_timer_heap(void)
  */
 #define SIMULATE_ENTRY_DESTROYED    PJ_TIMER_USE_COPY
 
+/* The stress test scales with LOOP so that a small LOOP also shrinks its
+ * thread stacks and entry pool: 20 threads and 10000 entries at the default
+ * LOOP of 16, 2 threads and 1250 entries at 2.
+ */
 #if RANDOMIZED_TEST
-    #define ST_STRESS_THREAD_COUNT          20
+    #define ST_STRESS_THREAD_COUNT          (20 * LOOP / 16)
     #define ST_POLL_THREAD_COUNT            0
     #define ST_CANCEL_THREAD_COUNT          0
 #else
     #define ST_STRESS_THREAD_COUNT          0
-    #define ST_POLL_THREAD_COUNT            10
-    #define ST_CANCEL_THREAD_COUNT          10
+    #define ST_POLL_THREAD_COUNT            (10 * LOOP / 16)
+    #define ST_CANCEL_THREAD_COUNT          (10 * LOOP / 16)
 #endif
 
-#define ST_ENTRY_COUNT              10000
+#define ST_ENTRY_COUNT              (625 * LOOP)
 #define ST_DURATION                 30000
 #define ST_ENTRY_MAX_TIMEOUT_MS     ST_DURATION/10
 
@@ -290,9 +294,18 @@ static void st_entry_callback(pj_timer_heap_t *ht, pj_timer_entry *e)
     pj_atomic_set(tparam->status[e - tparam->entries], 0);
 #endif
 
-    /* try to cancel this */
+    /* try to cancel this, a stress thread may have rescheduled it */
+#if RANDOMIZED_TEST
+    if (pj_timer_heap_cancel_if_active(ht, e, 10) > 0) {
+        while (pj_atomic_get(tparam->status[e - tparam->entries]) != 1)
+            pj_thread_sleep(10);
+        pj_atomic_set(tparam->status[e - tparam->entries], 0);
+        pj_atomic_inc(tparam->n_cancel);
+    }
+#else
     pj_timer_heap_cancel_if_active(ht, e, 10);
-    
+#endif
+
     /* busy doing something */
     pj_thread_sleep(pj_rand() % 50);
 
@@ -319,7 +332,7 @@ static int stress_worker(void *arg)
     struct thread_param *tparam = (struct thread_param*)arg;
     int t_idx, i;
 
-    t_idx = pj_atomic_inc_and_get(tparam->idx);
+    t_idx = (int)pj_atomic_inc_and_get(tparam->idx);
     PJ_LOG(4,("test", "...thread #%d (random) started", t_idx));
     while (!tparam->stopping) {
         int job, task;
@@ -334,7 +347,7 @@ static int stress_worker(void *arg)
         else task = NOTHING;
     
         idx = pj_rand() % ST_ENTRY_COUNT;
-        prev_status = pj_atomic_get(tparam->status[idx]);
+        prev_status = (pj_status_t)pj_atomic_get(tparam->status[idx]);
         if (task == SCHEDULING) {
             if (prev_status != 0) continue;
             status = st_schedule_entry(tparam->timer, &tparam->entries[idx]);
@@ -422,7 +435,7 @@ static int poll_worker(void *arg)
     struct thread_param *tparam = (struct thread_param*)arg;
     int idx;
 
-    idx = pj_atomic_inc_and_get(tparam->idx);
+    idx = (int)pj_atomic_inc_and_get(tparam->idx);
     tparam->stat[idx].is_poll = PJ_TRUE;
 
     PJ_LOG(4,("test", "...thread #%d (poll) started", idx));
@@ -484,6 +497,7 @@ static int timer_stress_test(void)
     pj_atomic_t **entries_status = NULL;
     pj_grp_lock_t **grp_locks = NULL;
     pj_pool_t *pool;
+    pj_pool_t *heap_pool = NULL;
     pj_timer_heap_t *timer = NULL;
     pj_lock_t *timer_lock;
     pj_status_t status;
@@ -506,11 +520,21 @@ static int timer_stress_test(void)
         goto on_return;
     }
 
+    /* The heap grows from the worker threads while this thread still
+     * allocates from pool, so the heap needs a pool of its own.
+     */
+    heap_pool = pj_pool_create( mem, NULL, 128, 128, NULL);
+    if (!heap_pool) {
+        PJ_LOG(3,("test", "...error: unable to create heap pool"));
+        err = -15;
+        goto on_return;
+    }
+
     /* Create timer heap.
      * Initially we only create a fraction of what's required,
      * to test the timer heap growth algorithm.
      */
-    status = pj_timer_heap_create(pool, ST_ENTRY_COUNT/64, &timer);
+    status = pj_timer_heap_create(heap_pool, ST_ENTRY_COUNT/64, &timer);
     if (status != PJ_SUCCESS) {
         app_perror("...error: unable to create timer heap", status);
         err = -20;
@@ -690,14 +714,14 @@ on_return:
     }
 
     for (i=0; i<ST_POLL_THREAD_COUNT; ++i) {
-        if (!poll_threads[i])
+        if (!poll_threads || !poll_threads[i])
             continue;
         pj_thread_join(poll_threads[i]);
         pj_thread_destroy(poll_threads[i]);
     }
     
     for (i=0; i<ST_CANCEL_THREAD_COUNT; ++i) {
-        if (!cancel_threads[i])
+        if (!cancel_threads || !cancel_threads[i])
             continue;
         pj_thread_join(cancel_threads[i]);
         pj_thread_destroy(cancel_threads[i]);
@@ -710,12 +734,15 @@ on_return:
     }
 
     for (i=0; i<ST_ENTRY_COUNT; ++i) {
-        count += pj_timer_heap_cancel_if_active(timer, &entries[i], 10);
-        if (entries_status)
+        if (timer && entries)
+            count += pj_timer_heap_cancel_if_active(timer, &entries[i], 10);
+        if (entries_status && entries_status[i])
             pj_atomic_destroy(entries_status[i]);
     }
 
     for (i=0; i<ST_ENTRY_GROUP_LOCK_COUNT; ++i) {
+        if (!grp_locks || !grp_locks[i])
+            continue;
         /* Ref count must be equal to 1 */
         if (pj_grp_lock_get_ref(grp_locks[i]) != 1) {
             pj_assert(!"Group lock ref count must be equal to 1");
@@ -733,17 +760,17 @@ on_return:
     if (tparam.idx)
         pj_atomic_destroy(tparam.idx);
     if (tparam.n_sched) {
-        n_sched = pj_atomic_get(tparam.n_sched);
+        n_sched = (unsigned)pj_atomic_get(tparam.n_sched);
         PJ_LOG(3,("test", "Total number of scheduled entries: %d", n_sched));
         pj_atomic_destroy(tparam.n_sched);
     }
     if (tparam.n_cancel) {
-        n_cancel = pj_atomic_get(tparam.n_cancel);
+        n_cancel = (unsigned)pj_atomic_get(tparam.n_cancel);
         PJ_LOG(3,("test", "Total number of cancelled entries: %d", n_cancel));
         pj_atomic_destroy(tparam.n_cancel);
     }
     if (tparam.n_poll) {
-        n_poll = pj_atomic_get(tparam.n_poll);
+        n_poll = (unsigned)pj_atomic_get(tparam.n_poll);
         PJ_LOG(3,("test", "Total number of polled entries: %d", n_poll));
         pj_atomic_destroy(tparam.n_poll);
     }
@@ -766,6 +793,7 @@ on_return:
                           (match? "yes": "no")));
     }
 
+    pj_pool_safe_release(&heap_pool);
     pj_pool_safe_release(&pool);
 
     return (err? err: t_err);
@@ -864,7 +892,7 @@ static int bench_test(pj_timer_heap_t *timer,
             if (test_type == RANDOM_SCH)
                 delay.msec = get_random_delay();
             else
-                delay.msec = get_next_delay(delay.msec);
+                delay.msec = get_next_delay((int)delay.msec);
 
             pj_timer_entry_init(&entries[j], 0, NULL, &dummy_callback);
 
@@ -977,9 +1005,14 @@ int timer_test()
     if (rc != 0)
         return rc;
 
+#if PJ_HAS_THREADS
     rc = timer_stress_test();
     if (rc != 0)
         return rc;
+#else
+    /* The stress test drives the timer heap from several threads. */
+    PJ_UNUSED_ARG(timer_stress_test);
+#endif
 
 #if WITH_BENCHMARK
     rc = timer_bench_test();

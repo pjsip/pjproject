@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -124,8 +124,12 @@ static pj_status_t init_report(void)
                      "pjsip-static-bench-%s-%s.htm", PJ_OS_NAME, PJ_CC_NAME);
 
     status = pj_file_open(NULL, tmp, PJ_O_WRONLY, &fd_report);
-    if (status != PJ_SUCCESS)
-        return status;
+    if (status != PJ_SUCCESS) {
+        /* No file system, say: run without the report */
+        PJ_PERROR(3,(THIS_FILE, status, "Report file %s not created", tmp));
+        fd_report = NULL;
+        return PJ_SUCCESS;
+    }
 
     /* Title */
     len = pj_ansi_snprintf(buf, sizeof(buf),
@@ -137,7 +141,8 @@ static pj_status_t init_report(void)
                                "\n", 
                                PJ_VERSION,
                                (PJ_DEBUG ? "Debug" : "Release"));
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Title */
@@ -145,13 +150,15 @@ static pj_status_t init_report(void)
                                "<H1>PJSIP %s (%s) - Static Benchmark</H1>\n", 
                                PJ_VERSION,
                                (PJ_DEBUG ? "Debug" : "Release"));
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
     len = pj_ansi_snprintf(buf, sizeof(buf), 
                                "<P>Below is the benchmark result generated "
                                "by <b>test-pjsip</b> program. The program "
                                "is single-threaded only.</P>\n");
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Write table heading */
@@ -161,7 +168,8 @@ static pj_status_t init_report(void)
                                "      <TD bgColor=\"aqua\" align=\"center\">Value</TD>\n"
                                "      <TD bgColor=\"aqua\" align=\"center\">Description</TD>\n"
                                "  </TR>\n");
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Write version */
@@ -174,7 +182,8 @@ static pj_status_t init_report(void)
 
     /* Write timestamp */
     pj_gettimeofday(&timestamp);
-    report_ival("timestamp", timestamp.sec, "", "System timestamp of the test");
+    report_ival("timestamp", (int)timestamp.sec, "",
+                "System timestamp of the test");
 
 
     /* Write time of day */
@@ -213,7 +222,8 @@ void report_sval(const char *name, const char* value, const char *valname,
                                "      <TD>%s</TD>\n"
                                "  </TR>\n",
                                name, value, valname, desc);
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 }
 
 
@@ -228,7 +238,8 @@ void report_ival(const char *name, int value, const char *valname,
                                "      <TD>%s</TD>\n"
                                "  </TR>\n",
                                name, value, valname, desc);
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 }
 
@@ -244,6 +255,21 @@ static void close_report(void)
     }
 }
 
+
+/* Recreate the test endpoint after a test destroyed it, e.g: with PJSUA */
+void restore_test_endpt(void)
+{
+    pj_status_t status;
+
+    status = pjsip_endpt_create(&caching_pool.factory, "endpt", &endpt);
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(1, (THIS_FILE, status, "Error creating endpoint"));
+        return;
+    }
+    status = pjsip_tsx_layer_init_module(endpt);
+    if (status != PJ_SUCCESS)
+        PJ_PERROR(1, (THIS_FILE, status, "Error initializing tsx layer"));
+}
 
 /*
  * pjsip_ua_instance() and pjsip_inv_usage_instance() are process wide
@@ -313,6 +339,53 @@ pj_status_t init_inv_usage(const pjsip_inv_callback *cb)
     return wait_module_ready(pjsip_inv_usage_instance());
 }
 
+held_query_t held_query;
+
+static void hold_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                         const pjsip_host_info *target, void *token,
+                         pjsip_resolver_callback *cb)
+{
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(target);
+
+    held_query.started = PJ_TRUE;
+    held_query.token = token;
+    held_query.cb = cb;
+}
+
+pjsip_ext_resolver held_resolver = { &hold_resolve };
+
+void held_query_add_addr(pjsip_server_addresses *addr,
+                         pjsip_transport_type_e type)
+{
+    pjsip_server_address_record *e = &addr->entry[addr->count++];
+    int af = (type & PJSIP_TRANSPORT_IPV6) ? pj_AF_INET6() : pj_AF_INET();
+
+    e->type = type;
+    e->name = pj_str(af == pj_AF_INET6() ? "::1" : "127.0.0.1");
+    pj_sockaddr_init(af, &e->addr, &e->name, 9);
+    e->addr_len = pj_sockaddr_get_len(&e->addr);
+}
+
+void held_query_answer(pj_bool_t resolved)
+{
+    pjsip_server_addresses addr;
+
+    if (!held_query.cb)
+        return;
+
+    pj_bzero(&addr, sizeof(addr));
+    held_query_add_addr(&addr, PJSIP_TRANSPORT_UDP);
+
+    if (resolved)
+        (*held_query.cb)(PJ_SUCCESS, held_query.token, &addr);
+    else
+        (*held_query.cb)(PJ_ERESOLVE, held_query.token, NULL);
+    held_query.cb = NULL;
+}
+
+
 
 int test_main(int argc, char *argv[])
 {
@@ -381,8 +454,18 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, txdata_test, 0);
 #endif
 
+#if INCLUDE_AUTH_SRV_TEST
+    UT_ADD_TEST(&test_app.ut_app, auth_srv_test, 0);
+#endif
+
+#if INCLUDE_AUTH_AKA_TEST
+    UT_ADD_TEST(&test_app.ut_app, auth_aka_test, 0);
+#endif
+
 #if INCLUDE_DLG_CORE_TEST
     UT_ADD_TEST(&test_app.ut_app, dlg_core_test, 0);
+    /* Exclusive, as it changes the resolver */
+    UT_ADD_TEST(&test_app.ut_app, dlg_ack_resolve_test, PJ_TEST_EXCLUSIVE);
 #endif
 
 #if INCLUDE_TSX_BENCH
@@ -397,6 +480,11 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, resolve_test, 0);
 #endif
 
+    /* Exclusive, as it changes the resolver and the transaction timers */
+#if INCLUDE_SRV_FAILOVER_TEST
+    UT_ADD_TEST(&test_app.ut_app, srv_failover_test, PJ_TEST_EXCLUSIVE);
+#endif
+
 #if INCLUDE_INV_OA_TEST
     UT_ADD_TEST(&test_app.ut_app, inv_offer_answer_test, 0);
 #endif
@@ -406,9 +494,30 @@ int test_main(int argc, char *argv[])
 #endif
 
 #if INCLUDE_TSX_TEST
-    PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1, &tp),
-                    NULL, goto on_return);
-    tsx_test[tsx_test_cnt].port = tp->local_name.port;
+    {
+        /* Two UDP transports, the target being the one the manager does
+         * not send from: a datagram whose source and destination endpoints
+         * are the same does not arrive on every platform (Zephyr drops it)
+         */
+        pjsip_transport *tp2, *sender;
+        pj_sockaddr_in rem;
+
+        PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1,
+                                                     &tp),
+                        NULL, goto on_return);
+        PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1,
+                                                     &tp2),
+                        NULL, goto on_return);
+        pj_sockaddr_in_init(&rem, &tp->local_name.host,
+                            (pj_uint16_t)tp->local_name.port);
+        PJ_TEST_SUCCESS(rc=pjsip_endpt_acquire_transport(endpt,
+                                                         PJSIP_TRANSPORT_UDP,
+                                                         &rem, sizeof(rem),
+                                                         NULL, &sender),
+                        NULL, goto on_return);
+        pjsip_transport_dec_ref(sender);
+        tsx_test[tsx_test_cnt].port = (sender == tp ? tp2 : tp)->local_name.port;
+    }
     tsx_test[tsx_test_cnt].tp_type = "udp";
     tsx_test[tsx_test_cnt].type = PJSIP_TRANSPORT_UDP;
     ++tsx_test_cnt;
@@ -429,6 +538,14 @@ int test_main(int argc, char *argv[])
         UT_ADD_TEST1(&test_app.ut_app, tsx_uac_test, (void*)(uintptr_t)i, 0);
         UT_ADD_TEST1(&test_app.ut_app, tsx_uas_test, (void*)(uintptr_t)i, 0);
     }
+
+#if PJ_HAS_TCP && PJ_HAS_THREADS
+    /* Exclusive, as any thread polling the endpoint may wait for the
+     * transaction's lock that this test holds.
+     */
+    UT_ADD_TEST1(&test_app.ut_app, tsx_send_cb_terminate_test,
+                 (void*)(uintptr_t)(tsx_test_cnt - 1), PJ_TEST_EXCLUSIVE);
+#endif
 #endif
 
 #if INCLUDE_LOOP_TEST
@@ -438,6 +555,12 @@ int test_main(int argc, char *argv[])
 #if INCLUDE_UDP_TEST
     /* Transport tests share same testing codes which are not reentrant */
     UT_ADD_TEST(&test_app.ut_app, transport_udp_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_rx_overflow_test, 0);
+#if PJ_HAS_THREADS
+    /* Exclusive, as it polls the endpoint and floods its transport */
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_restart_test,
+                PJ_TEST_EXCLUSIVE);
+#endif
 #endif
 
 #if INCLUDE_TCP_TEST
@@ -468,10 +591,31 @@ int test_main(int argc, char *argv[])
 #if INCLUDE_PJSUA_CALL_TEST
     UT_ADD_TEST(&test_app.ut_app, pjsua_call_test,
                 PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+    UT_ADD_TEST(&test_app.ut_app, pjsua_late_sdp_offer_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#if PJ_HAS_THREADS
+    UT_ADD_TEST(&test_app.ut_app, pjsua_stun_wait_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#endif
 #endif
 
 #if INCLUDE_PJSUA_ACC_TEST
     UT_ADD_TEST(&test_app.ut_app, pjsua_acc_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#endif
+
+#if INCLUDE_PJSUA_PRES_TEST
+    UT_ADD_TEST(&test_app.ut_app, pjsua_pres_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#endif
+
+#if INCLUDE_PJSUA_DNS_TEST
+    UT_ADD_TEST(&test_app.ut_app, pjsua_dns_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
+#endif
+
+#if INCLUDE_SRV_FAILOVER_TEST && INCLUDE_PJSUA_ACC_TEST
+    UT_ADD_TEST(&test_app.ut_app, srv_failover_pjsua_test,
                 PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
 #endif
 

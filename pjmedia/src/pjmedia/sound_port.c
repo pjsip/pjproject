@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -26,6 +26,8 @@
 #include <pj/log.h>
 #include <pj/rand.h>
 #include <pj/string.h>      /* pj_memset() */
+
+#include "denormal.h"
 
 #define AEC_TAIL            128     /* default AEC length in ms */
 #define AEC_SUSPEND_LIMIT   5       /* seconds of no activity   */
@@ -253,6 +255,38 @@ static pj_status_t rec_cb_ext(void *user_data, pjmedia_frame *frame)
 }
 
 
+#if PJMEDIA_DISABLE_DENORMALS
+/*
+ * Sound device callbacks with denormals disabled, see
+ * PJMEDIA_DISABLE_DENORMALS. The thread may belong to the OS or the audio
+ * library, so restore the previous mode on return.
+ */
+static pj_status_t play_cb_no_denormal(void *user_data, pjmedia_frame *frame)
+{
+    pjmedia_denormal_state state;
+    pj_status_t status;
+
+    pjmedia_denormal_disable(&state);
+    status = play_cb(user_data, frame);
+    pjmedia_denormal_restore(&state);
+
+    return status;
+}
+
+static pj_status_t rec_cb_no_denormal(void *user_data, pjmedia_frame *frame)
+{
+    pjmedia_denormal_state state;
+    pj_status_t status;
+
+    pjmedia_denormal_disable(&state);
+    status = rec_cb(user_data, frame);
+    pjmedia_denormal_restore(&state);
+
+    return status;
+}
+#endif
+
+
 /*
  * Callback to be called for each clock ticks.
  */
@@ -262,6 +296,11 @@ static void clock_callback(const pj_timestamp *ts, void *user_data)
     pjmedia_port *port = snd_port->port;
     pjmedia_frame frame;
     pj_status_t status;
+
+#if PJMEDIA_DISABLE_DENORMALS
+    /* This runs in the clock thread, which is ours */
+    pjmedia_denormal_disable(NULL);
+#endif
 
     /* Sound port not connected */
     if (port == NULL)
@@ -362,8 +401,13 @@ static pj_status_t start_sound_device( pj_pool_t *pool,
 
     /* Use different callback if format is not PCM */
     if (snd_port->aud_param.ext_fmt.id == PJMEDIA_FORMAT_L16) {
+#if PJMEDIA_DISABLE_DENORMALS
+        snd_rec_cb = &rec_cb_no_denormal;
+        snd_play_cb = &play_cb_no_denormal;
+#else
         snd_rec_cb = &rec_cb;
         snd_play_cb = &play_cb;
+#endif
     } else {
         snd_rec_cb = &rec_cb_ext;
         snd_play_cb = &play_cb_ext;

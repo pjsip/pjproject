@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -188,6 +188,29 @@ typedef struct pjsip_cfg_t
          */
         pj_bool_t keep_inv_after_tsx_timeout;
 
+        /**
+         * Remember the servers that fail, and list them after the other
+         * addresses of a destination, see #pjsip_resolver_set_server_failed().
+         * Also send a request that gets no answer or a 503 again to the next
+         * address, see #pjsip_endpt_send_request(). An application that
+         * sends such requests to another server by itself should keep this
+         * disabled. PJSUA applies pjsua_config.server_failover to this when
+         * that differs from the default.
+         *
+         * Default is PJSIP_SERVER_FAILOVER.
+         */
+        pj_bool_t server_failover;
+
+        /**
+         * Maximum number of seconds the library remembers a server address
+         * that has failed and lists it after the other addresses of a
+         * destination. Zero disables this. The marks set by the application
+         * with #pjsip_endpt_set_server_failed() are not affected.
+         *
+         * Default is PJSIP_FAILED_SERVER_TIMEOUT.
+         */
+        unsigned failed_server_timeout;
+
     } endpt;
 
     /** Transaction layer settings. */
@@ -367,6 +390,11 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 /**
  * Maximum packet length. We set it more than MTU since a SIP PDU
  * containing presence information can be quite large (>1500).
+ *
+ * An incoming message that does not fit is dropped, and a request whose
+ * headers fit is answered with 513 Message Too Large. A datagram that fills
+ * the receive buffer is treated as not fitting, unless its Content-Length
+ * shows that it is complete.
  */
 #ifndef PJSIP_MAX_PKT_LEN
 #   define PJSIP_MAX_PKT_LEN            4000
@@ -947,6 +975,55 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 
 
 /**
+ * Remember the servers that fail, and list them after the other addresses
+ * of a destination, see #pjsip_resolver_set_server_failed(). Also send a
+ * request that gets no answer or a 503 again to the next address, see
+ * #pjsip_endpt_send_request().
+ *
+ * This option can also be controlled at run-time by the
+ * \a server_failover setting in pjsip_cfg_t.
+ *
+ * Default: 0
+ */
+#ifndef PJSIP_SERVER_FAILOVER
+#   define PJSIP_SERVER_FAILOVER                0
+#endif
+
+
+/**
+ * Maximum number of seconds the library remembers a server address that has
+ * failed and lists it after the other addresses of a destination, unless it
+ * answers earlier.
+ * A server that answers 503 is remembered for the time in its Retry-After
+ * header, up to this value. After that, the next request goes to the server
+ * again, and waits for its timeout if the server is still down, so e.g: a
+ * registration refreshed more often than this still tries a server that
+ * doesn't answer once per this period. The default is longer than the PJSUA
+ * registration retry interval, so that its retries skip the failed servers.
+ *
+ * This option can also be controlled at run-time by the
+ * \a failed_server_timeout setting in pjsip_cfg_t.
+ *
+ * Default: 1800
+ */
+#ifndef PJSIP_FAILED_SERVER_TIMEOUT
+#   define PJSIP_FAILED_SERVER_TIMEOUT          1800
+#endif
+
+
+/**
+ * Maximum number of failed server addresses remembered, see
+ * #pjsip_resolver_set_server_failed(). When full, the address that would
+ * be forgotten first is replaced.
+ *
+ * Default: 16
+ */
+#ifndef PJSIP_MAX_FAILED_SERVERS
+#   define PJSIP_MAX_FAILED_SERVERS             16
+#endif
+
+
+/**
  * Enable TLS SIP transport support. For most systems this means that
  * OpenSSL must be installed.
  *
@@ -1169,9 +1246,13 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #define PJSIP_MAX_TSX_KEY_LEN           (PJSIP_MAX_URL_SIZE*2)
 
 /* User agent's pool setting. */
-#define PJSIP_POOL_LEN_USER_AGENT       1024
+#ifndef PJSIP_POOL_LEN_USER_AGENT
+#   define PJSIP_POOL_LEN_USER_AGENT       1024
+#endif
 /* User agent's pool setting. */
-#define PJSIP_POOL_INC_USER_AGENT       1024
+#ifndef PJSIP_POOL_INC_USER_AGENT
+#   define PJSIP_POOL_INC_USER_AGENT       1024
+#endif
 
 /** Message/URL related constants. */
 #define PJSIP_MAX_CALL_ID_LEN           pj_GUID_STRING_LENGTH()
@@ -1183,9 +1264,13 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #define PJSIP_MAX_HNAME_LEN             64
 
 /** Dialog's pool setting. */
-#define PJSIP_POOL_LEN_DIALOG           4000
+#ifndef PJSIP_POOL_LEN_DIALOG
+#   define PJSIP_POOL_LEN_DIALOG           4000
+#endif
 /** Dialog's pool setting. */
-#define PJSIP_POOL_INC_DIALOG           4000
+#ifndef PJSIP_POOL_INC_DIALOG
+#   define PJSIP_POOL_INC_DIALOG           4000
+#endif
 
 /** Maximum header types. */
 #define PJSIP_MAX_HEADER_TYPES          72
@@ -1334,6 +1419,9 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * matching of Contact URIs in the 200/OK REGISTER response, in 
  * case the registrar is unable to return exact Contact URI in the
  * 200/OK response.
+ *
+ * A Contact URI that has an "x-uid" parameter of its own keeps it, and
+ * no other is added.
  *
  * This setting can be changed in run-time by setting 
  * \a regc.add_xuid_param field of pjsip_cfg().

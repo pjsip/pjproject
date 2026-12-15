@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -22,6 +22,20 @@
 #include <pj/types.h>
 #include <pj/argparse.h>
 #include <pj/unittest.h>
+#include "test_profile.h"
+
+/*
+ * Settings the build can override. The defaults follow the test profile
+ * and the platform.
+ */
+
+/* Size of the timer test: PJTEST_TIMER_LOOP*250 timer entries, and the
+ * thread counts of its stress test scale with it too. 16 needs 1.2 MB of
+ * pools and 20 threads; 2 fits a 640 KB board: one per 256 KB of RAM.
+ */
+#ifndef PJTEST_TIMER_LOOP
+#   define PJTEST_TIMER_LOOP      PJTEST_RAM_SCALE(256, 2, 16)
+#endif
 
 #define TEST_DEFAULT                1
 
@@ -40,7 +54,8 @@
     #define APPLE_ASAN  0
 #endif
 #define GROUP_NETWORK               TEST_DEFAULT
-#if defined(PJ_SYMBIAN)
+/* Zephyr: the test app mounts no file system */
+#if defined(PJ_SYMBIAN) || defined(__ZEPHYR__)
 #   define GROUP_FILE               0
 #else
 #   define GROUP_FILE               TEST_DEFAULT
@@ -53,7 +68,7 @@
 #endif
 
 #define INCLUDE_ERRNO_TEST          GROUP_LIBC
-#define INCLUDE_TIMESTAMP_TEST      GROUP_OS
+#define INCLUDE_TIMESTAMP_TEST      (GROUP_OS && PJTEST_TIME_PASSES_WHEN_BUSY)
 #define INCLUDE_EXCEPTION_TEST      (GROUP_LIBC && !APPLE_ASAN)
 #define INCLUDE_RAND_TEST           GROUP_LIBC
 #define INCLUDE_LIST_TEST           GROUP_DATA_STRUCTURE
@@ -87,11 +102,12 @@
 #define INCLUDE_IOQUEUE_STRESS_TEST (PJ_HAS_THREADS && GROUP_NETWORK)
 #define INCLUDE_UDP_IOQUEUE_TEST    GROUP_NETWORK
 #define INCLUDE_TCP_IOQUEUE_TEST    GROUP_NETWORK
-#define INCLUDE_IOCP_UNREG_TEST     GROUP_NETWORK
+#define INCLUDE_IOCP_UNREG_TEST     (PJ_HAS_THREADS && GROUP_NETWORK)
 #define INCLUDE_ACTIVESOCK_TEST     GROUP_NETWORK
 #define INCLUDE_SSLSOCK_TEST        (PJ_HAS_SSL_SOCK && GROUP_NETWORK)
 #define INCLUDE_IOQUEUE_PERF_TEST   (PJ_HAS_THREADS && GROUP_NETWORK && WITH_BENCHMARK)
-#define INCLUDE_IOQUEUE_UNREG_TEST  (PJ_HAS_THREADS && GROUP_NETWORK)
+#define INCLUDE_IOQUEUE_UNREG_TEST  (PJ_HAS_THREADS && GROUP_NETWORK && \
+                                     PJTEST_TIME_PASSES_WHEN_BUSY)
 #define INCLUDE_FILE_TEST           GROUP_FILE
 
 #define INCLUDE_ECHO_SERVER         0
@@ -111,6 +127,7 @@ extern int errno_test(void);
 extern int timestamp_test(void);
 extern int exception_test(void);
 extern int rand_test(void);
+extern int csrand_test(void);
 extern int list_test(void);
 extern int atomic_slist_test(void);
 extern int atomic_slist_mt_test(void);
@@ -143,6 +160,7 @@ extern int iocp_unregister_test(void);
 extern int activesock_test(void);
 extern int file_test(void);
 extern int ssl_sock_test(void);
+extern int ssl_sock_apple_test(void);
 extern int ssl_sock_stress_test(void);
 extern int unittest_basic_test(void);
 extern int unittest_parallel_test(void);

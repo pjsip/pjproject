@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -534,6 +534,15 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
              */
             exp_decoded_samples = PJ_MAX(bit_info, samples_per_frame);
             if (stream->dec_buf &&
+                exp_decoded_samples > stream->dec_buf_size)
+            {
+                PJ_LOG(4,(port->info.name.ptr,
+                          "Codec signalled %u decoded samples, more than "
+                          "the decoding buffer (%u), capping",
+                          exp_decoded_samples, stream->dec_buf_size));
+                exp_decoded_samples = stream->dec_buf_size;
+            }
+            if (stream->dec_buf &&
                 exp_decoded_samples * sizeof(pj_int16_t) > frame_out.size)
             {
                 stream->dec_buf_pos = 0;
@@ -655,6 +664,7 @@ static pj_status_t get_frame_ext( pjmedia_port *port, pjmedia_frame *frame)
     pjmedia_channel *channel = c_strm->dec;
     pjmedia_frame_ext *f = (pjmedia_frame_ext*)frame;
     unsigned samples_per_frame, samples_required;
+    pj_size_t capacity, used = 0;
     pj_uint32_t rtp_ts = 0;
     pj_status_t status;
 
@@ -675,13 +685,21 @@ static pj_status_t get_frame_ext( pjmedia_port *port, pjmedia_frame *frame)
                         stream->codec_param.info.frm_ptime_denum /
                         1000;
 
+    /* Capacity of the subframes area, see pjmedia_frame_ext. */
+    capacity = frame->size;
+
     pj_bzero(f, sizeof(pjmedia_frame_ext));
     f->base.type = PJMEDIA_FRAME_TYPE_EXTENDED;
 
     while (f->samples_cnt < samples_required) {
         char frame_type;
         pj_size_t frame_size = channel->buf_size;
+        pj_size_t subframe_size;
         pj_uint32_t bit_info;
+
+        /* Stop when not even an empty subframe can fit the capacity. */
+        if (capacity && used + sizeof(pj_uint16_t) > capacity)
+            break;
 
         /* Lock jitter buffer mutex first */
         pj_mutex_lock( c_strm->jb_mutex );
@@ -700,6 +718,15 @@ static pj_status_t get_frame_ext( pjmedia_port *port, pjmedia_frame *frame)
         if (frame_type == PJMEDIA_JB_NORMAL_FRAME) {
             /* Got "NORMAL" frame from jitter buffer */
             pjmedia_frame frame_in;
+
+            subframe_size = sizeof(pj_uint16_t) + frame_size;
+            if (capacity && used + subframe_size > capacity) {
+                PJ_LOG(4,(port->info.name.ptr, "Frame of %lu bytes dropped, "
+                          "no space left in the extended frame",
+                          (unsigned long)frame_size));
+                break;
+            }
+            used += subframe_size;
 
             /* Decode */
             frame_in.buf = channel->buf;
@@ -776,6 +803,7 @@ static pj_status_t get_frame_ext( pjmedia_port *port, pjmedia_frame *frame)
                 pjmedia_frame_ext_append_subframe(f, NULL, 0,
                                             (pj_uint16_t)samples_per_frame);
             }
+            used += sizeof(pj_uint16_t);
 
             if (frame_type == PJMEDIA_JB_MISSING_FRAME) {
                 if (frame_type != c_strm->jb_last_frm) {
@@ -840,8 +868,6 @@ static void create_dtmf_payload(pjmedia_stream *stream,
     pjmedia_rtp_dtmf_event *event;
     struct dtmf *digit = &stream->tx_dtmf_buf[0];
     unsigned duration = 0;
-
-    pj_assert(sizeof(pjmedia_rtp_dtmf_event) == 4);
 
     if (digit->send_duration)
     {
@@ -995,8 +1021,12 @@ static void rebuffer(pjmedia_stream *stream,
     }
 
     /* Make sure we have space to store the new frame */
-    pj_assert(stream->enc_buf_count + (frame->size >> 1) <
-                stream->enc_buf_size);
+    if (frame->size > (stream->enc_buf_size - stream->enc_buf_count) << 1) {
+        PJ_LOG(5,(c_strm->port.info.name.ptr,
+                  "Frame too large for encoding buffer (%u bytes), "
+                  "truncated", (unsigned)frame->size));
+        frame->size = (stream->enc_buf_size - stream->enc_buf_count) << 1;
+    }
 
     /* Append new frame to the buffer */
     if (frame->size) {
@@ -1470,9 +1500,6 @@ static void handle_incoming_dtmf( pjmedia_stream *stream,
     pj_bool_t emit_event;
     float ts_modifier = 1.0;
 
-    /* Check compiler packing. */
-    pj_assert(sizeof(pjmedia_rtp_dtmf_event)==4);
-
     /* Must have sufficient length before we proceed. */
     if (payloadlen < sizeof(pjmedia_rtp_dtmf_event))
         return;
@@ -1615,14 +1642,18 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
         goto on_return;
     }
 
-    /* Put "good" packet to jitter buffer, or reset the jitter buffer
-     * when RTP session is restarted.
+    /* Put "good" packet to jitter buffer. When RTP session is restarted,
+     * reset the jitter buffer and the last RTP timestamp first, the packet
+     * starts the new sequence.
      */
     pj_mutex_lock( c_strm->jb_mutex );
     if (seq_st.status.flag.restart) {
-        status = pjmedia_jbuf_reset(c_strm->jb);
+        pjmedia_jbuf_reset(c_strm->jb);
+        c_strm->rtp_rx_last_ts = 0;
         PJ_LOG(4,(c_strm->port.info.name.ptr, "Jitter buffer reset"));
-    } else {
+    }
+
+    {
         /*
          * Packets may contain more than one frames, while the jitter
          * buffer can only take one frame per "put" operation. So we need
@@ -1642,7 +1673,13 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
                      "Codec parse() error"));
             count = 0;
         } else if (count == 0) {
-                PJ_LOG(2, (c_strm->port.info.name.ptr, "codec parsed 0 frames"));
+            /* G.711 may need more samples to complete a frame. */
+            if (stream->codec_param.info.pt != PJMEDIA_RTP_PT_PCMU &&
+                stream->codec_param.info.pt != PJMEDIA_RTP_PT_PCMA)
+            {
+                PJ_LOG(2, (c_strm->port.info.name.ptr,
+                           "codec parsed 0 frames"));
+            }
         } else if (stream->detect_ptime_change &&
                    frames[0].bit_info > 0xFFFF)
         {
@@ -1984,6 +2021,49 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
     if (stream->codec_param.info.frm_ptime_denum < 1)
         stream->codec_param.info.frm_ptime_denum = 1;
 
+    /* The frame time divides the packet and PLC lengths below */
+    if (stream->codec_param.info.frm_ptime == 0) {
+        PJ_LOG(3,(name.ptr, "Invalid codec frame time 0"));
+        status = PJ_EINVAL;
+        goto err_cleanup;
+    }
+
+    /* The encoding buffer holds PJMEDIA_MAX_FRAME_DURATION_MS of audio, but
+     * no more than the MTU allows, so cap the packet duration (e.g.
+     * requested by remote's ptime) to both.
+     */
+    {
+        unsigned max_frm_per_pkt;
+
+        max_frm_per_pkt = PJMEDIA_MAX_FRAME_DURATION_MS *
+                          stream->codec_param.info.frm_ptime_denum /
+                          stream->codec_param.info.frm_ptime;
+        if (stream->codec_param.info.max_bps) {
+            pj_uint64_t max_frm_by_mtu;
+
+            /* Keep in sync with the buffer size limit in create_channel() */
+            max_frm_by_mtu = (pj_uint64_t)(PJMEDIA_MAX_MTU -
+                                           PJMEDIA_STREAM_RESV_PAYLOAD_LEN -
+                                           sizeof(pjmedia_rtp_hdr)) * 8000 *
+                             stream->codec_param.info.frm_ptime_denum /
+                             ((pj_uint64_t)stream->codec_param.info.max_bps *
+                              stream->codec_param.info.frm_ptime);
+            if (max_frm_by_mtu < max_frm_per_pkt)
+                max_frm_per_pkt = (unsigned)max_frm_by_mtu;
+        }
+        if (max_frm_per_pkt < 1)
+            max_frm_per_pkt = 1;
+
+        if (stream->codec_param.setting.frm_per_pkt > max_frm_per_pkt) {
+            PJ_LOG(4,(name.ptr, "Frames per packet %d exceeds the encoding "
+                                "buffer, capped to %u",
+                                stream->codec_param.setting.frm_per_pkt,
+                                max_frm_per_pkt));
+            stream->codec_param.setting.frm_per_pkt =
+                                                (pj_uint8_t)max_frm_per_pkt;
+        }
+    }
+
     if (stream->codec_param.info.enc_ptime_denum < 1)
         stream->codec_param.info.enc_ptime_denum = 1;
 
@@ -2229,21 +2309,6 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
         jb_init = 0;
     }
 
-    /* Create jitter buffer */
-    status = pjmedia_jbuf_create(pool, &c_strm->port.info.name,
-                                 c_strm->frame_size,
-                                 stream->codec_param.info.frm_ptime,
-                                 jb_max, &c_strm->jb);
-    if (status != PJ_SUCCESS)
-        goto err_cleanup;
-
-
-    /* Set up jitter buffer */
-    pjmedia_jbuf_set_ptime2(c_strm->jb, stream->codec_param.info.frm_ptime,
-                            stream->codec_param.info.frm_ptime_denum);
-    pjmedia_jbuf_set_adaptive( c_strm->jb, jb_init, jb_min_pre, jb_max_pre);
-    pjmedia_jbuf_set_discard(c_strm->jb, info->jb_discard_algo);
-
     /* buf buffer is used for sending and receiving, so lets calculate
      * its size based on both. For receiving, we have c_strm->frame_size,
      * which is used in configuring jitter buffer frame length.
@@ -2260,6 +2325,12 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
     if (status != PJ_SUCCESS)
         goto err_cleanup;
 
+    /* Frames are retrieved from the jitter buffer into the decoding channel
+     * buffer, which may be capped by the MTU, so cap the jitter buffer frame
+     * size to it.
+     */
+    if (c_strm->frame_size > c_strm->dec->buf_size)
+        c_strm->frame_size = c_strm->dec->buf_size;
 
     /* Create encoder channel: */
     status = create_channel( pool, c_strm, PJMEDIA_DIR_ENCODING,
@@ -2267,6 +2338,21 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
     if (status != PJ_SUCCESS)
         goto err_cleanup;
 
+
+    /* Create jitter buffer */
+    status = pjmedia_jbuf_create(pool, &c_strm->port.info.name,
+                                 c_strm->frame_size,
+                                 stream->codec_param.info.frm_ptime,
+                                 jb_max, &c_strm->jb);
+    if (status != PJ_SUCCESS)
+        goto err_cleanup;
+
+
+    /* Set up jitter buffer */
+    pjmedia_jbuf_set_ptime2(c_strm->jb, stream->codec_param.info.frm_ptime,
+                            stream->codec_param.info.frm_ptime_denum);
+    pjmedia_jbuf_set_adaptive( c_strm->jb, jb_init, jb_min_pre, jb_max_pre);
+    pjmedia_jbuf_set_discard(c_strm->jb, info->jb_discard_algo);
 
     /* Init RTCP session: */
 

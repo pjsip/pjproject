@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -38,7 +38,6 @@
 #if PJ_HAS_TCP
 
 #define THIS_FILE           "test_tcp"
-#define NON_EXISTANT_PORT   50123
 #define LOOP                100
 #define BUF_MIN_SIZE        32
 #define BUF_MAX_SIZE        2048
@@ -480,7 +479,10 @@ on_error:
 static int compliance_test_1(const pj_ioqueue_cfg *cfg)
 {
     pj_sock_t csock1=PJ_INVALID_SOCKET;
+    pj_sock_t ssock=PJ_INVALID_SOCKET;
     pj_sockaddr_in addr;
+    int addr_len;
+    pj_uint16_t port;
     pj_pool_t *pool = NULL;
     pj_ioqueue_t *ioque = NULL;
     pj_ioqueue_key_t *ckey1 = NULL;
@@ -505,6 +507,29 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
         status=-1; goto on_error;
     }
 
+    /* A fixed port may be in use by a test running in parallel. Bind the
+     * client so that it can't connect to itself, then connect to a free
+     * port that differs from the client's. The port must not stay bound,
+     * macOS doesn't refuse connections to a bound, non-listening socket.
+     */
+    rc = pj_sock_bind_in(csock1, 0, 0);
+    if (rc == PJ_SUCCESS)
+        rc = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &ssock);
+    if (rc == PJ_SUCCESS)
+        rc = pj_sock_bind_in(ssock, 0, 0);
+    if (rc == PJ_SUCCESS) {
+        addr_len = sizeof(addr);
+        rc = pj_sock_getsockname(ssock, &addr, &addr_len);
+    }
+    if (rc != PJ_SUCCESS) {
+        app_perror("...ERROR in getting a free port", rc);
+        status=-21; goto on_error;
+    }
+    port = pj_sockaddr_in_get_port(&addr);
+    pj_sock_close(ssock);
+    ssock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in_init(&addr, pj_cstr(&s, "127.0.0.1"), port);
+
     // Register client socket.
     rc = pj_ioqueue_register_sock(pool, ioque, csock1, NULL, 
                                   &test_cb, &ckey1);
@@ -512,9 +537,6 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
         app_perror("...ERROR in pj_ioqueue_register_sock()", rc);
         status=-23; goto on_error;
     }
-
-    // Initialize remote address.
-    pj_sockaddr_in_init(&addr, pj_cstr(&s, "127.0.0.1"), NON_EXISTANT_PORT);
 
     // Client socket connect()
     status = pj_ioqueue_connect(ckey1, &addr, sizeof(addr));
@@ -557,7 +579,8 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
                           "...error: pj_ioqueue_poll() returned %d "
                           "(only expecting %d)",
                           status, pending_op));
-                return -552;
+                status = -552;
+                goto on_error;
             }
 
             pending_op -= status;
@@ -593,7 +616,9 @@ on_error:
         pj_ioqueue_unregister(ckey1);
     else if (csock1 != PJ_INVALID_SOCKET)
         pj_sock_close(csock1);
-    
+    if (ssock != PJ_INVALID_SOCKET)
+        pj_sock_close(ssock);
+
     if (ioque != NULL)
         pj_ioqueue_destroy(ioque);
     pj_pool_release(pool);
@@ -910,6 +935,265 @@ on_error:
 }
 
 
+#define TEST_SELECT_CONNECT_ORDER \
+    (PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_SELECT && PJ_HAS_THREADS && \
+     PJ_HAS_EVENT_OBJ && !PJ_IOQUEUE_FAST_TRACK && \
+     PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL == 1 && PJ_IOQUEUE_MAX_HANDLES > 1)
+
+#if TEST_SELECT_CONNECT_ORDER
+
+struct select_connect_test
+{
+    pj_ioqueue_t *ioqueue;
+    pj_ioqueue_key_t *client_key;
+    pj_sockaddr_in address;
+    pj_event_t *poll_done;
+    pj_status_t connect_status;
+    int poll_result;
+    unsigned event_count;
+    char events[3];
+};
+
+static void record_connect_event(struct select_connect_test *test, char event)
+{
+    if (test->event_count < PJ_ARRAY_SIZE(test->events))
+        test->events[test->event_count] = event;
+    ++test->event_count;
+}
+
+static void select_on_connect(pj_ioqueue_key_t *key, pj_status_t status)
+{
+    struct select_connect_test *test = pj_ioqueue_get_user_data(key);
+
+    record_connect_event(test, status == PJ_SUCCESS ? 'C' : 'E');
+}
+
+static void select_on_read(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
+                           pj_ssize_t bytes_read)
+{
+    struct select_connect_test *test = pj_ioqueue_get_user_data(key);
+    char event = key == test->client_key ? 'R' : 'N';
+
+    PJ_UNUSED_ARG(op_key);
+    record_connect_event(test, bytes_read == 1 ? event : 'E');
+}
+
+static int select_start_connect(void *arg)
+{
+    struct select_connect_test *test = arg;
+
+    test->connect_status = pj_ioqueue_connect(test->client_key, &test->address,
+                                              sizeof(test->address));
+    return 0;
+}
+
+static int select_poll_locked_key(void *arg)
+{
+    const pj_time_val timeout = {2, 0};
+    struct select_connect_test *test = arg;
+
+    test->poll_result = pj_ioqueue_poll(test->ioqueue, &timeout);
+    return pj_event_set(test->poll_done);
+}
+
+static pj_bool_t select_wait_ready(pj_sock_t sock, pj_bool_t writable)
+{
+    const pj_time_val timeout = {2, 0};
+    pj_fd_set_t read_fds, write_fds;
+
+    PJ_FD_ZERO(&read_fds);
+    PJ_FD_SET(sock, &read_fds);
+    if (pj_sock_select((int)(sock + 1), &read_fds, NULL, NULL, &timeout) != 1)
+        return PJ_FALSE;
+    if (!writable)
+        return PJ_TRUE;
+
+    /* A writable socket must not cut short the wait for incoming data. */
+    PJ_FD_ZERO(&write_fds);
+    PJ_FD_SET(sock, &write_fds);
+    return pj_sock_select((int)(sock + 1), NULL, &write_fds, NULL,
+                          &timeout) == 1;
+}
+
+static int select_connect_order_test(pj_bool_t defer_read)
+{
+    const pj_str_t loopback = pj_str("127.0.0.1");
+    const pj_time_val timeout = {2, 0};
+    const char *expected = defer_read ? "CR" : "NCR";
+    const char *description = defer_read ? "connect before deferred read" :
+                                          "advance past pending connect";
+    const char sent = 'x';
+    const pj_ioqueue_callback cb = { &select_on_read, NULL, NULL,
+                                     &select_on_connect };
+    struct select_connect_test test;
+    pj_pool_t *pool = pj_pool_create(mem, "select_connect", 4096, 4096, NULL);
+    pj_ioqueue_key_t *key, *next_key = NULL;
+    pj_ioqueue_op_key_t read_op, write_op, next_read_op;
+    pj_sock_t listener = PJ_INVALID_SOCKET, peer = PJ_INVALID_SOCKET;
+    pj_sock_t client = PJ_INVALID_SOCKET, next_sock = PJ_INVALID_SOCKET;
+    pj_sock_t next_peer = PJ_INVALID_SOCKET;
+    pj_thread_t *connector = NULL, *poller = NULL;
+    pj_bool_t client_locked = PJ_FALSE;
+    pj_ssize_t size = 1;
+    int addr_len = sizeof(test.address), result = -1;
+    char received = 0, next_received = 0;
+    unsigned i;
+
+    PJ_LOG(3, (THIS_FILE, "..select TCP: %s", description));
+    pj_bzero(&test, sizeof(test));
+    PJ_TEST_NOT_NULL(pool, NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 2, &test.ioqueue), NULL,
+                    goto cleanup);
+    PJ_TEST_SUCCESS(pj_event_create(pool, "poll_done", PJ_FALSE, PJ_FALSE,
+                                    &test.poll_done), NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_sockaddr_in_init(&test.address, &loopback, 0), NULL,
+                    goto cleanup);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                   &listener), NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_sock_bind(listener, &test.address, addr_len), NULL,
+                    goto cleanup);
+    PJ_TEST_SUCCESS(pj_sock_getsockname(listener, &test.address, &addr_len),
+                    NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_sock_listen(listener, 1), NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &client),
+                    NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_ioqueue_register_sock(pool, test.ioqueue, client, &test,
+                                             &cb, &key), NULL,
+                    goto cleanup);
+    test.client_key = key;
+    pj_ioqueue_op_key_init(&read_op, sizeof(read_op));
+    PJ_TEST_EQ(pj_ioqueue_recv(test.client_key, &read_op, &received, &size,
+                               PJ_IOQUEUE_ALWAYS_ASYNC), PJ_EPENDING, NULL,
+               goto cleanup);
+
+    if (defer_read) {
+        pj_ioqueue_op_key_init(&write_op, sizeof(write_op));
+        size = 1;
+        PJ_TEST_EQ(pj_ioqueue_send(test.client_key, &write_op, &sent, &size, 0),
+                   PJ_EPENDING, "queue a write before connecting",
+                   goto cleanup);
+    } else {
+        PJ_TEST_SUCCESS(app_socketpair(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                       &next_sock, &next_peer), NULL,
+                        goto cleanup);
+        PJ_TEST_SUCCESS(pj_ioqueue_register_sock(pool, test.ioqueue, next_sock,
+                                                 &test, &cb, &key), NULL,
+                        goto cleanup);
+        next_key = key;
+        pj_ioqueue_op_key_init(&next_read_op, sizeof(next_read_op));
+        size = 1;
+        PJ_TEST_EQ(pj_ioqueue_recv(next_key, &next_read_op, &next_received,
+                                   &size, PJ_IOQUEUE_ALWAYS_ASYNC), PJ_EPENDING,
+                   NULL, goto cleanup);
+        select_start_connect(&test);
+        PJ_TEST_TRUE(test.connect_status == PJ_EPENDING ||
+                     test.connect_status == PJ_SUCCESS, NULL, goto cleanup);
+    }
+
+    PJ_TEST_SUCCESS(pj_ioqueue_lock_key(test.client_key), NULL, goto cleanup);
+    client_locked = PJ_TRUE;
+    if (defer_read) {
+        /* The native connection can complete while the connector waits to
+         * mark the key as connecting. Poll the queued write in that window
+         * to defer the read without dispatching either event.
+         */
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "tcp_connect",
+                                         &select_start_connect, &test, 0, 0,
+                                         &connector), NULL, goto cleanup);
+    }
+    PJ_TEST_TRUE(select_wait_ready(listener, PJ_FALSE), "listener ready",
+                 goto cleanup);
+    PJ_TEST_SUCCESS(pj_sock_accept(listener, &peer, NULL, NULL), NULL,
+                    goto cleanup);
+    size = 1;
+    PJ_TEST_SUCCESS(pj_sock_send(peer, &sent, &size, 0), NULL, goto cleanup);
+    PJ_TEST_EQ(size, 1, NULL, goto cleanup);
+    PJ_TEST_TRUE(select_wait_ready(client, PJ_TRUE), "client read/write ready",
+                 goto cleanup);
+
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "tcp_poll", &select_poll_locked_key,
+                                     &test, 0, 0, &poller), NULL, goto cleanup);
+    PJ_TEST_SUCCESS(pj_event_timedwait(test.poll_done, 5000), "locked poll",
+                    goto cleanup);
+    PJ_TEST_EQ(test.poll_result, 0, "locked key must not dispatch",
+               goto cleanup);
+    PJ_TEST_SUCCESS(pj_ioqueue_unlock_key(test.client_key), NULL, goto cleanup);
+    client_locked = PJ_FALSE;
+
+    if (connector) {
+        PJ_TEST_SUCCESS(pj_thread_join(connector), NULL, goto cleanup);
+        pj_thread_destroy(connector);
+        connector = NULL;
+    }
+    if (test.connect_status == PJ_SUCCESS) {
+        PJ_LOG(3, (THIS_FILE, "..select TCP: synchronous connect, skipping %s",
+                   description));
+        result = 0;
+        goto cleanup;
+    }
+    PJ_TEST_EQ(test.connect_status, PJ_EPENDING, "connect is pending",
+               goto cleanup);
+
+    if (!defer_read) {
+        /* Make the next key ready after the blocked connect reached the
+         * budget boundary, so the next poll checks where the scan resumed.
+         */
+        size = 1;
+        PJ_TEST_SUCCESS(pj_sock_send(next_peer, &sent, &size, 0), NULL,
+                        goto cleanup);
+        PJ_TEST_EQ(size, 1, NULL, goto cleanup);
+        PJ_TEST_TRUE(select_wait_ready(next_sock, PJ_FALSE), "next key ready",
+                     goto cleanup);
+    }
+
+    for (i = 0; expected[i]; ++i) {
+        PJ_TEST_EQ(pj_ioqueue_poll(test.ioqueue, &timeout), 1, description,
+                   goto cleanup);
+        PJ_TEST_EQ(test.event_count, i + 1, description, goto cleanup);
+        PJ_TEST_EQ(test.events[i], expected[i], description, goto cleanup);
+    }
+    PJ_TEST_EQ(received, sent, "client payload", goto cleanup);
+    if (!defer_read)
+        PJ_TEST_EQ(next_received, sent, "next key payload", goto cleanup);
+    result = 0;
+
+cleanup:
+    if (client_locked)
+        pj_ioqueue_unlock_key(test.client_key);
+    if (poller) {
+        pj_thread_join(poller);
+        pj_thread_destroy(poller);
+    }
+    if (connector) {
+        pj_thread_join(connector);
+        pj_thread_destroy(connector);
+    }
+    if (test.client_key)
+        pj_ioqueue_unregister(test.client_key);
+    else if (client != PJ_INVALID_SOCKET)
+        pj_sock_close(client);
+    if (next_key)
+        pj_ioqueue_unregister(next_key);
+    else if (next_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(next_sock);
+    if (next_peer != PJ_INVALID_SOCKET)
+        pj_sock_close(next_peer);
+    if (peer != PJ_INVALID_SOCKET)
+        pj_sock_close(peer);
+    if (listener != PJ_INVALID_SOCKET)
+        pj_sock_close(listener);
+    if (test.ioqueue)
+        pj_ioqueue_destroy(test.ioqueue);
+    if (test.poll_done)
+        pj_event_destroy(test.poll_done);
+    if (pool)
+        pj_pool_release(pool);
+    return result;
+}
+
+#endif
+
+
 static int tcp_ioqueue_test_impl(const pj_ioqueue_cfg *cfg)
 {
     int status;
@@ -954,6 +1238,15 @@ int tcp_ioqueue_test()
     };
     pj_bool_t concurs[] = { PJ_TRUE, PJ_FALSE };
     int i, rc;
+
+#if TEST_SELECT_CONNECT_ORDER
+    rc = select_connect_order_test(PJ_TRUE);
+    if (rc != 0)
+        return rc;
+    rc = select_connect_order_test(PJ_FALSE);
+    if (rc != 0)
+        return rc;
+#endif
 
     for (i=0; i<(int)PJ_ARRAY_SIZE(epoll_flags); ++i) {
         pj_ioqueue_cfg cfg;

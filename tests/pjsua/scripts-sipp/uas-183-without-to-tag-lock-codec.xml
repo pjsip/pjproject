@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A 183 without To tag answers with two codecs, so pjsua wants to     -->
+<!-- lock the codec. No request can be sent before the dialog is         -->
+<!-- established, so the UPDATE must come only after the 200, and must   -->
+<!-- not be given up while waiting for it.                               -->
+
+<scenario name="UAS 183 without To tag, codec locked after 200">
+
+  <recv request="INVITE" crlf="true">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" assign_to="inv_via"/>
+      <ereg regexp=".*" search_in="hdr" header="To:" assign_to="inv_to"/>
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" assign_to="inv_cseq"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 183 Session Progress
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:early@[local_ip]:[local_port]>
+      Allow: INVITE, ACK, CANCEL, BYE, UPDATE
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=- 1 1 IN IP4 127.0.0.1
+      s=-
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4004 RTP/AVP 0 8
+
+    ]]>
+  </send>
+
+  <!-- Longer than the lock codec retries (5 x 200 ms) -->
+  <pause milliseconds="3000"/>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      Via:[$inv_via]
+      [last_From:]
+      To:[$inv_to];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      CSeq:[$inv_cseq]
+      Contact: <sip:final@[local_ip]:[local_port]>
+      Allow: INVITE, ACK, CANCEL, BYE, UPDATE
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=- 1 1 IN IP4 127.0.0.1
+      s=-
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4004 RTP/AVP 0 8
+
+    ]]>
+  </send>
+
+  <recv request="ACK" crlf="true">
+  </recv>
+
+  <recv request="UPDATE" crlf="true">
+    <action>
+      <ereg regexp="SIPpTag01" search_in="hdr" header="To:" check_it="true"
+            assign_to="1"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:final@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=- 1 2 IN IP4 127.0.0.1
+      s=-
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4004 RTP/AVP 0
+
+    ]]>
+  </send>
+
+  <recv request="BYE" crlf="true">
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <!-- The variables only carry the checks above. -->
+  <Reference variables="1"/>
+
+  <ResponseTimeRepartition value="10, 20, 30, 40, 50, 100, 150, 200"/>
+  <CallLengthRepartition value="10, 50, 100, 500, 1000, 5000, 10000"/>
+
+</scenario>

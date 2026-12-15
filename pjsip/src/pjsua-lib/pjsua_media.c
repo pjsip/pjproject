@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -284,7 +284,8 @@ static int get_media_ip_version(pjsua_call_media *call_med,
         m = rem_sdp->media[call_med->idx];
         c = m->conn? m->conn : rem_sdp->conn;
 
-        if (pj_stricmp(&c->addr_type, &ID_IP6) == 0 &&
+        /* Disabled media may have no connection info */
+        if (c && pj_stricmp(&c->addr_type, &ID_IP6) == 0 &&
             ipv6_use != PJSUA_IPV6_DISABLED)
         {
             /* Use IPv6. */
@@ -414,6 +415,210 @@ static int get_media_ip_version(pjsua_call_media *call_med,
     return 4;
 }
 
+/* Has the call ended, been reset or been hung up during its media init, has
+ * make call's account been deleted or changed IP, or is the library closing?
+ * Only then does PJ_ECANCELLED from the init mean "call ended": a STUN
+ * resolution cancelled by the app reports it too.
+ */
+pj_bool_t pjsua_media_init_cancelled(const pjsua_call *call)
+{
+    if (pjsua_var.state == PJSUA_STATE_CLOSING)
+        return PJ_TRUE;
+    if (!call->inv) {
+        const pjsua_acc *acc = &pjsua_var.acc[call->acc_id];
+
+        /* Before the INVITE: hung up, or with make call's lock released,
+         * the account deleted or its calls handled for an IP change (which
+         * would hang this one up)
+         */
+        return call->async_call.dlg == NULL || call->hanging_up ||
+               call->hangup_req.pending || call->hangup_req.stop ||
+               (call->med_unlock_pjsua &&
+                (!acc->valid || acc->gen != call->med_acc_gen ||
+                 acc->ip_change_cnt != call->med_acc_ip_change));
+    }
+    /* Hangup of an incoming call is deferred until media is ready */
+    if (call->inv->state == PJSIP_INV_STATE_NULL)
+        return PJ_FALSE;
+    return call->hanging_up || call->hangup_req.pending ||
+           call->hangup_req.stop ||
+           call->inv->state == PJSIP_INV_STATE_DISCONNECTED;
+}
+
+static pj_bool_t call_wait_cancelled(const pjsua_call *call)
+{
+    pj_bool_t cancelled;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    cancelled = pjsua_media_init_cancelled(call);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    if (!cancelled)
+        return PJ_FALSE;
+
+    PJ_LOG(5,(THIS_FILE, "Media transport creation of call %d cancelled: %s",
+              call->index, pjsua_var.state == PJSUA_STATE_CLOSING ?
+                           "the library is shutting down" :
+                           "the call is hung up or its account deleted"));
+    return PJ_TRUE;
+}
+
+typedef struct call_wait_state
+{
+    unsigned             pjsua_locks;
+    pjsip_dialog        *dlg;
+    pj_bool_t            keeps_locks;
+} call_wait_state;
+
+/* May a STUN wait of this call release its locks? Only make call's own
+ * PJSUA lock and its new dialog, which nothing else can reach yet but the
+ * guarded ICE completion (#5380), and only outside pjsua's event handling:
+ * a callback there may hold a dialog or the transport manager, which a
+ * thread that took the PJSUA lock meanwhile could wait for.
+ */
+static pj_bool_t call_wait_may_release(const pjsua_call *call)
+{
+    return call->med_unlock_pjsua && !pjsua_call_in_events();
+}
+
+/* Begin a wait of the call's media init. pjsua_call_media_is_changing() is
+ * true until it ends. A STUN wait keeps the dialog of an existing call, so
+ * nothing else sees the media being initialized; a hangup that can't lock
+ * a call meanwhile is deferred. With always (the sync ICE wait), the dialog
+ * and one PJSUA level are released as before (#1737).
+ */
+static void call_wait_begin(pjsua_call *call, pj_bool_t always,
+                            call_wait_state *st)
+{
+    st->pjsua_locks = 0;
+    st->dlg = NULL;
+    st->keeps_locks = !always && !call_wait_may_release(call);
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    call->med_wait = PJ_TRUE;
+    if (st->keeps_locks)
+        ++pjsua_var.med_wait_cnt;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    if (always) {
+        if (PJSUA_LOCK_IS_LOCKED()) {
+            PJSUA_UNLOCK();
+            st->pjsua_locks = 1;
+        }
+        st->dlg = call->inv ? call->inv->dlg : NULL;
+        if (st->dlg) {
+            pjsip_dlg_inc_session(st->dlg, &pjsua_var.mod);
+            pjsip_dlg_dec_lock(st->dlg);
+        }
+    } else if (!st->keeps_locks) {
+        st->pjsua_locks = PJSUA_RELEASE_LOCK();
+        st->dlg = call->inv ? NULL : call->async_call.dlg;
+        if (st->dlg) {
+            pjsip_dlg_inc_session(st->dlg, &pjsua_var.mod);
+            pjsip_dlg_dec_lock(st->dlg);
+        }
+    }
+}
+
+/* End the wait. The dialog is taken back first: another thread may hold it
+ * and wait for the PJSUA lock.
+ */
+static void call_wait_end(pjsua_call *call, call_wait_state *st)
+{
+    if (st->dlg) {
+        pjsip_dlg_inc_lock(st->dlg);
+        pjsip_dlg_dec_session(st->dlg, &pjsua_var.mod);
+    }
+    PJSUA_RELOCK(st->pjsua_locks);
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    call->med_wait = PJ_FALSE;
+    if (st->keeps_locks && pjsua_var.med_wait_cnt > 0)
+        --pjsua_var.med_wait_cnt;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+}
+
+/* Stop the wait once the call is hung up or reset. reset_call() clears the
+ * call under call_owner_mutex.
+ */
+static pj_bool_t call_wait_stop(void *arg)
+{
+    pj_bool_t stop;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    stop = pjsua_media_init_cancelled((const pjsua_call*)arg);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return stop;
+}
+
+/* Make sure the STUN server resolution has completed. Never returns
+ * PJ_EPENDING: another call may restart the resolution while this one
+ * takes the locks back, then it waits again until the same deadline.
+ */
+static pj_status_t call_resolve_stun_server(pjsua_call *call,
+                                            pj_bool_t retry,
+                                            unsigned options)
+{
+    call_wait_state st;
+    pj_time_val deadline;
+    pj_bool_t started;
+    pj_status_t status;
+
+    started = (pjsua_var.stun_status != PJ_EPENDING);
+    status = resolve_stun_server(PJ_FALSE, retry, options);
+    if (status != PJ_EPENDING)
+        return status;
+
+    pj_gettickcount(&deadline);
+    deadline.msec += pjsua_stun_resolve_max_wait();
+    pj_time_val_normalize(&deadline);
+
+    do {
+        call_wait_begin(call, PJ_FALSE, &st);
+        status = pjsua_wait_stun_server(&call_wait_stop, call, &deadline);
+        call_wait_end(call, &st);
+
+        /* As master: the timeout of a resolution this call started is a
+         * failure like any other, only waiting for one already pending is not
+         */
+        if (status == PJ_ETIMEDOUT && started &&
+            pjsua_var.ua_cfg.stun_ignore_failure)
+        {
+            PJ_LOG(2,(THIS_FILE,
+                      "Ignoring STUN resolution failure (by setting)"));
+            return PJ_SUCCESS;
+        }
+        if (status != PJ_SUCCESS)
+            return status;
+
+        /* Read the result; keep the options the resolution was started with */
+        status = resolve_stun_server(PJ_FALSE, PJ_FALSE, pjsua_var.stun_opt);
+    } while (status == PJ_EPENDING);
+
+    return status;
+}
+
+/* Query the STUN mapped address of the RTP/RTCP sockets */
+static pj_status_t call_get_mapped_addr(pjsua_call *call,
+                                        const pjstun_setting *opt,
+                                        pj_sock_t sock[],
+                                        pj_sockaddr_in mapped_addr[])
+{
+    call_wait_state st;
+    pj_status_t status;
+
+    /* Don't start a 2 s query once the call is hung up or closing */
+    if (call_wait_stop(call))
+        return PJ_ECANCELLED;
+
+    call_wait_begin(call, PJ_FALSE, &st);
+    status = pjstun_get_mapped_addr2(&pjsua_var.cp.factory, opt, 2, sock,
+                                     mapped_addr);
+    call_wait_end(call, &st);
+
+    return status;
+}
+
 /*
  * Create RTP and RTCP socket pair, and possibly resolve their public
  * address via STUN/UPnP.
@@ -434,21 +639,30 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
     pj_status_t status = PJ_SUCCESS;
     char addr_buf[PJ_INET6_ADDRSTRLEN+10];
     pjsua_acc *acc = &pjsua_var.acc[call_med->call->acc_id];
+    pjsua_transport_config rtp_cfg;
+    pj_bool_t use_stun, retry_stun;
     pj_sock_t sock[2];
+    pj_uint16_t rtp_port;
+
+    /* Make call may release the PJSUA lock while it waits for STUN, and the
+     * account be modified meanwhile: use one set of its settings.
+     */
+    pj_memcpy(&rtp_cfg, cfg, sizeof(rtp_cfg));
+    cfg = &rtp_cfg;
+    use_stun = pjsua_media_acc_is_using_stun(call_med->call->acc_id);
+    retry_stun = (acc->cfg.media_stun_use & PJSUA_STUN_RETRY_ON_FAILURE) ==
+                 PJSUA_STUN_RETRY_ON_FAILURE;
 
     use_ipv6 = (get_media_ip_version(call_med, rem_sdp, PJ_FALSE, PJ_FALSE)==6);
     use_nat64 = PJ_HAS_IPV6 && (acc->cfg.nat64_opt != PJSUA_NAT64_DISABLED);
     af = (use_ipv6 || use_nat64) ? pj_AF_INET6() : pj_AF_INET();
 
     /* Make sure STUN server resolution has completed */
-    if ((!use_ipv6 || use_nat64) &&
-        pjsua_media_acc_is_using_stun(call_med->call->acc_id))
-    {
-        pj_bool_t retry_stun = (acc->cfg.media_stun_use &
-                                PJSUA_STUN_RETRY_ON_FAILURE) ==
-                                PJSUA_STUN_RETRY_ON_FAILURE;
-        status = resolve_stun_server(PJ_TRUE, retry_stun,
-                                     (unsigned)acc->cfg.nat64_opt);
+    if ((!use_ipv6 || use_nat64) && use_stun) {
+        status = call_resolve_stun_server(call_med->call, retry_stun,
+                                          (unsigned)acc->cfg.nat64_opt);
+        if (call_wait_cancelled(call_med->call))
+            return PJ_ECANCELLED;
         if (status != PJ_SUCCESS) {
             pjsua_perror(THIS_FILE, "Error resolving STUN server", status);
             return status;
@@ -568,8 +782,7 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
          * If we're configured to use STUN, then find out the mapped address,
          * and make sure that the mapped RTCP port is adjacent with the RTP.
          */
-        if ((!use_ipv6 || use_nat64) &&
-            pjsua_media_acc_is_using_stun(call_med->call->acc_id) &&
+        if ((!use_ipv6 || use_nat64) && use_stun &&
             pjsua_var.stun_srv.addr.sa_family != 0)
         {
             char ip_addr[PJ_INET6_ADDRSTRLEN];
@@ -586,8 +799,14 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
             stun_opt.srv1  = stun_opt.srv2  = stun_srv;
             stun_opt.port1 = stun_opt.port2 = 
                              pj_sockaddr_get_port(&pjsua_var.stun_srv);
-            status=pjstun_get_mapped_addr2(&pjsua_var.cp.factory, &stun_opt,
-                                           2, sock, resolved_addr);
+            /* Another call may move the account's port meanwhile */
+            rtp_port = acc->next_rtp_port;
+            status = call_get_mapped_addr(call_med->call, &stun_opt, sock,
+                                          resolved_addr);
+            if (call_wait_cancelled(call_med->call)) {
+                status = PJ_ECANCELLED;
+                goto on_error;
+            }
 #if defined(PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT) && \
             PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT!=0
             /* Handle EPIPE (Broken Pipe) error, which happens on UDP socket
@@ -609,8 +828,7 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
 #endif
 
             if (status != PJ_SUCCESS && pjsua_var.ua_cfg.stun_srv_cnt > 1 &&
-                ((acc->cfg.media_stun_use & PJSUA_STUN_RETRY_ON_FAILURE)==
-                  PJSUA_STUN_RETRY_ON_FAILURE))
+                retry_stun)
             {
                 pj_str_t srv = 
                              pjsua_var.ua_cfg.stun_srv[pjsua_var.stun_srv_idx];
@@ -636,9 +854,21 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
 
                     PJSUA_UNLOCK();
                 }
-                status=pjsua_update_stun_servers(pjsua_var.ua_cfg.stun_srv_cnt,
-                                                 pjsua_var.ua_cfg.stun_srv,
-                                                 PJ_TRUE);
+                /* As pjsua_update_stun_servers() with wait, but the wait
+                 * may end on a hangup
+                 */
+                status = pjsua_update_stun_servers(
+                                            pjsua_var.ua_cfg.stun_srv_cnt,
+                                            pjsua_var.ua_cfg.stun_srv,
+                                            PJ_FALSE);
+                if (status == PJ_SUCCESS) {
+                    status = call_resolve_stun_server(call_med->call,
+                                                      PJ_FALSE, 0);
+                }
+                if (call_wait_cancelled(call_med->call)) {
+                    status = PJ_ECANCELLED;
+                    goto on_error;
+                }
                 if (status == PJ_SUCCESS) {
                     if (pjsua_var.stun_srv.addr.sa_family != 0) {
                         pj_sockaddr_print(&pjsua_var.stun_srv,
@@ -652,9 +882,12 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
                     stun_opt.srv1  = stun_opt.srv2  = stun_srv;
                     stun_opt.port1 = stun_opt.port2 = 
                                 pj_sockaddr_get_port(&pjsua_var.stun_srv);
-                    status = pjstun_get_mapped_addr2(&pjsua_var.cp.factory,
-                                                     &stun_opt, 2, sock,
-                                                     resolved_addr);
+                    status = call_get_mapped_addr(call_med->call, &stun_opt,
+                                                  sock, resolved_addr);
+                    if (call_wait_cancelled(call_med->call)) {
+                        status = PJ_ECANCELLED;
+                        goto on_error;
+                    }
                 }
             }
 
@@ -682,7 +915,7 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
                     pj_sockaddr_init(af, &mapped_addr[i], NULL, 0);
                     pj_sockaddr_copy_addr(&mapped_addr[i], &bound_addr);
                     pj_sockaddr_set_port(&mapped_addr[i],
-                                         (pj_uint16_t)(acc->next_rtp_port+i));
+                                         (pj_uint16_t)(rtp_port+i));
                 }
                 break;
             }
@@ -847,8 +1080,11 @@ static pj_status_t create_udp_media_transport(const pjsua_transport_config *cfg,
 
     status = create_rtp_rtcp_sock(call_med, cfg, &skinfo, rem_sdp);
     if (status != PJ_SUCCESS) {
-        pjsua_perror(THIS_FILE, "Unable to create RTP/RTCP socket",
-                     status);
+        /* PJ_ECANCELLED: the call ended, already logged */
+        if (status != PJ_ECANCELLED) {
+            pjsua_perror(THIS_FILE, "Unable to create RTP/RTCP socket",
+                         status);
+        }
         goto on_error;
     }
 
@@ -1003,15 +1239,19 @@ static void ice_init_complete_cb(void *user_data)
      * calling acquire_call() here may cause deadlock. See
      * https://github.com/pjsip/pjproject/issues/1578
      */
-    call_med->tp_ready = call_med->tp_result;
+    if (!call_med->med_create_cb) {
+        call_med->tp_ready = call_med->tp_result;
+        return;
+    }
 
-    if (call_med->med_create_cb) {
+    {
         pjsua_call *call = NULL;
         pjsip_dialog *dlg = NULL;
+        pj_bool_t busy;
         pj_status_t status;
 
-        status = acquire_call("ice_init_complete_cb", call_med->call->index,
-                              &call, &dlg);
+        status = acquire_call_dlg("ice_init_complete_cb",
+                                  call_med->call->index, &call, &dlg);
         if (status != PJ_SUCCESS) {
             if (status != PJSIP_ESESSIONTERMINATED) {
                 /* Retry, if call is still active */
@@ -1019,6 +1259,26 @@ static void ice_init_complete_cb(void *user_data)
             }
             return;
         }
+
+        /* Don't complete in the middle of make call's media init, which
+         * waits with its locks released; retry, as when the locks are busy.
+         */
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        busy = (call->med_init_cnt > 0);
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+        if (busy) {
+            pjsip_dlg_dec_lock(dlg);
+            if (pjsua_schedule_timer2(&ice_init_complete_cb, call_med,
+                                      10) != PJ_SUCCESS)
+            {
+                PJ_LOG(1,(THIS_FILE, "Call %d: unable to complete the ICE "
+                          "media transport", call->index));
+            }
+            return;
+        }
+
+        /* Set only now: a retry returns early once it is set */
+        call_med->tp_ready = call_med->tp_result;
 
         (*call_med->med_create_cb)(call_med, call_med->tp_ready,
                                    call_med->call->secure_level, NULL);
@@ -1036,7 +1296,7 @@ static void ice_failed_nego_cb(void *user_data)
     pjsip_dialog *dlg = NULL;
     pj_status_t status;
 
-    status = acquire_call("ice_failed_nego_cb", call_id, &call, &dlg);
+    status = acquire_call_dlg("ice_failed_nego_cb", call_id, &call, &dlg);
     if (status != PJ_SUCCESS) {
         if (status != PJSIP_ESESSIONTERMINATED) {
             /* Retry, if call is still active */
@@ -1165,8 +1425,10 @@ static pj_status_t create_ice_media_transport(
         pj_bool_t retry_stun = (acc_cfg->media_stun_use &
                                 PJSUA_STUN_RETRY_ON_FAILURE) ==
                                 PJSUA_STUN_RETRY_ON_FAILURE;
-        status = resolve_stun_server(PJ_TRUE, retry_stun,
-                                     (unsigned)acc_cfg->nat64_opt);
+        status = call_resolve_stun_server(call_med->call, retry_stun,
+                                          (unsigned)acc_cfg->nat64_opt);
+        if (call_wait_cancelled(call_med->call))
+            return PJ_ECANCELLED;
         if (status != PJ_SUCCESS) {
             pjsua_perror(THIS_FILE, "Error resolving STUN server", status);
             return status;
@@ -1398,27 +1660,33 @@ static pj_status_t create_ice_media_transport(
 
     /* Wait until transport is initialized, or time out */
     if (!async && !trickle) {
-        pj_bool_t has_pjsua_lock = PJSUA_LOCK_IS_LOCKED();
-        pjsip_dialog *dlg = call_med->call->inv ?
-                                call_med->call->inv->dlg : NULL;
-        pj_time_val deadline;
+        call_wait_state wst;
+        pj_time_val deadline = {0, 0};
         pj_bool_t use_deadline = (PJSUA_ICE_TRANSPORT_INIT_TIMEOUT > 0);
         if (use_deadline) {
             pj_gettickcount(&deadline);
             deadline.msec += PJSUA_ICE_TRANSPORT_INIT_TIMEOUT;
             pj_time_val_normalize(&deadline);
         }
-        if (has_pjsua_lock)
-            PJSUA_UNLOCK();
-        if (dlg) {
-            /* Don't lock otherwise deadlock:
-             * https://github.com/pjsip/pjproject/issues/1737
-             */
-            pjsip_dlg_inc_session(dlg, &pjsua_var.mod);
-            pjsip_dlg_dec_lock(dlg);
-        }
+        /* Don't keep the dialog locked, otherwise deadlock:
+         * https://github.com/pjsip/pjproject/issues/1737
+         */
+        call_wait_begin(call_med->call, PJ_TRUE, &wst);
         while (call_med->tp_ready == PJ_EPENDING) {
             pjsua_handle_events(100);
+            if (call_med->tp_ready == PJ_EPENDING &&
+                call_wait_stop(call_med->call))
+            {
+                /* Hung up (also deferred, while an outer caller holds the
+                 * PJSUA lock), or closing: pjsua_destroy() waits for this
+                 * only so long, and with PJSUA_DESTROY_NO_TX_MSG nothing
+                 * resets the call. As at the deadline, invalidate a queued
+                 * completion.
+                 */
+                ++call_med->tp_init_gen;
+                call_med->tp_ready = PJ_ECANCELLED;
+                break;
+            }
             if (use_deadline && call_med->tp_ready == PJ_EPENDING) {
                 pj_time_val now;
                 pj_gettickcount(&now);
@@ -1439,12 +1707,12 @@ static pj_status_t create_ice_media_transport(
                 }
             }
         }
-        if (dlg) {
-            pjsip_dlg_inc_lock(dlg);
-            pjsip_dlg_dec_session(dlg, &pjsua_var.mod);
+        call_wait_end(call_med->call, &wst);
+
+        if (call_med->tp && call_wait_cancelled(call_med->call)) {
+            status = PJ_ECANCELLED;
+            goto on_error;
         }
-        if (has_pjsua_lock)
-            PJSUA_LOCK();
     }
 
     if (!call_med->tp) {
@@ -1696,9 +1964,9 @@ static void sort_media(const pjmedia_sdp_session *sdp,
         if (m->desc.port == 0)
             score[i] -= 10;
 
-        /* Is media inactive? */
+        /* Is media inactive? Disabled media may have no connection info */
         if (pjmedia_sdp_media_find_attr2(m, "inactive", NULL) ||
-            pj_strcmp2(&c->addr, "0.0.0.0") == 0)
+            (c && pj_strcmp2(&c->addr, "0.0.0.0") == 0))
         {
             //score[i] -= 10;
             score[i] -= 1;
@@ -1830,6 +2098,80 @@ void call_med_event_cb(void *user_data)
     pj_mutex_unlock(pjsua_var.timer_mutex);
 }
 
+/* Get a free event list entry. */
+static pjsua_event_list *alloc_event_list(void)
+{
+    pjsua_event_list *eve;
+
+    pj_mutex_lock(pjsua_var.timer_mutex);
+
+    if (pj_list_empty(&pjsua_var.event_list)) {
+        eve = PJ_POOL_ALLOC_T(pjsua_var.timer_pool, pjsua_event_list);
+    } else {
+        eve = pjsua_var.event_list.next;
+        pj_list_erase(eve);
+    }
+
+    pj_mutex_unlock(pjsua_var.timer_mutex);
+
+    return eve;
+}
+
+/* Send video keyframe request via SIP INFO. This is called using timer,
+ * as sending needs the call lock, while the thread holding it may be
+ * waiting for the media event callback to return, e.g: to unsubscribe.
+ * The request is sent via the dialog locked by acquire_call(), so that
+ * PJSUA_LOCK is not needed while holding the dialog lock.
+ */
+static void call_req_keyframe_cb(void *user_data)
+{
+    pjsua_event_list *eve = (pjsua_event_list *)user_data;
+    pjsua_call *call;
+    pjsip_dialog *dlg = NULL;
+    pj_status_t status;
+
+    status = acquire_call("call_req_keyframe_cb()", eve->call_id,
+                          &call, &dlg);
+
+    /* Skip if the call is ending or has ended, maybe with its slot reused */
+    if (status == PJ_SUCCESS && !call->hanging_up &&
+        PJ_TIME_VAL_EQ(call->start_time, eve->call_start))
+    {
+        pjsua_msg_data msg_data;
+        pj_str_t SIP_INFO = {"INFO", 4};
+        const char *BODY_TYPE = "application/media_control+xml";
+        const char *BODY =
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+            "<media_control><vc_primitive><to_encoder>"
+            "<picture_fast_update/>"
+            "</to_encoder></vc_primitive></media_control>";
+        pjsip_method method;
+        pjsip_tx_data *tdata;
+
+        PJ_LOG(4,(THIS_FILE, "Sending video keyframe request via SIP INFO"));
+
+        pjsua_msg_data_init(&msg_data);
+        pj_cstr(&msg_data.content_type, BODY_TYPE);
+        pj_cstr(&msg_data.msg_body, BODY);
+        pjsip_method_init_np(&method, &SIP_INFO);
+        status = pjsip_dlg_create_request(dlg, &method, -1, &tdata);
+        if (status == PJ_SUCCESS) {
+            pjsua_process_msg_data(tdata, &msg_data);
+            status = pjsip_dlg_send_request(dlg, tdata, -1, NULL);
+        }
+        if (status != PJ_SUCCESS) {
+            PJ_PERROR(3,(THIS_FILE, status,
+                         "Failed requesting keyframe via SIP INFO"));
+        }
+    }
+    if (dlg)
+        pjsip_dlg_dec_lock(dlg);
+
+    pj_mutex_lock(pjsua_var.timer_mutex);
+    pj_list_push_back(&pjsua_var.event_list, eve);
+    pj_mutex_unlock(pjsua_var.timer_mutex);
+}
+
 /* Callback to receive media events of a call */
 pj_status_t call_media_on_event(pjmedia_event *event,
                                 void *user_data)
@@ -1855,28 +2197,20 @@ pj_status_t call_media_on_event(pjmedia_event *event,
                 if (pj_elapsed_msec(&call_med->last_req_keyframe, &now) >=
                     PJSUA_VID_REQ_KEYFRAME_INTERVAL)
                 {
-                    pjsua_msg_data msg_data;
-                    const pj_str_t SIP_INFO = {"INFO", 4};
-                    const char *BODY_TYPE = "application/media_control+xml";
-                    const char *BODY =
-                        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
-                        "<media_control><vc_primitive><to_encoder>"
-                        "<picture_fast_update/>"
-                        "</to_encoder></vc_primitive></media_control>";
+                    pjsua_event_list *eve = alloc_event_list();
 
-                    PJ_LOG(4,(THIS_FILE, 
-                              "Sending video keyframe request via SIP INFO"));
-
-                    pjsua_msg_data_init(&msg_data);
-                    pj_cstr(&msg_data.content_type, BODY_TYPE);
-                    pj_cstr(&msg_data.msg_body, BODY);
-                    status = pjsua_call_send_request(call->index, &SIP_INFO, 
-                                                     &msg_data);
-                    if (status != PJ_SUCCESS) {
-                        PJ_PERROR(3,(THIS_FILE, status,
-                                  "Failed requesting keyframe via SIP INFO"));
-                    } else {
+                    eve->call_id = call->index;
+                    eve->med_idx = call_med->idx;
+                    eve->call_start = call->start_time;
+                    pj_memcpy(&eve->event, event, sizeof(pjmedia_event));
+                    status = pjsua_schedule_timer2(&call_req_keyframe_cb,
+                                                   eve, 0);
+                    if (status == PJ_SUCCESS) {
                         call_med->last_req_keyframe = now;
+                    } else {
+                        pj_mutex_lock(pjsua_var.timer_mutex);
+                        pj_list_push_back(&pjsua_var.event_list, eve);
+                        pj_mutex_unlock(pjsua_var.timer_mutex);
                     }
                 }
             }
@@ -1932,18 +2266,7 @@ pj_status_t call_media_on_event(pjmedia_event *event,
     }
 
     if (pjsua_var.ua_cfg.cb.on_call_media_event && !call->hanging_up) {
-        pjsua_event_list *eve = NULL;
- 
-        pj_mutex_lock(pjsua_var.timer_mutex);
-
-        if (pj_list_empty(&pjsua_var.event_list)) {
-            eve = PJ_POOL_ALLOC_T(pjsua_var.timer_pool, pjsua_event_list);
-        } else {
-            eve = pjsua_var.event_list.next;
-            pj_list_erase(eve);
-        }
-
-        pj_mutex_unlock(pjsua_var.timer_mutex);
+        pjsua_event_list *eve = alloc_event_list();
 
         eve->call_id = call->index;
         eve->med_idx = call_med->idx;
@@ -1994,6 +2317,19 @@ static void on_srtp_nego_complete(pjmedia_transport *tp,
     if (result != PJ_SUCCESS) {
         call_med->state = PJSUA_CALL_MEDIA_ERROR;
         call_med->dir = PJMEDIA_DIR_NONE;
+
+        /* The transport was created with the provisional media, which the
+         * call media has been copied from. An adapter of the application may
+         * wrap it, so match its member transport.
+         */
+        if (call_med->idx < call->med_cnt &&
+            call->media[call_med->idx].tp_orig ==
+                pjmedia_transport_srtp_get_member(tp))
+        {
+            call->media[call_med->idx].state = PJSUA_CALL_MEDIA_ERROR;
+            call->media[call_med->idx].dir = PJMEDIA_DIR_NONE;
+        }
+
         if (!call->hanging_up &&
             pjsua_var.ua_cfg.cb.on_call_media_state)
         {
@@ -2172,8 +2508,10 @@ pj_bool_t  pjsua_call_media_is_changing(pjsua_call *call)
      * adding media, which could cause incoming re-INVITE to be processed and
      * cause havoc. Since the handle_events() loop only happens while adding
      * media, it is sufficient to only check if "prov > cnt" for now.
+     * A wait in the media init for STUN or ICE (med_wait) is the same
+     * case, but a REINIT_MEDIA keeps the media count.
      */
-    return call->med_prov_cnt > call->med_cnt;
+    return call->med_wait || call->med_prov_cnt > call->med_cnt;
 }
 
 /* Initialize the media line */
@@ -2188,9 +2526,23 @@ pj_status_t pjsua_call_media_init(pjsua_call_media *call_med,
 {
     pj_status_t status = PJ_SUCCESS;
 
+#if defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)
+    /* A media line re-offered as video keeps its transport, so set the
+     * default video devices here (a new transport does it below).
+     */
+    if (type == PJMEDIA_TYPE_VIDEO && call_med->type != PJMEDIA_TYPE_VIDEO &&
+        call_med->tp)
+    {
+        status = pjsua_vid_channel_init(call_med);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
+#endif
+
     /*
      * Note: this function may be called when the media already exists
-     * (e.g. in reinvites, updates, etc.)
+     * (e.g. in reinvites, updates, etc.). The stream of a previous type,
+     * if any, is stopped later by the media update.
      */
     call_med->type = type;
 
@@ -2245,7 +2597,9 @@ pj_status_t pjsua_call_media_init(pjsua_call_media *call_med,
                 *sip_err_code = PJSIP_SC_INTERNAL_SERVER_ERROR;
             call_med->tp_ready = status;
             pjsua_set_media_tp_state(call_med, PJSUA_MED_TP_NULL);
-            pjsua_perror(THIS_FILE, "Error creating media transport", status);
+            if (status != PJ_ECANCELLED)
+                pjsua_perror(THIS_FILE, "Error creating media transport",
+                             status);
             return status;
         }
 
@@ -2476,15 +2830,73 @@ static pj_bool_t sdp_has_active_media(const pjmedia_sdp_session *sdp)
  * build without video keeps reporting an offered video line as unsupported
  * media instead of silently treating it as media the application owns.
  */
-static pj_bool_t is_stream_media(const pjmedia_sdp_media *m)
+static pj_bool_t is_stream_media(const pjsua_call *call,
+                                 const pjmedia_sdp_media *m)
 {
-    pjmedia_type type = pjmedia_get_type(&m->desc.media);
+    pjmedia_type type;
 
+    if (pjsua_call_media_is_app_managed(call))
+        return PJ_FALSE;
+
+    type = pjmedia_get_type(&m->desc.media);
     return (type == PJMEDIA_TYPE_AUDIO || type == PJMEDIA_TYPE_VIDEO ||
             type == PJMEDIA_TYPE_TEXT);
 }
 
+static pj_status_t media_channel_init(pjsua_call_id call_id,
+                                     pjsip_role_e role,
+                                     int security_level,
+                                     pj_pool_t *tmp_pool,
+                                     const pjmedia_sdp_session *rem_sdp,
+                                     int *sip_err_code,
+                                     pj_bool_t async,
+                                     pjsua_med_tp_state_cb cb);
+
 pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
+                                     pjsip_role_e role,
+                                     int security_level,
+                                     pj_pool_t *tmp_pool,
+                                     const pjmedia_sdp_session *rem_sdp,
+                                     int *sip_err_code,
+                                     pj_bool_t async,
+                                     pjsua_med_tp_state_cb cb)
+{
+    pjsua_call *call = &pjsua_var.calls[call_id];
+    pj_status_t status;
+
+    /* The waits of the media transports, see call_wait_begin() */
+    pjsua_call_med_init_begin(call);
+    status = media_channel_init(call_id, role, security_level, tmp_pool,
+                                rem_sdp, sip_err_code, async, cb);
+    pjsua_call_med_init_end(call);
+
+    return status;
+}
+
+/* Save "a=mid" of a media line for trickle ICE, which only covers the
+ * media of the initial INVITE. The SDP may not outlive the transaction
+ * (e.g. a remote SDP is parsed in the receive buffer), so copy it to the
+ * dialog pool.
+ */
+static void save_rem_mid(pjsua_call_media *call_med,
+                         const pjmedia_sdp_media *m)
+{
+    pjsua_call *call = call_med->call;
+    pjsip_dialog *dlg = call->inv? call->inv->dlg : call->async_call.dlg;
+    const pjmedia_sdp_attr *a;
+
+    if (call_med->rem_mid.slen || !call->trickle_ice.enabled || !dlg ||
+        (call->inv && call->inv->state >= PJSIP_INV_STATE_CONFIRMED))
+    {
+        return;
+    }
+
+    a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
+    if (a)
+        pj_strdup(dlg->pool, &call_med->rem_mid, &a->value);
+}
+
+static pj_status_t media_channel_init(pjsua_call_id call_id,
                                      pjsip_role_e role,
                                      int security_level,
                                      pj_pool_t *tmp_pool,
@@ -2597,11 +3009,14 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
                    mtxtidx, &mtxtcnt, &mtottxtcnt);
 
         if (maudcnt + mvidcnt + mtxtcnt == 0 &&
+            !(call->opt.flag & PJSUA_CALL_MEDIA_APP_MANAGED) &&
             !(call->offer_app_managed && sdp_has_active_media(rem_sdp)))
         {
-            /* Expecting media in the offer, unless the app is answering the
-             * offer itself and may accept active media that pjsua does not
-             * manage (e.g. T.38), see pjsua_media_channel_update().
+            /* Expecting media in the offer, unless the call is fully
+             * app-managed (the application owns all media unconditionally),
+             * or this is an async re-offer the app is answering itself and
+             * the offer carries active media that pjsua does not manage
+             * (e.g. T.38), see pjsua_media_channel_update().
              */
             if (sip_err_code)
                 *sip_err_code = PJSIP_SC_NOT_ACCEPTABLE_HERE;
@@ -2621,6 +3036,9 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
         call->rem_aud_cnt = maudcnt;
         call->rem_vid_cnt = mvidcnt;
         call->rem_txt_cnt = mtxtcnt;
+
+    } else if (pjsua_call_media_is_app_managed(call)) {
+        call->rem_offerer = PJ_FALSE;
 
     } else {
 
@@ -2796,7 +3214,7 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
         call->rem_offerer = PJ_FALSE;
     }
 
-    if (call->med_prov_cnt == 0) {
+    if (call->med_prov_cnt == 0 && !pjsua_call_media_is_app_managed(call)) {
         /* Expecting at least one media */
         if (sip_err_code)
             *sip_err_code = PJSIP_SC_NOT_ACCEPTABLE_HERE;
@@ -2844,6 +3262,11 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
             {
                 enabled = PJ_TRUE;
             }
+        }
+
+        if (call->opt.flag & PJSUA_CALL_MEDIA_APP_MANAGED) {
+            /* The application owns all media transports. */
+            enabled = PJ_FALSE;
         }
 
         if (call->opt.flag & PJSUA_CALL_SET_MEDIA_DIR) {
@@ -2895,14 +3318,8 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
              * attribute, so remote SDP must be received first before remote
              * SDP in SIP INFO can be processed.
              */
-            if (rem_sdp && call_med->rem_mid.slen == 0) {
-                const pjmedia_sdp_media *m = rem_sdp->media[mi];
-                pjmedia_sdp_attr *a;
-
-                a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
-                if (a)
-                    call_med->rem_mid = a->value;
-            }
+            if (rem_sdp)
+                save_rem_mid(call_med, rem_sdp->media[mi]);
 
         } else {
             /* By convention, the media is disabled if transport is NULL 
@@ -3056,6 +3473,14 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
         pjmedia_transport_get_info(call->media_prov[mi].tp, &tpinfo);
         pj_sockaddr_cp(&origin, &tpinfo.sock_info.rtp_addr_name);
         break;
+    }
+
+    /* No media transport yet, e.g: the media of an incoming call without
+     * SDP offer is only initialized when the call is answered.
+     */
+    if (origin.addr.sa_family == 0) {
+        status = PJ_EINVALIDOP;
+        goto on_error;
     }
 
     /* Create the base (blank) SDP */
@@ -3336,13 +3761,7 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
          * so remote SDP must be received first before remote SDP in SIP INFO
          * can be processed.
          */
-        if (call_med->rem_mid.slen == 0) {
-            pjmedia_sdp_attr *a;
-
-            a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
-            if (a)
-                call_med->rem_mid = a->value;
-        }
+        save_rem_mid(call_med, m);
     }
 
     /* Add NAT info in the SDP */
@@ -3495,7 +3914,10 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
 {
     pjsua_call_media *call_med;
 
-    if (pjsua_call_media_is_changing(call)) {
+    /* Only added media make the provisional array the one in use. During
+     * a media init, media_prov[] may share the streams of media[].
+     */
+    if (call->med_prov_cnt > call->med_cnt) {
         call_med = &call->media_prov[med_idx];
         if (med_idx >= call->med_prov_cnt)
             return;
@@ -3507,8 +3929,14 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
 
     pj_log_push_indent();
 
+    /* A re-offer may have changed the slot's media type (see
+     * pjsua_call_media_init()) while the stream of the previous type is
+     * still running, so stop any stream the slot has, whatever its type.
+     */
     call_med->prev_type = call_med->type;
-    if (call_med->type == PJMEDIA_TYPE_AUDIO) {
+    if (call_med->type == PJMEDIA_TYPE_AUDIO || call_med->strm.a.stream ||
+        call_med->strm.a.conf_slot != PJSUA_INVALID_ID)
+    {
         /* Pass the preserve-slot request via a transient flag rather than a
          * new argument, so the alternate audio backend (alt_pjsua_aud.c) keeps
          * the same pjsua_aud_stop_stream() signature. */
@@ -3517,11 +3945,11 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
     }
 
 #if PJMEDIA_HAS_VIDEO
-    else if (call_med->type == PJMEDIA_TYPE_VIDEO) {
+    if (call_med->type == PJMEDIA_TYPE_VIDEO || call_med->strm.v.stream) {
         pjsua_vid_stop_stream(call_med);
     }
 #endif
-    else if (call_med->type == PJMEDIA_TYPE_TEXT) {
+    if (call_med->type == PJMEDIA_TYPE_TEXT || call_med->strm.t.stream) {
         pjsua_txt_stop_stream(call_med);
     }
 
@@ -3550,21 +3978,15 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
         prov_med->prev_local_addr = call_med->prev_local_addr;
         prov_med->prev_rem_addr   = call_med->prev_rem_addr;
 
-        /* Stream */
-        if (call_med->type == PJMEDIA_TYPE_AUDIO) {
-            prov_med->strm.a.conf_slot = call_med->strm.a.conf_slot;
-            prov_med->strm.a.stream    = call_med->strm.a.stream;
-        }
+        /* Streams, of every type, as any of them may have been stopped */
+        prov_med->strm.a.conf_slot  = call_med->strm.a.conf_slot;
+        prov_med->strm.a.stream     = call_med->strm.a.stream;
 #if PJMEDIA_HAS_VIDEO
-        else if (call_med->type == PJMEDIA_TYPE_VIDEO) {
-            prov_med->strm.v.cap_win_id = call_med->strm.v.cap_win_id;
-            prov_med->strm.v.rdr_win_id = call_med->strm.v.rdr_win_id;
-            prov_med->strm.v.stream     = call_med->strm.v.stream;
-        }
+        prov_med->strm.v.cap_win_id = call_med->strm.v.cap_win_id;
+        prov_med->strm.v.rdr_win_id = call_med->strm.v.rdr_win_id;
+        prov_med->strm.v.stream     = call_med->strm.v.stream;
 #endif
-        else if (call_med->type == PJMEDIA_TYPE_TEXT) {
-            prov_med->strm.t.stream     = call_med->strm.t.stream;
-        }
+        prov_med->strm.t.stream     = call_med->strm.t.stream;
     }
 
     pj_log_pop_indent();
@@ -3754,6 +4176,8 @@ pj_status_t pjsua_media_channel_deinit(pjsua_call_id call_id)
 }
 
 
+#if PJSUA_MEDIA_HAS_PJMEDIA || PJSUA_THIRD_PARTY_STREAM_HAS_GET_INFO
+
 /* Match codec fmtp. This will compare the values and the order. */
 static pj_bool_t match_codec_fmtp(const pjmedia_codec_fmtp *fmtp1,
                                   const pjmedia_codec_fmtp *fmtp2)
@@ -3772,8 +4196,6 @@ static pj_bool_t match_codec_fmtp(const pjmedia_codec_fmtp *fmtp1,
 
     return PJ_TRUE;
 }
-
-#if PJSUA_MEDIA_HAS_PJMEDIA || PJSUA_THIRD_PARTY_STREAM_HAS_GET_INFO
 
 static pj_bool_t is_ice_running(pjmedia_transport *tp)
 {
@@ -4021,9 +4443,16 @@ static pj_bool_t is_media_changed(const pjsua_call *call,
     if (med_idx >= call->med_cnt)
         return PJ_TRUE;
 
-    /* Compare media type */
-    if (call_med->type != new_si_->type)
+    /* Compare media type. The slot may already have the new type (see
+     * pjsua_call_media_init()), so also check for a stream of another type.
+     */
+    if (call_med->type != new_si_->type ||
+        (call_med->strm.a.stream && new_si_->type != PJMEDIA_TYPE_AUDIO) ||
+        (call_med->strm.v.stream && new_si_->type != PJMEDIA_TYPE_VIDEO) ||
+        (call_med->strm.t.stream && new_si_->type != PJMEDIA_TYPE_TEXT))
+    {
         return PJ_TRUE;
+    }
 
     /* Audio update checks */
     if (call_med->type == PJMEDIA_TYPE_AUDIO) {
@@ -4316,6 +4745,16 @@ static pj_status_t apply_med_update(pjsua_call_media *call_med,
     }
     else {
         status = PJMEDIA_EUNSUPMEDIATYPE;
+    }
+
+    /* A declined line needs no stream, e.g. one declined because the
+     * stream cannot use its remote address.
+     */
+    if (status != PJ_SUCCESS && local_sdp->media[mi]->desc.port == 0) {
+        stop_media_stream(call, mi, PJ_FALSE);
+        call_med->state = PJSUA_CALL_MEDIA_NONE;
+        call_med->dir = PJMEDIA_DIR_NONE;
+        return PJ_SUCCESS;
     }
 
     if (status != PJ_SUCCESS) {
@@ -4659,6 +5098,7 @@ pj_status_t pjsua_media_channel_update(pjsua_call_id call_id,
     unsigned mtxtcnt = PJ_ARRAY_SIZE(mtxtidx);
     unsigned mtottxtcnt = PJ_ARRAY_SIZE(mtxtidx);
     pj_bool_t need_renego_sdp = PJ_FALSE;
+    pj_bool_t app_managed;
 
     if (pjsua_get_state() != PJSUA_STATE_RUNNING)
         return PJ_EBUSY;
@@ -4669,6 +5109,25 @@ pj_status_t pjsua_media_channel_update(pjsua_call_id call_id,
     /* Destroy existing media session, if any. */
     //stop_media_session(call->index);
 
+    app_managed = pjsua_call_media_is_app_managed(call);
+    got_media = app_managed;
+
+    if (local_sdp->media_count > PJSUA_MAX_CALL_MEDIA) {
+        PJ_LOG(1,(THIS_FILE, "Call %d: SDP media count %u exceeds maximum "
+                  "%u", call_id, local_sdp->media_count,
+                  PJSUA_MAX_CALL_MEDIA));
+        status = PJ_ETOOMANY;
+        goto on_error;
+    }
+
+    if (app_managed && call->med_prov_cnt < local_sdp->media_count) {
+        mi = call->med_prov_cnt;
+        pj_memcpy(&call->media_prov[mi], &call->media[mi],
+                  sizeof(call->media[0]) *
+                  (local_sdp->media_count - call->med_prov_cnt));
+        call->med_prov_cnt = local_sdp->media_count;
+    }
+
     /* Call media count must be at least equal to SDP media. Note that
      * it may not be equal when remote removed any SDP media line.
      */
@@ -4676,6 +5135,13 @@ pj_status_t pjsua_media_channel_update(pjsua_call_id call_id,
 
     /* Reset audio_idx first */
     call->audio_idx = -1;
+
+    if (app_managed) {
+        maudcnt = mtotaudcnt = 0;
+        mvidcnt = mtotvidcnt = 0;
+        mtxtcnt = mtottxtcnt = 0;
+        goto media_sorted;
+    }
 
     /* Sort audio/video based on "quality" */
     sort_media(local_sdp, &STR_AUDIO, acc->cfg.use_srtp,
@@ -4743,13 +5209,14 @@ pj_status_t pjsua_media_channel_update(pjsua_call_id call_id,
                 {
                     continue;
                 }
-            
+
                 /* Deactivate this excess media */
                 pjmedia_sdp_media_deactivate(tmp_pool, m);
             }
         }
     }
 
+media_sorted:
     /* Update call media from provisional media */
     call->med_cnt = call->med_prov_cnt;
     pj_memcpy(call->media, call->media_prov,
@@ -4822,7 +5289,7 @@ pj_status_t pjsua_media_channel_update(pjsua_call_id call_id,
          * (app-supplied) answer keeps the line active, count it as media so the
          * call is not dropped for having no media.
          */
-        if (!is_stream_media(remote_sdp->media[mi])) {
+        if (!is_stream_media(call, remote_sdp->media[mi])) {
             stop_media_stream(call, mi, PJ_FALSE);
             close_call_med_tp(call_med);
             call_med->type = PJMEDIA_TYPE_UNKNOWN;
@@ -5076,4 +5543,3 @@ pj_status_t pjsua_media_apply_xml_control(pjsua_call_id call_id,
 
     return PJ_ENOTSUP;
 }
-

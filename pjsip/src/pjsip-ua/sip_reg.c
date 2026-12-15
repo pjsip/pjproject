@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -42,6 +42,10 @@
  * If the calculated expiry for the refresh timer falls below this; it will be clamped to this value.
  */
 #define MIN_REFRESH_MSEC        500
+
+/* Maximum number of consecutive 423 responses retried automatically */
+#define MAX_423_RETRY           3
+
 #define THIS_FILE               "sip_reg.c"
 
 /* Outgoing transaction timeout when server sends 100 but never replies
@@ -93,6 +97,7 @@ struct pjsip_regc
     pjsip_expires_hdr           *expires_hdr;
     pj_uint32_t                  expires;
     pj_uint32_t                  expires_requested;
+    unsigned                     retry_423_cnt;
     pj_uint32_t                  delay_before_refresh;
     pjsip_route_hdr              route_set;
     pjsip_hdr                    hdr_list;
@@ -116,12 +121,28 @@ struct pjsip_regc
      */
     pjsip_transport             *last_transport;
 
-    /* Transport being used by pending transaction, for informational purpose,
-     * we don't keep this transport.
+    /* The request of the pending transaction, which tells the transport it
+     * is on, see pjsip_endpt_get_request_transport(). For informational
+     * purpose: we don't keep that transport.
      */
-    pjsip_transport             *info_transport;
+    pjsip_tx_data               *pending_tdata;
+
+    /* The request reserved with pjsip_regc_reserve(), not sent yet */
+    pjsip_tx_data               *reserved_tdata;
 };
 
+/* The challenged request of a deferred authentication */
+typedef struct regc_chal
+{
+    pjsip_regc                  *regc;
+    pj_int32_t                   cseq;
+    pj_bool_t                    is_unreg;
+} regc_chal;
+
+
+static pj_status_t regc_send(pjsip_regc *regc, pjsip_tx_data *tdata,
+                             pj_bool_t auth_retry, pj_bool_t *superseded,
+                             pj_int32_t *p_cseq);
 
 /* Declaration of async auth send implementation */
 static pj_status_t async_auth_send_impl(pjsip_auth_clt_sess *auth_sess,
@@ -189,13 +210,36 @@ PJ_DEF(pj_status_t) pjsip_regc_destroy(pjsip_regc *regc)
     return pjsip_regc_destroy2(regc, PJ_TRUE);
 }
 
-PJ_DEF(pj_status_t) pjsip_regc_destroy2(pjsip_regc *regc, pj_bool_t force)
+/* A request newer than cseq has been sent or reserved.
+ * Called with regc->lock held.
+ */
+static pj_bool_t newer_than(pjsip_regc *regc, pj_int32_t cseq)
 {
-    PJ_ASSERT_RETURN(regc, PJ_EINVAL);
+    return regc->reserved_tdata ||
+           (regc->cseq_hdr && cseq != regc->cseq_hdr->cseq);
+}
 
+/* Not an un-REGISTER, by the same rule as current_op */
+static pj_bool_t req_adds_binding(const pjsip_tx_data *tdata)
+{
+    const pjsip_expires_hdr *expires_hdr;
+
+    expires_hdr = (const pjsip_expires_hdr*)
+                  pjsip_msg_find_hdr(tdata->msg, PJSIP_H_EXPIRES, NULL);
+    return !expires_hdr || expires_hdr->ivalue != 0;
+}
+
+/* Without force, refuse while busy or, when check_cseq, once a request
+ * newer than cseq has been sent or reserved.
+ */
+static pj_status_t regc_destroy(pjsip_regc *regc, pj_bool_t force,
+                                pj_bool_t check_cseq, pj_int32_t cseq)
+{
     pj_lock_acquire(regc->lock);
 
-    if (!force && regc->has_tsx) {
+    if (!force && (regc->has_tsx || regc->reserved_tdata ||
+                   (check_cseq && newer_than(regc, cseq))))
+    {
         pj_lock_release(regc->lock);
         return PJ_EBUSY;
     }
@@ -209,6 +253,10 @@ PJ_DEF(pj_status_t) pjsip_regc_destroy2(pjsip_regc *regc, pj_bool_t force)
         if (regc->last_transport) {
             pjsip_transport_dec_ref(regc->last_transport);
             regc->last_transport = NULL;
+        }
+        if (regc->pending_tdata) {
+            pjsip_tx_data_dec_ref(regc->pending_tdata);
+            regc->pending_tdata = NULL;
         }
         if (regc->timer.id != 0) {
             pjsip_endpt_cancel_timer(regc->endpt, &regc->timer);
@@ -226,6 +274,34 @@ PJ_DEF(pj_status_t) pjsip_regc_destroy2(pjsip_regc *regc, pj_bool_t force)
     return PJ_SUCCESS;
 }
 
+PJ_DEF(pj_status_t) pjsip_regc_destroy2(pjsip_regc *regc, pj_bool_t force)
+{
+    PJ_ASSERT_RETURN(regc, PJ_EINVAL);
+
+    return regc_destroy(regc, force, PJ_FALSE, 0);
+}
+
+PJ_DEF(pj_status_t) pjsip_regc_destroy_if_latest(pjsip_regc *regc,
+                                                 pj_int32_t cseq)
+{
+    PJ_ASSERT_RETURN(regc, PJ_EINVAL);
+
+    return regc_destroy(regc, PJ_FALSE, PJ_TRUE, cseq);
+}
+
+PJ_DEF(pj_bool_t) pjsip_regc_is_latest(pjsip_regc *regc, pj_int32_t cseq)
+{
+    pj_bool_t latest;
+
+    PJ_ASSERT_RETURN(regc, PJ_FALSE);
+
+    pj_lock_acquire(regc->lock);
+    latest = !newer_than(regc, cseq);
+    pj_lock_release(regc->lock);
+
+    return latest;
+}
+
 
 PJ_DEF(pj_status_t) pjsip_regc_get_info( pjsip_regc *regc,
                                          pjsip_regc_info *info )
@@ -239,8 +315,13 @@ PJ_DEF(pj_status_t) pjsip_regc_get_info( pjsip_regc *regc,
     info->is_busy = (pj_atomic_get(regc->busy_ctr) || regc->has_tsx);
     info->auto_reg = regc->auto_reg;
     info->interval = regc->expires;
-    info->transport = regc->has_tsx? regc->info_transport :
-                                     regc->last_transport;
+    info->transport = NULL;
+    if (!regc->has_tsx) {
+        info->transport = regc->last_transport;
+    } else if (regc->pending_tdata) {
+        info->transport = pjsip_endpt_get_request_transport(
+                                        regc->endpt, regc->pending_tdata);
+    }
     
     if (regc->has_tsx)
         info->next_reg = 0;
@@ -255,7 +336,7 @@ PJ_DEF(pj_status_t) pjsip_regc_get_info( pjsip_regc *regc,
         pj_gettimeofday(&now);
         if (PJ_TIME_VAL_GT(next_reg, now)) {
             PJ_TIME_VAL_SUB(next_reg, now);
-            info->next_reg = next_reg.sec;
+            info->next_reg = (unsigned)next_reg.sec;
         } else {
             info->next_reg = 0;
         }
@@ -274,7 +355,7 @@ PJ_DEF(pj_pool_t*) pjsip_regc_get_pool(pjsip_regc *regc)
 
 static void set_expires( pjsip_regc *regc, pj_uint32_t expires)
 {
-    if (expires != regc->expires) {
+    if (expires != PJSIP_REGC_EXPIRATION_NOT_SPECIFIED) {
         regc->expires_hdr = pjsip_expires_hdr_create(regc->pool, expires);
     } else {
         regc->expires_hdr = NULL;
@@ -337,6 +418,8 @@ static pj_status_t set_contact( pjsip_regc *regc,
 
     /* Process new contacts */
     while (!pj_list_empty(&new_list)) {
+        const pjsip_param *old_xuid = NULL;
+
         hdr = new_list.next;
         pj_list_erase(hdr);
 
@@ -351,6 +434,18 @@ static pj_status_t set_contact( pjsip_regc *regc,
                                h->uri, hdr->uri);
             if (rc == 0) {
                 /* Match */
+                if (PJSIP_URI_SCHEME_IS_SIP(h->uri) ||
+                    PJSIP_URI_SCHEME_IS_SIPS(h->uri))
+                {
+                    pjsip_sip_uri *sip_uri;
+
+                    /* Keep its x-uid: the match ignores it, and a new
+                     * value would leave the old binding registered.
+                     */
+                    sip_uri = (pjsip_sip_uri*) pjsip_uri_get_uri(h->uri);
+                    old_xuid = pjsip_param_cfind(&sip_uri->other_param,
+                                                 &XUID_PARAM_NAME);
+                }
                 pj_list_erase(h);
                 break;
             }
@@ -365,15 +460,22 @@ static pj_status_t set_contact( pjsip_regc *regc,
         if (regc->add_xuid_param && (PJSIP_URI_SCHEME_IS_SIP(hdr->uri) ||
                                      PJSIP_URI_SCHEME_IS_SIPS(hdr->uri))) 
         {
-            pjsip_param *xuid_param;
             pjsip_sip_uri *sip_uri;
 
-            xuid_param = PJ_POOL_ZALLOC_T(regc->pool, pjsip_param);
-            xuid_param->name = XUID_PARAM_NAME;
-            pj_create_unique_string(regc->pool, &xuid_param->value);
-
             sip_uri = (pjsip_sip_uri*) pjsip_uri_get_uri(hdr->uri);
-            pj_list_push_back(&sip_uri->other_param, xuid_param);
+
+            /* Unless the Contact has one of its own */
+            if (!pjsip_param_cfind(&sip_uri->other_param, &XUID_PARAM_NAME)) {
+                pjsip_param *xuid_param;
+
+                xuid_param = PJ_POOL_ZALLOC_T(regc->pool, pjsip_param);
+                xuid_param->name = XUID_PARAM_NAME;
+                if (old_xuid)
+                    xuid_param->value = old_xuid->value;
+                else
+                    pj_create_unique_string(regc->pool, &xuid_param->value);
+                pj_list_push_back(&sip_uri->other_param, xuid_param);
+            }
         }
 
         pj_list_push_back(&regc->contact_hdr_list, hdr);
@@ -523,13 +625,16 @@ PJ_DEF(pj_status_t) pjsip_regc_set_transport( pjsip_regc *regc,
 PJ_DEF(pj_status_t) pjsip_regc_release_transport(pjsip_regc *regc)
 {
     PJ_ASSERT_RETURN(regc, PJ_EINVAL);
+    pj_lock_acquire(regc->lock);
     if (regc->last_transport) {
         pjsip_transport_dec_ref(regc->last_transport);
         regc->last_transport = NULL;
     }
-    if (regc->info_transport) {
-        regc->info_transport = NULL;
+    if (regc->pending_tdata) {
+        pjsip_endpt_release_request_transport(regc->endpt,
+                                              regc->pending_tdata);
     }
+    pj_lock_release(regc->lock);
     return PJ_SUCCESS;
 }
 
@@ -817,7 +922,7 @@ static void cbparam_init( struct pjsip_regc_cbparam *cbparam,
                           const pj_str_t *reason,
                           pjsip_rx_data *rdata, pj_uint32_t expiration,
                           int contact_cnt, pjsip_contact_hdr *contact[],
-                          pj_bool_t is_unreg)
+                          pj_bool_t is_unreg, pj_int32_t cseq)
 {
     cbparam->regc = regc;
     cbparam->token = regc->token;
@@ -829,6 +934,7 @@ static void cbparam_init( struct pjsip_regc_cbparam *cbparam,
     cbparam->expiration = (expiration != PJSIP_REGC_EXPIRATION_NOT_SPECIFIED?
                            expiration: regc->expires_requested);
     cbparam->is_unreg = is_unreg;
+    cbparam->cseq = cseq;
     if (contact_cnt) {
         pj_memcpy( cbparam->contact, contact, 
                    contact_cnt*sizeof(pjsip_contact_hdr*));
@@ -839,7 +945,7 @@ static void call_callback(pjsip_regc *regc, pj_status_t status, int st_code,
                           const pj_str_t *reason,
                           pjsip_rx_data *rdata, pj_uint32_t expiration,
                           int contact_cnt, pjsip_contact_hdr *contact[],
-                          pj_bool_t is_unreg)
+                          pj_bool_t is_unreg, pj_int32_t cseq)
 {
     struct pjsip_regc_cbparam cbparam;
 
@@ -847,8 +953,19 @@ static void call_callback(pjsip_regc *regc, pj_status_t status, int st_code,
         return;
 
     cbparam_init(&cbparam, regc, status, st_code, reason, rdata, expiration,
-                 contact_cnt, contact, is_unreg);
+                 contact_cnt, contact, is_unreg, cseq);
     (*regc->cb)(&cbparam);
+}
+
+static pj_int32_t latest_cseq(pjsip_regc *regc)
+{
+    pj_int32_t cseq;
+
+    pj_lock_acquire(regc->lock);
+    cseq = regc->cseq_hdr->cseq;
+    pj_lock_release(regc->lock);
+
+    return cseq;
 }
 
 static void regc_refresh_timer_cb( pj_timer_heap_t *timer_heap,
@@ -856,6 +973,7 @@ static void regc_refresh_timer_cb( pj_timer_heap_t *timer_heap,
 {
     pjsip_regc *regc = (pjsip_regc*) entry->user_data;
     pjsip_tx_data *tdata;
+    pj_int32_t cseq;
     pj_status_t status;
     
     PJ_UNUSED_ARG(timer_heap);
@@ -866,16 +984,17 @@ static void regc_refresh_timer_cb( pj_timer_heap_t *timer_heap,
     pjsip_regc_add_ref(regc);
 
     entry->id = 0;
+    cseq = latest_cseq(regc);
     status = pjsip_regc_register(regc, 1, &tdata);
     if (status == PJ_SUCCESS) {
-        status = pjsip_regc_send(regc, tdata);
-    } 
+        status = regc_send(regc, tdata, PJ_FALSE, NULL, &cseq);
+    }
     
     if (status != PJ_SUCCESS && regc->cb) {
         char errmsg[PJ_ERR_MSG_SIZE];
         pj_str_t reason = pj_strerror(status, errmsg, sizeof(errmsg));
         call_callback(regc, status, 400, &reason, NULL, NOEXP, 0, NULL,
-                      PJ_FALSE);
+                      PJ_FALSE, cseq);
     }
 
     /* Delete the record if user destroy regc during the callback. */
@@ -983,6 +1102,7 @@ pjsip_regc_set_delay_before_refresh( pjsip_regc *regc,
 
 
 static pj_uint32_t calculate_response_expiration(const pjsip_regc *regc,
+                                                 pj_bool_t registering,
                                                  const pjsip_rx_data *rdata,
                                                  unsigned *contact_cnt,
                                                  unsigned max_contact,
@@ -992,18 +1112,26 @@ static pj_uint32_t calculate_response_expiration(const pjsip_regc *regc,
     const pjsip_msg *msg = rdata->msg_info.msg;
     const pjsip_hdr *hdr;
 
-    /* Enumerate all Contact headers in the response */
+    /* Enumerate all Contact headers in the response. A "Contact: *" header
+     * carries no URI, and a wildcard Contact is not valid in a REGISTER
+     * response, so skip it rather than dereference it as an URI below.
+     */
     *contact_cnt = 0;
     for (hdr=msg->hdr.next; hdr!=&msg->hdr; hdr=hdr->next) {
         if (hdr->type == PJSIP_H_CONTACT && 
             *contact_cnt < max_contact) 
         {
+            const pjsip_contact_hdr *chdr = (const pjsip_contact_hdr*)hdr;
+
+            if (chdr->star || chdr->uri == NULL)
+                continue;
+
             contacts[*contact_cnt] = (pjsip_contact_hdr*)hdr;
             ++(*contact_cnt);
         }
     }
 
-    if (regc->current_op == REGC_REGISTERING) {
+    if (registering) {
         pj_bool_t has_our_contact = PJ_FALSE;
         const pjsip_expires_hdr *expires;
 
@@ -1156,14 +1284,17 @@ static pj_status_t async_auth_send_impl(pjsip_auth_clt_sess *auth_sess,
                                         pjsip_tx_data *tdata)
 {
     pj_status_t status;
-    pjsip_regc *regc = (pjsip_regc*)user_data;
+    regc_chal *chal = (regc_chal*)user_data;
+    pjsip_regc *regc = chal->regc;
+    pj_bool_t superseded = PJ_FALSE;
+    pj_int32_t cseq = chal->cseq;
 
     PJ_UNUSED_ARG(auth_sess);
 
-    status = pjsip_regc_send(regc, tdata);
-    if (status != PJ_SUCCESS) {
+    /* A superseded request is reported by the newer one or by destroy */
+    status = regc_send(regc, tdata, PJ_TRUE, &superseded, &cseq);
+    if (status != PJ_SUCCESS && !superseded) {
         char errmsg[PJ_ERR_MSG_SIZE];
-        pj_bool_t is_unreg = (regc->current_op == REGC_UNREGISTERING);
         pj_str_t reason = pj_strerror(status, errmsg, sizeof(errmsg));
         /* call_callback() is invoked here without holding regc->lock.
          * This function is called either from within the async challenge
@@ -1172,7 +1303,7 @@ static pj_status_t async_auth_send_impl(pjsip_auth_clt_sess *auth_sess,
          * and consistent with the rest of the codebase.
          */
         call_callback(regc, status, 0, &reason, NULL, NOEXP, 0, NULL,
-                      is_unreg);
+                      chal->is_unreg, cseq);
     }
 
     /* Release the reference the token took at creation. */
@@ -1186,18 +1317,28 @@ static pj_status_t async_auth_send_impl(pjsip_auth_clt_sess *auth_sess,
 static void async_auth_abandon_impl(pjsip_auth_clt_sess *auth_sess,
                                     void *user_data)
 {
-    pjsip_regc *regc = (pjsip_regc*)user_data;
-    pj_bool_t is_unreg = (regc->current_op == REGC_UNREGISTERING);
+    regc_chal *chal = (regc_chal*)user_data;
+    pjsip_regc *regc = chal->regc;
     pj_str_t reason = { "Authentication abandoned", 24 };
+    pj_bool_t outdated;
 
     PJ_UNUSED_ARG(auth_sess);
 
+    pj_lock_acquire(regc->lock);
+    outdated = newer_than(regc, chal->cseq);
+    pj_lock_release(regc->lock);
+
     /* Called without regc->lock held (same convention as send_impl). The
      * reference the token took at creation keeps the regc alive across the
-     * callback, which may destroy it.
+     * callback, which may destroy it. An outdated challenge is reported by
+     * the newer request, as in send_impl.
      */
-    call_callback(regc, PJ_ECANCELLED, PJSIP_SC_UNAUTHORIZED, &reason,
-                  NULL, NOEXP, 0, NULL, is_unreg);
+    if (!outdated) {
+        PJ_LOG(5,(THIS_FILE, "Reporting the abandoned authentication of "
+                             "CSeq %d", chal->cseq));
+        call_callback(regc, PJ_ECANCELLED, PJSIP_SC_UNAUTHORIZED, &reason,
+                      NULL, NOEXP, 0, NULL, chal->is_unreg, chal->cseq);
+    }
 
     /* Release the reference the token took at creation. */
     pjsip_regc_dec_ref(regc);
@@ -1218,6 +1359,10 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
     /* Decrement pending transaction counter. */
     pj_assert(regc->has_tsx);
     regc->has_tsx = PJ_FALSE;
+    if (regc->pending_tdata) {
+        pjsip_tx_data_dec_ref(regc->pending_tdata);
+        regc->pending_tdata = NULL;
+    }
 
     /* Add reference to the transport */
     if (tsx->transport != regc->last_transport) {
@@ -1242,7 +1387,7 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
                      &tsx->status_text,
                      (event->body.tsx_state.type==PJSIP_EVENT_RX_MSG) ? 
                       event->body.tsx_state.src.rdata : NULL,
-                     NOEXP, 0, NULL, PJ_FALSE);
+                     NOEXP, 0, NULL, PJ_FALSE, tsx->cseq);
 
         /* Call regc tsx callback before handling any response */
         pj_lock_release(regc->lock);
@@ -1282,12 +1427,14 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         pjsip_rx_data *rdata = event->body.tsx_state.src.rdata;
         pjsip_tx_data *tdata;
         pj_bool_t is_unreg;
+        pj_bool_t superseded = PJ_FALSE;
+        pj_int32_t cseq;
         pjsip_auth_clt_async_on_chal_param chal_param = { 0 };
 
         /* Capture is_unreg but keep current_op alive so that
          * async auth callbacks can read it if needed.  It will be
-         * reset to REGC_IDLE below (sync fallback) or by
-         * pjsip_regc_send() on the async success path.
+         * reset to REGC_IDLE below if the retry fails, or set by
+         * the request sent next.
          */
         is_unreg = (regc->current_op == REGC_UNREGISTERING);
 
@@ -1346,9 +1493,16 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
          */
         {
             pjsip_auth_clt_async_impl_token *auth_token;
+            regc_chal *chal;
+
+            chal = PJ_POOL_ZALLOC_T(tsx->pool, regc_chal);
+            chal->regc = regc;
+            chal->cseq = tsx->cseq;
+            chal->is_unreg = is_unreg;
+
             auth_token = PJ_POOL_ZALLOC_T(tsx->pool,
                                           pjsip_auth_clt_async_impl_token);
-            auth_token->user_data    = regc;
+            auth_token->user_data    = chal;
             auth_token->send_impl    = &async_auth_send_impl;
             auth_token->abandon_impl = &async_auth_abandon_impl;
             auth_token->grp_lock     = tsx->grp_lock;
@@ -1376,10 +1530,10 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         }
         if (status != PJ_SUCCESS) {
             /* Application does not handle the authentication, so let's
-             * handle it here now.  Reset current_op now since we deferred
-             * it above for the async path.
+             * handle it here now.
              */
-            regc->current_op = REGC_IDLE;
+
+            cseq = tsx->cseq;
 
             /* Reinit request with auth response. */
             status = pjsip_auth_clt_reinit_req( &regc->auth_sess,
@@ -1395,11 +1549,15 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
                  * been incremented.
                  */
                 pj_lock_release(regc->lock);
-                status = pjsip_regc_send(regc, tdata);
+                status = regc_send(regc, tdata, PJ_TRUE, &superseded, &cseq);
                 pj_lock_acquire(regc->lock);
             }
 
-            if (status != PJ_SUCCESS) {
+            if (status != PJ_SUCCESS && !superseded) {
+                /* A sent retry or a newer request sets current_op itself */
+                if (cseq == regc->cseq_hdr->cseq)
+                    regc->current_op = REGC_IDLE;
+
                 /* Only call callback if application is still interested
                  * in it.
                  */
@@ -1410,7 +1568,7 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
                     pj_lock_release(regc->lock);
                     call_callback(regc, status, tsx->status_code, 
                                   &rdata->msg_info.msg->line.status.reason,
-                                  rdata, NOEXP, 0, NULL, is_unreg);
+                                  rdata, NOEXP, 0, NULL, is_unreg, cseq);
                     pj_lock_acquire(regc->lock);
                 }
             }
@@ -1426,7 +1584,8 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         regc->current_op = REGC_IDLE;
 
     } else if (tsx->status_code == PJSIP_SC_INTERVAL_TOO_BRIEF &&
-               regc->current_op == REGC_REGISTERING)
+               regc->current_op == REGC_REGISTERING &&
+               !newer_than(regc, tsx->cseq))
     {
         /* Handle 423 response automatically:
          *  - set requested expiration to Min-Expires header, ONLY IF
@@ -1439,9 +1598,17 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         pjsip_min_expires_hdr *me_hdr;
         pjsip_tx_data *tdata;
         pj_uint32_t min_exp;
+        pj_int32_t cseq;
 
         /* reset current op */
         regc->current_op = REGC_IDLE;
+
+        if (regc->retry_423_cnt >= MAX_423_RETRY) {
+            handled = PJ_FALSE;
+            PJ_LOG(4,(THIS_FILE, "Registration failed: too many 423 "
+                                 "responses"));
+            goto handle_err;
+        }
 
         /* Update requested expiration */
         me_hdr = (pjsip_min_expires_hdr*)
@@ -1472,9 +1639,11 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
             }
         }
 
-        if (regc->expires_hdr && regc->expires_hdr->ivalue >= min_exp) {
-            /* But we already send with greater expiration time, why does
-             * the server send us with 423? Oh well, just fail the request.
+        if (min_exp > PJ_MAXINT32 ||
+            (regc->expires_hdr && regc->expires_hdr->ivalue >= min_exp))
+        {
+            /* The value is out of range, or we already sent a greater
+             * expiration time. Just fail the request.
              */
             handled = PJ_FALSE;
             PJ_LOG(4,(THIS_FILE, "Registration failed: invalid "
@@ -1483,7 +1652,9 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         }
 
         set_expires(regc, min_exp);
+        ++regc->retry_423_cnt;
 
+        cseq = tsx->cseq;
         status = pjsip_regc_register(regc, regc->auto_reg, &tdata);
         if (status == PJ_SUCCESS) {
             /* Need to unlock the regc temporarily while sending the message
@@ -1492,11 +1663,13 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
              * incremented.
              */
             pj_lock_release(regc->lock);
-            status = pjsip_regc_send(regc, tdata);
+            status = regc_send(regc, tdata, PJ_FALSE, NULL, &cseq);
             pj_lock_acquire(regc->lock);
         }
 
         if (status != PJ_SUCCESS) {
+            regc->retry_423_cnt = 0;
+
             /* Only call callback if application is still interested
              * in it.
              */
@@ -1507,7 +1680,7 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
                 pj_lock_release(regc->lock);
                 call_callback(regc, status, tsx->status_code,
                               &rdata->msg_info.msg->line.status.reason,
-                              rdata, NOEXP, 0, NULL, PJ_FALSE);
+                              rdata, NOEXP, 0, NULL, PJ_FALSE, cseq);
                 pj_lock_acquire(regc->lock);
             }
         }
@@ -1522,20 +1695,31 @@ handle_err:
         pj_uint32_t expiration = NOEXP;
         unsigned contact_cnt = 0;
         pjsip_contact_hdr *contact[PJSIP_REGC_MAX_CONTACT];
-        pj_bool_t is_unreg;
+        pj_bool_t is_unreg, registering;
+        pj_bool_t outdated;
+
+        /* Once a newer request is sent or reserved, the state is its own */
+        outdated = newer_than(regc, tsx->cseq);
+        if (outdated) {
+            is_unreg = tsx->last_tx && !req_adds_binding(tsx->last_tx);
+            registering = !is_unreg;
+        } else {
+            is_unreg = (regc->current_op == REGC_UNREGISTERING);
+            registering = (regc->current_op == REGC_REGISTERING);
+        }
 
         if (tsx->status_code/100 == 2) {
 
             rdata = event->body.tsx_state.src.rdata;
 
             /* Calculate expiration */
-            expiration = calculate_response_expiration(regc, rdata, 
-                                                       &contact_cnt,
+            expiration = calculate_response_expiration(regc, registering,
+                                                       rdata, &contact_cnt,
                                                        PJSIP_REGC_MAX_CONTACT,
                                                        contact);
 
 #if PJSIP_REGISTER_ALLOW_EXP_REFRESH
-            if (expiration == 0 && regc->current_op != REGC_UNREGISTERING) {
+            if (expiration == 0 && !is_unreg) {
                 /* Response contain expires contact param 0, allow client to
                  * continue refresh registration.
                  * Refer to: https://github.com/pjsip/pjproject/pull/2809
@@ -1557,20 +1741,23 @@ handle_err:
             }
 #endif
             /* Schedule next registration */
-            schedule_registration(regc, expiration);
+            if (!outdated)
+                schedule_registration(regc, expiration);
 
         } else {
             rdata = (event->body.tsx_state.type==PJSIP_EVENT_RX_MSG) ? 
                         event->body.tsx_state.src.rdata : NULL;
         }
 
-        /* Update registration */
-        // if (expiration==NOEXP) expiration=-1;
-        regc->expires = expiration;
+        if (!outdated) {
+            /* Update registration */
+            // if (expiration==NOEXP) expiration=-1;
+            regc->expires = expiration;
+            regc->retry_423_cnt = 0;
 
-        /* Mark operation as complete */
-        is_unreg = (regc->current_op == REGC_UNREGISTERING);
-        regc->current_op = REGC_IDLE;
+            /* Mark operation as complete */
+            regc->current_op = REGC_IDLE;
+        }
 
         /* Call callback. */
         /* Should be safe to release the lock temporarily.
@@ -1581,7 +1768,7 @@ handle_err:
                       (rdata ? &rdata->msg_info.msg->line.status.reason 
                         : &tsx->status_text),
                       rdata, expiration, 
-                      contact_cnt, contact, is_unreg);
+                      contact_cnt, contact, is_unreg, tsx->cseq);
         pj_lock_acquire(regc->lock);
     }
 
@@ -1591,18 +1778,62 @@ handle_err:
     pjsip_regc_dec_ref(regc);
 }
 
-PJ_DEF(pj_status_t) pjsip_regc_send(pjsip_regc *regc, pjsip_tx_data *tdata)
+/* With auth_retry, tdata is the authentication of a challenged request,
+ * not sent if the regc has sent or reserved another request since, or has
+ * been destroyed and tdata adds a binding: an un-REGISTER is still sent
+ * after destroy. p_cseq receives the CSeq tdata is sent with, or is left
+ * unchanged if it is not sent.
+ */
+static pj_status_t regc_send(pjsip_regc *regc, pjsip_tx_data *tdata,
+                             pj_bool_t auth_retry, pj_bool_t *superseded,
+                             pj_int32_t *p_cseq)
 {
     pj_status_t status;
     pjsip_cseq_hdr *cseq_hdr;
     pjsip_expires_hdr *expires_hdr;
     pj_int32_t cseq;
+    pj_bool_t reserved = PJ_FALSE;
+    pj_bool_t report = PJ_FALSE;
+    pj_bool_t is_unreg = PJ_FALSE;
 
     pjsip_regc_add_ref(regc);
     pj_lock_acquire(regc->lock);
 
+    if (auth_retry) {
+        cseq_hdr = (pjsip_cseq_hdr*)
+                   pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CSEQ, NULL);
+        if (!cseq_hdr || newer_than(regc, cseq_hdr->cseq)) {
+            PJ_LOG(4,(THIS_FILE, "Not sending the authentication of a "
+                                 "superseded request"));
+            *superseded = PJ_TRUE;
+            pjsip_tx_data_dec_ref(tdata);
+            pj_lock_release(regc->lock);
+            pjsip_regc_dec_ref(regc);
+            return PJ_ECANCELLED;
+        }
+    }
+
+    if (regc->reserved_tdata == tdata) {
+        reserved = PJ_TRUE;
+        regc->reserved_tdata = NULL;
+        pjsip_tx_data_dec_ref(tdata);
+        pj_atomic_dec(regc->busy_ctr);
+    }
+
+    /* Once destroyed, only an un-REGISTER is still sent */
+    if (regc->_delete_flag && req_adds_binding(tdata)) {
+        PJ_LOG(4,(THIS_FILE, "Not sending the request, regc has been "
+                             "destroyed"));
+        if (superseded)
+            *superseded = PJ_TRUE;
+        pjsip_tx_data_dec_ref(tdata);
+        pj_lock_release(regc->lock);
+        pjsip_regc_dec_ref(regc);
+        return PJ_ECANCELLED;
+    }
+
     /* Make sure we don't have pending transaction. */
-    if (regc->has_tsx) {
+    if (regc->has_tsx || regc->reserved_tdata) {
         PJ_LOG(4,(THIS_FILE, "Unable to send request, regc has another "
                              "transaction pending"));
         pjsip_tx_data_dec_ref( tdata );
@@ -1623,6 +1854,8 @@ PJ_DEF(pj_status_t) pjsip_regc_send(pjsip_regc *regc, pjsip_tx_data *tdata)
 
     /* Increment CSeq */
     cseq = ++regc->cseq_hdr->cseq;
+    if (p_cseq)
+        *p_cseq = cseq;
     cseq_hdr = (pjsip_cseq_hdr*)
                pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CSEQ, NULL);
     cseq_hdr->cseq = cseq;
@@ -1634,21 +1867,32 @@ PJ_DEF(pj_status_t) pjsip_regc_send(pjsip_regc *regc, pjsip_tx_data *tdata)
     /* Bind to transport selector */
     pjsip_tx_data_set_transport(tdata, &regc->tp_sel);
 
+    /* To report the transport of the registration while it is pending */
+    pjsip_endpt_follow_request_transport(regc->endpt, tdata);
+
     regc->has_tsx = PJ_TRUE;
 
     /* Set current operation based on the value of Expires header */
-    if (expires_hdr && expires_hdr->ivalue==0)
+    if (expires_hdr && expires_hdr->ivalue==0) {
         regc->current_op = REGC_UNREGISTERING;
-    else
+
+        /* An earlier result may have scheduled a refresh since
+         * pjsip_regc_unregister()
+         */
+        pj_timer_heap_cancel_if_active(pjsip_endpt_get_timer_heap(regc->endpt),
+                                       &regc->timer, 0);
+    } else {
         regc->current_op = REGC_REGISTERING;
+    }
     
     if (expires_hdr && expires_hdr->ivalue)
         regc->expires_requested = expires_hdr->ivalue;
 
-    /* Prevent deletion of tdata, e.g: when something wrong in sending,
-     * we need tdata to retrieve the transport.
+    /* Keep the request until the transaction is over: it tells the
+     * transport of the registration.
      */
     pjsip_tx_data_add_ref(tdata);
+    regc->pending_tdata = tdata;
 
     /* If via_addr is set, use this address for the Via header. */
     if (regc->via_addr.host.slen > 0) {
@@ -1677,44 +1921,66 @@ PJ_DEF(pj_status_t) pjsip_regc_send(pjsip_regc *regc, pjsip_tx_data *tdata)
          * above, so there can be a race with another registration send.
          */
         if (cseq == regc->cseq_hdr->cseq) {
+            /* No transaction reports the result of a reserved request */
+            report = reserved && regc->has_tsx && !regc->_delete_flag;
+            is_unreg = (regc->current_op == REGC_UNREGISTERING);
             regc->has_tsx = PJ_FALSE;
+            if (regc->pending_tdata == tdata) {
+                pjsip_tx_data_dec_ref(tdata);
+                regc->pending_tdata = NULL;
+            }
         }
 
         PJ_PERROR(4,(THIS_FILE, status, "Error sending request"));
     }
 
-    /* Get last transport used and add reference to it */
-    //if (tdata->tp_info.transport != regc->last_transport &&
-    //    status==PJ_SUCCESS)
-    //{
-    //    if (regc->last_transport) {
-    //        pjsip_transport_dec_ref(regc->last_transport);
-    //        regc->last_transport = NULL;
-    //    }
-
-    //    if (tdata->tp_info.transport) {
-    //        regc->last_transport = tdata->tp_info.transport;
-    //        pjsip_transport_add_ref(regc->last_transport);
-    //    }
-    //}
-    // Update: don't add_ref() or use the transport info from tdata other than
-    // for informational purpose (e.g: comparing the pointers to check
-    // if a disconnected transport is the registration transport), see
-    // pjsip_tx_data.tp_info docs about its valid period.
-    // Note that the send operation may be async and transport may
-    // have been destroyed here.
-    regc->info_transport = status==PJ_SUCCESS? tdata->tp_info.transport :
-                                               NULL;
-
-    /* Release tdata */
-    pjsip_tx_data_dec_ref(tdata);
-
     pj_lock_release(regc->lock);
+
+    if (report && regc->cb) {
+        char errmsg[PJ_ERR_MSG_SIZE];
+        pj_str_t reason = pj_strerror(status, errmsg, sizeof(errmsg));
+        /* Reported with the code of a failed send */
+        call_callback(regc, status, PJSIP_SC_TSX_TRANSPORT_ERROR, &reason,
+                      NULL, NOEXP, 0, NULL, is_unreg, cseq);
+    }
 
     /* Delete the record if user destroy regc during the callback. */
     pjsip_regc_dec_ref(regc);
 
     return status;
+}
+
+PJ_DEF(pj_status_t) pjsip_regc_reserve(pjsip_regc *regc,
+                                       pjsip_tx_data *tdata)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    PJ_ASSERT_RETURN(regc && tdata, PJ_EINVAL);
+
+    pj_lock_acquire(regc->lock);
+    if (regc->_delete_flag) {
+        status = PJ_EINVALIDOP;
+    } else if (regc->has_tsx || regc->reserved_tdata) {
+        status = PJSIP_EBUSY;
+    } else {
+        pjsip_regc_add_ref(regc);
+        pjsip_tx_data_add_ref(tdata);
+        regc->reserved_tdata = tdata;
+    }
+    pj_lock_release(regc->lock);
+
+    return status;
+}
+
+PJ_DEF(pj_status_t) pjsip_regc_send(pjsip_regc *regc, pjsip_tx_data *tdata)
+{
+    PJ_ASSERT_RETURN(regc && tdata, PJ_EINVAL);
+
+    pj_lock_acquire(regc->lock);
+    regc->retry_423_cnt = 0;
+    pj_lock_release(regc->lock);
+
+    return regc_send(regc, tdata, PJ_FALSE, NULL, NULL);
 }
 
 PJ_DEF(pj_status_t) pjsip_regc_set_auth_sess( pjsip_regc *regc,

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -41,9 +41,11 @@
 #include <amvideo2.h>
 #endif
 
-#pragma comment(lib, "Strmiids.lib")
-#pragma comment(lib, "Rpcrt4.lib")
-#pragma comment(lib, "Quartz.lib")
+#ifdef _MSC_VER
+#   pragma comment(lib, "Strmiids.lib")
+#   pragma comment(lib, "Rpcrt4.lib")
+#   pragma comment(lib, "Quartz.lib")
+#endif
 
 #define THIS_FILE               "dshow_dev.c"
 #define DEFAULT_CLOCK_RATE      90000
@@ -460,6 +462,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
         dev_count = 0;
     } else {
         while (IEnumMoniker_Next(enum_cat, 1, &moniker, &fetched) == S_OK) {
+            IMoniker_Release(moniker);
             dev_count++;
         }
     }
@@ -486,13 +489,16 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                 if (SUCCEEDED(hr) && var_name.bstrVal) {
                     WCHAR *wszDisplayName = NULL;
                     IBaseFilter *filter;
+                    pj_unicode_conv_param prm;
 
                     ddi = &df->dev_info[df->dev_count++];
                     pj_bzero(ddi, sizeof(*ddi));
-                    pj_unicode_to_ansi(var_name.bstrVal,
-                                       wcslen(var_name.bstrVal),
-                                       ddi->info.name,
-                                       sizeof(ddi->info.name));
+                    pj_unicode_conv_param_default(&prm);
+                    prm.on_overflow = PJ_UNICODE_CONV_TRUNCATE;
+                    pj_unicode_to_ansi2(var_name.bstrVal, -1,
+                                        ddi->info.name,
+                                        sizeof(ddi->info.name),
+                                        &prm, NULL);
 
                     hr = IMoniker_GetDisplayName(moniker, NULL, NULL,
                                                  &wszDisplayName);
@@ -515,6 +521,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                         ddi->info.fmt_cnt = 0;
                         enum_dev_cap(filter, ddi->info.dir, NULL, NULL,
                                      0, 0, NULL, &ddi->info);
+                        IBaseFilter_Release(filter);
                     }
                 }
                 VariantClear(&var_name);
@@ -924,8 +931,8 @@ on_error:
     if (FAILED(hr)) {
         char msg[80];
         if (AMGetErrorText(hr, msg, sizeof(msg))) {
-            PJ_LOG(4,(THIS_FILE, "Error creating filter graph: %s (hr=0x%x)", 
-                      msg, hr));
+            PJ_LOG(4,(THIS_FILE, "Error creating filter graph: %s (hr=0x%lx)",
+                      msg, (unsigned long)hr));
         }
         return PJ_EUNKNOWN;
     }

@@ -1,13 +1,10 @@
+list(APPEND CMAKE_MESSAGE_CONTEXT "pjsip")
+
 # ##############################################################################
 # Module options
 
-include(CMakeDependentOption)
-
-# Include TLS transport support
-cmake_dependent_option(PJSIP_WITH_TLS
-  "Enable TLS transport support" ON
-  "PJLIB_WITH_SSL" OFF
-)
+# Include Digest AKAv1/AKAv2 authentication, using the bundled milenage
+option(PJSIP_WITH_DIGEST_AKA_AUTH "Enable Digest AKA authentication" OFF)
 
 # ##############################################################################
 # pjsip
@@ -53,8 +50,6 @@ target_sources(pjsip
       include/pjsip/sip_auth_aka.h
       include/pjsip/sip_auth_msg.h
       include/pjsip/sip_auth_parser.h
-      include/pjsip/sip_autoconf.h.cm
-      include/pjsip/sip_autoconf.h.in
       include/pjsip/sip_config.h
       include/pjsip/sip_dialog.h
       include/pjsip/sip_endpoint.h
@@ -83,22 +78,29 @@ target_sources(pjsip
 target_link_libraries(pjsip
   PUBLIC
     pjlib
+    # included by the public headers
+    pjlib-util
   PRIVATE
     pjlib-ssl
-    pjlib-util
 )
 
-# configuration
-block(SCOPE_FOR VARIABLES)
-  # G711 codec
-  set(PJSIP_HAS_TLS_TRANSPORT ${PJSIP_WITH_TLS})
-
-  # write configured header
-  configure_file(
-    include/pjsip/sip_autoconf.h.cm
-    include/pjsip/sip_autoconf.h
+if(PJSIP_WITH_DIGEST_AKA_AUTH)
+  target_sources(pjsip
+    PRIVATE
+      ../third_party/milenage/milenage.c
+      ../third_party/milenage/rijndael.c
   )
-endblock()
+endif()
+target_compile_definitions(pjsip
+  PUBLIC
+    PJSIP_HAS_DIGEST_AKA_AUTH=$<BOOL:${PJSIP_WITH_DIGEST_AKA_AUTH}>
+)
+
+# configuration; the TLS transport follows PJ_HAS_SSL_SOCK, as with autoconf
+configure_file(
+  include/pjsip/sip_autoconf.h.cm
+  include/pjsip/sip_autoconf.h
+)
 
 # add generated file to headers file set
 target_sources(pjsip
@@ -107,6 +109,16 @@ target_sources(pjsip
     BASE_DIRS "${CMAKE_CURRENT_BINARY_DIR}/include"
     FILES
       "${CMAKE_CURRENT_BINARY_DIR}/include/pjsip/sip_autoconf.h"
+)
+
+# A file set's BASE_DIRS land after whatever include directories the target
+# already had, so the source tree would be searched first and an autotools
+# build's leftover pjsip/sip_autoconf.h would shadow the one just generated.
+# ./configure-android is the established Android workflow, so that leftover is
+# the normal state of a working tree. BEFORE puts the build directory first.
+target_include_directories(pjsip BEFORE
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
 )
 
 # ##############################################################################
@@ -152,7 +164,8 @@ target_sources(pjsip-simple
 )
 
 # dependencies
-target_link_libraries(pjsip-simple PUBLIC pjlib PRIVATE pjlib-util pjsip)
+# PUBLIC: what the public headers include
+target_link_libraries(pjsip-simple PUBLIC pjlib pjlib-util pjsip)
 
 # ##############################################################################
 # pjsip-ua
@@ -188,8 +201,10 @@ target_sources(pjsip-ua
 target_link_libraries(pjsip-ua
   PUBLIC
     pjlib
+    # included by the public headers
+    pjmedia pjsip pjsip-simple
   PRIVATE
-    pjlib-util pjmedia pjsip pjsip-simple
+    pjlib-util
 )
 
 # ##############################################################################
@@ -208,6 +223,9 @@ add_library(pjsua-lib
   src/pjsua-lib/pjsua_vid.c
 )
 
+# libpjsua, as make names it, so a shared build keeps make's libpjsua.so.2
+set_target_properties(pjsua-lib PROPERTIES OUTPUT_NAME pjsua)
+
 # headers
 target_sources(pjsua-lib
   PUBLIC
@@ -224,21 +242,23 @@ target_sources(pjsua-lib
 target_link_libraries(pjsua-lib
   PUBLIC
     pjlib
-  PRIVATE
+    # included by pjsua.h
     pjlib-util
     pjnath
     pjmedia
     pjmedia-codec
-    pjmedia-audiodev
     pjmedia-videodev
     pjsip
     pjsip-simple
     pjsip-ua
+  PRIVATE
+    pjmedia-audiodev
 )
 
 # ##############################################################################
 # pjsua2
 
+if(PJ_BUILD_PJSUA2)
 add_library(pjsua2
   src/pjsua2/account.cpp
   src/pjsua2/endpoint.cpp
@@ -273,12 +293,17 @@ target_sources(pjsua2
 
 )
 
+# the public headers use C++11
+target_compile_features(pjsua2 PUBLIC cxx_std_11)
+
 # dependencies
 target_link_libraries(pjsua2
   PUBLIC
     pjlib
-  PRIVATE
+    # included by the public headers (pjsua-lib brings the rest)
     pjlib-util
+    pjsua-lib
+  PRIVATE
     pjnath
     pjmedia
     pjmedia-codec
@@ -287,44 +312,72 @@ target_link_libraries(pjsua2
     pjsip
     pjsip-simple
     pjsip-ua
-    pjsua-lib
 )
+endif() # PJ_BUILD_PJSUA2
+
+# The other libraries list the source include directory in their own file
+# sets, ahead of the build directory pjsip passes on, so a leftover
+# pjsip/sip_autoconf.h would shadow the generated one there too.
+foreach(_pj_tgt pjsip-simple pjsip-ua pjsua-lib pjsua2)
+  if(TARGET ${_pj_tgt})
+    target_include_directories(${_pj_tgt} BEFORE
+      PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+    )
+  endif()
+endforeach()
+unset(_pj_tgt)
 
 # ##############################################################################
 # Test application
 
-if(BUILD_TESTING)
-  # pjsip test application
-  add_executable(pjsip-test
-    src/test/dlg_core_test.c
-    src/test/dlg_target_refresh_test.c
-    src/test/dns_test.c
-    src/test/msg_err_test.c
-    src/test/msg_logger.c
-    src/test/msg_test.c
-    src/test/multipart_test.c
-    src/test/regc_test.c
-    src/test/test.c
-    src/test/transport_loop_test.c
-    src/test/transport_tcp_test.c
-    src/test/transport_test.c
-    src/test/transport_udp_test.c
-    src/test/tsx_basic_test.c
-    src/test/tsx_bench.c
-    src/test/tsx_uac_test.c
-    src/test/tsx_uas_test.c
-    src/test/txdata_test.c
-    src/test/uri_test.c
-    src/test/inv_offer_answer_test.c
-    src/test/auth_async_test.c
+# The sources, except main, are an INTERFACE target so that another build
+# (the Zephyr test app) compiles the same list.
+add_library(pjsip-test-sources INTERFACE)
+target_sources(pjsip-test-sources INTERFACE
+  src/test/dlg_core_test.c
+  src/test/dlg_target_refresh_test.c
+  src/test/dns_test.c
+  src/test/msg_err_test.c
+  src/test/msg_logger.c
+  src/test/msg_test.c
+  src/test/multipart_test.c
+  src/test/regc_test.c
+  src/test/test.c
+  src/test/transport_loop_test.c
+  src/test/transport_tcp_test.c
+  src/test/transport_test.c
+  src/test/transport_udp_test.c
+  src/test/tsx_basic_test.c
+  src/test/tsx_bench.c
+  src/test/tsx_uac_test.c
+  src/test/tsx_uas_test.c
+  src/test/txdata_test.c
+  src/test/uri_test.c
+  src/test/inv_offer_answer_test.c
+  src/test/auth_async_test.c
+  src/test/auth_srv_test.c
+  src/test/auth_aka_test.c
+  src/test/srv_failover_test.c
+)
+# pjsua is not part of the Zephyr port: its tests stay out of that build
+if(NOT DEFINED ZEPHYR_BASE)
+  target_sources(pjsip-test-sources INTERFACE
     src/test/pjsua_auth_test.c
     src/test/pjsua_call_test.c
     src/test/pjsua_acc_test.c
-    src/test/${PJ_TEST_MAIN}
+    src/test/pjsua_pres_test.c
+    src/test/pjsua_dns_test.c
   )
+endif()
+
+if(BUILD_TESTING)
+  # pjsip test application
+  add_executable(pjsip-test src/test/${PJ_TEST_MAIN})
 
   target_link_libraries(pjsip-test
     PRIVATE
+      pjsip-test-sources
       pjlib
       pjlib-util
       pjnath
@@ -335,7 +388,11 @@ if(BUILD_TESTING)
       pjsua-lib
   )
 
-  add_test(NAME pjsip-test COMMAND pjsip-test)
+  # Run from pjsip/build, as make
+  add_test(NAME pjsip-test
+    COMMAND pjsip-test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build"
+  )
 
   # pjsua stress test application
   add_executable(pjsua-stress
@@ -357,11 +414,15 @@ if(BUILD_TESTING)
       pjsua-lib
   )
 
-  # pjsua test application
+  # pjsua2 test application
+  if(PJ_BUILD_PJSUA2)
   add_executable(pjsua2-test
     src/pjsua2-test/main.cpp
     src/pjsua2-test/instant_messaging.cpp
     src/pjsua2-test/auth_challenge.cpp
+    src/pjsua2-test/audio_media_port.cpp
+    src/pjsua2-test/call_replace.cpp
+    src/pjsua2-test/object_lifetime.cpp
   )
 
   target_link_libraries(pjsua2-test
@@ -379,5 +440,10 @@ if(BUILD_TESTING)
       pjsua2
   )
 
-  add_test(NAME pjsua2-test COMMAND pjsua2-test)
+  # Run from pjsip/build, as pjsip-test
+  add_test(NAME pjsua2-test
+    COMMAND pjsua2-test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build"
+  )
+  endif() # PJ_BUILD_PJSUA2
 endif()

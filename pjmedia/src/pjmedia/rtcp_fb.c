@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2018 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2018-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -349,7 +349,7 @@ static pj_status_t get_codec_info_from_sdp(pjmedia_endpt *endpt,
     codec_mgr = pjmedia_endpt_get_codec_mgr(endpt);
     for (j = 0; j < m->desc.fmt_count && cnt < *sci_cnt; ++j) {
         unsigned pt = 0;
-        pt = pj_strtoul(&m->desc.fmt[j]);
+        pt = (unsigned)pj_strtoul(&m->desc.fmt[j]);
         if (pt < 96) {
             if (type == PJMEDIA_TYPE_AUDIO) {
                 const pjmedia_codec_info *ci;
@@ -637,8 +637,16 @@ PJ_DEF(pj_status_t) pjmedia_rtcp_fb_parse_nack(
     if (hdr->rtcp_common.pt != RTCP_RTPFB || hdr->rtcp_common.count != 1)
         return PJ_ENOTFOUND;
 
+    /* Generic NACK carries at least one FCI entry, so the header length
+     * is at least three words.
+     */
     cnt = pj_ntohs((pj_uint16_t)hdr->rtcp_common.length);
-    if (cnt > 2) cnt -= 2; else cnt = 0;
+    if (cnt < 3) {
+        PJ_PERROR(3, (THIS_FILE, PJ_ETOOSMALL,
+                      "Failed parsing FB NACK, invalid header length"));
+        return PJ_ETOOSMALL;
+    }
+    cnt -= 2;
     if (length < (cnt+3)*4)
         return PJ_ETOOSMALL;
 
@@ -701,14 +709,13 @@ PJ_DEF(pj_status_t) pjmedia_rtcp_fb_parse_sli(
     if (hdr->rtcp_common.pt != RTCP_PSFB || hdr->rtcp_common.count != 2)
         return PJ_ENOTFOUND;
 
-    if (hdr->rtcp_common.length < 3) {    
+    cnt = pj_ntohs((pj_uint16_t)hdr->rtcp_common.length);
+    if (cnt < 3) {
         PJ_PERROR(3, (THIS_FILE, PJ_ETOOSMALL,
                       "Failed parsing FB SLI, invalid header length"));
         return PJ_ETOOSMALL;
     }
-
-    cnt = pj_ntohs((pj_uint16_t)hdr->rtcp_common.length);
-    if (cnt > 2) cnt -= 2; else cnt = 0;
+    cnt -= 2;
     if (length < (cnt+3)*4)
         return PJ_ETOOSMALL;
 
@@ -753,15 +760,13 @@ PJ_DEF(pj_status_t) pjmedia_rtcp_fb_parse_rpsi(
     if (hdr->rtcp_common.pt != RTCP_PSFB || hdr->rtcp_common.count != 3)
         return PJ_ENOTFOUND;
 
-    if (hdr->rtcp_common.length < 3) {    
+    rpsi_len = pj_ntohs((pj_uint16_t)hdr->rtcp_common.length);
+    if (rpsi_len < 3) {
         PJ_PERROR(3, (THIS_FILE, PJ_ETOOSMALL,
                       "Failed parsing FB RPSI, invalid header length"));
         return PJ_ETOOSMALL;
     }
-
-    rpsi_len = pj_ntohs((pj_uint16_t)hdr->rtcp_common.length);
-    if (rpsi_len > 2) rpsi_len -= 2; else rpsi_len = 0;
-    rpsi_len *= 4;
+    rpsi_len = (rpsi_len - 2) * 4;
     if (length < rpsi_len + 12)
         return PJ_ETOOSMALL;
 

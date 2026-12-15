@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -170,6 +170,59 @@ static int ssrc_test(void)
 }
 
 
+/* The SDP parser skips leading newlines. Its input may be a slice of a
+ * larger buffer, such as a multipart body part, so the byte after the
+ * slice can be a newline as well.
+ */
+static int leading_newline_test(pj_pool_t *pool)
+{
+    struct test_vec
+    {
+        char       *desc;
+        char       *slice;
+        pj_bool_t   valid;
+    } test_vec[] =
+    {
+        { "CRLF only",          "\r\n",                         PJ_FALSE },
+        { "LF only",            "\n",                           PJ_FALSE },
+        { "two CRLFs only",     "\r\n\r\n",                     PJ_FALSE },
+        { "CRLF + session",     "\r\n"
+                                "v=0\r\n"
+                                "o=- 1 1 IN IP4 127.0.0.1\r\n"
+                                "s=-\r\n"
+                                "c=IN IP4 127.0.0.1\r\n"
+                                "t=0 0\r\n"
+                                "m=audio 4000 RTP/AVP 0\r\n",   PJ_TRUE },
+    };
+    unsigned i;
+
+    for (i=0; i<PJ_ARRAY_SIZE(test_vec); ++i) {
+        char buf[256];
+        pjmedia_sdp_session *sdp = NULL;
+        pj_size_t len;
+        pj_status_t status;
+
+        /* Follow the slice with a multipart delimiter */
+        len = pj_ansi_strlen(test_vec[i].slice);
+        pj_ansi_snprintf(buf, sizeof(buf), "%s\r\n--boundary",
+                         test_vec[i].slice);
+
+        status = pjmedia_sdp_parse(pool, buf, len, &sdp);
+        if (status == PJ_SUCCESS)
+            status = pjmedia_sdp_validate(sdp);
+
+        if (test_vec[i].valid) {
+            PJ_TEST_SUCCESS(status, test_vec[i].desc, return -310);
+        } else {
+            PJ_TEST_NEQ(status, PJ_SUCCESS, test_vec[i].desc, return -320);
+        }
+        pj_pool_reset(pool);
+    }
+
+    return 0;
+}
+
+
 int sdp_attr_test(void)
 {
     pj_pool_t *pool;
@@ -190,6 +243,11 @@ int sdp_attr_test(void)
     if (rc == 0) {
         PJ_LOG(3,(THIS_FILE, "  ssrc attribute"));
         rc = ssrc_test();
+    }
+
+    if (rc == 0) {
+        PJ_LOG(3,(THIS_FILE, "  leading newlines"));
+        rc = leading_newline_test(pool);
     }
 
     pj_pool_release(pool);

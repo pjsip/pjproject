@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -475,6 +475,8 @@ PJ_DEF(pj_ssize_t) pjsip_msg_print( const pjsip_msg *msg,
 
         /* Add method. */
         len = msg->line.req.method.name.slen;
+        if (len >= end-p)
+            return -1;
         pj_memcpy(p, msg->line.req.method.name.ptr, len);
         p += len;
         *p++ = ' ';
@@ -505,6 +507,8 @@ PJ_DEF(pj_ssize_t) pjsip_msg_print( const pjsip_msg *msg,
 
         /* Add reason text. */
         len = msg->line.status.reason.slen;
+        if (len + 2 > end-p)
+            return -1;
         pj_memcpy(p, msg->line.status.reason.ptr, len );
         p += len;
 
@@ -556,8 +560,8 @@ PJ_DEF(pj_ssize_t) pjsip_msg_print( const pjsip_msg *msg,
             }
             pj_memcpy(p, ctype_hdr.ptr, ctype_hdr.slen);
             p += ctype_hdr.slen;
-            len = print_media_type(p, (unsigned)(end-p), media);
-            /* Defensive; buffer is already validated above. */
+            /* Leave room for the CRLF */
+            len = print_media_type(p, (unsigned)(end-p-2), media);
             if (len < 0)
                 return -1;
             p += len;
@@ -585,12 +589,14 @@ PJ_DEF(pj_ssize_t) pjsip_msg_print( const pjsip_msg *msg,
         }
         
         /* Add blank newline. */
+        if (end-p < 2)
+            return -1;
         *p++ = '\r';
         *p++ = '\n';
 
-        /* Print the message body itself. */
+        /* Print the message body itself, leaving room for the NUL. */
         len = (*msg->body->print_body)(msg->body, p, end-p);
-        if (len < 0 || len > end - p) {
+        if (len < 0 || len >= end - p) {
             return -1;
         }
         p += len;
@@ -610,7 +616,7 @@ PJ_DEF(pj_ssize_t) pjsip_msg_print( const pjsip_msg *msg,
         /* There's no message body.
          * Add Content-Length with zero value.
          */
-        if ((end-p) < clen_hdr.slen+8) {
+        if ((end-p) < clen_hdr.slen+7) {
             return -1;
         }
         pj_memcpy(p, clen_hdr.ptr, clen_hdr.slen);
@@ -1472,8 +1478,8 @@ static int pjsip_ctype_hdr_print( pjsip_ctype_hdr *hdr,
     *p++ = ':';
     *p++ = ' ';
 
-    len = print_media_type(p, (unsigned)(buf+size-p), &hdr->media);
-    /* Defensive; buffer is already validated above. */
+    /* Leave room for the NUL */
+    len = print_media_type(p, (unsigned)(buf+size-p-1), &hdr->media);
     if (len < 0)
         return -1;
     p += len;

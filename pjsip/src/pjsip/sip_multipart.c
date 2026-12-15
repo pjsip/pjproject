@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -103,8 +103,11 @@ static int multipart_print_body(struct pjsip_msg_body *msg_body,
         /* Print optional headers */
         hdr = part->hdr.next;
         while (hdr != &part->hdr) {
-            int printed = pjsip_hdr_print_on((pjsip_hdr*)hdr, p,
-                                             SIZE_LEFT()-2);
+            int printed;
+
+            if (SIZE_LEFT() < 2)
+                return -1;
+            printed = pjsip_hdr_print_on((pjsip_hdr*)hdr, p, SIZE_LEFT()-2);
             if (printed < 0)
                 return -1;
             p += printed;
@@ -124,6 +127,7 @@ static int multipart_print_body(struct pjsip_msg_body *msg_body,
         {
             pj_str_t ctype_hdr = { "Content-Type: ", 14};
             const pjsip_media_type *media = &part->body->content_type;
+            int printed;
 
             if (pjsip_cfg()->endpt.use_compact_form) {
                 ctype_hdr.ptr = "c: ";
@@ -136,7 +140,11 @@ static int multipart_print_body(struct pjsip_msg_body *msg_body,
             }
             pj_memcpy(p, ctype_hdr.ptr, ctype_hdr.slen);
             p += ctype_hdr.slen;
-            p += pjsip_media_type_print(p, (unsigned)(end-p), media);
+            /* Leave room for the CRLF */
+            printed = pjsip_media_type_print(p, (unsigned)(end-p-2), media);
+            if (printed < 0)
+                return -1;
+            p += printed;
             *p++ = '\r';
             *p++ = '\n';
 
@@ -161,6 +169,8 @@ static int multipart_print_body(struct pjsip_msg_body *msg_body,
         }
 
         /* Empty newline */
+        if (SIZE_LEFT() < 2)
+            return -1;
         *p++ = 13; *p++ = 10;
 
         /* Print the body */

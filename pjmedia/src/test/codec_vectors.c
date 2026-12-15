@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -235,6 +235,10 @@ static int read_ITU_format(FILE  *fp_bitstream,
     nsamp = (short)fread(in_array, 2, 2 + 16*number_of_16bit_words_per_frame,
                          fp_bitstream);
 
+    /* A short read is the end of the file: in_array holds no full frame */
+    if (nsamp < 2 + 16*number_of_16bit_words_per_frame)
+        return 0;
+
     j = 0;
     bit = in_array[j++];
     if (bit != frame_start) {
@@ -402,6 +406,7 @@ static int codec_test_decode(pjmedia_codec_mgr *mgr,
 
         if (has_frame) {
             count2 = 2;
+            ts.u64 = 0;
             if (pjmedia_codec_parse(codec, pkt, encoded_len, &ts, 
                                     &count2, in_frame) != PJ_SUCCESS) 
             {
@@ -639,3 +644,469 @@ int codec_test_vectors(void)
     return rc_final;
 }
 
+#if HAS_G711_PARSE_TEST
+struct g711_packet {
+    pj_uint32_t ts;         /* Input RTP timestamp */
+    unsigned    len;        /* Payload size */
+    unsigned    count;      /* Expected number of 80-byte frames */
+    pj_uint64_t first;      /* Expected timestamp of the first frame */
+};
+
+struct g711_case {
+    const char *name;
+    struct g711_packet pkt[6];
+};
+
+/* Give each sample a predictable value, including across timestamp wrap. */
+static void g711_fill(pj_uint8_t *buf, unsigned len, pj_uint32_t ts)
+{
+    unsigned i;
+    for (i = 0; i < len; ++i, ++ts)
+        buf[i] = (pj_uint8_t)(ts ^ (ts >> 8));
+}
+
+static int g711_check_parse(pjmedia_codec *codec, unsigned pt,
+                            const struct g711_case *tc)
+{
+    pj_uint8_t pkt[240], expected[80];
+    pjmedia_frame frames[4];
+    char desc[64];
+    unsigned i, j;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(tc->pkt) && tc->pkt[i].len; ++i) {
+        const struct g711_packet *p = &tc->pkt[i];
+        unsigned count = PJ_ARRAY_SIZE(frames);
+        pj_uint32_t offset = 0;
+        pj_timestamp ts;
+
+        /* Direct callers may supply fresh audio with every timestamp zero. */
+        if (i && p->ts == 0 && tc->pkt[i-1].ts == 0)
+            offset = i * p->len;
+
+        pj_ansi_snprintf(desc, sizeof(desc), "PT %u, %s, packet %u",
+                         pt, tc->name, i + 1);
+        ts.u64 = p->ts;
+        pj_assert(p->len <= sizeof(pkt));
+        g711_fill(pkt, p->len, p->ts + offset);
+        pj_bzero(frames, sizeof(frames));
+        PJ_TEST_SUCCESS(pjmedia_codec_parse(codec, pkt, p->len, &ts,
+                                            &count, frames),
+                        desc, return -10);
+        PJ_TEST_EQ(count, p->count, desc, return -20);
+        for (j = 0; j < count; ++j) {
+            pj_uint64_t start = p->first + j * sizeof(expected);
+            PJ_TEST_EQ(frames[j].type, PJMEDIA_FRAME_TYPE_AUDIO, desc,
+                       return -30);
+            PJ_TEST_EQ(frames[j].size, sizeof(expected), desc, return -40);
+            PJ_TEST_TRUE(frames[j].timestamp.u64 == start, desc, return -50);
+            PJ_TEST_NOT_NULL(frames[j].buf, desc, return -60);
+            g711_fill(expected, sizeof(expected), (pj_uint32_t)start + offset);
+            PJ_TEST_EQ(pj_memcmp(frames[j].buf, expected, sizeof(expected)),
+                       0, desc, return -70);
+        }
+        /* Any pending samples must survive reuse of the RTP buffer. */
+        pj_memset(pkt, 0xFF, sizeof(pkt));
+    }
+    return 0;
+}
+
+int codec_g711_parse_test(void)
+{
+    enum { LIMIT = PJMEDIA_MAX_FRAME_DURATION_MS * 8,
+           BASE_TS = LIMIT + 300 * 8 };
+    static const unsigned pts[] = {PJMEDIA_RTP_PT_PCMA, PJMEDIA_RTP_PT_PCMU};
+    static const struct g711_case cases[] = {
+        {"10/20/30 ms", {{0, 80, 1, 0}, {80, 160, 2, 80}, {240, 240, 3, 240}}},
+        {"16 ms", {{0, 128, 1, 0}, {128, 128, 2, 80}, {256, 128, 1, 240},
+                   {384, 128, 2, 320}, {512, 128, 2, 480}, {640, 80, 1, 640}}},
+        {"5 ms", {{0, 40, 0, 0}, {40, 40, 1, 0},
+                  {80, 40, 0, 0}, {120, 40, 1, 80}}},
+        {"reordered", {{0, 128, 1, 0}, {256, 128, 1, 256},
+                       {128, 128, 1, 128}, {384, 128, 2, 336}}},
+        {"duplicate", {{0, 128, 1, 0}, {128, 128, 2, 80},
+                       {128, 128, 1, 128}, {256, 128, 1, 240}}},
+        {"constant timestamp", {{0, 128, 1, 0}, {0, 128, 1, 0},
+                                {0, 128, 1, 0}, {0, 128, 1, 0},
+                                {128, 128, 2, 80}}},
+        {"loss", {{0, 128, 1, 0}, {256, 128, 1, 256}, {384, 128, 2, 336}}},
+        {"late", {{BASE_TS, 128, 1, BASE_TS},
+                  {BASE_TS+128, 128, 2, BASE_TS+80},
+                  {2128, 128, 1, 2128}, {BASE_TS+256, 128, 1, BASE_TS+240}}},
+        {"restart", {{BASE_TS, 128, 1, BASE_TS},
+                     {BASE_TS+128, 128, 2, BASE_TS+80},
+                     {2128, 128, 1, 2128}, {2256, 128, 2, 2208}}},
+        /* The second packet is LIMIT or LIMIT+1 samples behind. Only
+         * the latter may contribute its tail to the third packet.
+         */
+        {"at limit", {{LIMIT, 80, 1, LIMIT}, {80, 128, 1, 80},
+                      {208, 128, 1, 208}}},
+        {"past limit", {{LIMIT+1, 80, 1, LIMIT+1}, {80, 128, 1, 80},
+                        {208, 128, 2, 160}}},
+        {"wrap", {{0xFFFFFF80u, 128, 1, 0xFFFFFF80u},
+                  {0, 128, 2, 0xFFFFFFD0u}}},
+        {"25 ms reordered", {{0, 200, 2, 0}, {400, 200, 2, 400},
+                             {200, 200, 2, 200}, {600, 200, 3, 560}}}
+    };
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    pjmedia_codec *codec = NULL;
+    pj_pool_t *pool = NULL;
+    unsigned i, j;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+    PJ_TEST_SUCCESS(pjmedia_codec_g711_init(endpt), NULL,
+                    {rc = -2; goto on_return;});
+    pool = pj_pool_create(mem, "g711parse", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, {rc = -3; goto on_return;});
+
+    for (i = 0; i < PJ_ARRAY_SIZE(pts); ++i) {
+        const pjmedia_codec_info *info;
+        pjmedia_codec_param param;
+
+        PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_codec_info(mgr, pts[i], &info),
+                        NULL, {rc = -4; goto on_return;});
+        PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, info, &param),
+                        NULL, {rc = -5; goto on_return;});
+        PJ_TEST_SUCCESS(pjmedia_codec_mgr_alloc_codec(mgr, info, &codec),
+                        NULL, {rc = -6; goto on_return;});
+        PJ_TEST_SUCCESS(pjmedia_codec_init(codec, pool), NULL,
+                        {rc = -7; goto on_return;});
+        for (j = 0; j < PJ_ARRAY_SIZE(cases); ++j) {
+            int status;
+            PJ_TEST_SUCCESS(pjmedia_codec_open(codec, &param), NULL,
+                            {rc = -8; goto on_return;});
+            status = g711_check_parse(codec, pts[i], &cases[j]);
+            pjmedia_codec_close(codec);
+            if (status != 0)
+                rc = status;
+        }
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+        codec = NULL;
+    }
+
+on_return:
+    if (codec)
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+    if (pool)
+        pj_pool_release(pool);
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif  /* HAS_G711_PARSE_TEST */
+
+#if PJMEDIA_HAS_OPUS_CODEC
+#include <opus/opus.h>
+
+static void opus_seed_fmtp(pjmedia_codec_param *param, const char *names[],
+                           unsigned cnt)
+{
+    unsigned i;
+
+    for (i = 0; i < cnt; ++i) {
+        param->setting.dec_fmtp.param[i].name = pj_str((char*)names[i]);
+        param->setting.dec_fmtp.param[i].val = pj_str((char*)names[i]);
+    }
+    param->setting.dec_fmtp.cnt = (pj_uint8_t)cnt;
+}
+
+/* Apply cfg and param, then check the stored decoder fmtp names in order.
+ * On success, param receives the stored default param.
+ */
+static int opus_check_fmtp(pjmedia_codec_mgr *mgr,
+                           const pjmedia_codec_info *info,
+                           const pjmedia_codec_opus_config *cfg,
+                           pjmedia_codec_param *param,
+                           const char *exp_names[], unsigned exp_cnt)
+{
+    pjmedia_codec_param out;
+    unsigned i;
+
+    PJ_TEST_SUCCESS(pjmedia_codec_opus_set_default_param(cfg, param), NULL,
+                    return -100);
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, info, &out),
+                    NULL, return -110);
+    PJ_TEST_EQ((unsigned)out.setting.dec_fmtp.cnt, exp_cnt, NULL,
+               return -120);
+    for (i = 0; i < exp_cnt; ++i) {
+        const pj_str_t *got = &out.setting.dec_fmtp.param[i].name;
+        pj_str_t name = pj_str((char*)exp_names[i]);
+        const pj_str_t *want = &name;
+
+        PJ_TEST_STREQ(got, want, NULL, return -130);
+    }
+    *param = out;
+    return 0;
+}
+
+int codec_opus_fmtp_test(void)
+{
+    static const char *seed_first[] = {
+        "maxaveragebitrate", "useinbandfec", "usedtx"
+    };
+    static const char *exp_first[] = { "useinbandfec", "usedtx" };
+    static const char *seed_mid[] = {
+        "useinbandfec", "cbr", "usedtx", "x-test"
+    };
+    static const char *exp_mid[] = { "useinbandfec", "usedtx", "x-test" };
+    static const char *seed_dup[] = { "cbr", "cbr", "usedtx" };
+    static const char *exp_dup[] = { "usedtx", "useinbandfec" };
+    static const char *exp_16k[] = {
+        "maxplaybackrate", "sprop-maxcapturerate", "useinbandfec", "usedtx"
+    };
+    static const char *exp_48k[] = { "useinbandfec", "usedtx" };
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    const pjmedia_codec_info *info;
+    pjmedia_codec_opus_config def_cfg, cfg;
+    pjmedia_codec_param def_param, param;
+    pj_str_t codec_id = pj_str("opus/48000");
+    pj_str_t xtest_str = pj_str("x-test");
+    unsigned count = 1;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+
+    PJ_TEST_SUCCESS(pjmedia_codec_opus_init(endpt), NULL,
+                    {rc = -2; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id,
+                                                        &count, &info,
+                                                        NULL),
+                    NULL, {rc = -3; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_opus_get_config(&def_cfg), NULL,
+                    {rc = -4; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, info,
+                                                        &def_param),
+                    NULL, {rc = -5; goto on_return;});
+
+    cfg = def_cfg;
+    cfg.sample_rate = 48000;
+    cfg.channel_cnt = 1;
+    cfg.bit_rate = 0;
+    cfg.cbr = PJ_FALSE;
+
+    param = def_param;
+    param.setting.plc = 1;
+    param.setting.vad = 1;
+    opus_seed_fmtp(&param, seed_first, PJ_ARRAY_SIZE(seed_first));
+    rc = opus_check_fmtp(mgr, info, &cfg, &param, exp_first,
+                         PJ_ARRAY_SIZE(exp_first));
+    if (rc != 0)
+        goto on_restore;
+
+    opus_seed_fmtp(&param, seed_mid, PJ_ARRAY_SIZE(seed_mid));
+    rc = opus_check_fmtp(mgr, info, &cfg, &param, exp_mid,
+                         PJ_ARRAY_SIZE(exp_mid));
+    if (rc != 0)
+        goto on_restore;
+    /* generate_fmtp() leaves the value of an unrelated entry alone */
+    PJ_TEST_STREQ((&param.setting.dec_fmtp.param[2].val), (&xtest_str), NULL,
+                  {rc = -140; goto on_restore;});
+
+    opus_seed_fmtp(&param, seed_dup, PJ_ARRAY_SIZE(seed_dup));
+    rc = opus_check_fmtp(mgr, info, &cfg, &param, exp_dup,
+                         PJ_ARRAY_SIZE(exp_dup));
+    if (rc != 0)
+        goto on_restore;
+
+    param.setting.dec_fmtp.cnt = 0;
+    cfg.sample_rate = 16000;
+    rc = opus_check_fmtp(mgr, info, &cfg, &param, exp_16k,
+                         PJ_ARRAY_SIZE(exp_16k));
+    if (rc != 0)
+        goto on_restore;
+
+    cfg.sample_rate = 48000;
+    rc = opus_check_fmtp(mgr, info, &cfg, &param, exp_48k,
+                         PJ_ARRAY_SIZE(exp_48k));
+
+on_restore:
+    pjmedia_codec_opus_set_default_param(&def_cfg, &def_param);
+    pjmedia_codec_mgr_set_default_param(mgr, info, NULL);
+
+on_return:
+    pjmedia_codec_opus_deinit();
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+
+/* Opus TOC: config 31 (CELT FB 20 ms), mono, code 3 */
+#define OPUS_TOC_CODE3  0xFB
+
+#define OPUS_MAX_TEST_FRAMES    3
+
+/* "ext_frame" value: no padding */
+#define OPUS_EXT_NONE           (-1)
+/* "ext_frame" value: padding with an extension that cannot be parsed */
+#define OPUS_EXT_BAD_LEN        (-2)
+
+/*
+ * Build a code 3 VBR packet of "cnt" frames. With "ext_frame" >= 0, the
+ * padding holds "ext_frame" frame separators followed by an extension, so
+ * the extension belongs to that frame. OPUS_EXT_NONE: no padding;
+ * OPUS_EXT_BAD_LEN: padding holding a malformed extension.
+ */
+static unsigned opus_build_pkt(pj_uint8_t *pkt, const pj_uint8_t *pl[],
+                               const unsigned len[], unsigned cnt,
+                               int ext_frame)
+{
+    unsigned i, pos = 0;
+
+    pkt[pos++] = OPUS_TOC_CODE3;
+    pkt[pos++] = (pj_uint8_t)(0x80 | (ext_frame != OPUS_EXT_NONE ? 0x40 : 0) |
+                              cnt);
+    if (ext_frame == OPUS_EXT_BAD_LEN)
+        pkt[pos++] = 2;
+    else if (ext_frame >= 0)
+        pkt[pos++] = (pj_uint8_t)(ext_frame + 1);
+    for (i = 0; i + 1 < cnt; ++i) {
+        pj_assert(len[i] < 252);
+        pkt[pos++] = (pj_uint8_t)len[i];
+    }
+    for (i = 0; i < cnt; ++i) {
+        pj_memcpy(pkt + pos, pl[i], len[i]);
+        pos += len[i];
+    }
+    if (ext_frame == OPUS_EXT_BAD_LEN) {
+        /* Long-form ID 32 whose 16-byte length runs past the padding end */
+        pkt[pos++] = 0x41;
+        pkt[pos++] = 0x10;
+    } else if (ext_frame >= 0) {
+        for (i = 0; i < (unsigned)ext_frame; ++i)
+            pkt[pos++] = 0x02;
+        pkt[pos++] = 0xFC;
+    }
+    return pos;
+}
+
+static int opus_check_parse(pjmedia_codec *codec, unsigned samples_per_frame,
+                            unsigned cnt, const unsigned len[],
+                            int ext_frame)
+{
+    pj_uint8_t pl_buf[OPUS_MAX_TEST_FRAMES][64], pkt[256];
+    const pj_uint8_t *pl[OPUS_MAX_TEST_FRAMES];
+    pjmedia_frame frames[4];
+    unsigned i, j, pkt_len, frame_cnt = PJ_ARRAY_SIZE(frames);
+    pj_timestamp ts;
+
+    pj_assert(cnt <= OPUS_MAX_TEST_FRAMES);
+    for (i = 0; i < cnt; ++i) {
+        for (j = 0; j < sizeof(pl_buf[i]); ++j)
+            pl_buf[i][j] = (pj_uint8_t)(0x10 + 0x40 * i + j);
+        pl[i] = pl_buf[i];
+    }
+
+    pkt_len = opus_build_pkt(pkt, pl, len, cnt, ext_frame);
+    ts.u64 = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_codec_parse(codec, pkt, pkt_len, &ts,
+                                        &frame_cnt, frames),
+                    ext_frame != OPUS_EXT_NONE ? "with padding" :
+                                                 "no padding",
+                    return -10);
+    PJ_TEST_EQ(frame_cnt, cnt, NULL, return -20);
+
+    for (i = 0; i < cnt; ++i) {
+        const unsigned char *fr[48];
+        opus_int16 fsize[48];
+        unsigned char toc;
+
+        PJ_TEST_EQ(opus_packet_parse((const unsigned char*)frames[i].buf,
+                                     (opus_int32)frames[i].size, &toc, fr,
+                                     fsize, NULL), 1, NULL, return -30);
+        PJ_TEST_EQ(fsize[0], len[i], NULL, return -40);
+        PJ_TEST_EQ(frames[i].timestamp.u64, i * samples_per_frame, NULL,
+                   return -50);
+        PJ_TEST_EQ(pj_memcmp(fr[0], pl[i], len[i]), 0, NULL, return -60);
+    }
+
+    /* A frame-0 extension must come out as libopus emits frame 0: catches an
+     * up-front unpad on libopus >= 1.5; older libopus drops it in both. */
+    if (ext_frame == 0) {
+        OpusRepacketizer *rp;
+        unsigned char ref[256];
+        opus_int32 ref_len = -1;
+
+        rp = opus_repacketizer_create();
+        PJ_TEST_NOT_NULL(rp, NULL, return -70);
+        if (opus_repacketizer_cat(rp, pkt, (opus_int32)pkt_len) == OPUS_OK)
+            ref_len = opus_repacketizer_out_range(rp, 0, 1, ref,
+                                                  sizeof(ref));
+        opus_repacketizer_destroy(rp);
+
+        PJ_TEST_GT(ref_len, 0, "libopus reference", return -70);
+        PJ_TEST_EQ(frames[0].size, (pj_size_t)ref_len,
+                   "frame-0 extension dropped", return -70);
+        PJ_TEST_EQ(pj_memcmp(frames[0].buf, ref, ref_len), 0,
+                   "frame-0 extension changed", return -71);
+    }
+    return 0;
+}
+
+int codec_opus_parse_test(void)
+{
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    const pjmedia_codec_info *info;
+    pjmedia_codec_param param;
+    pjmedia_codec *codec = NULL;
+    pj_pool_t *pool = NULL;
+    pj_str_t codec_id = pj_str("opus/48000");
+    static const unsigned len_one[] = {40};
+    static const unsigned len_empty0[] = {0, 58};
+    static const unsigned len_two[] = {20, 30};
+    static const unsigned len_three[] = {20, 30, 40};
+    unsigned count = 1, spf;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+
+    PJ_TEST_SUCCESS(pjmedia_codec_opus_init(endpt), NULL,
+                    {rc = -2; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id,
+                                                        &count, &info,
+                                                        NULL),
+                    NULL, {rc = -3; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, info, &param),
+                    NULL, {rc = -4; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_alloc_codec(mgr, info, &codec), NULL,
+                    {rc = -5; goto on_return;});
+
+    pool = pj_pool_create(mem, "opusparse", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, {rc = -6; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_init(codec, pool), NULL,
+                    {rc = -7; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_open(codec, &param), NULL,
+                    {rc = -8; goto on_return;});
+
+    spf = param.info.clock_rate / 50;
+    rc = opus_check_parse(codec, spf, 2, len_empty0, 1);
+    if (rc == 0)
+        rc = opus_check_parse(codec, spf, 2, len_two, 0);
+    if (rc == 0)
+        rc = opus_check_parse(codec, spf, 2, len_two, 1);
+    if (rc == 0)
+        rc = opus_check_parse(codec, spf, 3, len_three, 2);
+    if (rc == 0)
+        rc = opus_check_parse(codec, spf, 2, len_two, OPUS_EXT_NONE);
+    if (rc == 0)
+        rc = opus_check_parse(codec, spf, 1, len_one, OPUS_EXT_BAD_LEN);
+
+    pjmedia_codec_close(codec);
+
+on_return:
+    if (codec)
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+    if (pool)
+        pj_pool_release(pool);
+    pjmedia_codec_opus_deinit();
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif  /* PJMEDIA_HAS_OPUS_CODEC */

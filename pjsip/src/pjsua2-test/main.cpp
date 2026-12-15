@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2012-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,19 +17,37 @@
  */
 
 #include <pjsua2/endpoint.hpp>
+#include <iostream>
 #include "instant_messaging.hpp"
 #include "auth_challenge.hpp"
+#include "object_lifetime.hpp"
 
 using namespace pj;
 
-int main(int argc, char *argv[])
+void audioMediaPortTest();
+void callReplaceRejectReasonTest();
+void callTransferCustomCallIdTest();
+
+int main()
 {
+#if !PJ_HAS_THREADS
+    /* Most of the tests need the library's worker or media threads */
+    std::cout << "pjsua2-test skipped: no threads" << std::endl;
+    return 0;
+#endif
+
     try {
+        audioMediaPortTest();
+        callReplaceRejectReasonTest();
+        callTransferCustomCallIdTest();
+
         {
             InstantMessagingTests instantMessagingTests;
 
             instantMessagingTests.immediateResponse();
             instantMessagingTests.deferredResponse();
+            instantMessagingTests.longContentType();
+            instantMessagingTests.deferredResponseAfterTsxEnded();
         }
 
         {
@@ -40,6 +58,36 @@ int main(int argc, char *argv[])
             authChallengeTests.deferredRespondWithCreds();
             authChallengeTests.deferredAbandon();
             authChallengeTests.accountDeleteWithPending();
+            authChallengeTests.deferredRespondAfterUnregister();
+            authChallengeTests.deferredRespondAfterDelete(false);
+            authChallengeTests.deferredRespondAfterDelete(true);
+            authChallengeTests.digestToPj();
+            authChallengeTests.credAuthOtherParam();
+            authChallengeTests.md5AndAkaChallenges();
+        }
+
+        {
+            ObjectLifetimeTests objectLifetimeTests;
+
+            objectLifetimeTests.rejectAnswerWithDifferentOwner();
+            objectLifetimeTests.deleteActiveCall();
+            objectLifetimeTests.deleteCallCreatingMedia();
+            objectLifetimeTests.rejectHangupWithDifferentOwner();
+            objectLifetimeTests.repeatHangupWhileDisconnecting();
+            objectLifetimeTests.hangupInRemoteDisconnectCallback();
+            objectLifetimeTests.rejectDeferredHangupWithDifferentOwner();
+            objectLifetimeTests.finishDeferredHangupAfterDeletingCall();
+            objectLifetimeTests.deleteCallWithLibraryBusy();
+            objectLifetimeTests.deleteCallWithDialogBusy();
+            objectLifetimeTests.deleteCallWithLibraryBriefBusy();
+            objectLifetimeTests.hangupRetryAfterSlotReuse();
+            objectLifetimeTests.hangupRetryWhileBusy();
+            objectLifetimeTests.deleteCallInOwnCallback();
+            objectLifetimeTests.deleteCallWhileClosing();
+            objectLifetimeTests.hangupRetryWhileClosing();
+            objectLifetimeTests.deleteCallAfterSlotReuse();
+            objectLifetimeTests.deleteAccountAfterSlotReuse();
+            objectLifetimeTests.deleteAccountDeletedUnderneath();
         }
     } catch (...) {
         return 1;

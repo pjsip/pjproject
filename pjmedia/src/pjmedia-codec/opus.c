@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015-2016 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2015-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2012-2015 Zaark Technology AB
  *
  * This program is free software; you can redistribute it and/or modify
@@ -312,9 +312,10 @@ static void remove_fmtp(pjmedia_codec_fmtp *fmtp, pj_str_t *name)
         if (pj_stricmp(&fmtp->param[i].name, name) == 0) {
             fmtp->cnt--;
             for (j = i; j < fmtp->cnt; j++) {
-                fmtp->param[i].name = fmtp->param[i+1].name;
-                fmtp->param[i].val = fmtp->param[i+1].val;
+                fmtp->param[j].name = fmtp->param[j+1].name;
+                fmtp->param[j].val = fmtp->param[j+1].val;
             }
+            i--;
         }
     }
 }
@@ -989,6 +990,28 @@ static pj_status_t  codec_parse( pjmedia_codec *codec,
                                            (opus_int32)
                                            (opus_data->parse_buf_size -
                                             out_pos));
+        if (size < 0 && size != OPUS_BUFFER_TOO_SMALL && i == 0) {
+            /* A later frame's padding extensions or unparseable padding
+             * block the split; opus_decode() accepts both.
+             */
+            opus_int32 unpad_len;
+
+            unpad_len = opus_packet_unpad(tmp_buf, (opus_int32)pkt_size);
+            if (unpad_len > 0) {
+                PJ_LOG(5, (THIS_FILE, "Parse retry without padding "
+                           "(pkt_size=%lu)", (unsigned long)pkt_size));
+                opus_repacketizer_init(opus_data->dec_packer);
+                opus_repacketizer_cat(opus_data->dec_packer, tmp_buf,
+                                      unpad_len);
+                size = opus_repacketizer_out_range(opus_data->dec_packer,
+                                                   i, i+1,
+                                                   opus_data->parse_buf +
+                                                   out_pos,
+                                                   (opus_int32)
+                                                   (opus_data->parse_buf_size -
+                                                    out_pos));
+            }
+        }
         if (size < 0) {
             PJ_LOG(5, (THIS_FILE, "Parse failed! (pkt_size=%lu, err=%d)",
                        (unsigned long)pkt_size, size));
@@ -1140,8 +1163,6 @@ static pj_status_t  codec_decode( pjmedia_codec *codec,
     int fec = 0;
     int frm_size;
 
-    PJ_UNUSED_ARG(output_buf_len);
-
     pj_mutex_lock (opus_data->mutex);
 
     /* Validate input size against decode buffer capacity before any copy.
@@ -1194,8 +1215,8 @@ static pj_status_t  codec_decode( pjmedia_codec *codec,
      * then frame_size needs to be exactly the duration of audio that
      * is missing.
      */
-    frm_size = (int)output->size / (sizeof(opus_int16) *
-               opus_data->cfg.channel_cnt);
+    frm_size = (int)(output_buf_len / (sizeof(opus_int16) *
+               opus_data->cfg.channel_cnt));
     if (inframe->type != PJMEDIA_FRAME_TYPE_AUDIO || fec) {
         frm_size = PJ_MIN((unsigned)frm_size,
                           opus_data->cfg.sample_rate *
@@ -1262,20 +1283,24 @@ static pj_status_t  codec_recover( pjmedia_codec *codec,
         samples_per_frame = opus_data->cfg.sample_rate * opus_data->dec_ptime/
                             opus_data->dec_ptime_denum / 1000;
         output->type = PJMEDIA_FRAME_TYPE_AUDIO;
-        output->size = samples_per_frame << 1;
+        output->size = samples_per_frame * opus_data->cfg.channel_cnt *
+                       sizeof(opus_int16);
         if (output->size > output_buf_len) {
-            pj_assert(!"Buffer too small");
+            PJ_LOG(5, (THIS_FILE, "Recover buffer too small (%u < %u), "
+                                  "truncating", output_buf_len,
+                                  (unsigned)output->size));
             output->size = output_buf_len;
         }
-        pjmedia_zero_samples((pj_int16_t*)output->buf, samples_per_frame);
+        pjmedia_zero_samples((pj_int16_t*)output->buf,
+                             (unsigned)output->size / sizeof(opus_int16));
         pj_mutex_unlock (opus_data->mutex);
 
         return PJ_SUCCESS;
     }
 
     inframe = &opus_data->dec_frame[opus_data->dec_frame_index];
-    frm_size = (int)output->size / (sizeof(opus_int16) *
-               opus_data->cfg.channel_cnt);
+    frm_size = (int)(output_buf_len / (sizeof(opus_int16) *
+               opus_data->cfg.channel_cnt));
     if (inframe->type != PJMEDIA_FRAME_TYPE_AUDIO) {
         frm_size = PJ_MIN((unsigned)frm_size, opus_data->cfg.sample_rate *
                           opus_data->dec_ptime / opus_data->dec_ptime_denum /
@@ -1316,7 +1341,7 @@ static pj_status_t  codec_recover( pjmedia_codec *codec,
     return PJ_SUCCESS;
 }
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && PJMEDIA_AUTO_LINK_OPUS_LIBS
 #   pragma comment(lib, PJMEDIA_CODEC_OPUS_LIB_NAME)
 #endif
 

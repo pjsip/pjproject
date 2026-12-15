@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -46,6 +46,9 @@
 #include <unistd.h>         // getpid()
 #include <errno.h>          // errno
 #include <time.h>           // clock_gettime()
+#if PJ_HAS_SCHED_YIELD
+#  include <sched.h>        // sched_yield()
+#endif
 
 #if PJ_HAS_THREADS
 #  if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L \
@@ -60,6 +63,11 @@
 #  endif
 #endif
 
+/* Rule for this file: when PJ_HAS_THREADS is 0 no pthread function may be
+ * called, so that the object links against a libc without pthread. Guard the
+ * code, not the types -- a pthread type in a struct costs nothing here, as
+ * none of those objects is ever created in that configuration.
+ */
 #include <pthread.h>
 #if defined(PJ_HAS_PTHREAD_NP_H) && PJ_HAS_PTHREAD_NP_H != 0
 #  include <pthread_np.h>
@@ -98,6 +106,11 @@ struct pj_thread_t
 {
     char            obj_name[PJ_MAX_OBJ_NAME];
     pthread_t       thread;
+    /* Only when the thread was created with attributes; see
+     * create_thread().
+     */
+    pthread_attr_t  attr;
+    pj_bool_t       has_attr;
     pj_thread_proc *proc;
     void           *arg;
     pj_uint32_t     signature1;
@@ -113,6 +126,9 @@ struct pj_thread_t
     int             caller_line;
 #endif
 };
+
+PJ_STATIC_ASSERT(sizeof(pj_thread_desc) >= sizeof(pj_thread_t),
+                 pj_thread_desc_must_hold_pj_thread_t);
 
 struct pj_atomic_t
 {
@@ -204,15 +220,50 @@ static int initialized;
     static long thread_tls_id;
     static pj_mutex_t critical_section;
 #else
-#   define MAX_THREADS 32
-    static int tls_flag[MAX_THREADS];
-    static void *tls[MAX_THREADS];
+    static pj_thread_t main_thread;
+#endif
+
+/* Thread-local storage is a slot array: static without threads, in
+ * compiler TLS when PJ_THREAD_LOCAL_USE_COMPILER_TLS is set, otherwise a
+ * pthread key per slot.
+ */
+#if !PJ_HAS_THREADS || PJ_THREAD_LOCAL_USE_COMPILER_TLS
+#   define TLS_USE_PTHREAD_KEYS 0
+#   define MAX_TLS          32
+    /* Generation of each slot, 0 while free. A thread's value counts only
+     * when set in the slot's current generation, so a freed and
+     * reallocated slot reads NULL in every thread, as a new pthread key.
+     */
+    static unsigned tls_gen[MAX_TLS];
+    static unsigned tls_gen_counter;
+#   if PJ_HAS_THREADS
+#       ifndef PJ_THREAD_LOCAL
+#           error "PJ_THREAD_LOCAL_USE_COMPILER_TLS needs PJ_THREAD_LOCAL"
+#       endif
+        /* Zephyr's kernel only sets up a TLS area per thread with
+         * CONFIG_THREAD_LOCAL_STORAGE; without it the array would be
+         * shared by all threads. On native_sim the host libc provides it.
+         */
+#       if defined(__ZEPHYR__) && !defined(CONFIG_THREAD_LOCAL_STORAGE) && \
+           !defined(CONFIG_ARCH_POSIX)
+#           error "compiler TLS needs CONFIG_THREAD_LOCAL_STORAGE"
+#       endif
+        static PJ_THREAD_LOCAL void *tls[MAX_TLS];
+        static PJ_THREAD_LOCAL unsigned tls_set_gen[MAX_TLS];
+#   else
+        static void *tls[MAX_TLS];
+        static unsigned tls_set_gen[MAX_TLS];
+#   endif
+#else
+#   define TLS_USE_PTHREAD_KEYS 1
 #endif
 
 static unsigned atexit_count;
 static void (*atexit_func[32])(void);
 
+#if PJ_HAS_THREADS
 static pj_status_t init_mutex(pj_mutex_t *mutex, const char *name, int type);
+#endif
 /*
  * pj_init(void).
  * Init PJLIB!
@@ -241,6 +292,26 @@ PJ_DEF(pj_status_t) pj_init(void)
     /* Critical section. */
     if ((rc=init_mutex(&critical_section, "critsec", PJ_MUTEX_RECURSE)) != 0)
         return rc;
+
+#else
+    /* Describe the one and only thread. No TLS and no registration: with a
+     * single thread, pj_thread_this() can simply return it.
+     */
+    pj_ansi_strxcpy(main_thread.obj_name, "main",
+                    sizeof(main_thread.obj_name));
+    main_thread.signature1 = SIGNATURE1;
+    main_thread.signature2 = SIGNATURE2;
+
+#  if defined(PJ_OS_HAS_CHECK_STACK) && PJ_OS_HAS_CHECK_STACK!=0
+    /* Collect the stack high-water mark, but never assert on overflow: the
+     * real extent of main()'s stack is not known here, so claim it is
+     * unbounded, exactly as pj_thread_register() does. What remains useful
+     * is pj_thread_get_stack_max_usage().
+     */
+    main_thread.stk_start = dummy_guid;
+    main_thread.stk_size = 0xFFFFFFFFUL;
+    main_thread.stk_max_usage = 0;
+#  endif
 
 #endif
 
@@ -332,6 +403,12 @@ PJ_DEF(void) pj_shutdown()
 
     /* Ticket #1132: Assertion when (re)starting PJLIB on different thread */
     pj_bzero(main_thread_desc, sizeof(pj_thread_desc));
+#else
+    /* Back to the pre-pj_init() state, so a restart starts from the same
+     * zeroed descriptor as a fresh boot. Still safe for pj_thread_this()
+     * to hand out: the name is empty rather than stale.
+     */
+    pj_bzero(&main_thread, sizeof(main_thread));
 #endif
 
     /* Clear static variables */
@@ -356,7 +433,6 @@ PJ_DEF(pj_bool_t) pj_thread_is_registered(void)
 #if PJ_HAS_THREADS
     return pj_thread_local_get(thread_tls_id) != 0;
 #else
-    pj_assert("pj_thread_is_registered() called in non-threading mode!");
     return PJ_TRUE;
 #endif
 }
@@ -478,11 +554,11 @@ PJ_DEF(int) pj_thread_get_prio(pj_thread_t *thread)
     return param.sched_priority;
 #else
     PJ_UNUSED_ARG(thread);
-    return 1;
+    return -1;
 #endif
 }
 
-#if !defined(PJ_ANDROID) || PJ_ANDROID == 0
+#if PJ_HAS_THREADS && (!defined(PJ_ANDROID) || PJ_ANDROID == 0)
 static pj_status_t set_prio(pj_thread_t *thread, int prio, 
                             pj_bool_t max_policy)
 {
@@ -504,7 +580,7 @@ static pj_status_t set_prio(pj_thread_t *thread, int prio,
 
     return PJ_SUCCESS;    
 }
-#endif /* !PJ_ANDROID */
+#endif /* PJ_HAS_THREADS && !PJ_ANDROID */
 
 /*
  * Set the thread priority.
@@ -531,10 +607,12 @@ PJ_DEF(pj_status_t) pj_thread_set_prio(pj_thread_t *thread,  int prio)
 #  endif /* PJ_ANDROID */
 
 #else
+    /* Unsupported without threads, and reported through the return value
+     * rather than an assertion.
+     */
     PJ_UNUSED_ARG(thread);
     PJ_UNUSED_ARG(prio);
-    pj_assert("pj_thread_set_prio() called in non-threading mode!");
-    return 1;
+    return PJ_EINVALIDOP;
 #endif
 }
 
@@ -544,6 +622,7 @@ PJ_DEF(pj_status_t) pj_thread_set_prio(pj_thread_t *thread,  int prio)
  */
 PJ_DEF(int) pj_thread_get_prio_min(pj_thread_t *thread)
 {
+#if PJ_HAS_THREADS
     struct sched_param param;
     int policy;
     int rc;
@@ -558,12 +637,17 @@ PJ_DEF(int) pj_thread_get_prio_min(pj_thread_t *thread)
     /* Thread prio min/max are declared in OpenBSD private hdr */
     return 0;
 #else
-    pj_assert("pj_thread_get_prio_min() not supported!");
     return 0;
+#endif
+
+#else
+    PJ_UNUSED_ARG(thread);
+    return -1;
 #endif
 }
 
 
+#if PJ_HAS_THREADS && defined(_POSIX_PRIORITY_SCHEDULING)
 static int get_prio_max(pj_thread_t *thread)
 {
     int ori_policy, policy;
@@ -589,6 +673,7 @@ static int get_prio_max(pj_thread_t *thread)
     rc = pthread_setschedparam(thread->thread, ori_policy, &ori_param);
     return prio;
 }
+#endif /* PJ_HAS_THREADS */
 
 
 /*
@@ -596,14 +681,20 @@ static int get_prio_max(pj_thread_t *thread)
  */
 PJ_DEF(int) pj_thread_get_prio_max(pj_thread_t *thread)
 {
+#if PJ_HAS_THREADS
+
 #if defined(_POSIX_PRIORITY_SCHEDULING)
     return get_prio_max(thread);
 #elif defined __OpenBSD__
     /* Thread prio min/max are declared in OpenBSD private hdr */
     return 31;
 #else
-    pj_assert("pj_thread_get_prio_max() not supported!");
     return 0;
+#endif
+
+#else
+    PJ_UNUSED_ARG(thread);
+    return -1;
 #endif
 }
 
@@ -618,7 +709,7 @@ PJ_DEF(void*) pj_thread_get_os_handle(pj_thread_t *thread)
 #if PJ_HAS_THREADS
     return &thread->thread;
 #else
-    pj_assert("pj_thread_is_registered() called in non-threading mode!");
+    /* See pj_thread_set_prio() on why this does not assert. */
     return NULL;
 #endif
 }
@@ -635,12 +726,6 @@ PJ_DEF(pj_status_t) pj_thread_register ( const char *cstr_thread_name,
     pj_status_t rc;
     pj_thread_t *thread = (pj_thread_t *)desc;
     pj_str_t thread_name = pj_str((char*)cstr_thread_name);
-
-    /* Size sanity check. */
-    if (sizeof(pj_thread_desc) < sizeof(pj_thread_t)) {
-        pj_assert(!"Not enough pj_thread_desc size!");
-        return PJ_EBUG;
-    }
 
     /* Warn if this thread has been registered before */
     if (pj_thread_local_get (thread_tls_id) != 0) {
@@ -675,13 +760,14 @@ PJ_DEF(pj_status_t) pj_thread_register ( const char *cstr_thread_name,
          */
         if (p && *(p+1)=='p' && *(p+2)=='\0')
             pj_ansi_snprintf(thread->obj_name, sizeof(thread->obj_name),
-                             cstr_thread_name, (void*)thread->thread);
+                             cstr_thread_name,
+                             (void*)(pj_ssize_t)thread->thread);
         else
             pj_ansi_strxcpy(thread->obj_name, cstr_thread_name,
                             sizeof(thread->obj_name));
     } else {
         pj_ansi_snprintf(thread->obj_name, sizeof(thread->obj_name),
-                         "thr%p", (void*)thread->thread);
+                         "thr%p", (void*)(pj_ssize_t)thread->thread);
     }
 
     rc = pj_thread_local_set(thread_tls_id, thread);
@@ -701,9 +787,16 @@ PJ_DEF(pj_status_t) pj_thread_register ( const char *cstr_thread_name,
     *ptr_thread = thread;
     return PJ_SUCCESS;
 #else
-    pj_thread_t *thread = (pj_thread_t*)desc;
-    *ptr_thread = thread;
-    return PJ_SUCCESS;
+    /* Registration announces a thread pjlib did not create. There is no
+     * such thread here, and no locking either -- pj_mutex_lock() and
+     * friends compile to nothing -- so accepting one would hand out
+     * unprotected access rather than report the error.
+     */
+    PJ_UNUSED_ARG(cstr_thread_name);
+    PJ_UNUSED_ARG(desc);
+    PJ_UNUSED_ARG(ptr_thread);
+    pj_assert(!"pj_thread_register() called while threading is disabled!");
+    return PJ_EINVALIDOP;
 #endif
 }
 
@@ -722,7 +815,7 @@ pj_status_t pj_thread_init(void)
     }
     return pj_thread_register("thr%p", main_thread_desc, &dummy);
 #else
-    PJ_LOG(2,(THIS_FILE, "Thread init error. Threading is not enabled!"));
+    pj_assert(!"pj_thread_init() called while threading is disabled!");
     return PJ_EINVALIDOP;
 #endif
 }
@@ -803,6 +896,12 @@ static void *thread_main(void *param)
     return result;
 }
 
+static void destroy_thread_attr(pj_thread_t *rec)
+{
+    if (rec->has_attr && pthread_attr_destroy(&rec->attr) == 0)
+        rec->has_attr = PJ_FALSE;
+}
+
 static pj_status_t create_thread(const char *thread_name,
                                  pj_thread_proc *proc,
                                  void *arg,
@@ -810,7 +909,7 @@ static pj_status_t create_thread(const char *thread_name,
                                  void *stack_addr,
                                  pj_thread_t *rec)
 {
-    pthread_attr_t thread_attr;
+    pthread_attr_t *attr = NULL;
     int rc;
     const char *ch;
 
@@ -818,6 +917,8 @@ static pj_status_t create_thread(const char *thread_name,
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(proc && rec, PJ_EINVAL);
+
+    rec->has_attr = PJ_FALSE;
 
     /* Set name. */
     if (!thread_name)
@@ -839,17 +940,24 @@ static pj_status_t create_thread(const char *thread_name,
     rec->stk_max_usage = 0;
 #endif
 
-    /* Init thread attributes */
-    pthread_attr_init(&thread_attr);
-
+    /* Thread attributes are only used when there is something to set, and
+     * are kept until the thread is joined or destroyed. On Zephyr,
+     * pthread_attr_init() allocates the stack the thread will run on, and
+     * only pthread_attr_destroy() frees it, which fails while the thread
+     * is still running. A thread created without attributes gets a stack
+     * of its own instead.
+     */
 #if defined(PJ_THREAD_SET_STACK_SIZE) && PJ_THREAD_SET_STACK_SIZE!=0
     /* Set thread's stack size if caller specified one;
      * 0 means let OS pick the default.
      */
     if (stack_size != 0) {
-        rc = pthread_attr_setstacksize(&thread_attr, stack_size);
+        pthread_attr_init(&rec->attr);
+        rec->has_attr = PJ_TRUE;
+        attr = &rec->attr;
+        rc = pthread_attr_setstacksize(attr, stack_size);
         if (rc != 0) {
-            pthread_attr_destroy(&thread_attr);
+            destroy_thread_attr(rec);
             return PJ_RETURN_OS_ERROR(rc);
         }
     }
@@ -860,9 +968,14 @@ static pj_status_t create_thread(const char *thread_name,
     /* Allocate memory for the stack */
     PJ_ASSERT_RETURN(stack_addr, PJ_EINVAL);
 
-    rc = pthread_attr_setstackaddr(&thread_attr, stack_addr);
+    if (!attr) {
+        pthread_attr_init(&rec->attr);
+        rec->has_attr = PJ_TRUE;
+        attr = &rec->attr;
+    }
+    rc = pthread_attr_setstackaddr(attr, stack_addr);
     if (rc != 0) {
-        pthread_attr_destroy(&thread_attr);
+        destroy_thread_attr(rec);
         return PJ_RETURN_OS_ERROR(rc);
     }
 #endif  /* PJ_THREAD_ALLOCATE_STACK */
@@ -871,14 +984,11 @@ static pj_status_t create_thread(const char *thread_name,
     /* Create the thread. */
     rec->proc = proc;
     rec->arg = arg;
-    rc = pthread_create( &rec->thread, &thread_attr, &thread_main, rec);
+    rc = pthread_create( &rec->thread, attr, &thread_main, rec);
     if (rc != 0) {
-        pthread_attr_destroy(&thread_attr);
+        destroy_thread_attr(rec);
         return PJ_RETURN_OS_ERROR(rc);
     }
-
-    /* Destroy thread attributes */
-    pthread_attr_destroy(&thread_attr);
 
     PJ_LOG(6, (rec->obj_name, "Thread created"));
     return PJ_SUCCESS;
@@ -975,16 +1085,10 @@ PJ_DEF(pj_status_t) pj_thread_create2( const char *thread_name,
  */
 PJ_DEF(const char*) pj_thread_get_name(pj_thread_t *p)
 {
-#if PJ_HAS_THREADS
-    pj_thread_t *rec = (pj_thread_t*)p;
-
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(p, "");
 
-    return rec->obj_name;
-#else
-    return "";
-#endif
+    return p->obj_name;
 }
 
 /*
@@ -992,6 +1096,7 @@ PJ_DEF(const char*) pj_thread_get_name(pj_thread_t *p)
  */
 PJ_DEF(pj_status_t) pj_thread_resume(pj_thread_t *p)
 {
+#if PJ_HAS_THREADS
     pj_status_t rc;
 
     PJ_CHECK_STACK();
@@ -1000,6 +1105,11 @@ PJ_DEF(pj_status_t) pj_thread_resume(pj_thread_t *p)
     rc = pj_mutex_unlock(p->suspended_mutex);
 
     return rc;
+#else
+    PJ_UNUSED_ARG(p);
+    pj_assert(!"No multithreading support!");
+    return PJ_EINVALIDOP;
+#endif
 }
 
 /*
@@ -1024,8 +1134,8 @@ PJ_DEF(pj_thread_t*) pj_thread_this(void)
 
     return rec;
 #else
-    pj_assert(!"Threading is not enabled!");
-    return NULL;
+    /* Threading is disabled: there is only ever the main thread. */
+    return &main_thread;
 #endif
 }
 
@@ -1047,15 +1157,15 @@ PJ_DEF(pj_status_t) pj_thread_join(pj_thread_t *p)
     PJ_LOG(6, (pj_thread_this()->obj_name, "Joining thread %s", p->obj_name));
     result = pthread_join( rec->thread, &ret);
 
-    if (result == 0)
-        return PJ_SUCCESS;
-    else {
-        /* Calling pthread_join() on a thread that no longer exists and
-         * getting back ESRCH isn't an error (in this context).
-         * Thanks Phil Torre <ptorre@zetron.com>.
-         */
-        return result==ESRCH ? PJ_SUCCESS : PJ_RETURN_OS_ERROR(result);
-    }
+    /* Calling pthread_join() on a thread that no longer exists and
+     * getting back ESRCH isn't an error (in this context).
+     * Thanks Phil Torre <ptorre@zetron.com>.
+     */
+    if (result != 0 && result != ESRCH)
+        return PJ_RETURN_OS_ERROR(result);
+
+    destroy_thread_attr(rec);
+    return PJ_SUCCESS;
 #else
     PJ_CHECK_STACK();
     pj_assert(!"No multithreading support!");
@@ -1104,6 +1214,7 @@ PJ_DEF(pj_status_t) pj_thread_attach(const char *cstr_thread_name,
  */
 PJ_DEF(pj_status_t) pj_thread_destroy(pj_thread_t *p)
 {
+#if PJ_HAS_THREADS
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(p, PJ_EINVAL);
 
@@ -1112,8 +1223,14 @@ PJ_DEF(pj_status_t) pj_thread_destroy(pj_thread_t *p)
         pj_mutex_destroy(p->suspended_mutex);
         p->suspended_mutex = NULL;
     }
+    destroy_thread_attr(p);
 
     return PJ_SUCCESS;
+#else
+    PJ_UNUSED_ARG(p);
+    pj_assert(!"No multithreading support!");
+    return PJ_EINVALIDOP;
+#endif
 }
 
 /*
@@ -1138,6 +1255,31 @@ PJ_DEF(pj_status_t) pj_thread_sleep(unsigned msec)
     PJ_CHECK_STACK();
 
     pj_set_os_error(0);
+
+    /* A zero duration means "give up the CPU now": without this, the loop
+     * below would do nothing at all, since usleep() is never reached.
+     */
+    if (msec == 0) {
+#if PJ_HAS_SCHED_YIELD
+        /* sched_yield() is specified to return int on all platforms, so
+         * unlike usleep() below its return value can be checked directly.
+         */
+        if (sched_yield() != 0)
+            return PJ_RETURN_OS_ERROR(pj_get_native_os_error());
+#else
+        /* usleep() is declared void on some platforms (see the note after
+         * the sleep loop below), hence the errno-based check, with the same
+         * ETIMEDOUT workaround the loop below needs.
+         */
+        usleep(0);
+        if (pj_get_native_os_error() != 0 &&
+            pj_get_native_os_error() != ETIMEDOUT)
+        {
+            return pj_get_os_error();
+        }
+#endif
+        return PJ_SUCCESS;
+    }
 
     /* Sleep in sub-second chunks to avoid overflow of msec*1000 for large
      * values, and to keep each usleep() argument below 1000000, which POSIX
@@ -1418,18 +1560,23 @@ PJ_DEF(void) pj_atomic_add( pj_atomic_t *atomic_var,
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+#if TLS_USE_PTHREAD_KEYS
+/* The pthread key is handed back to the caller as a long index. */
+PJ_STATIC_ASSERT(sizeof(pthread_key_t) <= sizeof(long),
+                 pthread_key_t_must_fit_in_long);
+#endif
+
 /*
  * pj_thread_local_alloc()
  */
 PJ_DEF(pj_status_t) pj_thread_local_alloc(long *p_index)
 {
-#if PJ_HAS_THREADS
+#if TLS_USE_PTHREAD_KEYS
     pthread_key_t key;
     int rc;
 
     PJ_ASSERT_RETURN(p_index != NULL, PJ_EINVAL);
 
-    pj_assert( sizeof(pthread_key_t) <= sizeof(long));
     if ((rc=pthread_key_create(&key, NULL)) != 0)
         return PJ_RETURN_OS_ERROR(rc);
 
@@ -1437,15 +1584,30 @@ PJ_DEF(pj_status_t) pj_thread_local_alloc(long *p_index)
     return PJ_SUCCESS;
 #else
     int i;
-    for (i=0; i<MAX_THREADS; ++i) {
-        if (tls_flag[i] == 0)
+
+    PJ_ASSERT_RETURN(p_index != NULL, PJ_EINVAL);
+
+    /* Before pj_init() completes there is only one thread, so no lock is
+     * needed.
+     */
+    if (initialized)
+        pj_enter_critical_section();
+
+    for (i=0; i<MAX_TLS; ++i) {
+        if (tls_gen[i] == 0)
             break;
     }
-    if (i == MAX_THREADS)
-        return PJ_ETOOMANY;
+    if (i < MAX_TLS) {
+        if (++tls_gen_counter == 0)
+            ++tls_gen_counter;
+        tls_gen[i] = tls_gen_counter;
+    }
 
-    tls_flag[i] = 1;
-    tls[i] = NULL;
+    if (initialized)
+        pj_leave_critical_section();
+
+    if (i == MAX_TLS)
+        return PJ_ETOOMANY;
 
     *p_index = i;
     return PJ_SUCCESS;
@@ -1458,10 +1620,16 @@ PJ_DEF(pj_status_t) pj_thread_local_alloc(long *p_index)
 PJ_DEF(void) pj_thread_local_free(long index)
 {
     PJ_CHECK_STACK();
-#if PJ_HAS_THREADS
+#if TLS_USE_PTHREAD_KEYS
     pthread_key_delete(index);
 #else
-    tls_flag[index] = 0;
+    if (index < 0 || index >= MAX_TLS)
+        return;
+    if (initialized)
+        pj_enter_critical_section();
+    tls_gen[index] = 0;
+    if (initialized)
+        pj_leave_critical_section();
 #endif
 }
 
@@ -1473,11 +1641,13 @@ PJ_DEF(pj_status_t) pj_thread_local_set(long index, void *value)
     //Can't check stack because this function is called in the
     //beginning before main thread is initialized.
     //PJ_CHECK_STACK();
-#if PJ_HAS_THREADS
+#if TLS_USE_PTHREAD_KEYS
     int rc=pthread_setspecific(index, value);
     return rc==0 ? PJ_SUCCESS : PJ_RETURN_OS_ERROR(rc);
 #else
-    pj_assert(index >= 0 && index < MAX_THREADS);
+    if (index < 0 || index >= MAX_TLS)
+        return PJ_EINVAL;
+    tls_set_gen[index] = tls_gen[index];
     tls[index] = value;
     return PJ_SUCCESS;
 #endif
@@ -1488,11 +1658,16 @@ PJ_DEF(void*) pj_thread_local_get(long index)
     //Can't check stack because this function is called
     //by PJ_CHECK_STACK() itself!!!
     //PJ_CHECK_STACK();
-#if PJ_HAS_THREADS
+#if TLS_USE_PTHREAD_KEYS
     return pthread_getspecific(index);
 #else
-    pj_assert(index >= 0 && index < MAX_THREADS);
-    return tls[index];
+    /* An index freed or never allocated reads NULL, as a pthread key
+     * does; after pj_shutdown() that includes pjlib's own thread index.
+     */
+    if (index < 0 || index >= MAX_TLS)
+        return NULL;
+    return tls_gen[index] && tls_set_gen[index] == tls_gen[index] ?
+           tls[index] : NULL;
 #endif
 }
 
@@ -1519,9 +1694,9 @@ PJ_DECL(int) pthread_mutexattr_settype(pthread_mutexattr_t*,int);
 PJ_END_DECL
 #endif
 
+#if PJ_HAS_THREADS
 static pj_status_t init_mutex(pj_mutex_t *mutex, const char *name, int type)
 {
-#if PJ_HAS_THREADS
     pthread_mutexattr_t attr;
     int rc;
 
@@ -1605,10 +1780,8 @@ static pj_status_t init_mutex(pj_mutex_t *mutex, const char *name, int type)
 
     PJ_LOG(6, (mutex->obj_name, "Mutex created"));
     return PJ_SUCCESS;
-#else /* PJ_HAS_THREADS */
-    return PJ_SUCCESS;
-#endif
 }
+#endif /* PJ_HAS_THREADS */
 
 /*
  * pj_mutex_create()
@@ -1801,7 +1974,9 @@ PJ_DEF(pj_status_t) pj_mutex_destroy(pj_mutex_t *mutex)
 {
     enum { RETRY = 4 };
     int status = 0;
+#if PJ_HAS_THREADS
     unsigned retry;
+#endif
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(mutex, PJ_EINVAL);
@@ -1858,6 +2033,9 @@ struct pj_rwmutex_t
     pthread_rwlock_t rwlock;
 };
 
+/* PJ_HAS_THREADS==0 only. */
+#define DUMMY_RWMUTEX  ((pj_rwmutex_t*)1)
+
 PJ_DEF(pj_status_t) pj_rwmutex_create(pj_pool_t *pool, const char *name,
                                       pj_rwmutex_t **p_mutex)
 {
@@ -1866,6 +2044,7 @@ PJ_DEF(pj_status_t) pj_rwmutex_create(pj_pool_t *pool, const char *name,
 
     PJ_UNUSED_ARG(name);
 
+#if PJ_HAS_THREADS
     rwm = PJ_POOL_ALLOC_T(pool, pj_rwmutex_t);
     PJ_ASSERT_RETURN(rwm, PJ_ENOMEM);
 
@@ -1875,6 +2054,13 @@ PJ_DEF(pj_status_t) pj_rwmutex_create(pj_pool_t *pool, const char *name,
 
     *p_mutex = rwm;
     return PJ_SUCCESS;
+#else
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(rwm);
+    PJ_UNUSED_ARG(status);
+    *p_mutex = DUMMY_RWMUTEX;
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -1883,6 +2069,7 @@ PJ_DEF(pj_status_t) pj_rwmutex_create(pj_pool_t *pool, const char *name,
  */
 PJ_DEF(pj_status_t) pj_rwmutex_lock_read(pj_rwmutex_t *mutex)
 {
+#if PJ_HAS_THREADS
     pj_status_t status;
 
     status = pthread_rwlock_rdlock(&mutex->rwlock);
@@ -1890,6 +2077,10 @@ PJ_DEF(pj_status_t) pj_rwmutex_lock_read(pj_rwmutex_t *mutex)
         return PJ_RETURN_OS_ERROR(status);
 
     return PJ_SUCCESS;
+#else
+    pj_assert(mutex == DUMMY_RWMUTEX);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -1898,6 +2089,7 @@ PJ_DEF(pj_status_t) pj_rwmutex_lock_read(pj_rwmutex_t *mutex)
  */
 PJ_DEF(pj_status_t) pj_rwmutex_lock_write(pj_rwmutex_t *mutex)
 {
+#if PJ_HAS_THREADS
     pj_status_t status;
 
     status = pthread_rwlock_wrlock(&mutex->rwlock);
@@ -1905,6 +2097,10 @@ PJ_DEF(pj_status_t) pj_rwmutex_lock_write(pj_rwmutex_t *mutex)
         return PJ_RETURN_OS_ERROR(status);
 
     return PJ_SUCCESS;
+#else
+    pj_assert(mutex == DUMMY_RWMUTEX);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -1922,6 +2118,7 @@ PJ_DEF(pj_status_t) pj_rwmutex_unlock_read(pj_rwmutex_t *mutex)
  */
 PJ_DEF(pj_status_t) pj_rwmutex_unlock_write(pj_rwmutex_t *mutex)
 {
+#if PJ_HAS_THREADS
     pj_status_t status;
 
     status = pthread_rwlock_unlock(&mutex->rwlock);
@@ -1929,6 +2126,10 @@ PJ_DEF(pj_status_t) pj_rwmutex_unlock_write(pj_rwmutex_t *mutex)
         return PJ_RETURN_OS_ERROR(status);
 
     return PJ_SUCCESS;
+#else
+    pj_assert(mutex == DUMMY_RWMUTEX);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -1937,6 +2138,7 @@ PJ_DEF(pj_status_t) pj_rwmutex_unlock_write(pj_rwmutex_t *mutex)
  */
 PJ_DEF(pj_status_t) pj_rwmutex_destroy(pj_rwmutex_t *mutex)
 {
+#if PJ_HAS_THREADS
     pj_status_t status;
 
     status = pthread_rwlock_destroy(&mutex->rwlock);
@@ -1944,6 +2146,10 @@ PJ_DEF(pj_status_t) pj_rwmutex_destroy(pj_rwmutex_t *mutex)
         return PJ_RETURN_OS_ERROR(status);
 
     return PJ_SUCCESS;
+#else
+    pj_assert(mutex == DUMMY_RWMUTEX);
+    return PJ_SUCCESS;
+#endif
 }
 
 #endif  /* PJ_EMULATE_RWMUTEX */
@@ -2178,13 +2384,18 @@ PJ_DEF(pj_status_t) pj_sem_destroy(pj_sem_t *sem)
 ///////////////////////////////////////////////////////////////////////////////
 #if defined(PJ_HAS_EVENT_OBJ) && PJ_HAS_EVENT_OBJ != 0
 
+/* PJ_HAS_THREADS==0 only. */
+#define DUMMY_EVENT  ((pj_event_t*)1)
+
 /*
  * pj_event_create()
  */
+
 PJ_DEF(pj_status_t) pj_event_create(pj_pool_t *pool, const char *name,
                                     pj_bool_t manual_reset, pj_bool_t initial,
                                     pj_event_t **ptr_event)
 {
+#if PJ_HAS_THREADS
     pj_event_t *event;
     pj_status_t rc;
     int prc;
@@ -2232,8 +2443,17 @@ PJ_DEF(pj_status_t) pj_event_create(pj_pool_t *pool, const char *name,
 
     *ptr_event = event;
     return PJ_SUCCESS;
+#else
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(name);
+    PJ_UNUSED_ARG(manual_reset);
+    PJ_UNUSED_ARG(initial);
+    *ptr_event = DUMMY_EVENT;
+    return PJ_SUCCESS;
+#endif
 }
 
+#if PJ_HAS_THREADS
 static void event_on_one_release(pj_event_t *event)
 {
     if (event->state == EV_STATE_SET) {
@@ -2256,12 +2476,14 @@ static void event_on_one_release(pj_event_t *event)
         }
     }
 }
+#endif  /* PJ_HAS_THREADS */
 
 /*
  * pj_event_wait()
  */
 PJ_DEF(pj_status_t) pj_event_wait(pj_event_t *event)
 {
+#if PJ_HAS_THREADS
     pthread_mutex_lock(&event->mutex.mutex);
     event->threads_waiting++;
     while (event->state == EV_STATE_OFF)
@@ -2270,6 +2492,10 @@ PJ_DEF(pj_status_t) pj_event_wait(pj_event_t *event)
     event_on_one_release(event);
     pthread_mutex_unlock(&event->mutex.mutex);
     return PJ_SUCCESS;
+#else
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -2277,6 +2503,7 @@ PJ_DEF(pj_status_t) pj_event_wait(pj_event_t *event)
  */
 PJ_DEF(pj_status_t) pj_event_timedwait(pj_event_t *event, unsigned timeout)
 {
+#if PJ_HAS_THREADS
     struct timespec abstime;
     pj_status_t status = PJ_SUCCESS;
     int prc = 0;
@@ -2324,6 +2551,11 @@ PJ_DEF(pj_status_t) pj_event_timedwait(pj_event_t *event, unsigned timeout)
     pthread_mutex_unlock(&event->mutex.mutex);
 
     return status;
+#else
+    PJ_UNUSED_ARG(timeout);
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -2331,6 +2563,7 @@ PJ_DEF(pj_status_t) pj_event_timedwait(pj_event_t *event, unsigned timeout)
  */
 PJ_DEF(pj_status_t) pj_event_trywait(pj_event_t *event)
 {
+#if PJ_HAS_THREADS
     pj_status_t status;
 
     pthread_mutex_lock(&event->mutex.mutex);
@@ -2341,6 +2574,10 @@ PJ_DEF(pj_status_t) pj_event_trywait(pj_event_t *event)
     pthread_mutex_unlock(&event->mutex.mutex);
 
     return status;
+#else
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -2348,6 +2585,7 @@ PJ_DEF(pj_status_t) pj_event_trywait(pj_event_t *event)
  */
 PJ_DEF(pj_status_t) pj_event_set(pj_event_t *event)
 {
+#if PJ_HAS_THREADS
     pthread_mutex_lock(&event->mutex.mutex);
     event->threads_to_release = 1;
     event->state = EV_STATE_SET;
@@ -2357,6 +2595,10 @@ PJ_DEF(pj_status_t) pj_event_set(pj_event_t *event)
         pthread_cond_broadcast(&event->cond);
     pthread_mutex_unlock(&event->mutex.mutex);
     return PJ_SUCCESS;
+#else
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -2364,6 +2606,7 @@ PJ_DEF(pj_status_t) pj_event_set(pj_event_t *event)
  */
 PJ_DEF(pj_status_t) pj_event_pulse(pj_event_t *event)
 {
+#if PJ_HAS_THREADS
     pthread_mutex_lock(&event->mutex.mutex);
     if (event->threads_waiting) {
         event->threads_to_release = event->auto_reset ? 1 :
@@ -2376,6 +2619,10 @@ PJ_DEF(pj_status_t) pj_event_pulse(pj_event_t *event)
     }
     pthread_mutex_unlock(&event->mutex.mutex);
     return PJ_SUCCESS;
+#else
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -2383,11 +2630,16 @@ PJ_DEF(pj_status_t) pj_event_pulse(pj_event_t *event)
  */
 PJ_DEF(pj_status_t) pj_event_reset(pj_event_t *event)
 {
+#if PJ_HAS_THREADS
     pthread_mutex_lock(&event->mutex.mutex);
     event->state = EV_STATE_OFF;
     event->threads_to_release = 0;
     pthread_mutex_unlock(&event->mutex.mutex);
     return PJ_SUCCESS;
+#else
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
 
 /*
@@ -2395,15 +2647,22 @@ PJ_DEF(pj_status_t) pj_event_reset(pj_event_t *event)
  */
 PJ_DEF(pj_status_t) pj_event_destroy(pj_event_t *event)
 {
+#if PJ_HAS_THREADS
     pj_mutex_destroy(&event->mutex);
     pthread_cond_destroy(&event->cond);
     return PJ_SUCCESS;
+#else
+    pj_assert(event == DUMMY_EVENT);
+    return PJ_SUCCESS;
+#endif
 }
+
 
 #endif  /* PJ_HAS_EVENT_OBJ */
 
 ///////////////////////////////////////////////////////////////////////////////
-#if defined(_POSIX_BARRIERS) && _POSIX_BARRIERS >= 200112L
+
+#if defined(_POSIX_BARRIERS) && _POSIX_BARRIERS >= 200112L && PJ_HAS_THREADS
     /* pthread_barrier is supported. */
 
 /**
@@ -2451,13 +2710,13 @@ PJ_DEF(pj_status_t) pj_barrier_destroy(pj_barrier_t *barrier)
     return PJ_STATUS_FROM_OS(status);
 }
 
-#else   // _POSIX_BARRIERS
-    /* pthread_barrier is not supported. */
+#elif PJ_HAS_THREADS   /* #if _POSIX_BARRIERS */
+    /* pthread_barrier is not supported; emulate it. */
 
 /**
  * Barrier object.
  */
-PJ_DEF(pj_status_t) pj_barrier_create(pj_pool_t *pool, unsigned trip_count, pj_barrier_t **p_barrier)
+PJ_DEF(pj_status_t) pj_barrier_create(pj_pool_t *pool, unsigned trip_count, pj_barrier_t **p_barrier) 
 {
     pj_barrier_t *barrier;
     pj_status_t status;
@@ -2524,7 +2783,44 @@ PJ_DEF(pj_status_t) pj_barrier_destroy(pj_barrier_t *barrier)
     return pj_mutex_destroy(&barrier->mutex);
 }
 
-#endif  // _POSIX_BARRIERS
+#else   /* #if _POSIX_BARRIERS */
+    /* No threads, so there is nobody to synchronise with. */
+
+/* Handle handed out when there is nobody to synchronise with. */
+#define DUMMY_BARRIER  ((pj_barrier_t*)1)
+
+/**
+ * Barrier object.
+ */
+PJ_DEF(pj_status_t) pj_barrier_create(pj_pool_t *pool, unsigned trip_count, pj_barrier_t **p_barrier) 
+{
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(trip_count);
+    *p_barrier = DUMMY_BARRIER;
+    return PJ_SUCCESS;
+}
+
+/**
+ * Wait on the barrier.
+ */
+PJ_DEF(pj_int32_t) pj_barrier_wait(pj_barrier_t *barrier, pj_uint32_t flags) 
+{
+    PJ_UNUSED_ARG(flags);
+    pj_assert(barrier == DUMMY_BARRIER);
+    return PJ_TRUE;
+}
+
+/**
+ * Destroy the barrier.
+ */
+PJ_DEF(pj_status_t) pj_barrier_destroy(pj_barrier_t *barrier) 
+{
+    pj_assert(barrier == DUMMY_BARRIER);
+    return PJ_SUCCESS;
+}
+
+#endif  /* _POSIX_BARRIERS */
+
 
 
 ///////////////////////////////////////////////////////////////////////////////

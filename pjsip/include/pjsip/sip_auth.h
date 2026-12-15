@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -199,7 +199,10 @@ struct pjsip_cred_info
         struct {
             pj_str_t      k;    /**< Permanent subscriber key.          */
             pj_str_t      op;   /**< Operator variant key.              */
-            pj_str_t      amf;  /**< Authentication Management Field    */
+            pj_str_t      amf;  /**< Authentication Management Field.
+                                     Not used by
+                                     pjsip_auth_create_aka_response();
+                                     see \ref PJSIP_AUTH_AKA_API.    */
             pjsip_cred_cb cb;   /**< Callback to create AKA digest.     */
         } aka;
 
@@ -348,10 +351,10 @@ typedef struct pjsip_auth_clt_sess
     unsigned             cred_cnt;      /**< Number of credentials.         */
     pjsip_cred_info     *cred_info;     /**< Array of credential information*/
     pjsip_cached_auth    cached_auth;   /**< Cached authorization info.     */
-    pj_lock_t           *lock;          /**< Prevent concurrent usage when
-                                             using a shared parent. Is only
-                                             used in parent. Set up by
-                                             pjsip_auth_clt_set_parent      */
+    pj_lock_t           *lock;          /**< Serializes operations on this
+                                             session, which matters when it
+                                             is shared as a parent. Set up
+                                             by pjsip_auth_clt_init()      */
     struct pjsip_auth_clt_sess *parent; /**< Allow a common parent
                                              for multiple sessions.         */
 
@@ -467,6 +470,10 @@ typedef struct pjsip_auth_srv
  * session to use pool for its subsequent memory allocation. The argument 
  * options should be set to zero for this PJSIP version.
  *
+ * The session owns a lock created here and released by
+ * pjsip_auth_clt_deinit(), so a session must be deinitialized before it
+ * is initialized again.
+ *
  * @param sess          The client authentication session.
  * @param endpt         Endpoint where this session belongs.
  * @param pool          Pool to use.
@@ -491,10 +498,13 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_deinit( pjsip_auth_clt_sess *sess);
 
 
 /**
- * Clone client initialization session. 
+ * Clone client initialization session. The clone shares the parent
+ * session of the original, if any.
  *
  * @param pool          Pool to use.
- * @param sess          Structure to put the duplicated session.
+ * @param sess          Structure to put the duplicated session. It is
+ *                      initialized here; a session initialized earlier
+ *                      must be deinitialized first, or its lock leaks.
  * @param rhs           The client session to be cloned.
  *
  * @return              PJ_SUCCESS on success;
@@ -625,7 +635,9 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_init( pj_pool_t *pool,
  * dialogs.
  *
  * @param sess          Session that will be delegating the requests.
- * @param p             Parent that will be shared.
+ * @param p             Parent that will be shared. It must have been
+ *                      initialized with pjsip_auth_clt_init(), which
+ *                      creates the lock that serializes operations on it.
  *
  * @return              PJ_SUCCESS on success.
  */
@@ -652,7 +664,9 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_set_parent(pjsip_auth_clt_sess *sess,
  *
  * Thread safety: the token may be consumed (send/abandon) from any thread,
  * provided the authentication session and its owner remain valid.  When a
- * parent session is configured, the parent's lock serializes access.
+ * parent session is configured and the token is consumed through the child
+ * session, the parent's lock makes sure that only one call consumes it. The
+ * owner then sends or abandons the request without holding that lock.
  * @{
  */
 
@@ -717,7 +731,7 @@ typedef pj_bool_t pjsip_auth_clt_async_on_challenge(
 /**
  * Asynchronous client authentication settings.
  */
-typedef struct pjsip_auth_clt_async_setting
+struct pjsip_auth_clt_async_setting
 {
     /**
      * Callback to notify the application when a challenge is received.
@@ -730,7 +744,7 @@ typedef struct pjsip_auth_clt_async_setting
      */
     void                               *user_data;
 
-} pjsip_auth_clt_async_setting;
+};
 
 
 /**
@@ -760,9 +774,15 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_async_configure(
  * only used when the application has configured the authentication client to
  * handle authentication manually.
  *
- * The token is single-use: after this call (regardless of success or
- * failure), the token is invalidated and any subsequent call with the same
- * token will return PJ_EINVAL.
+ * The token is single-use: once it is found to be valid, this call
+ * consumes it and the request whether it succeeds or fails, so the
+ * application must not pass the token to this function or to
+ * #pjsip_auth_clt_async_abandon() again. Its memory may already be
+ * released, e.g. when the challenged transaction has terminated.
+ *
+ * If the session has lost its asynchronous settings since the challenge,
+ * e.g. it was reset because its owner was deleted, the request is not sent
+ * and the token is abandoned as with #pjsip_auth_clt_async_abandon().
  *
  * If application sends the new request with authentication response
  * from outside the callback, application must maintain the validity of the
@@ -775,8 +795,11 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_async_configure(
  * @param token         The token associated with the asynchronous request.
  * @param new_request   The new request to be sent.
  *
- * @return              PJ_SUCCESS on success, or PJ_EINVAL if the token
- *                      has already been consumed or is invalid.
+ * @return              PJ_SUCCESS on success, PJ_EINVAL if the token is
+ *                      found to be invalid, PJ_EINVALIDOP if the session
+ *                      has lost its asynchronous settings, or an error
+ *                      from the owner of the session, e.g. PJ_ECANCELLED
+ *                      when the request is no longer wanted.
  */
 PJ_DECL(pj_status_t) pjsip_auth_clt_async_send_req(
                                     pjsip_auth_clt_sess *sess,
@@ -785,9 +808,8 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_async_send_req(
 
 /**
  * Inform the authentication session that the application has chosen to
- * abandon the pending authentication challenge.  The token is invalidated
- * before abandon_impl is called, so any subsequent call to
- * pjsip_auth_clt_async_send_req() with the same token will return PJ_EINVAL.
+ * abandon the pending authentication challenge.  The token is consumed, as
+ * with #pjsip_auth_clt_async_send_req(), and must not be used again.
  *
  * If the token's abandon_impl field is non-NULL it will be invoked so that
  * the SIP module can perform cleanup (e.g. terminate the SIP session or
@@ -797,8 +819,8 @@ PJ_DECL(pj_status_t) pjsip_auth_clt_async_send_req(
  * @param token         The token that was passed to the application's
  *                      challenge callback.
  *
- * @return              PJ_SUCCESS, or PJ_EINVAL if the token is no longer
- *                      valid (already used or already abandoned).
+ * @return              PJ_SUCCESS, or PJ_EINVAL if the token is found to
+ *                      be invalid.
  */
 PJ_DECL(pj_status_t) pjsip_auth_clt_async_abandon(
                                     pjsip_auth_clt_sess *sess,
@@ -856,6 +878,37 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_init2(
  * Request the authorization server framework to verify the authorization 
  * information in the specified request in rdata.
  *
+ * Note that the framework keeps no state about the challenges it has
+ * issued. This function verifies the response in the request against the
+ * credential returned by the lookup callback, but it does not check that
+ * the nonce is one the application has issued and is still valid, that a
+ * nonce count is not reused (replay), that the algorithm, opaque and qop
+ * are the ones sent in the challenge, or that the digest URI is the
+ * Request-URI. In SIP the two URIs may differ because of forwarding, so
+ * a server may instead check that the digest URI names a user it accepts
+ * requests for (RFC 3261 section 22.4).
+ *
+ * Application that needs these checks should implement them. The nonce,
+ * algorithm, opaque, qop and URI can be checked before calling this
+ * function, or in the #pjsip_auth_lookup_cred2 callback, which receives
+ * the Authorization header being verified (an error returned by the
+ * callback is returned by this function, with status code 403). An
+ * expired nonce should rather be answered with a new challenge with stale
+ * set (RFC 7616 section 3.3), so it is simpler to check for it before
+ * calling this function.
+ *
+ * The nonce count should be checked once this function has returned
+ * PJ_SUCCESS: record it for the user, nonce and cnonce (a nonce may be
+ * used by several clients or sessions, each counting from 1 with its own
+ * cnonce) and reject the request if it was already recorded, as one
+ * atomic step (e.g. under a lock), so that two copies of a request
+ * handled at the same time cannot both be accepted. The records can be
+ * dropped once the nonce expires. A request without qop has no nonce
+ * count or cnonce. If the challenge had qop, such a request can be
+ * rejected, as the client must then send qop (RFC 3261 section 22.4);
+ * otherwise its nonce should be accepted only once, which requires a new
+ * nonce for each challenge.
+ *
  * @param auth_srv      The server authentication structure.
  * @param rdata         Incoming request to be authenticated.
  * @param status_code   When not null, it will be filled with suitable 
@@ -866,6 +919,7 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_init2(
  *                      following error codes:
  *                      - PJSIP_EAUTHNOAUTH
  *                      - PJSIP_EINVALIDAUTHSCHEME
+ *                      - PJSIP_EINVALIDALGORITHM
  *                      - PJSIP_EAUTHACCNOTFOUND
  *                      - PJSIP_EAUTHACCDISABLED
  *                      - PJSIP_EAUTHINVALIDREALM
@@ -880,11 +934,16 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
  * Add authentication challenge headers to the outgoing response in tdata. 
  * Application may specify its customized nonce and opaque for the challenge, 
  * or can leave the value to NULL to make the function fills them in with 
- * random characters.  The digest algorithm defaults to MD5.  If you need
+ * random characters. The nonce is not remembered by the library, see
+ * #pjsip_auth_srv_verify().  The digest algorithm defaults to MD5.  If you need
  * to specify a different algorithm, use #pjsip_auth_srv_challenge2.
  *
  * @param auth_srv      The server authentication structure.
- * @param qop           Optional qop value.
+ * @param qop           Optional qop value. If NULL, "auth" is sent, as
+ *                      RFC 3261 section 22.4 requires a server to send
+ *                      qop. An empty string sends no qop, which is not
+ *                      recommended: a request that answers without qop
+ *                      carries no nonce count, see #pjsip_auth_srv_verify().
  * @param nonce         Optional nonce value.
  * @param opaque        Optional opaque value.
  * @param stale         Stale indication.
@@ -904,11 +963,17 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_challenge( pjsip_auth_srv *auth_srv,
  * Add authentication challenge headers to the outgoing response in tdata.
  * Application may specify its customized nonce and opaque for the challenge,
  * or can leave the value to NULL to make the function fills them in with
- * random characters.
+ * random characters. The nonce is not remembered by the library, see
+ * #pjsip_auth_srv_verify().
  * Application must specify the algorithm to use.
  *
  * @param auth_srv       The server authentication structure.
- * @param qop            Optional qop value.
+ * @param qop            Optional qop value. If NULL, "auth" is sent, as
+ *                       RFC 3261 section 22.4 requires a server to send
+ *                       qop. An empty string sends no qop, which is not
+ *                       recommended: a request that answers without qop
+ *                       carries no nonce count, see
+ *                       #pjsip_auth_srv_verify().
  * @param nonce          Optional nonce value.
  * @param opaque         Optional opaque value.
  * @param stale          Stale indication.

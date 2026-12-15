@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -506,6 +506,19 @@ PJ_DEF(pj_status_t) pjsip_tx_data_create( pjsip_tpmgr *mgr,
     pj_ansi_snprintf(tdata->obj_name, sizeof(tdata->obj_name), "tdta%p", tdata);
     pj_memcpy(pool->obj_name, tdata->obj_name, sizeof(pool->obj_name));
 
+    /* The packet buffer now, when the pool's first block has room for it:
+     * allocated after the message's headers it would no longer fit there
+     * and the pool would grow by a block for it. Otherwise it is left to
+     * pjsip_tx_data_encode(), so that only an encoded message pays for it.
+     */
+    if (pj_pool_get_capacity(pool) - pj_pool_get_used_size(pool) >=
+        PJSIP_MAX_PKT_LEN)
+    {
+        tdata->buf.start = (char*) pj_pool_alloc(pool, PJSIP_MAX_PKT_LEN);
+        tdata->buf.cur = tdata->buf.start;
+        tdata->buf.end = tdata->buf.start + PJSIP_MAX_PKT_LEN;
+    }
+
     status = pj_atomic_create(tdata->pool, 0, &tdata->ref_cnt);
     if (status != PJ_SUCCESS) {
         pjsip_endpt_release_pool( mgr->endpt, tdata->pool );
@@ -780,14 +793,21 @@ PJ_DEF(pj_status_t) pjsip_tx_data_clone(const pjsip_tx_data *src,
 
     dst = *p_tdata;
 
-    msg = pjsip_msg_create(dst->pool, PJSIP_RESPONSE_MSG);
+    msg = pjsip_msg_create(dst->pool, src->msg->type);
     dst->msg = msg;
     pjsip_tx_data_add_ref(dst);
 
-    /* Duplicate status line */
-    msg->line.status.code = src->msg->line.status.code;
-    pj_strdup(dst->pool, &msg->line.status.reason,
-              &src->msg->line.status.reason);
+    /* Duplicate request or status line */
+    if (msg->type == PJSIP_REQUEST_MSG) {
+        pjsip_method_copy(dst->pool, &msg->line.req.method,
+                          &src->msg->line.req.method);
+        msg->line.req.uri = (pjsip_uri*)
+                            pjsip_uri_clone(dst->pool, src->msg->line.req.uri);
+    } else {
+        msg->line.status.code = src->msg->line.status.code;
+        pj_strdup(dst->pool, &msg->line.status.reason,
+                  &src->msg->line.status.reason);
+    }
 
     /* Duplicate all headers */
     hsrc = src->msg->hdr.next;
@@ -1129,7 +1149,7 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_send_raw(pjsip_tpmgr *mgr,
 
     /* Allocate buffer */
     if (tdata->buf.start == NULL ||
-        (tdata->buf.end - tdata->buf.start) < (int)data_len)
+        (pj_size_t)(tdata->buf.end - tdata->buf.start) < data_len)
     {
         /* Note: data_len may be zero, so allocate +1 */
         tdata->buf.start = (char*) pj_pool_alloc(tdata->pool, data_len+1);
@@ -1365,6 +1385,13 @@ PJ_DEF(pj_status_t) pjsip_transport_register( pjsip_tpmgr *mgr,
      */
     key_len = sizeof(tp->key.type) + tp->addr_len;
     pj_lock_acquire(mgr->lock);
+
+    /* The factory may have been unregistered while creating the transport */
+    if (tp->factory &&
+        pj_list_find_node(&mgr->factory_list, tp->factory) == NULL)
+    {
+        tp->factory = NULL;
+    }
 
     hval = 0;
     tp_ref = (transport *)pj_hash_get(mgr->table, &tp->key, key_len, &hval);
@@ -1647,10 +1674,29 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_register_tpfactory( pjsip_tpmgr *mgr,
 PJ_DEF(pj_status_t) pjsip_tpmgr_unregister_tpfactory( pjsip_tpmgr *mgr,
                                                       pjsip_tpfactory *tpf)
 {
+    pj_hash_iterator_t itr_val;
+    pj_hash_iterator_t *itr;
+
     pj_lock_acquire(mgr->lock);
 
     pj_assert(pj_list_find_node(&mgr->factory_list, tpf) == tpf);
     pj_list_erase(tpf);
+
+    /* Transports created by the factory may outlive it */
+    itr = pj_hash_first(mgr->table, &itr_val);
+    while (itr) {
+        transport *tp_entry = (transport *) pj_hash_this(mgr->table, itr);
+        transport *tp_iter = tp_entry;
+
+        if (tp_entry) {
+            do {
+                if (tp_iter->tp->factory == tpf)
+                    tp_iter->tp->factory = NULL;
+                tp_iter = tp_iter->next;
+            } while (tp_iter != tp_entry);
+        }
+        itr = pj_hash_next(mgr->table, itr);
+    }
 
     pj_lock_release(mgr->lock);
 
@@ -2266,6 +2312,7 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
                     }
                     /* Overflow, buffer too small. */
                     dd_status = PJSIP_ERXOVERFLOW;
+                    msg_fragment_size = remaining_len;
                 } else {
                     /* msg_status == PJSIP_EMISSINGHDR ||
                        msg_status == PJSIP_EINVALIDHDR
@@ -2314,6 +2361,30 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
                 }
 
                 /* Exhaust all data. */
+                return rdata->pkt_info.len;
+            }
+
+        } else if (rdata->pkt_info.len >= PJSIP_MAX_PKT_LEN) {
+            /* A datagram that fills the buffer may have been truncated.
+             * Accept it only if its Content-Length shows it is complete.
+             */
+            pj_size_t msg_size;
+
+            if (pjsip_find_msg(current_pkt, remaining_len, PJ_FALSE,
+                               &msg_size) != PJ_SUCCESS)
+            {
+                mgr->on_rx_msg(mgr->endpt, PJSIP_ERXOVERFLOW, rdata);
+
+                if (mgr->tp_drop_data_cb) {
+                    pjsip_tp_dropped_data dd;
+                    pj_bzero(&dd, sizeof(dd));
+                    dd.tp = tr;
+                    dd.data = current_pkt;
+                    dd.len = remaining_len;
+                    dd.status = PJSIP_ERXOVERFLOW;
+                    (*mgr->tp_drop_data_cb)(&dd);
+                }
+
                 return rdata->pkt_info.len;
             }
         }

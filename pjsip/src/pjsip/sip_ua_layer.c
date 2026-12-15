@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -974,7 +974,7 @@ static void print_dialog( const char *title,
     int len;
     char userinfo[PJSIP_MAX_URL_SIZE];
 
-    len = pjsip_hdr_print_on(dlg->remote.info, userinfo, sizeof(userinfo));
+    len = pjsip_hdr_print_on(dlg->remote.info, userinfo, sizeof(userinfo)-1);
     if (len < 0)
         pj_ansi_strxcpy(userinfo, "<--uri too long-->", sizeof(userinfo));
     else

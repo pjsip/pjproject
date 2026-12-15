@@ -15,6 +15,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\src\test\audio_stream_test.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\test\codec_vectors.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -33,7 +36,16 @@
     <ClCompile Include="..\src\test\tone_detector_test.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\test\tonegen_test.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\txt_stream_test.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\test\sdp_neg_test.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\transport_srtp_test.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\sdptest.c">
@@ -46,6 +58,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\vid_codec_test.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\vid_conf_test.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\vid_dev_test.c">

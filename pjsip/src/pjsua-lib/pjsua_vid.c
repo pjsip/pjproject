@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -1090,9 +1090,8 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
 {
     pjsua_acc *acc_enc = &pjsua_var.acc[call_med->call->acc_id];
     pjmedia_port *media_port;
-    pjsua_vid_win *w;
+    pjsua_vid_win *w = NULL;
     pjsua_vid_win_id wid;
-    pj_bool_t just_created = PJ_FALSE;
     pj_status_t status;
 
     /* Retrieve stream encoding port */
@@ -1122,11 +1121,10 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
                                 &wid);
         if (status != PJ_SUCCESS)
             goto on_error;
-
-        just_created = PJ_TRUE;
     }
 
     w = &pjsua_var.win[wid];
+    inc_vid_win(wid);
 #if ENABLE_EVENT
     pjmedia_event_subscribe(NULL, &call_media_on_event,
                             call_med, w->vp_cap);
@@ -1139,15 +1137,14 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
     if (status != PJ_SUCCESS)
         goto on_error;
 
-    /* Start capturer */
-    if (just_created) {
+    /* The window may be reused from a previous failed attempt. */
+    if (!pjmedia_vid_port_is_running(w->vp_cap)) {
         status = pjmedia_vid_port_start(w->vp_cap);
         if (status != PJ_SUCCESS)
             goto on_error;
     }
 
     /* Done */
-    inc_vid_win(wid);
     call_med->strm.v.cap_win_id = wid;
     PJ_LOG(4,(THIS_FILE, "Call %d media %d: video capture set up with "
                          "dev %d, wid=%d", call_med->call->index,
@@ -1158,6 +1155,16 @@ static pj_status_t setup_vid_capture(pjsua_call_media *call_med)
     return PJ_SUCCESS;
 
 on_error:
+    if (w) {
+        /* Undo the capture->encoder connection if it was queued. */
+        pjsua_vid_conf_disconnect(w->cap_slot,
+                                  call_med->strm.v.strm_enc_slot);
+#if ENABLE_EVENT
+        media_event_unsubscribe(NULL, &call_media_on_event, call_med,
+                                w->vp_cap);
+#endif
+        dec_vid_win(wid);
+    }
     PJSUA_UNLOCK();
     return status;
 }
@@ -1246,22 +1253,29 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
 
             status = pjmedia_vid_dev_get_info(call_med->strm.v.cap_dev,
                                               &dev_info);
-            if (status != PJ_SUCCESS)
-                goto on_error;
+            if (status != PJ_SUCCESS) {
+                /* Not fatal: format matching is best-effort only. */
+                PJ_PERROR(4,(THIS_FILE, status,
+                             "Call %d media %d: cannot get info of video "
+                             "capture device %d, format matching skipped",
+                             call->index, call_med->idx,
+                             call_med->strm.v.cap_dev));
+                status = PJ_SUCCESS;
+            } else {
+                /* Find matched format ID */
+                for (i = 0; i < codec_info->dec_fmt_id_cnt; ++i) {
+                    for (j = 0; j < dev_info.fmt_cnt; ++j) {
+                        if (codec_info->dec_fmt_id[i] ==
+                            (pjmedia_format_id)dev_info.fmt[j].id)
+                        {
+                            /* Apply the matched format ID to the codec */
+                            si->codec_param->dec_fmt.id =
+                                                    codec_info->dec_fmt_id[i];
 
-            /* Find matched format ID */
-            for (i = 0; i < codec_info->dec_fmt_id_cnt; ++i) {
-                for (j = 0; j < dev_info.fmt_cnt; ++j) {
-                    if (codec_info->dec_fmt_id[i] == 
-                        (pjmedia_format_id)dev_info.fmt[j].id)
-                    {
-                        /* Apply the matched format ID to the codec */
-                        si->codec_param->dec_fmt.id = 
-                                                codec_info->dec_fmt_id[i];
-
-                        /* Force outer loop to break */
-                        i = codec_info->dec_fmt_id_cnt;
-                        break;
+                            /* Force outer loop to break */
+                            i = codec_info->dec_fmt_id_cnt;
+                            break;
+                        }
                     }
                 }
             }
@@ -1321,25 +1335,6 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
                                           PJMEDIA_DIR_ENCODING);
         if (status != PJ_SUCCESS)
             goto on_error;
-
-        /* Schedule start stream encoding */
-        if (acc->cfg.vid_out_auto_transmit) {
-            pjmedia_stream_common *c_strm = (pjmedia_stream_common*)
-                                            call_med->strm.v.stream;
-            pj_grp_lock_add_ref(c_strm->grp_lock);
-            if (pjsua_schedule_timer2(&timer_on_start_vid_stream_encoding,
-                                      call_med->strm.v.stream,
-                                      PJSUA_VIDEO_STREAM_DELAY_START_ENCODE)
-                != PJ_SUCCESS)
-            {
-                if (PJSUA_VIDEO_STREAM_DELAY_START_ENCODE) {
-                    PJ_LOG(4,(THIS_FILE, "Failed in scheduling video stream "
-                                         "encoding start, start it now."));
-                }
-                /* Just in case there is failure in scheduling */
-                timer_on_start_vid_stream_encoding(call_med->strm.v.stream);
-            }
-        }
 
         if (call_med->prev_state == PJSUA_CALL_MEDIA_NONE)
             pjmedia_vid_stream_send_rtcp_sdes(call_med->strm.v.stream);
@@ -1447,10 +1442,49 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
             PJ_LOG(4,(THIS_FILE, "Setting up TX.."));
             pj_log_push_indent();
 
-            if (!call->local_hold && acc->cfg.vid_out_auto_transmit) {
-                status = setup_vid_capture(call_med);
-                if (status != PJ_SUCCESS)
-                    goto on_error;
+            if (acc->cfg.vid_out_auto_transmit) {
+                pj_bool_t start_enc = PJ_TRUE;
+
+                if (!call->local_hold) {
+                    status = setup_vid_capture(call_med);
+                    if (status != PJ_SUCCESS) {
+                        /* Not fatal: keep the stream up for RX and
+                         * leave TX paused. The app can retry with
+                         * PJSUA_CALL_VID_STRM_START_TRANSMIT.
+                         */
+                        PJ_PERROR(3,(THIS_FILE, status,
+                                     "Call %d media %d: failed to setup "
+                                     "video capture on dev %d, TX will "
+                                     "remain paused",
+                                     call->index, call_med->idx,
+                                     call_med->strm.v.cap_dev));
+                        status = PJ_SUCCESS;
+                        start_enc = PJ_FALSE;
+                    }
+                }
+
+                if (start_enc) {
+                    /* Schedule start stream encoding */
+                    pjmedia_stream_common *c_strm =
+                                        (pjmedia_stream_common*)
+                                        call_med->strm.v.stream;
+                    pj_grp_lock_add_ref(c_strm->grp_lock);
+                    if (pjsua_schedule_timer2(
+                            &timer_on_start_vid_stream_encoding,
+                            call_med->strm.v.stream,
+                            PJSUA_VIDEO_STREAM_DELAY_START_ENCODE)
+                        != PJ_SUCCESS)
+                    {
+                        if (PJSUA_VIDEO_STREAM_DELAY_START_ENCODE) {
+                            PJ_LOG(4,(THIS_FILE, "Failed in scheduling "
+                                             "video stream encoding "
+                                             "start, start it now."));
+                        }
+                        /* Just in case there is failure in scheduling */
+                        timer_on_start_vid_stream_encoding(
+                                                call_med->strm.v.stream);
+                    }
+                }
             }
 
             pj_log_pop_indent();
@@ -1474,7 +1508,7 @@ void pjsua_vid_stop_stream(pjsua_call_media *call_med)
     pjmedia_vid_stream_info prev_vid_si;
     unsigned num_locks = 0;
 
-    pj_assert(call_med->type == PJMEDIA_TYPE_VIDEO);
+    pj_assert(call_med->type == PJMEDIA_TYPE_VIDEO || strm);
 
     if (!strm)
         return;
@@ -2193,6 +2227,7 @@ static pj_status_t call_reoffer_sdp(pjsua_call_id call_id,
     pjsua_call *call;
     pjsip_tx_data *tdata;
     pjsip_dialog *dlg;
+    pjmedia_sdp_neg_state old_state;
     pj_status_t status;
 
     status = acquire_call("call_reoffer_sdp()", call_id, &call, &dlg);
@@ -2213,6 +2248,8 @@ static pj_status_t call_reoffer_sdp(pjsua_call_id call_id,
     }
 
     /* Create re-INVITE with new offer */
+    old_state = call->inv->neg ? pjmedia_sdp_neg_get_state(call->inv->neg) :
+                                 PJMEDIA_SDP_NEG_STATE_NULL;
     status = pjsip_inv_reinvite( call->inv, NULL, sdp, &tdata);
     if (status != PJ_SUCCESS) {
         pjsua_perror(THIS_FILE, "Unable to create re-INVITE", status);
@@ -2221,7 +2258,7 @@ static pj_status_t call_reoffer_sdp(pjsua_call_id call_id,
     }
 
     /* Send the request */
-    status = pjsip_inv_send_msg( call->inv, tdata);
+    status = pjsua_call_send_offer(call, tdata, old_state);
     if (status != PJ_SUCCESS) {
         pjsua_perror(THIS_FILE, "Unable to send re-INVITE", status);
         pjsip_dlg_dec_lock(dlg);
@@ -2234,9 +2271,27 @@ static pj_status_t call_reoffer_sdp(pjsua_call_id call_id,
 }
 
 /* Add a new video stream into a call */
+static pj_status_t add_video_media(pjsua_call *call,
+                                   pjmedia_vid_dev_index cap_dev,
+                                   pjmedia_dir dir);
+
 static pj_status_t call_add_video(pjsua_call *call,
                                   pjmedia_vid_dev_index cap_dev,
                                   pjmedia_dir dir)
+{
+    pj_status_t status;
+
+    /* The media transport waits, see call_wait_begin() */
+    pjsua_call_med_init_begin(call);
+    status = add_video_media(call, cap_dev, dir);
+    pjsua_call_med_init_end(call);
+
+    return status;
+}
+
+static pj_status_t add_video_media(pjsua_call *call,
+                                   pjmedia_vid_dev_index cap_dev,
+                                   pjmedia_dir dir)
 {
     pj_pool_t *pool = call->inv->pool_prov;
     pjsua_acc_config *acc_cfg = &pjsua_var.acc[call->acc_id].cfg;
@@ -2254,6 +2309,13 @@ static pj_status_t call_add_video(pjsua_call *call,
 
     if (pjsua_call_media_is_changing(call)) {
         PJ_LOG(1,(THIS_FILE, "Unable to add video" ERR_MEDIA_CHANGING));
+        return PJ_EINVALIDOP;
+    }
+
+    /* As for a re-INVITE, see prepare_call_offer() */
+    if (pjsua_call_offer_pending(call)) {
+        PJ_LOG(3,(THIS_FILE, "Unable to add video while another offer is "
+                             "pending"));
         return PJ_EINVALIDOP;
     }
 
@@ -2346,7 +2408,27 @@ on_error:
 /* Modify a video stream from a call, i.e: update direction,
  * remove/disable.
  */
+static pj_status_t modify_video_media(pjsua_call *call,
+                                     int med_idx,
+                                     pjmedia_dir dir,
+                                     pj_bool_t remove);
+
 static pj_status_t call_modify_video(pjsua_call *call,
+                                     int med_idx,
+                                     pjmedia_dir dir,
+                                     pj_bool_t remove)
+{
+    pj_status_t status;
+
+    /* The media transport waits, see call_wait_begin() */
+    pjsua_call_med_init_begin(call);
+    status = modify_video_media(call, med_idx, dir, remove);
+    pjsua_call_med_init_end(call);
+
+    return status;
+}
+
+static pj_status_t modify_video_media(pjsua_call *call,
                                      int med_idx,
                                      pjmedia_dir dir,
                                      pj_bool_t remove)
@@ -2358,6 +2440,13 @@ static pj_status_t call_modify_video(pjsua_call *call,
 
     if (pjsua_call_media_is_changing(call)) {
         PJ_LOG(1,(THIS_FILE, "Unable to modify video" ERR_MEDIA_CHANGING));
+        return PJ_EINVALIDOP;
+    }
+
+    /* As for a re-INVITE, see prepare_call_offer() */
+    if (pjsua_call_offer_pending(call)) {
+        PJ_LOG(3,(THIS_FILE, "Unable to modify video while another offer is "
+                             "pending"));
         return PJ_EINVALIDOP;
     }
 
@@ -2750,13 +2839,20 @@ static pj_status_t call_set_tx_video(pjsua_call *call,
         pjsua_vid_win_id wid;
         pjsua_vid_win *w;
 
-        /* Pause stream in encoding direction */
-        status = pjmedia_vid_stream_pause( call_med->strm.v.stream,
-                                           PJMEDIA_DIR_ENCODING);
-        
+        /* Pause stream in encoding direction, if any (e.g: not disabled) */
+        status = PJ_SUCCESS;
+        if (call_med->strm.v.stream) {
+            status = pjmedia_vid_stream_pause(call_med->strm.v.stream,
+                                              PJMEDIA_DIR_ENCODING);
+        }
+
         PJSUA_LOCK();
-        
-        wid = vid_preview_get_win(call_med->strm.v.cap_dev, PJ_FALSE);
+
+        /* The window may be shared with other calls or a preview, so
+         * only release it if this call still holds it, i.e: not already
+         * stopped.
+         */
+        wid = call_med->strm.v.cap_win_id;
         if (wid != PJSUA_INVALID_ID) {
             w = &pjsua_var.win[wid];
 
@@ -2769,7 +2865,7 @@ static pj_status_t call_set_tx_video(pjsua_call *call,
                                       call_med->strm.v.strm_enc_slot);
 
             /* Decrement ref count of the video window */
-            dec_vid_win(call_med->strm.v.cap_win_id);
+            dec_vid_win(wid);
             call_med->strm.v.cap_win_id = PJSUA_INVALID_ID;
         }
         
@@ -2833,6 +2929,13 @@ PJ_DEF(pj_status_t) pjsua_call_set_vid_strm (
     status = acquire_call("pjsua_call_set_vid_strm()", call_id, &call, &dlg);
     if (status != PJ_SUCCESS)
         goto on_return;
+
+    if (pjsua_call_media_is_app_managed(call)) {
+        PJ_LOG(3,(THIS_FILE, "Can not change video stream on "
+                  "app-managed call %d", call_id));
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
 
     if (call->hanging_up) {
         PJ_LOG(3,(THIS_FILE,

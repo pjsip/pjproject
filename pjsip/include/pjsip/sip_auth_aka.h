@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -96,9 +96,10 @@ PJ_BEGIN_DECL
  * in this field to use PJSIP's implementation, but it's free to provide
  * it's own function.
  *
- * - Optionally application may set \a ext.aka.op and \a ext.aka.amf in the
- * credential to specify AKA Operator variant key and AKA Authentication 
- * Management Field information.
+ * - Optionally application may set \a ext.aka.op in the credential to
+ * specify AKA Operator variant key. The \a ext.aka.amf field is not
+ * used by pjsip_auth_create_aka_response(): the AMF used to verify
+ * the challenge MAC is taken from AUTN in the challenge (TS 33.102).
  */
 
 /**

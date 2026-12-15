@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -36,7 +36,6 @@ static pj_status_t multi_listener_test(pjsip_tpfactory *factory[],
 {
     pj_status_t status;
     unsigned i = 0;
-    pj_str_t s;
     pjsip_transport *tcp;
     pjsip_tpfactory *tpfactory = NULL;
     pj_sockaddr_in rem_addr;
@@ -114,7 +113,11 @@ static pj_status_t multi_listener_test(pjsip_tpfactory *factory[],
     pj_bzero(&tp_sel, sizeof(tp_sel));
     tp_sel.type = PJSIP_TPSELECTOR_LISTENER;
     tp_sel.u.listener = factory[num_factory/2];
-    pj_sockaddr_in_init(&rem_addr, pj_cstr(&s, "1.1.1.1"), 80);
+    /* Connect to another listener of ours rather than to an outside
+     * address: a loopback-only host refuses the latter at once.
+     */
+    pj_sockaddr_in_init(&rem_addr, &factory[1]->addr_name.host,
+                        (pj_uint16_t)factory[1]->addr_name.port);
     status = pjsip_endpt_acquire_transport(endpt, PJSIP_TRANSPORT_TCP,
                                            &rem_addr, sizeof(rem_addr),
                                            &tp_sel, &tcp);
@@ -219,9 +222,10 @@ static int restart_failure_test(void)
         goto on_return;
     }
 
+    pjsip_transport_shutdown(tcp);
     pjsip_transport_dec_ref(tcp);
-    pjsip_transport_destroy(tcp);
     tcp = NULL;
+    flush_events(500);
 
     /* A second restart, with the port still occupied, must fail too.
      *
@@ -273,6 +277,67 @@ on_return:
     return ret;
 }
 
+/*
+ * A transport created by a listener keeps the listener's published address
+ * after the listener is destroyed, and no longer refers to the listener.
+ */
+static int listener_destroy_local_name_test(void)
+{
+    pjsip_tpfactory *tpfactory = NULL;
+    pjsip_transport *tcp = NULL;
+    pjsip_host_port a_name;
+    pj_sockaddr_in rem_addr;
+    pj_str_t localhost = pj_str("127.0.0.1");
+    pjsip_tpselector tp_sel;
+    pj_status_t status;
+    int ret = 0;
+
+    pj_bzero(&a_name, sizeof(a_name));
+    a_name.host = localhost;
+
+    status = pjsip_tcp_transport_start2(endpt, NULL, &a_name, 1, &tpfactory);
+    if (status != PJ_SUCCESS) {
+        app_perror("   Error: unable to start TCP transport", status);
+        return -120;
+    }
+
+    pj_bzero(&tp_sel, sizeof(tp_sel));
+    tp_sel.type = PJSIP_TPSELECTOR_LISTENER;
+    tp_sel.u.listener = tpfactory;
+    pj_sockaddr_in_init(&rem_addr, &localhost,
+                        (pj_uint16_t)tpfactory->addr_name.port);
+    status = pjsip_endpt_acquire_transport(endpt, PJSIP_TRANSPORT_TCP,
+                                           &rem_addr, sizeof(rem_addr),
+                                           &tp_sel, &tcp);
+    if (status != PJ_SUCCESS || tcp == NULL) {
+        app_perror("   Error: unable to acquire TCP transport", status);
+        (*tpfactory->destroy)(tpfactory);
+        return -121;
+    }
+
+    if (tcp->local_name.host.ptr == tpfactory->addr_name.host.ptr)
+        ret = -122;
+
+    (*tpfactory->destroy)(tpfactory);
+    flush_events(500);
+
+    if (ret == 0 && pj_strcmp(&tcp->local_name.host, &localhost) != 0)
+        ret = -123;
+    if (ret == 0 && tcp->factory != NULL)
+        ret = -124;
+
+    /* Once released, another thread may destroy it */
+    pjsip_transport_shutdown(tcp);
+    pjsip_transport_dec_ref(tcp);
+    flush_events(500);
+    return ret;
+}
+
+static void tp_destroyed(void *arg)
+{
+    pj_atomic_inc((pj_atomic_t*)arg);
+}
+
 int transport_tcp_test(void)
 {
     enum { SEND_RECV_LOOP = 8 };
@@ -289,8 +354,14 @@ int transport_tcp_test(void)
     unsigned i;
     unsigned num_listener = NUM_LISTENER;
     unsigned num_tp = NUM_TP;
+    pj_pool_t *pool;
+    pj_atomic_t *destroyed;
 
     status = restart_failure_test();
+    if (status != 0)
+        return status;
+
+    status = listener_destroy_local_name_test();
     if (status != 0)
         return status;
 
@@ -359,14 +430,16 @@ int transport_tcp_test(void)
             return -80;
     }
 
-    for (i = 0; i < num_tp; ++i) {
-        /* Destroy this transport. */
-        pjsip_transport_dec_ref(tcp[i]);
+    pool = pjsip_endpt_create_pool(endpt, "tcptest", 128, 128);
+    if (!pool || pj_atomic_create(pool, 0, &destroyed) != PJ_SUCCESS)
+        return -85;
 
-        /* Force destroy this transport. */
-        status = pjsip_transport_destroy(tcp[i]);
-        if (status != PJ_SUCCESS)
-            return -90;
+    for (i = 0; i < num_tp; ++i) {
+        pj_grp_lock_add_handler(tcp[i]->grp_lock, pool, destroyed,
+                                &tp_destroyed);
+        /* Once released, another thread may destroy it */
+        pjsip_transport_shutdown(tcp[i]);
+        pjsip_transport_dec_ref(tcp[i]);
     }
 
     for (i = 0; i < num_listener; ++i) {
@@ -380,6 +453,19 @@ int transport_tcp_test(void)
     /* Flush events. */
     PJ_LOG(3,(THIS_FILE, "   Flushing events, 1 second..."));
     flush_events(1000);
+
+    /* Every released transport must be destroyed */
+    for (i = 0; i < 50 && pj_atomic_get(destroyed) != (pj_atomic_value_t)num_tp;
+         ++i)
+    {
+        flush_events(100);
+    }
+    /* On failure the pool is kept, a late destroy may still use it */
+    if (pj_atomic_get(destroyed) != (pj_atomic_value_t)num_tp)
+        return -90;
+
+    pj_atomic_destroy(destroyed);
+    pj_pool_release(pool);
 
     /* Done */
     return 0;
@@ -445,9 +531,11 @@ static pj_ssize_t ka_recv_timeout(pj_sock_t sock, void *buf,
  *     packet rather than a keep-alive ping - is NOT answered.
  *  3. After the non-ping data, a genuine ping is still answered, i.e. the
  *     stream was not left in a bad state.
- *  4. A ping fragmented across TCP reads ("\r\n"+"\r\n", and "\r"+"\n\r\n")
- *     is reassembled and answered exactly once, with no pong for the
- *     incomplete leading fragment.
+ *  4. An incomplete ping is never answered and never retained: a bare CRLF
+ *     is also the "pong" a peer sends in reply to a ping of ours, so a run of
+ *     them must not coalesce into a ping that nobody sent.
+ *  5. A genuine ping after such a run is still answered, i.e. no residue was
+ *     left behind.
  */
 int transport_tcp_keep_alive_test(void)
 {
@@ -462,9 +550,14 @@ int transport_tcp_keep_alive_test(void)
      * ignored by the keep-alive responder.
      */
     const char not_ping[] = { 'X', '\r', '\n', '\r', '\n' };
+    /* What a peer sends back in reply to a ping of ours. Note that it is
+     * also the first two bytes of a ping.
+     */
+    const char pong[] = { '\r', '\n' };
     char buf[8];
     pj_ssize_t len;
     pj_status_t status;
+    int i;
     int ret = 0;
 
     PJ_LOG(3,(THIS_FILE, "  testing TCP CRLF keep-alive response"));
@@ -548,62 +641,75 @@ int transport_tcp_keep_alive_test(void)
         goto on_return;
     }
 
-    /* Phase 4-5: a ping fragmented across two reads ("\r\n" then "\r\n")
-     * must be reassembled and answered once. The first fragment on its own
-     * must not draw a pong, and must not be dropped either.
+    /* Phase 4: a bare CRLF is the first half of a ping, but it is also the
+     * complete "pong" that a peer sends in reply to a ping of ours. The two
+     * are indistinguishable by content, so an incomplete ping is dropped
+     * rather than retained for reassembly: a retained one would join with the
+     * next pong into a ping the peer never sent, and we would answer that
+     * phantom ping with an unsolicited CRLF - which a server waiting for a
+     * complete message eventually gives up on, closing the connection.
+     *
+     * Send a run of bare CRLFs, as a peer answering a series of our pings
+     * does, and require silence throughout.
      */
-    status = ka_send_raw(sock, ping, 2);                /* "\r\n" */
-    if (status != PJ_SUCCESS) {
-        app_perror("   Error: unable to send ping fragment", status);
-        ret = -250;
-        goto on_return;
-    }
-    len = ka_recv_timeout(sock, buf, sizeof(buf), NO_PONG_WAIT_MSEC);
-    if (len != 0) {
-        PJ_LOG(3,(THIS_FILE, "   Error: got %d byte(s) for a partial ping "
-                             "fragment (expected none)", (int)len));
-        ret = -251;
-        goto on_return;
-    }
-    status = ka_send_raw(sock, ping + 2, 2);            /* completing "\r\n" */
-    if (status != PJ_SUCCESS) {
-        app_perror("   Error: unable to send ping fragment", status);
-        ret = -252;
-        goto on_return;
-    }
-    len = ka_recv_timeout(sock, buf, sizeof(buf), PONG_WAIT_MSEC);
-    if (len != 2 || buf[0] != '\r' || buf[1] != '\n') {
-        PJ_LOG(3,(THIS_FILE, "   Error: expected a CRLF pong for a reassembled "
-                             "fragmented ping, got %d byte(s)", (int)len));
-        ret = -253;
-        goto on_return;
+    for (i = 0; i < 4; ++i) {
+        status = ka_send_raw(sock, pong, sizeof(pong));
+        if (status != PJ_SUCCESS) {
+            app_perror("   Error: unable to send bare CRLF", status);
+            ret = -250;
+            goto on_return;
+        }
+        len = ka_recv_timeout(sock, buf, sizeof(buf), NO_PONG_WAIT_MSEC);
+        if (len != 0) {
+            PJ_LOG(3,(THIS_FILE, "   Error: got %d byte(s) for bare CRLF #%d "
+                                 "(expected none)", (int)len, i+1));
+            ret = -251;
+            goto on_return;
+        }
     }
 
-    /* Phase 6-7: fragmentation on an odd boundary ("\r" then "\n\r\n"). */
+    /* Fragmentation on an odd boundary is dropped the same way. */
     status = ka_send_raw(sock, ping, 1);                /* "\r" */
     if (status != PJ_SUCCESS) {
         app_perror("   Error: unable to send ping fragment", status);
         ret = -260;
         goto on_return;
     }
-    len = ka_recv_timeout(sock, buf, sizeof(buf), NO_PONG_WAIT_MSEC);
-    if (len != 0) {
-        PJ_LOG(3,(THIS_FILE, "   Error: got %d byte(s) for a 1-byte ping "
-                             "fragment (expected none)", (int)len));
-        ret = -261;
-        goto on_return;
-    }
     status = ka_send_raw(sock, ping + 1, 3);            /* "\n\r\n" */
     if (status != PJ_SUCCESS) {
         app_perror("   Error: unable to send ping fragment", status);
+        ret = -261;
+        goto on_return;
+    }
+    len = ka_recv_timeout(sock, buf, sizeof(buf), NO_PONG_WAIT_MSEC);
+    if (len != 0) {
+        PJ_LOG(3,(THIS_FILE, "   Error: got %d byte(s) for a ping fragmented "
+                             "on an odd boundary (expected none)", (int)len));
         ret = -262;
+        goto on_return;
+    }
+
+    /* Phase 5: none of the above left a residue - a genuine ping is still
+     * answered, exactly once.
+     */
+    status = ka_send_raw(sock, ping, sizeof(ping));
+    if (status != PJ_SUCCESS) {
+        app_perror("   Error: unable to send keep-alive ping", status);
+        ret = -270;
         goto on_return;
     }
     len = ka_recv_timeout(sock, buf, sizeof(buf), PONG_WAIT_MSEC);
     if (len != 2 || buf[0] != '\r' || buf[1] != '\n') {
-        PJ_LOG(3,(THIS_FILE, "   Error: expected a CRLF pong for an odd-boundary "
-                             "fragmented ping, got %d byte(s)", (int)len));
-        ret = -263;
+        PJ_LOG(3,(THIS_FILE, "   Error: expected a CRLF pong after incomplete "
+                             "pings, got %d byte(s)", (int)len));
+        ret = -271;
+        goto on_return;
+    }
+    len = ka_recv_timeout(sock, buf, sizeof(buf), NO_PONG_WAIT_MSEC);
+    if (len != 0) {
+        PJ_LOG(3,(THIS_FILE, "   Error: got %d extra byte(s) after the pong "
+                             "(expected none)", (int)len));
+        ret = -272;
         goto on_return;
     }
 
@@ -638,7 +744,17 @@ on_return:
  *
  * The request is written straight to a socket rather than sent through PJSIP,
  * because a pjsip_tx_data buffer is itself capped at PJSIP_MAX_PKT_LEN.
+ *
+ * The drop data callback must only be given the bytes that were received.
  */
+static pj_size_t rx_overflow_drop_len;
+
+static void rx_overflow_on_drop(pjsip_tp_dropped_data *data)
+{
+    if (data->status == PJSIP_ERXOVERFLOW && data->len > rx_overflow_drop_len)
+        rx_overflow_drop_len = data->len;
+}
+
 static int rx_overflow_test(const char *last_hdr_eol, const char *branch)
 {
     enum { TIMEOUT_MSEC = 10000, CHUNK = 1024 };
@@ -721,6 +837,10 @@ static int rx_overflow_test(const char *last_hdr_eol, const char *branch)
     pj_memset(req + len, 'x', body_len);
     req_len = (pj_size_t)len + body_len;
 
+    rx_overflow_drop_len = 0;
+    pjsip_tpmgr_set_drop_data_cb(pjsip_endpt_get_tpmgr(endpt),
+                                 &rx_overflow_on_drop);
+
     /* Nothing else polls the endpoint from this thread, so let it drain the
      * connection between chunks instead of filling the socket buffer.
      */
@@ -789,7 +909,19 @@ static int rx_overflow_test(const char *last_hdr_eol, const char *branch)
         goto on_return;
     }
 
+    if (rx_overflow_drop_len == 0 ||
+        rx_overflow_drop_len > PJSIP_MAX_PKT_LEN)
+    {
+        PJ_LOG(3,(THIS_FILE, "   error: dropped data length %u, expected "
+                             "1..%u (the receive buffer)",
+                  (unsigned)rx_overflow_drop_len, (unsigned)PJSIP_MAX_PKT_LEN));
+        rc = -550;
+        goto on_return;
+    }
+
 on_return:
+    pjsip_tpmgr_set_drop_data_cb(pjsip_endpt_get_tpmgr(endpt), NULL);
+
     if (sock != PJ_INVALID_SOCKET)
         pj_sock_close(sock);
 

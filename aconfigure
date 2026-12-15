@@ -822,6 +822,7 @@ SHELL'
 ac_subst_files=''
 ac_user_opts='
 enable_option_checking
+enable_threads
 enable_libuuid
 enable_floating_point
 enable_kqueue
@@ -873,6 +874,7 @@ with_ssl
 with_gnutls
 with_mbedtls
 enable_darwin_ssl
+enable_apple_ssl
 enable_ssl
 with_opencore_amrnb
 with_opencore_amr
@@ -1525,6 +1527,7 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
+  --disable-threads       Disable threading support
   --disable-libuuid       Exclude libuuid(default: autodetect)
   --disable-floating-point
                           Disable floating point where possible
@@ -1562,7 +1565,10 @@ Optional Features:
                           --with-ipp-samples options
   --disable-android-mediacodec
                           Exclude Android MediaCodec (default: autodetect)
-  --disable-darwin-ssl    Exclude Darwin SSL (default: autodetect)
+  --enable-darwin-ssl     Use the Darwin SSL backend (Secure Transport,
+                          deprecated by Apple) on macOS/iOS (default: no)
+  --enable-apple-ssl      Use the Apple SSL backend (Network framework) on
+                          macOS/iOS. Requires the select ioqueue (default: no)
   --disable-ssl           Exclude SSL support the build (default: autodetect)
   --disable-opencore-amr  Exclude OpenCORE AMR support from the build
                           (default: autodetect)
@@ -1630,7 +1636,7 @@ Optional Packages:
                           GnuTLS. To skip OpenSSL finding, use --with-gnutls
                           option instead.
   --with-gnutls=DIR       Specify alternate GnuTLS prefix
-  --with-mbedtls=DIR      Specify alternate MbedTLS prefix
+  --with-mbedtls=DIR      Use MbedTLS installed in DIR
   --with-opencore-amrnb=DIR
                           This option is obsolete and replaced by
                           --with-opencore-amr=DIR
@@ -4948,6 +4954,7 @@ if test "$CC_DEF" = ""; then CC_DEF="-D"; fi
 if test "$CC_OPTIMIZE" = ""; then CC_OPTIMIZE="-O2"; fi
 
 if test "$CC_CFLAGS" = ""; then CC_CFLAGS="-Wall"; fi
+
 if test "$CC_DEPFLAGS" = ""; then
     if test "$GCC" = "yes"; then CC_DEPFLAGS="-MMD -MP"; fi
 fi
@@ -4991,6 +4998,27 @@ else
     ac_cross_compile=${host_orig}-
 fi
 
+# Check whether --enable-threads was given.
+if test ${enable_threads+y}
+then :
+  enableval=$enable_threads;
+        if test "$enable_threads" = "no"; then
+            ac_no_threads=1
+            CFLAGS="$CFLAGS -DPJ_HAS_THREADS=0"
+            ac_cflags="$ac_cflags -DPJ_HAS_THREADS=0"
+            { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if threading is disabled...yes" >&5
+printf "%s\n" "Checking if threading is disabled...yes" >&6; }
+        fi
+
+else case e in #(
+  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if threading is disabled...no" >&5
+printf "%s\n" "Checking if threading is disabled...no" >&6; }
+ ;;
+esac
+fi
+
+
+if test "$ac_no_threads" != "1"; then
 
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for pthread_create in -lpthread" >&5
 printf %s "checking for pthread_create in -lpthread... " >&6; }
@@ -5043,6 +5071,7 @@ then :
 
 fi
 
+fi
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for puts in -lwsock32" >&5
 printf %s "checking for puts in -lwsock32... " >&6; }
 if test ${ac_cv_lib_wsock32_puts+y}
@@ -5655,15 +5684,12 @@ int t[sizeof(void *) == 8 ? 1 : -1]; (void)t;
 _ACEOF
 if ac_fn_c_try_compile "$LINENO"
 then :
-
-printf "%s\n" "#define PJ_POOL_ALIGNMENT 8" >>confdefs.h
+  printf "%s\n" "#define PJ_POOL_ALIGNMENT 8" >>confdefs.h
 
      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: 8 bytes" >&5
 printf "%s\n" "8 bytes" >&6; }
-
 else case e in #(
-  e)
-printf "%s\n" "#define PJ_POOL_ALIGNMENT 4" >>confdefs.h
+  e) printf "%s\n" "#define PJ_POOL_ALIGNMENT 4" >>confdefs.h
 
      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: 4 bytes" >&5
 printf "%s\n" "4 bytes" >&6; } ;;
@@ -5966,6 +5992,57 @@ case $target in
 
         printf "%s\n" "#define WIN32_LEAN_AND_MEAN 1" >>confdefs.h
 
+                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for puts in -lbcrypt" >&5
+printf %s "checking for puts in -lbcrypt... " >&6; }
+if test ${ac_cv_lib_bcrypt_puts+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) ac_check_lib_save_LIBS=$LIBS
+LIBS="-lbcrypt  $LIBS"
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+/* Override any GCC internal prototype to avoid an error.
+   Use char because int might match the return type of a GCC
+   builtin and then its argument prototype would still apply.
+   The 'extern "C"' is for builds by C++ compilers;
+   although this is not generally supported in C code supporting it here
+   has little cost and some practical benefit (sr 110532).  */
+#ifdef __cplusplus
+extern "C"
+#endif
+char puts (void);
+int
+main (void)
+{
+return puts ();
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_cv_lib_bcrypt_puts=yes
+else case e in #(
+  e) ac_cv_lib_bcrypt_puts=no ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+LIBS=$ac_check_lib_save_LIBS ;;
+esac
+fi
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_bcrypt_puts" >&5
+printf "%s\n" "$ac_cv_lib_bcrypt_puts" >&6; }
+if test "x$ac_cv_lib_bcrypt_puts" = xyes
+then :
+  printf "%s\n" "#define HAVE_LIBBCRYPT 1" >>confdefs.h
+
+  LIBS="-lbcrypt $LIBS"
+
+fi
+
         case $target in
             *_64-w64-mingw* )
             printf "%s\n" "#define PJ_WIN64 1" >>confdefs.h
@@ -6204,6 +6281,13 @@ then :
 
 fi
 
+ac_fn_c_check_header_compile "$LINENO" "strings.h" "ac_cv_header_strings_h" "$ac_includes_default"
+if test "x$ac_cv_header_strings_h" = xyes
+then :
+  printf "%s\n" "#define PJ_HAS_STRINGS_H 1" >>confdefs.h
+
+fi
+
 ac_fn_c_check_header_compile "$LINENO" "inttypes.h" "ac_cv_header_inttypes_h" "$ac_includes_default"
 if test "x$ac_cv_header_inttypes_h" = xyes
 then :
@@ -6374,6 +6458,62 @@ then :
 
 fi
 
+
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for getrandom()" >&5
+printf %s "checking for getrandom()... " >&6; }
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <sys/random.h>
+int
+main (void)
+{
+char b[4];
+                                  return (int)getrandom(b, sizeof(b), 0);
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  printf "%s\n" "#define PJ_HAS_GETRANDOM 1" >>confdefs.h
+
+                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+else case e in #(
+  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; } ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for arc4random_buf()" >&5
+printf %s "checking for arc4random_buf()... " >&6; }
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <stdlib.h>
+int
+main (void)
+{
+char b[4];
+                                  arc4random_buf(b, sizeof(b));
+                                  return b[0];
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  printf "%s\n" "#define PJ_HAS_ARC4RANDOM_BUF 1" >>confdefs.h
+
+                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+else case e in #(
+  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; } ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
 
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Setting PJ_OS_NAME to $target" >&5
 printf "%s\n" "Setting PJ_OS_NAME to $target" >&6; }
@@ -9715,7 +9855,9 @@ fi
 # Check whether --with-mbedtls was given.
 if test ${with_mbedtls+y}
 then :
-  withval=$with_mbedtls;
+  withval=$with_mbedtls; if test "x$withval" = "xyes"; then
+         as_fn_error $? "--with-mbedtls requires the MbedTLS directory" "$LINENO" 5
+     fi
 else case e in #(
   e) with_mbedtls=no
  ;;
@@ -9738,81 +9880,136 @@ ac_ssl_has_aes_gcm=0
 if test ${enable_darwin_ssl+y}
 then :
   enableval=$enable_darwin_ssl;
-        if test "$enable_darwin_ssl" = "no"; then
-            { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL support is disabled... yes" >&5
-printf "%s\n" "Checking if Darwin SSL support is disabled... yes" >&6; }
-        fi
-
 else case e in #(
-  e)
-        case $target in
-            *darwin*)
-              if test "x$ac_ssl_disabled_by_user" = "xno"; then
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... skipped (--disable-ssl)" >&5
-printf "%s\n" "Checking if Darwin SSL is available... skipped (--disable-ssl)" >&6; }
-              elif test "x$with_gnutls" != "xno" -a "x$with_gnutls" != "x"; then
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... skipped (--with-gnutls)" >&5
-printf "%s\n" "Checking if Darwin SSL is available... skipped (--with-gnutls)" >&6; }
-              elif test "x$with_mbedtls" != "xno" -a "x$with_mbedtls" != "x"; then
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... skipped (--with-mbedtls)" >&5
-printf "%s\n" "Checking if Darwin SSL is available... skipped (--with-mbedtls)" >&6; }
-              else
-                SAVED_CFLAGS="$CFLAGS"
-                CFLAGS="-Werror"
-                SAVED_LIBS="$LIBS"
-
-                LIBS="-framework Security"
-                cat confdefs.h - <<_ACEOF >conftest.$ac_ext
-/* end confdefs.h.  */
-
-
-                            #include <Security/SecureTransport.h>
-int
-main (void)
-{
-if (__builtin_available(macOS 10.12, iOS 10.0, *)) {
-                                SSLContextRef ssl_ctx = NULL;
-                                SSLReHandshake(ssl_ctx);
-                            }
-  ;
-  return 0;
-}
-
-_ACEOF
-if ac_fn_c_try_compile "$LINENO"
-then :
-  ac_ssl_backend=darwin
-fi
-rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
-
-                CFLAGS="$SAVED_CFLAGS"
-                LIBS="$SAVED_LIBS"
-                    if test "x$ac_ssl_backend" = "xdarwin"; then
-                    printf "%s\n" "#define PJ_HAS_SSL_SOCK 1" >>confdefs.h
-
-                    printf "%s\n" "#define PJ_SSL_SOCK_IMP PJ_SSL_SOCK_IMP_DARWIN" >>confdefs.h
-
-                    LIBS="$LIBS -framework Security"
-                    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... yes" >&5
-printf "%s\n" "Checking if Darwin SSL is available... yes" >&6; }
-                    else
-                        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if Darwin SSL is available... no" >&5
-printf "%s\n" "Checking if Darwin SSL is available... no" >&6; }
-                fi
-              fi
-            ;;
-        esac
-
+  e) enable_darwin_ssl=no
  ;;
 esac
 fi
 
 
+# Check whether --enable-apple-ssl was given.
+if test ${enable_apple_ssl+y}
+then :
+  enableval=$enable_apple_ssl;
+else case e in #(
+  e) enable_apple_ssl=no
+ ;;
+esac
+fi
+
+
+ac_apple_ssl=
+if test "x$enable_darwin_ssl" != "xno"; then
+    ac_apple_ssl=darwin
+fi
+if test "x$enable_apple_ssl" != "xno"; then
+    if test "x$ac_apple_ssl" != "x"; then
+        as_fn_error $? "--enable-darwin-ssl and --enable-apple-ssl cannot be used together" "$LINENO" 5
+    fi
+    ac_apple_ssl=apple
+fi
+
+if test "x$ac_apple_ssl" != "x"; then
+    case $target in
+        *darwin*)
+        ;;
+        *)
+            as_fn_error $? "--enable-$ac_apple_ssl-ssl requires a macOS or iOS target" "$LINENO" 5
+        ;;
+    esac
+    if test "x$ac_ssl_disabled_by_user" = "xno"; then
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl cannot be used with --disable-ssl" "$LINENO" 5
+    fi
+    if test "x$with_gnutls" != "xno"; then
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl cannot be used with --with-gnutls" "$LINENO" 5
+    fi
+    if test "x$with_mbedtls" != "xno"; then
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl cannot be used with --with-mbedtls" "$LINENO" 5
+    fi
+    if test "$ac_apple_ssl" = "apple" -a "x$enable_kqueue" = "xyes"; then
+        as_fn_error $? "--enable-apple-ssl cannot be used with --enable-kqueue: only the select ioqueue polls the Network framework events" "$LINENO" 5
+    fi
+
+    SAVED_CFLAGS="$CFLAGS"
+    SAVED_LIBS="$LIBS"
+    CFLAGS="$CFLAGS -Wno-deprecated-declarations"
+    if test "$ac_apple_ssl" = "darwin"; then
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for the Darwin SSL backend (Secure Transport)" >&5
+printf %s "checking for the Darwin SSL backend (Secure Transport)... " >&6; }
+        ac_apple_ssl_libs="-framework Security"
+        LIBS="$LIBS $ac_apple_ssl_libs"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <Security/SecureTransport.h>
+int
+main (void)
+{
+SSLContextRef ctx = SSLCreateContext(NULL, kSSLClientSide,
+                                                       kSSLStreamType);
+                  (void)ctx;
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_ssl_backend=darwin
+
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+    else
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for the Apple SSL backend (Network framework)" >&5
+printf %s "checking for the Apple SSL backend (Network framework)... " >&6; }
+        ac_apple_ssl_libs="-framework Network -framework Security -framework Foundation"
+        LIBS="$LIBS $ac_apple_ssl_libs"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <Network/Network.h>
+int
+main (void)
+{
+nw_protocol_options_t opt = nw_tls_create_options();
+                  (void)opt;
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  ac_ssl_backend=apple
+
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+    fi
+    CFLAGS="$SAVED_CFLAGS"
+    LIBS="$SAVED_LIBS"
+
+    if test "x$ac_ssl_backend" = "x"; then
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+        as_fn_error $? "--enable-$ac_apple_ssl-ssl was given, but the backend's framework could not be linked; see config.log" "$LINENO" 5
+    fi
+    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+    printf "%s\n" "#define PJ_HAS_SSL_SOCK 1" >>confdefs.h
+
+    if test "$ac_ssl_backend" = "darwin"; then
+        printf "%s\n" "#define PJ_SSL_SOCK_IMP PJ_SSL_SOCK_IMP_DARWIN" >>confdefs.h
+
+    else
+        printf "%s\n" "#define PJ_SSL_SOCK_IMP PJ_SSL_SOCK_IMP_APPLE" >>confdefs.h
+
+    fi
+    LIBS="$LIBS $ac_apple_ssl_libs"
+fi
+
 # Check whether --enable-ssl was given.
 if test ${enable_ssl+y}
 then :
   enableval=$enable_ssl;
-        if test "$enable_ssl" = "no"; then
+        if test "$enable_ssl" = "no" -a "x$ac_ssl_backend" = "x"; then
             ac_no_ssl=1
             { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Checking if SSL support is disabled... yes" >&5
 printf "%s\n" "Checking if SSL support is disabled... yes" >&6; }
@@ -10098,7 +10295,9 @@ printf "%s\n" "** OpenSSL libraries not found **" >&6; }
             fi
         fi
 
-        if test "x$ac_ssl_backend" = "x"; then
+        if test "x$ac_ssl_backend" = "x" && \
+           { test "x$with_mbedtls" = "xno" || test "x$with_gnutls" != "xno"; }
+        then
             if test "x$with_gnutls" != "xno" -a "x$with_gnutls" != "x"; then
                 CFLAGS="$CFLAGS -I$with_gnutls/include"
                 LDFLAGS="$LDFLAGS -L$with_gnutls/lib"
@@ -10192,10 +10391,12 @@ printf "%s\n" "** No GnuTLS libraries found, disabling SSL support **" >&6; }
 
         fi
 
-        if test "x$ac_ssl_backend" = "x"; then
+        if test "x$ac_ssl_backend" = "x" && \
+           { test "x$with_gnutls" = "xno" || test "x$with_mbedtls" != "xno"; }
+        then
+                                                mbedtls_pkg_config="$PKG_CONFIG"
             if test "x$with_mbedtls" != "xno" -a "x$with_mbedtls" != "x"; then
-                CFLAGS="$CFLAGS -I$with_mbedtls/include"
-                LDFLAGS="$LDFLAGS -L$with_mbedtls/lib"
+                mbedtls_pkg_config="env PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=$with_mbedtls/lib/pkgconfig:$with_mbedtls/lib64/pkgconfig $PKG_CONFIG"
                 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Using MbedTLS prefix... $with_mbedtls" >&5
 printf "%s\n" "Using MbedTLS prefix... $with_mbedtls" >&6; }
             fi
@@ -10204,6 +10405,23 @@ printf "%s\n" "Using MbedTLS prefix... $with_mbedtls" >&6; }
 printf "%s\n" "checking for MbedTLS installations.." >&6; }
 
 
+
+                                    if test "$PKG_CONFIG" != "none" && $mbedtls_pkg_config --exists mbedtls mbedx509 mbedcrypto; then
+                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: Using MbedTLS from pkg-config" >&5
+printf "%s\n" "Using MbedTLS from pkg-config" >&6; }
+                CFLAGS="$CFLAGS `$mbedtls_pkg_config --cflags mbedtls mbedx509 mbedcrypto`"
+                mbedtls_libs="`$mbedtls_pkg_config --libs mbedtls mbedx509 mbedcrypto`"
+            else
+                if test "x$with_mbedtls" != "xno" -a "x$with_mbedtls" != "x"; then
+                    CFLAGS="$CFLAGS -I$with_mbedtls/include"
+                    LDFLAGS="$LDFLAGS -L$with_mbedtls/lib"
+                    if test -d "$with_mbedtls/lib64"; then
+                        LDFLAGS="$LDFLAGS -L$with_mbedtls/lib64"
+                    fi
+                fi
+                mbedtls_libs="-lmbedtls -lmbedx509 -lmbedcrypto"
+            fi
+
             ac_fn_c_check_header_compile "$LINENO" "mbedtls/version.h" "ac_cv_header_mbedtls_version_h" "$ac_includes_default"
 if test "x$ac_cv_header_mbedtls_version_h" = xyes
 then :
@@ -10211,20 +10429,11 @@ then :
 fi
 
 
-            if test "$PKG_CONFIG" != "none"; then
-                if $PKG_CONFIG --exists mbedtls mbedcrypto mbedx509; then
-                    LIBS="$LIBS `$PKG_CONFIG --libs mbedtls mbedcrypto mbedx509`"
-                    libmbedtls_present=1
-                else
-                    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for mbedtls_version_get_number in -lmbedtls" >&5
-printf %s "checking for mbedtls_version_get_number in -lmbedtls... " >&6; }
-if test ${ac_cv_lib_mbedtls_mbedtls_version_get_number+y}
-then :
-  printf %s "(cached) " >&6
-else case e in #(
-  e) ac_check_lib_save_LIBS=$LIBS
-LIBS="-lmbedtls  $LIBS"
-cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+            mbedtls_saved_libs="$LIBS"
+            LIBS="$LIBS $mbedtls_libs"
+            { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for mbedtls_version_get_number in $mbedtls_libs" >&5
+printf %s "checking for mbedtls_version_get_number in $mbedtls_libs... " >&6; }
+            cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 /* end confdefs.h.  */
 
 /* Override any GCC internal prototype to avoid an error.
@@ -10247,29 +10456,17 @@ return mbedtls_version_get_number ();
 _ACEOF
 if ac_fn_c_try_link "$LINENO"
 then :
-  ac_cv_lib_mbedtls_mbedtls_version_get_number=yes
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+                            libmbedtls_present=1
 else case e in #(
-  e) ac_cv_lib_mbedtls_mbedtls_version_get_number=no ;;
+  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+                            LIBS="$mbedtls_saved_libs" ;;
 esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam \
     conftest$ac_exeext conftest.$ac_ext
-LIBS=$ac_check_lib_save_LIBS ;;
-esac
-fi
-{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_mbedtls_mbedtls_version_get_number" >&5
-printf "%s\n" "$ac_cv_lib_mbedtls_mbedtls_version_get_number" >&6; }
-if test "x$ac_cv_lib_mbedtls_mbedtls_version_get_number" = xyes
-then :
-
-                        libmbedtls_present=1 && LIBS="$LIBS -lmbedtls"
-fi
-
-                fi
-            else
-                { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: *** Warning: neither pkg-config nor python is available, disabling mbedtls. ***" >&5
-printf "%s\n" "*** Warning: neither pkg-config nor python is available, disabling mbedtls. ***" >&6; }
-            fi
 
             if test "x$mbedtls_h_present" = "x1" -a "x$libmbedtls_present" = "x1"; then
                 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: MbedTLS library found, SSL support enabled" >&5
@@ -10290,6 +10487,15 @@ printf "%s\n" "** No MbedTLS libraries found, disabling SSL support **" >&6; }
 esac
 fi
 
+
+if test "x$ac_ssl_backend" = "x" -a "x$ac_ssl_disabled_by_user" != "xno"; then
+    case $target in
+        *darwin*)
+            { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: ** No SSL backend found. For native TLS on macOS/iOS, use --enable-apple-ssl or --enable-darwin-ssl **" >&5
+printf "%s\n" "** No SSL backend found. For native TLS on macOS/iOS, use --enable-apple-ssl or --enable-darwin-ssl **" >&6; }
+        ;;
+    esac
+fi
 
 
 # Check whether --with-opencore-amrnb was given.
@@ -10738,9 +10944,9 @@ then :
   opus_h_present=1
 fi
 
-        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for opus_repacketizer_get_size in -lopus" >&5
-printf %s "checking for opus_repacketizer_get_size in -lopus... " >&6; }
-if test ${ac_cv_lib_opus_opus_repacketizer_get_size+y}
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for opus_packet_unpad in -lopus" >&5
+printf %s "checking for opus_packet_unpad in -lopus... " >&6; }
+if test ${ac_cv_lib_opus_opus_packet_unpad+y}
 then :
   printf %s "(cached) " >&6
 else case e in #(
@@ -10758,20 +10964,20 @@ cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 #ifdef __cplusplus
 extern "C"
 #endif
-char opus_repacketizer_get_size (void);
+char opus_packet_unpad (void);
 int
 main (void)
 {
-return opus_repacketizer_get_size ();
+return opus_packet_unpad ();
   ;
   return 0;
 }
 _ACEOF
 if ac_fn_c_try_link "$LINENO"
 then :
-  ac_cv_lib_opus_opus_repacketizer_get_size=yes
+  ac_cv_lib_opus_opus_packet_unpad=yes
 else case e in #(
-  e) ac_cv_lib_opus_opus_repacketizer_get_size=no ;;
+  e) ac_cv_lib_opus_opus_packet_unpad=no ;;
 esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam \
@@ -10779,9 +10985,9 @@ rm -f core conftest.err conftest.$ac_objext conftest.beam \
 LIBS=$ac_check_lib_save_LIBS ;;
 esac
 fi
-{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_opus_opus_repacketizer_get_size" >&5
-printf "%s\n" "$ac_cv_lib_opus_opus_repacketizer_get_size" >&6; }
-if test "x$ac_cv_lib_opus_opus_repacketizer_get_size" = xyes
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_opus_opus_packet_unpad" >&5
+printf "%s\n" "$ac_cv_lib_opus_opus_packet_unpad" >&6; }
+if test "x$ac_cv_lib_opus_opus_packet_unpad" = xyes
 then :
 
             opus_present=1 && LIBS="-lopus $LIBS"

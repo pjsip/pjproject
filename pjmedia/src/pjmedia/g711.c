@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -135,6 +135,12 @@ struct g711_private
     pj_bool_t            vad_enabled;
     pjmedia_silence_det *vad;
     pj_timestamp         last_tx;
+    pj_uint64_t          rx_next;
+    pj_uint64_t          restart_next;
+    unsigned             rx_len;
+    unsigned             restart_len;
+    pj_uint8_t           rx_tail[FRAME_SIZE];
+    pj_uint8_t           rx_frame[FRAME_SIZE];
 };
 
 
@@ -156,7 +162,7 @@ PJ_DEF(pj_status_t) pjmedia_codec_g711_init(pjmedia_endpt *endpt)
     pj_list_init(&g711_factory.codec_list);
 
     /* Create pool */
-    g711_factory.pool = pjmedia_endpt_create_pool(endpt, "g711", 1000, 4000);
+    g711_factory.pool = pjmedia_endpt_create_pool(endpt, "g711", 1000, 1000);
     if (!g711_factory.pool)
         return PJ_ENOMEM;
 
@@ -429,6 +435,10 @@ static pj_status_t g711_open(pjmedia_codec *codec,
 {
     struct g711_private *priv = (struct g711_private*) codec->codec_data;
     priv->pt = attr->info.pt;
+    priv->rx_next = 0;
+    priv->restart_next = 0;
+    priv->rx_len = 0;
+    priv->restart_len = 0;
 #if !PLC_DISABLED
     priv->plc_enabled = (attr->setting.plc != 0);
 #endif
@@ -466,22 +476,96 @@ static pj_status_t  g711_parse( pjmedia_codec *codec,
                                 unsigned *frame_cnt,
                                 pjmedia_frame frames[])
 {
-    unsigned count = 0;
+    struct g711_private *priv = (struct g711_private*) codec->codec_data;
+    pj_uint64_t start, back = 0;
+    unsigned count = 0, carry = 0;
 
-    PJ_UNUSED_ARG(codec);
+    PJ_ASSERT_RETURN(ts && frame_cnt && frames && (pkt || !pkt_size),
+                     PJ_EINVAL);
 
-    PJ_ASSERT_RETURN(ts && frame_cnt && frames, PJ_EINVAL);
+    if (!pkt_size || !*frame_cnt) {
+        *frame_cnt = 0;
+        return PJ_SUCCESS;
+    }
 
-    while (pkt_size >= FRAME_SIZE && count < *frame_cnt) {
+    /* Map 32-bit RTP timestamps to the cycle nearest the expected sample.
+     * Direct codec users may already supply extended timestamps.
+     */
+    start = ts->u64;
+    if (priv->rx_next && start <= 0xFFFFFFFFu) {
+        pj_uint32_t delta = (pj_uint32_t)(start - priv->rx_next);
+
+        if (delta < 0x80000000u) {
+            start = priv->rx_next + delta;
+        } else {
+            back = (pj_uint32_t)(priv->rx_next - start);
+            if (priv->rx_next >= back)
+                start = priv->rx_next - back;
+        }
+    } else if (start < priv->rx_next) {
+        back = priv->rx_next - start;
+    }
+
+    /* Only a consecutive packet can confirm a timestamp restart. */
+    if (start == priv->rx_next) {
+        carry = priv->rx_len;
+    } else if (priv->restart_next &&
+               (ts->u64 == priv->restart_next ||
+                ts->u64 == (pj_uint32_t)priv->restart_next))
+    {
+        start = priv->restart_next;
+        carry = priv->restart_len;
+        pj_memcpy(priv->rx_tail, priv->rx_frame, carry);
+        back = 0;
+    }
+    priv->restart_next = 0;
+
+    /* Late packets still contribute their whole frames to the jitter
+     * buffer. Never splice them into the current stream.
+     */
+    if (!back) {
+        priv->rx_next = start + pkt_size;
+        start -= carry;
+    } else if (back > PJMEDIA_MAX_FRAME_DURATION_MS * 8) {
+        priv->restart_next = start + pkt_size;
+    }
+
+    while (pkt_size >= FRAME_SIZE - carry && count < *frame_cnt) {
+        unsigned len = FRAME_SIZE - carry;
+
+        /* Keep the completed frame valid while saving the new tail. */
+        if (carry) {
+            pj_memcpy(priv->rx_frame, priv->rx_tail, carry);
+            pj_memcpy(priv->rx_frame + carry, pkt, len);
+            frames[count].buf = priv->rx_frame;
+            carry = 0;
+        } else {
+            frames[count].buf = pkt;
+        }
         frames[count].type = PJMEDIA_FRAME_TYPE_AUDIO;
-        frames[count].buf = pkt;
         frames[count].size = FRAME_SIZE;
-        frames[count].timestamp.u64 = ts->u64 + SAMPLES_PER_FRAME * count;
+        frames[count].timestamp.u64 = start + SAMPLES_PER_FRAME * count;
 
-        pkt = ((char*)pkt) + FRAME_SIZE;
-        pkt_size -= FRAME_SIZE;
+        pkt = ((char*)pkt) + len;
+        pkt_size -= len;
 
         ++count;
+    }
+
+    /* Never buffer whole frames left over due to the output limit. */
+    if (pkt_size >= FRAME_SIZE)
+        pkt_size = 0;
+    if (!back) {
+        priv->rx_len = carry + (unsigned)pkt_size;
+        if (pkt_size)
+            pj_memcpy(priv->rx_tail + carry, pkt, pkt_size);
+    } else if (priv->restart_next) {
+        /* Late packets only return frames from the input packet, so
+         * rx_frame can hold a possible restart's tail until the next parse.
+         */
+        priv->restart_len = (unsigned)pkt_size;
+        if (pkt_size)
+            pj_memcpy(priv->rx_frame, pkt, pkt_size);
     }
 
     *frame_cnt = count;

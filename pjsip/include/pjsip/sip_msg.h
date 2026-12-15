@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -997,7 +997,9 @@ PJ_INLINE(void) pjsip_msg_insert_first_hdr( pjsip_msg *msg, pjsip_hdr *hdr )
 }
 
 /** 
- * Print the message to the specified buffer. 
+ * Print the message to the specified buffer. The printed text is
+ * NUL-terminated, so the buffer must be at least one byte larger than
+ * the printed length.
  *
  * @param msg   The message to print.
  * @param buf   The buffer
@@ -1187,8 +1189,16 @@ PJ_DECL(pjsip_generic_int_hdr*) pjsip_generic_int_hdr_init( pj_pool_t *pool,
 
 /* **************************************************************************/
 
-/** Maximum elements in the header array. */
-#define PJSIP_GENERIC_ARRAY_MAX_COUNT   32
+/** Maximum elements in the header array. Elements past this in a parsed
+ *  header are ignored. At least 4: the stack fills the headers it creates
+ *  with up to three tags, unchecked. Default: 32
+ */
+#ifndef PJSIP_GENERIC_ARRAY_MAX_COUNT
+#   define PJSIP_GENERIC_ARRAY_MAX_COUNT    32
+#endif
+#if PJSIP_GENERIC_ARRAY_MAX_COUNT < 4
+#   error PJSIP_GENERIC_ARRAY_MAX_COUNT must be at least 4
+#endif
 
 /**
  * Generic array of string header.

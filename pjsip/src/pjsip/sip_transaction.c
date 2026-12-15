@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -63,8 +63,20 @@ static pj_status_t mod_tsx_layer_load(pjsip_endpoint *endpt);
 static pj_status_t mod_tsx_layer_start(void);
 static pj_status_t mod_tsx_layer_stop(void);
 static pj_status_t mod_tsx_layer_unload(void);
+static void tsx_layer_destroy(pjsip_endpoint *endpt);
 static pj_bool_t   mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata);
 static pj_bool_t   mod_tsx_layer_on_rx_response(pjsip_rx_data *rdata);
+
+/* The pending request of a terminated transaction, see tsx_set_state().
+ * The layer's mod_data slot holds it in the transaction, and
+ * TSX_CANCELLED_TX in the request.
+ */
+typedef struct cancelled_tx
+{
+    PJ_DECL_LIST_MEMBER(struct cancelled_tx);
+    pjsip_tx_data       *tdata;
+    pjsip_transaction   *tsx;
+} cancelled_tx;
 
 /* Transaction layer module definition. */
 static struct mod_tsx_layer
@@ -75,6 +87,9 @@ static struct mod_tsx_layer
     pj_mutex_t          *mutex;
     pj_hash_table_t     *htable;
     pj_hash_table_t     *htable2;
+    cancelled_tx         cancelled;     /* Under the mutex */
+    pj_bool_t            released;      /* See mod_tsx_layer_unload() */
+    int                  cancelled_id;  /* Module id, kept until destroyed */
 } mod_tsx_layer = 
 {   {
         NULL, NULL,                     /* List's prev and next.    */
@@ -88,8 +103,16 @@ static struct mod_tsx_layer
         mod_tsx_layer_on_rx_request,    /* on_rx_request()          */
         mod_tsx_layer_on_rx_response,   /* on_rx_response()         */
         NULL
-    }
+    },
+    NULL, NULL, NULL,                   /* pool, endpt, mutex       */
+    NULL, NULL,                         /* htable, htable2          */
+    { NULL, NULL, NULL, NULL },         /* cancelled                */
+    PJ_FALSE,                           /* released                 */
+    -1                                  /* cancelled_id             */
 };
+
+/* In tdata->mod_data[], the request of a terminated transaction */
+#define TSX_CANCELLED_TX    ((void*)&mod_tsx_layer)
 
 /* Transaction state names */
 static const char *state_str[] = 
@@ -182,6 +205,8 @@ static void        tsx_set_state( pjsip_transaction *tsx,
                                   pjsip_event_id_e event_src_type,
                                   void *event_src,
                                   int flag);
+static void        tsx_set_failure_code(pjsip_transaction *tsx,
+                                        int code, const pj_str_t *reason);
 static void        tsx_set_status_code(pjsip_transaction *tsx,
                                        int code, const pj_str_t *reason);
 static pj_status_t tsx_create( pjsip_module *tsx_user,
@@ -528,6 +553,8 @@ PJ_DEF(pj_status_t) pjsip_tsx_layer_init_module(pjsip_endpoint *endpt)
     /* Initialize some attributes. */
     mod_tsx_layer.pool = pool;
     mod_tsx_layer.endpt = endpt;
+    pj_list_init(&mod_tsx_layer.cancelled);
+    mod_tsx_layer.released = PJ_FALSE;
 
 
     /* Create hash table. */
@@ -554,6 +581,15 @@ PJ_DEF(pj_status_t) pjsip_tsx_layer_init_module(pjsip_endpoint *endpt)
         pjsip_endpt_release_pool(endpt, pool);
         return status;
     }
+    mod_tsx_layer.cancelled_id = mod_tsx_layer.mod.id;
+
+    /* Free the layer with the endpoint, not on unload: a send callback may
+     * still lock its mutex meanwhile.
+     */
+    status = pjsip_endpt_atexit(endpt, &tsx_layer_destroy);
+    if (status != PJ_SUCCESS) {
+        return status;
+    }
 
     /* Register mod_stateful_util module (sip_util_statefull.c) */
     status = pjsip_endpt_register_module(endpt, &mod_stateful_util);
@@ -575,15 +611,16 @@ PJ_DEF(pjsip_module*) pjsip_tsx_layer_instance(void)
 
 
 /*
- * Unregister and destroy transaction layer module.
+ * Unregister transaction layer module, freed with the endpoint.
  */
 PJ_DEF(pj_status_t) pjsip_tsx_layer_destroy(void)
 {
     /* Are we registered? */
-    PJ_ASSERT_RETURN(mod_tsx_layer.endpt!=NULL, PJ_EINVALIDOP);
+    PJ_ASSERT_RETURN(mod_tsx_layer.endpt!=NULL && mod_tsx_layer.mod.id>=0,
+                     PJ_EINVALIDOP);
 
     /* Unregister from endpoint. 
-     * Clean-ups will be done in the unload() module callback.
+     * Transactions are released in the unload() module callback.
      */
     return pjsip_endpt_unregister_module( mod_tsx_layer.endpt, 
                                           &mod_tsx_layer.mod);
@@ -838,6 +875,8 @@ static void tsx_layer_destroy(pjsip_endpoint *endpt)
 {
     PJ_UNUSED_ARG(endpt);
 
+    mod_tsx_layer.cancelled_id = -1;
+
     /* Destroy mutex. */
     pj_mutex_destroy(mod_tsx_layer.mutex);
 
@@ -856,25 +895,80 @@ static void tsx_layer_destroy(pjsip_endpoint *endpt)
  */
 static pj_status_t mod_tsx_layer_unload(void)
 {
-    /* Only self destroy when there's no transaction in the table.
-     * Transaction may refuse to destroy when it has pending
-     * transmission. If we destroy the module now, application will
-     * crash when the pending transaction finally got error response
-     * from transport and when it tries to unregister itself.
+    /* The endpoint destroys its resolver without notifying the queries,
+     * so the send callback of a cancelled request won't come: release
+     * the transactions the layer holds for them.
      */
-    if (pj_hash_count(mod_tsx_layer.htable) != 0) {
-        pj_status_t status;
-        status = pjsip_endpt_atexit(mod_tsx_layer.endpt, &tsx_layer_destroy);
-        if (status != PJ_SUCCESS) {
-            PJ_PERROR(3,(THIS_FILE, status,
-                    "Failed to register transaction layer module destroy."));
+    for (;;) {
+        cancelled_tx *ctx = NULL;
+        pjsip_transaction *tsx;
+
+        pj_mutex_lock(mod_tsx_layer.mutex);
+        mod_tsx_layer.released = PJ_TRUE;
+        if (!pj_list_empty(&mod_tsx_layer.cancelled)) {
+            ctx = mod_tsx_layer.cancelled.next;
+            pj_list_erase(ctx);
+            ctx->tsx->mod_data[mod_tsx_layer.mod.id] = NULL;
         }
-        return PJ_EBUSY;
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+
+        if (!ctx)
+            break;
+        tsx = ctx->tsx;
+        pj_grp_lock_dec_ref(tsx->grp_lock);
     }
 
-    tsx_layer_destroy(mod_tsx_layer.endpt);
+    /* The layer is freed with the endpoint (see init). A transaction with
+     * a pending transmission still needs it: keep the module registered.
+     */
+    if (pj_hash_count(mod_tsx_layer.htable) != 0)
+        return PJ_EBUSY;
 
     return PJ_SUCCESS;
+}
+
+
+/* Whether the request is of a transaction that has been terminated while
+ * its destination was being resolved: nobody would handle its responses.
+ * Called by the stateless send before it picks a transport (sip_util.c).
+ */
+pj_bool_t pjsip_tsx_layer_is_tx_cancelled(pjsip_tx_data *tdata)
+{
+    int id = mod_tsx_layer.cancelled_id;
+    pj_bool_t cancelled;
+
+    if (id < 0)
+        return PJ_FALSE;
+
+    /* The transaction marks it from another thread */
+    pj_mutex_lock(mod_tsx_layer.mutex);
+    cancelled = (tdata->mod_data[id] == TSX_CANCELLED_TX);
+    pj_mutex_unlock(mod_tsx_layer.mutex);
+
+    if (cancelled) {
+        PJ_LOG(4,(THIS_FILE, "Not sending %s: its transaction has ended",
+                  pjsip_tx_data_get_info(tdata)));
+    }
+    return cancelled;
+}
+
+
+/* Remove the cancelled request of a transaction, with the layer mutex held.
+ * Returns whether it was there, i.e. whether its send counter is still ours.
+ */
+static pj_bool_t remove_cancelled_tx(pjsip_tx_data *tdata,
+                                     pjsip_transaction *tsx)
+{
+    cancelled_tx *ctx = (cancelled_tx*) tsx->mod_data[mod_tsx_layer.mod.id];
+
+    if (!ctx || ctx->tdata != tdata)
+        return PJ_FALSE;
+
+    pj_list_erase(ctx);
+    tsx->mod_data[mod_tsx_layer.mod.id] = NULL;
+    if (tdata->mod_data[mod_tsx_layer.mod.id] == TSX_CANCELLED_TX)
+        tdata->mod_data[mod_tsx_layer.mod.id] = NULL;
+    return PJ_TRUE;
 }
 
 
@@ -940,6 +1034,7 @@ static pj_bool_t mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata)
     pj_str_t key;
     pj_uint32_t hval = 0;
     pjsip_transaction *tsx;
+    pj_str_t warn_text = {NULL, 0};
 
     pjsip_tsx_create_key(rdata->tp_info.pool, &key, PJSIP_ROLE_UAS,
                          &rdata->msg_info.cseq->method, rdata);
@@ -982,11 +1077,25 @@ static pj_bool_t mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata)
     if (rdata->msg_info.msg->line.req.method.id == tsx->method.id &&
         rdata->msg_info.cseq->cseq != tsx->cseq)
     {
+        warn_text = pj_str("Retransmission with different CSeq");
+    }
+    /* The transaction is looked up with the method in the CSeq header. A
+     * request with another method in the request line (see also
+     * pjsip_tsx_create_uas()) is not for this transaction, except ACK
+     * which is checked by the transaction.
+     */
+    else if (rdata->msg_info.msg->line.req.method.id != PJSIP_ACK_METHOD &&
+             pjsip_method_cmp(&rdata->msg_info.msg->line.req.method,
+                              &rdata->msg_info.cseq->method) != 0)
+    {
+        warn_text = pj_str("CSeq method differs from request method");
+    }
+
+    if (warn_text.slen) {
         pjsip_endpoint* endpt = mod_tsx_layer.endpt;
         pj_mutex_unlock( mod_tsx_layer.mutex);
         if (endpt) {
             pj_str_t hdr_name = pj_str("Warning");
-            pj_str_t warn_text = pj_str("Retransmission with different CSeq");
             pjsip_hdr hdr;
             pjsip_generic_string_hdr warn_hdr;
 
@@ -1179,6 +1288,9 @@ static pj_status_t tsx_create( pjsip_module *tsx_user,
     pjsip_transaction *tsx;
     pj_status_t status;
 
+    /* No new transaction once the layer is unloaded */
+    PJ_ASSERT_RETURN(mod_tsx_layer.mod.id >= 0, PJ_EINVALIDOP);
+
     pool = pjsip_endpt_create_pool( mod_tsx_layer.endpt, "tsx", 
                                     PJSIP_POOL_TSX_LEN, PJSIP_POOL_TSX_INC );
     if (!pool)
@@ -1334,9 +1446,12 @@ static void tsx_timer_callback( pj_timer_heap_t *theap, pj_timer_entry *entry)
 
 
     if (entry->id == TERMINATE_TIMER) {
+        pj_grp_lock_acquire(tsx->grp_lock);
         if (tsx->state < PJSIP_TSX_STATE_TERMINATED) {
-            pjsip_tsx_terminate(tsx, tsx->status_code);
+            pjsip_tsx_terminate(tsx, tsx->status_code >= 200 ?
+                                     tsx->status_code : tsx->term_code);
         }
+        pj_grp_lock_release(tsx->grp_lock);
     } else if (entry->id == TRANSPORT_ERR_TIMER ||
                entry->id == TRANSPORT_DISC_TIMER)
     {
@@ -1357,6 +1472,7 @@ static void tsx_timer_callback( pj_timer_heap_t *theap, pj_timer_entry *entry)
 #if PJSIP_TSX_UAS_CONTINUE_ON_TP_ERROR
             if (tp_disc && tsx->method.id == PJSIP_INVITE_METHOD &&
                 tsx->role == PJSIP_ROLE_UAS && tsx->status_code < 200 &&
+                !tsx->term_code &&
                 !(tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT) &&
                 !(tsx->transport_flag & TSX_HAS_PENDING_DESTROY))
 #else
@@ -1384,7 +1500,7 @@ static void tsx_timer_callback( pj_timer_heap_t *theap, pj_timer_entry *entry)
                 char errmsg[PJ_ERR_MSG_SIZE];
 
                 err = pj_strerror(tsx->transport_err, errmsg, sizeof(errmsg));
-                tsx_set_status_code(tsx, PJSIP_SC_TSX_TRANSPORT_ERROR, &err);
+                tsx_set_failure_code(tsx, PJSIP_SC_TSX_TRANSPORT_ERROR, &err);
             }
 
             /* Set transaction state etc, but don't notify TU now,
@@ -1488,6 +1604,44 @@ static void tsx_set_state( pjsip_transaction *tsx,
 
     }
 
+    /* Cancel the pending request (#1033) before the user is told, so that
+     * it doesn't go out after that. Keep the pending send counter until the
+     * send callback: the request may use the memory of our user, e.g. the
+     * route set of the dialog.
+     */
+    if (state == PJSIP_TSX_STATE_TERMINATED &&
+        (tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT))
+    {
+        if (tsx->pending_tx) {
+            pjsip_tx_data *tdata = tsx->pending_tx;
+            cancelled_tx *ctx;
+            pj_bool_t released;
+
+            ctx = PJ_POOL_ZALLOC_T(tsx->pool, cancelled_tx);
+            ctx->tdata = tdata;
+            ctx->tsx = tsx;
+
+            /* Under the layer mutex, see send_msg_callback() */
+            pj_mutex_lock(mod_tsx_layer.mutex);
+            released = mod_tsx_layer.released;
+            if (!released) {
+                if (tdata->mod_data[mod_tsx_layer.mod.id] == tsx) {
+                    tdata->mod_data[mod_tsx_layer.mod.id] =
+                        TSX_CANCELLED_TX;
+                }
+                pj_list_push_back(&mod_tsx_layer.cancelled, ctx);
+                tsx->mod_data[mod_tsx_layer.mod.id] = ctx;
+            }
+            pj_mutex_unlock(mod_tsx_layer.mutex);
+            tsx->pending_tx = NULL;
+
+            /* The layer is unloaded and won't release it */
+            if (released)
+                pj_grp_lock_dec_ref(tsx->grp_lock);
+        }
+        tsx->transport_flag &= ~(TSX_HAS_PENDING_TRANSPORT);
+    }
+
     /* Inform TU about state changed. */
     if (tsx->tsx_user && tsx->tsx_user->on_tsx_state &&
         (flag & NO_NOTIFY) == 0)
@@ -1528,23 +1682,6 @@ static void tsx_set_state( pjsip_transaction *tsx,
      */
     if (state == PJSIP_TSX_STATE_TERMINATED) {
         pj_time_val timeout = { 0, 0 };
-
-        /* If we're still waiting for a message to be sent.. */
-        if (tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT) {
-            /* Disassociate ourselves from the outstanding transmit data
-             * so that when the send callback is called we will be able
-             * to ignore that (otherwise we'll get assertion, see
-             * https://github.com/pjsip/pjproject/issues/1033)
-             */
-            if (tsx->pending_tx) {
-                tsx->pending_tx->mod_data[mod_tsx_layer.mod.id] = NULL;
-                tsx->pending_tx = NULL;
-
-                /* Decrease pending send counter */
-                pj_grp_lock_dec_ref(tsx->grp_lock);
-            }
-            tsx->transport_flag &= ~(TSX_HAS_PENDING_TRANSPORT);
-        }
 
         lock_timer(tsx);
         tsx_cancel_timer(tsx, &tsx->timeout_timer);
@@ -1637,25 +1774,23 @@ PJ_DEF(pj_status_t) pjsip_tsx_create_uac2(pjsip_module *tsx_user,
         pjsip_msg_insert_first_hdr(msg, (pjsip_hdr*) via);
     }
 
-    /* Generate branch parameter if it doesn't exist. */
+    /* Generate branch parameter if it doesn't exist. In the pool of the
+     * request, which may outlive the transaction.
+     */
     if (via->branch_param.slen == 0) {
         pj_str_t tmp;
-        via->branch_param.ptr = (char*)
-                                pj_pool_alloc(tsx->pool, PJSIP_MAX_BRANCH_LEN);
+        via->branch_param.ptr = (char*)pj_pool_alloc(tdata->pool,
+                                                     PJSIP_MAX_BRANCH_LEN);
         via->branch_param.slen = PJSIP_MAX_BRANCH_LEN;
         pj_memcpy(via->branch_param.ptr, PJSIP_RFC3261_BRANCH_ID, 
                   PJSIP_RFC3261_BRANCH_LEN);
         tmp.ptr = via->branch_param.ptr + PJSIP_RFC3261_BRANCH_LEN + 2;
         *(tmp.ptr-2) = 80; *(tmp.ptr-1) = 106;
         pj_generate_unique_string( &tmp );
-
-        /* Save branch parameter. */
-        tsx->branch = via->branch_param;
-
-    } else {
-        /* Copy branch parameter. */
-        pj_strdup(tsx->pool, &tsx->branch, &via->branch_param);
     }
+
+    /* Copy branch parameter. */
+    pj_strdup(tsx->pool, &tsx->branch, &via->branch_param);
 
    /* Generate transaction key. */
     create_tsx_key_3261( tsx->pool, &tsx->transaction_key,
@@ -1926,6 +2061,20 @@ static void tsx_set_status_code(pjsip_transaction *tsx,
 
 
 /*
+ * Set the status code of a transport failure, unless an asynchronous
+ * termination has given one.
+ */
+static void tsx_set_failure_code(pjsip_transaction *tsx,
+                                 int code, const pj_str_t *reason)
+{
+    if (!tsx->term_code)
+        tsx_set_status_code(tsx, code, reason);
+    else if (tsx->status_code != tsx->term_code)
+        tsx_set_status_code(tsx, tsx->term_code, NULL);
+}
+
+
+/*
  * Forcely terminate transaction.
  */
 PJ_DEF(pj_status_t) pjsip_tsx_terminate( pjsip_transaction *tsx, int code )
@@ -1974,6 +2123,7 @@ PJ_DEF(pj_status_t) pjsip_tsx_terminate_async2(pjsip_transaction *tsx,
                                                unsigned millisec)
 {
     pj_time_val delay = {0, 0};
+    int term_code = 0;
 
     PJ_ASSERT_RETURN(tsx != NULL, PJ_EINVAL);
 
@@ -1982,20 +2132,42 @@ PJ_DEF(pj_status_t) pjsip_tsx_terminate_async2(pjsip_transaction *tsx,
 
     PJ_ASSERT_RETURN(code >= 200, PJ_EINVAL);
 
-    /* Set termination status code, if not yet */
     pj_grp_lock_acquire(tsx->grp_lock);
-    if (tsx->status_code < 200)
+
+    /* Already terminated: keep its destroy timer */
+    if (tsx->state >= PJSIP_TSX_STATE_TERMINATED) {
+        pj_grp_lock_release(tsx->grp_lock);
+        return PJ_SUCCESS;
+    }
+
+    /* Set termination status code, if not yet */
+    if (tsx->status_code < 200) {
         tsx_set_status_code(tsx, code, reason);
-    pj_grp_lock_release(tsx->grp_lock);
+        term_code = code;
+
+        /* A request being terminated is no longer retransmitted */
+        if (tsx->role == PJSIP_ROLE_UAC)
+            tsx_cancel_timer(tsx, &tsx->retransmit_timer);
+    }
 
     /* Schedule the termination */
     delay.msec = millisec;
     pj_time_val_normalize(&delay);
 
     lock_timer(tsx);
-    tsx_cancel_timer(tsx, &tsx->timeout_timer);
-    tsx_schedule_timer(tsx, &tsx->timeout_timer, &delay, TERMINATE_TIMER);
+    if (term_code)
+        tsx->term_code = term_code;
+
+    /* A transport error already posted ends the transaction sooner */
+    if (tsx->timeout_timer.id != TRANSPORT_ERR_TIMER &&
+        tsx->timeout_timer.id != TRANSPORT_DISC_TIMER)
+    {
+        tsx_cancel_timer(tsx, &tsx->timeout_timer);
+        tsx_schedule_timer(tsx, &tsx->timeout_timer, &delay,
+                           TERMINATE_TIMER);
+    }
     unlock_timer(tsx);
+    pj_grp_lock_release(tsx->grp_lock);
 
     return PJ_SUCCESS;
 }
@@ -2052,8 +2224,10 @@ PJ_DEF(pj_status_t) pjsip_tsx_set_timeout( pjsip_transaction *tsx,
      * #1121 says there is a (tolerable) window of race condition
      * where this might happen.
      */
-    if (tsx->status_code >= 200 && tsx->timeout_timer.id != 0) {
-        /* Timeout is already set */
+    if ((tsx->status_code >= 200 || tsx->term_code) &&
+        tsx->timeout_timer.id != 0)
+    {
+        /* Timeout or termination is already set */
         unlock_timer(tsx);
         return PJ_EEXISTS;
     }
@@ -2153,28 +2327,52 @@ static void send_msg_callback( pjsip_send_state *send_state,
     pjsip_tx_data *tdata = send_state->tdata;
     pj_bool_t tdata_is_ours;
 
-    /* Check if transaction has cancelled itself from this transmit
-     * notification (https://github.com/pjsip/pjproject/issues/1033).
-     * Also check if the transaction layer itself may have been shutdown
+    /* Check if the transaction layer itself may have been shutdown
      * (https://github.com/pjsip/pjproject/issues/1535)
      */
-    if (mod_tsx_layer.mod.id < 0 ||
-        tdata->mod_data[mod_tsx_layer.mod.id] == NULL)
-    {
+    if (mod_tsx_layer.mod.id < 0) {
         *cont = PJ_FALSE;
-
-        /* Decrease pending send counter, but only if the transaction layer
-         * hasn't been shutdown.
-         */
-        // If tsx has cancelled itself from this transmit notification
-        // it should have also decreased pending send counter.
-        //if (mod_tsx_layer.mod.id >= 0)
-        //    pj_grp_lock_dec_ref(tsx->grp_lock);
-
         return;
     }
 
+    /* Hold the transaction over the wait for its lock: meanwhile it may be
+     * terminated, and then released by mod_tsx_layer_unload().
+     */
+    pj_mutex_lock(mod_tsx_layer.mutex);
+    if (mod_tsx_layer.released) {
+        /* Released by mod_tsx_layer_unload(): it may be gone */
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+        *cont = PJ_FALSE;
+        return;
+    }
+    if (remove_cancelled_tx(tdata, tsx)) {
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+        *cont = PJ_FALSE;
+        pj_grp_lock_dec_ref(tsx->grp_lock);
+        return;
+    }
+    pj_grp_lock_add_ref(tsx->grp_lock);
+    pj_mutex_unlock(mod_tsx_layer.mutex);
+
     pj_grp_lock_acquire(tsx->grp_lock);
+
+    /* Cancelled while we were waiting for the lock */
+    if (tsx->pending_tx != tdata) {
+        pj_bool_t ours = PJ_FALSE;
+
+        pj_mutex_lock(mod_tsx_layer.mutex);
+        if (!mod_tsx_layer.released)
+            ours = remove_cancelled_tx(tdata, tsx);
+        pj_mutex_unlock(mod_tsx_layer.mutex);
+
+        *cont = PJ_FALSE;
+        pj_grp_lock_release(tsx->grp_lock);
+        if (ours)
+            pj_grp_lock_dec_ref(tsx->grp_lock);
+        pj_grp_lock_dec_ref(tsx->grp_lock);
+        return;
+    }
+    pj_grp_lock_dec_ref(tsx->grp_lock);
 
     /* Decrease pending send counter */
     pj_grp_lock_dec_ref(tsx->grp_lock);
@@ -2288,7 +2486,7 @@ static void send_msg_callback( pjsip_send_state *send_state,
 
             PJ_LOG(3,(tsx->obj_name,
                       "Failed to send %s! err=%ld (%s)",
-                      pjsip_tx_data_get_info(send_state->tdata), -sent,
+                      pjsip_tx_data_get_info(send_state->tdata), (long)-sent,
                       errmsg));
 
             /* Clear pending transport flag. */
@@ -2321,7 +2519,7 @@ static void send_msg_callback( pjsip_send_state *send_state,
                 tsx->state != PJSIP_TSX_STATE_TERMINATED &&
                 tsx->state != PJSIP_TSX_STATE_DESTROYED)
             {
-                tsx_set_status_code(tsx, sc, &err);
+                tsx_set_failure_code(tsx, sc, &err);
                 /* Set tsx state to TERMINATED, but release the lock
                  * when invoking the callback, to avoid deadlock.
                  */
@@ -2334,7 +2532,7 @@ static void send_msg_callback( pjsip_send_state *send_state,
              */
             else if (tsx->transport_flag & TSX_HAS_PENDING_DESTROY)
             {
-                tsx_set_status_code(tsx, sc, &err);
+                tsx_set_failure_code(tsx, sc, &err);
                 tsx_set_state( tsx, PJSIP_TSX_STATE_DESTROYED, 
                                PJSIP_EVENT_TRANSPORT_ERROR,
                                send_state->tdata, 0);
@@ -2356,8 +2554,8 @@ static void send_msg_callback( pjsip_send_state *send_state,
             /* Reset retransmission count */
             tsx->retransmit_count = 0;
 
-            /* And reset timeout timer */
-            if (tsx->timeout_timer.id) {
+            /* And reset timeout timer, unless being terminated */
+            if (tsx->timeout_timer.id && !tsx->term_code) {
                 lock_timer(tsx);
                 tsx_cancel_timer(tsx, &tsx->timeout_timer);
                 tsx_schedule_timer( tsx, &tsx->timeout_timer,
@@ -2676,7 +2874,7 @@ static pj_status_t tsx_send_msg( pjsip_transaction *tsx,
                   "Err=%d (%s)",
                   status, errmsg));
 
-        tsx_set_status_code(tsx, PJSIP_SC_TSX_TRANSPORT_ERROR, &err);
+        tsx_set_failure_code(tsx, PJSIP_SC_TSX_TRANSPORT_ERROR, &err);
         tsx_set_state( tsx, PJSIP_TSX_STATE_TERMINATED, 
                        PJSIP_EVENT_TRANSPORT_ERROR, NULL, 0 );
 
@@ -2713,7 +2911,7 @@ static pj_status_t tsx_send_msg( pjsip_transaction *tsx,
             pj_str_t err;
 
             err = pj_strerror(status, errmsg, sizeof(errmsg));
-            tsx_set_status_code(tsx, PJSIP_SC_TSX_TRANSPORT_ERROR, &err);
+            tsx_set_failure_code(tsx, PJSIP_SC_TSX_TRANSPORT_ERROR, &err);
 
             tsx->transport_flag &= ~(TSX_HAS_PENDING_TRANSPORT);
             pj_grp_lock_dec_ref(tsx->grp_lock);
@@ -2790,6 +2988,10 @@ static void tsx_resched_retransmission( pjsip_transaction *tsx )
     pj_uint32_t msec_time;
 
     pj_assert((tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT) == 0);
+
+    /* Not for a request being terminated asynchronously */
+    if (tsx->role == PJSIP_ROLE_UAC && tsx->term_code)
+        return;
 
     if (tsx->role==PJSIP_ROLE_UAC && tsx->status_code >= 100)
         msec_time = pjsip_cfg()->tsx.t2;
@@ -2982,18 +3184,20 @@ static pj_status_t tsx_on_state_null( pjsip_transaction *tsx,
         }
 
         /* Start Timer B (or called timer F for non-INVITE) for transaction 
-         * timeout.
+         * timeout, unless being terminated asynchronously.
          */
-        lock_timer(tsx);
-        tsx_cancel_timer( tsx, &tsx->timeout_timer );
-        tsx_schedule_timer( tsx, &tsx->timeout_timer, &timeout_timer_val,
-                            TIMEOUT_TIMER);
-        unlock_timer(tsx);
+        if (!tsx->term_code) {
+            lock_timer(tsx);
+            tsx_cancel_timer( tsx, &tsx->timeout_timer );
+            tsx_schedule_timer( tsx, &tsx->timeout_timer, &timeout_timer_val,
+                                TIMEOUT_TIMER);
+            unlock_timer(tsx);
+        }
 
         /* Start Timer A (or timer E) for retransmission only if unreliable 
          * transport is being used.
          */
-        if (!tsx->is_reliable)  {
+        if (!tsx->is_reliable && !tsx->term_code)  {
             tsx->retransmit_count = 0;
             if (tsx->transport_flag & TSX_HAS_PENDING_TRANSPORT) {
                 tsx->transport_flag |= TSX_HAS_PENDING_RESCHED;
@@ -3026,6 +3230,10 @@ static pj_status_t tsx_on_state_calling( pjsip_transaction *tsx,
         event->body.timer.entry == &tsx->retransmit_timer) 
     {
         pj_status_t status;
+
+        /* Not while being terminated asynchronously */
+        if (tsx->term_code)
+            return PJ_SUCCESS;
 
         /* Retransmit the request. */
         status = tsx_retransmit( tsx, 1 );
@@ -3087,18 +3295,22 @@ static pj_status_t tsx_on_state_calling( pjsip_transaction *tsx,
              * of RFC 3261 says that:
              *  - retransmit timer is set to T2
              *  - timeout timer F is not deleted.
+             * Neither applies while being terminated asynchronously: the
+             * termination stays and the request isn't retransmitted.
              */
-            if (tsx->method.id == PJSIP_INVITE_METHOD) {
+            if (!tsx->term_code) {
+                if (tsx->method.id == PJSIP_INVITE_METHOD) {
 
-                /* Cancel timeout timer */
-                lock_timer(tsx);
-                tsx_cancel_timer(tsx, &tsx->timeout_timer);
-                unlock_timer(tsx);
+                    /* Cancel timeout timer */
+                    lock_timer(tsx);
+                    tsx_cancel_timer(tsx, &tsx->timeout_timer);
+                    unlock_timer(tsx);
 
-            } else {
-                if (!tsx->is_reliable) {
-                    tsx_schedule_timer(tsx, &tsx->retransmit_timer,
-                                       &t2_timer_val, RETRANSMIT_TIMER);
+                } else {
+                    if (!tsx->is_reliable) {
+                        tsx_schedule_timer(tsx, &tsx->retransmit_timer,
+                                           &t2_timer_val, RETRANSMIT_TIMER);
+                    }
                 }
             }
         }
@@ -3219,6 +3431,10 @@ static pj_status_t tsx_on_state_proceeding_uas( pjsip_transaction *tsx,
         /* Update last status */
         tsx_set_status_code(tsx, msg->line.status.code, 
                             &msg->line.status.reason);
+
+        /* A final response replaces the code of a termination */
+        if (tsx->status_code >= 200)
+            tsx->term_code = 0;
 
         /* Discard the saved last response (it will be updated later as
          * necessary).
@@ -3478,10 +3694,18 @@ static pj_status_t tsx_on_state_proceeding_uac(pjsip_transaction *tsx,
         tsx_set_status_code(tsx, msg->line.status.code, 
                             &msg->line.status.reason);
 
+        /* A final response replaces the code of a termination */
+        if (tsx->status_code >= 200)
+            tsx->term_code = 0;
+
     } else {
         if (event->body.timer.entry == &tsx->retransmit_timer) {
             /* Retransmit message. */
             pj_status_t status;
+
+            /* Not while being terminated asynchronously */
+            if (tsx->term_code)
+                return PJ_SUCCESS;
 
             status = tsx_retransmit( tsx, 1 );
             
@@ -3630,8 +3854,10 @@ static pj_status_t tsx_on_state_proceeding_uac(pjsip_transaction *tsx,
                 return status;
 
             status = tsx_send_msg( tsx, ack_tdata);
-            if (status != PJ_SUCCESS)
+            if (status != PJ_SUCCESS) {
+                pjsip_tx_data_dec_ref(ack_tdata);
                 return status;
+            }
 
         } else if ((tsx->method.id == PJSIP_BYE_METHOD) &&
                    (tsx->status_code == PJSIP_SC_REQUEST_TIMEOUT ||
@@ -3899,9 +4125,9 @@ static pj_status_t tsx_on_state_confirmed( pjsip_transaction *tsx,
         if (msg->type != PJSIP_REQUEST_MSG)
             return PJSIP_ENOTREQUESTMSG;
 
-        /* Must be an ACK request or a late INVITE retransmission. */
-        pj_assert(msg->line.req.method.id == PJSIP_ACK_METHOD || 
-                  msg->line.req.method.id == PJSIP_INVITE_METHOD);
+        /* ACK request or late INVITE retransmission, nothing to do. Any
+         * other request is ignored too.
+         */
 
     } else if (event->type == PJSIP_EVENT_TIMER) {
         /* Ignore overlapped retransmit timer.

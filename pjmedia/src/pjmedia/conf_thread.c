@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -36,6 +36,8 @@
 #include <pj/pool.h>
 #include <pj/string.h>
 #include <pj/atomic_slist.h>
+
+#include "denormal.h"
 
 #if PJMEDIA_CONF_BACKEND == PJMEDIA_CONF_PARALLEL_BRIDGE_BACKEND
 
@@ -294,6 +296,8 @@ struct conf_port
                                          * remove it synchronously.        */
     pj_bool_t            removing;      /**< Port is being removed, avoid
                                              queuing connect/disconnect/etc. */
+    unsigned             pending_swaps; /**< Detach/replace ops queued or
+                                             running, protected by mutex.   */
 
     pj_bool_t            is_active_listener;/**< Port was added into
                                              * active_listener[] and must
@@ -317,13 +321,10 @@ struct conf_port
     pj_lock_t           *tx_lock;       /**< Lock to protect memory 
                                          * allocation                      */
 
-    pj_timestamp         last_timestamp;/**< last transmited packet
-                                         * timestamp. We set this when
-                                         * first time put something into
-                                         * the mix_buf.
-                                         * If this time stamp is equals to
-                                         * current frame timestamp,
-                                         * we have data to transmite       */
+    pj_uint64_t          last_tick;     /**< Bridge tick in which mix_buf
+                                         * was last filled. If it equals
+                                         * the current tick, mix_buf has
+                                         * data to transmit.               */
     unsigned             mixed_cnt;     /**<The number of transmitters 
                                          * that mixed data into this port's 
                                          * mix_buf during the current tick.*/
@@ -379,6 +380,7 @@ struct pjmedia_conf
     op_entry             *op_queue;     /**< Queue of operations.           */
     op_entry             *op_queue_free;/**< Queue of free entries.         */
     pjmedia_conf_op_cb    cb;           /**< OP callback.                   */
+    void                 *user_data;    /**< OP callback user data.         */
 
 
     pj_atomic_slist     *unused_slots;    /**< Unused port's slots.         */
@@ -416,6 +418,8 @@ struct pjmedia_conf
     pj_atomic_value_t    threads;         /**< The number of threads to use.
                                            * 1 means the operations will be
                                            * done only by get_frame() thread*/
+    int                  thread_prio;     /**< Worker thread priority, zero
+                                           * means OS default              */
     pj_thread_t        **pool_threads;    /**< Thread pool's threads        */
     pj_barrier_t        *active_thread;   /**< entry barrier                */
     pj_barrier_t        *barrier;         /**< exit barrier                 */
@@ -431,6 +435,11 @@ struct pjmedia_conf
                                            * processed by the current thread*/
     pjmedia_frame       *frame;           /**< Frame buffer for conference 
                                            * bridge at the current tick.    */
+    pj_uint64_t          tick;            /**< Tick counter, incremented by
+                                           * each get_frame(). The frame
+                                           * timestamp is not used, as it
+                                           * restarts when the clock source
+                                           * changes.                       */
     struct conf_port    *sound_port;      /**< Flag: if not NULL this port
                                            * has data in mix_buf to
                                            * return sound playback frame    */
@@ -464,7 +473,7 @@ static void  mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
                               unsigned listener_adj_level, 
                               struct conf_port *conf_port,
                               pj_int16_t *p_in,
-                              const pj_timestamp *timestamp);
+                              pj_uint64_t tick);
 
 static void destroy_conf_port(struct conf_port *conf_port);
 
@@ -573,10 +582,28 @@ static void handle_op_queue(pjmedia_conf *conf)
             pj_assert(!"Invalid sync-op in conference");
             break;
         }
+
+        /* The slot's port is settled again once a detach/replace op has run.
+         * pjmedia_conf_remove_port2() relies on this to compare the port.
+         */
+        if (type == PJMEDIA_CONF_OP_DETACH_PORT ||
+            type == PJMEDIA_CONF_OP_REPLACE_PORT)
+        {
+            unsigned slot = (type == PJMEDIA_CONF_OP_DETACH_PORT) ?
+                            param.detach_port.port : param.replace_port.port;
+
+            pj_mutex_lock(conf->mutex);
+            if (conf->ports[slot] && conf->ports[slot]->pending_swaps)
+                --conf->ports[slot]->pending_swaps;
+            pj_mutex_unlock(conf->mutex);
+        }
+
         if (conf->cb) {
             pjmedia_conf_op_info info = { 0 };
 
             pj_log_push_indent();
+            info.conf = conf;
+            info.user_data = conf->user_data;
             info.op_type = type;
             info.status = status;
             info.op_param = param;
@@ -867,12 +894,11 @@ static pj_status_t create_conf_port( pj_pool_t *parent_pool,
     * (and probably only) frame there.
     * The criteria for "this frame is from the first transmitter"
     *  condition is:
-    * (conf_port->last_timestamp.u64 != frame->timestamp.u64)
+    * (conf_port->last_tick != conf->tick)
     * 
-    * Enforce "this frame is from the first transmitter" condition:
-    * initially we set last_timestamp to -1, so the first frame will be copied.
+    * Ticks start at 1, so the first frame will be copied.
     */
-    conf_port->last_timestamp.u64 = (pj_uint64_t)-1;
+    conf_port->last_tick = 0;
 
     if (conf->is_parallel) {
         CONF_CHECK_NOT_NULL(conf_port->rx_frame_buf = (pj_int16_t*)pj_pool_zalloc(pool, conf->rx_frame_buf_cap), 
@@ -1094,12 +1120,14 @@ PJ_DEF(pj_status_t) pjmedia_conf_create2(pj_pool_t *pool_,
 
     conf->options = param->options;
     conf->max_ports = param->max_slots;
+    conf->user_data = param->user_data;
     conf->sampling_rate = param->sampling_rate;
     conf->channel_count = param->channel_count;
     conf->samples_per_frame = param->samples_per_frame;
     conf->bits_per_sample = param->bits_per_sample;
     conf->threads = param->worker_threads + 1;
     conf->is_parallel = (param->worker_threads>0);
+    conf->thread_prio = param->worker_thread_prio;
 
     /* loading and storing a properly aligned pointer should be atomic 
      * at the processor level and not require mutex protection 
@@ -1336,6 +1364,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_destroy( pjmedia_conf *conf )
 
                 pj_log_push_indent();
                 op_info.conf = conf;
+                op_info.user_data = conf->user_data;
                 op_info.op_type = PJMEDIA_CONF_OP_REMOVE_PORT;
                 op_info.status = status;
                 op_info.op_param = oprm;
@@ -1350,6 +1379,22 @@ PJ_DEF(pj_status_t) pjmedia_conf_destroy( pjmedia_conf *conf )
 
     if (conf->cb) {
         conf->cb = NULL;
+    }
+
+    /* As the master port's owner, release the bridge's reference to the
+     * port's group lock (e.g. created by pjmedia_splitcomb_set_channel()).
+     * Other holders must have released theirs already (see conference.h).
+     * Clear on_destroy() first, as it would destroy the bridge again.
+     */
+    if (conf->master_port && conf->master_port->grp_lock) {
+        conf->master_port->on_destroy = NULL;
+        if (pjmedia_port_dec_ref(conf->master_port) == PJ_EGONE) {
+            conf->master_port->grp_lock = NULL;
+        } else {
+            PJ_LOG(2, (THIS_FILE, "Master port is still referenced, e.g. by "
+                       "a splitcomb or another bridge, which must release it "
+                       "before the bridge is destroyed"));
+        }
     }
 
     /* Destroy slist */
@@ -1395,6 +1440,10 @@ PJ_DEF(pj_status_t) pjmedia_conf_set_op_cb(pjmedia_conf *conf,
 static pj_status_t destroy_port(pjmedia_port *this_port)
 {
     pjmedia_conf *conf = (pjmedia_conf*) this_port->port_data.pdata;
+
+    /* A group lock, if any, is being destroyed: don't release it again */
+    this_port->grp_lock = NULL;
+
     return pjmedia_conf_destroy(conf);
 }
 
@@ -2319,12 +2368,12 @@ PJ_DEF(unsigned) pjmedia_conf_get_connect_count(pjmedia_conf *conf)
 }
 
 
-/*
- * Remove the specified port.
- */
-PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
-                                              unsigned port )
+PJ_DEF(pj_status_t) pjmedia_conf_remove_port2(
+                                    pjmedia_conf *conf,
+                                    unsigned port,
+                                    const pjmedia_conf_remove_port_param *prm)
 {
+    const pjmedia_port *expected_port = prm ? prm->port : NULL;
     struct conf_port *conf_port;
     op_entry *ope;
     pj_status_t status = PJ_SUCCESS;
@@ -2337,19 +2386,32 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
 
     pj_mutex_lock(conf->mutex);
 
-    /* Port must be valid and not being removed. */
     conf_port = conf->ports[port];
+
+    /* Port must be valid and not being removed. */
     if (!conf_port || conf_port->removing) {
-        status = PJ_EINVAL;
+        status = expected_port ? PJ_ENOTFOUND : PJ_EINVAL;
         goto on_return;
+    }
+
+    if (expected_port) {
+        /* The clock thread can change the port while a swap is pending. */
+        if (conf_port->pending_swaps) {
+            status = PJ_EBUSY;
+            goto on_return;
+        }
+        if (conf_port->port != expected_port) {
+            status = PJ_ENOTFOUND;
+            goto on_return;
+        }
     }
 
     /* If port is new, remove it synchronously */
     if (conf_port->is_new) {
         pj_bool_t found = PJ_FALSE;
-        op_entry deferred_replace; /* cancelled replace ops, released later */
+        op_entry cancelled_ops;
 
-        pj_list_init(&deferred_replace);
+        pj_list_init(&cancelled_ops);
 
         /* Find & cancel the add-op.
          * Also cancel all following ops involving the slot.
@@ -2366,6 +2428,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
                 ope->param.add_port.port == port)
             {
                 found = PJ_TRUE;
+                conf_port->removing = PJ_TRUE;
                 cancel_op = ope;
             } else if (found && ope->type == PJMEDIA_CONF_OP_CONNECT_PORTS &&
                        (ope->param.connect_ports.src == port ||
@@ -2395,45 +2458,9 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
 
             ope = ope->next;
 
-            /* Cancel op */
             if (cancel_op) {
-                pjmedia_conf_op_info op_info = { 0 };
-                pj_bool_t is_replace =
-                    (cancel_op->type == PJMEDIA_CONF_OP_REPLACE_PORT &&
-                     cancel_op->param.replace_port.new_port &&
-                     cancel_op->param.replace_port.new_port->grp_lock);
-
-                op_info.op_type = cancel_op->type;
-                op_info.op_param = cancel_op->param;
-
                 pj_list_erase(cancel_op);
-
-                /* Deliver the cancellation callback while the op (and, for a
-                 * replace, the queue reference on its new port) is still
-                 * intact, so the callback never sees a destroyed new_port.
-                 */
-                if (conf->cb) {
-                    pj_log_push_indent();
-                    op_info.conf = conf;
-                    op_info.status = PJ_ECANCELLED;
-                    (*conf->cb)(&op_info);
-                    pj_log_pop_indent();
-                }
-
-                if (is_replace) {
-                    /* Defer releasing the new port's queue reference and
-                     * returning the entry to the free list until after the
-                     * mutex is released (see the found branch below), so the
-                     * final dec_ref never runs the port's on_destroy under
-                     * conf->mutex. The entry stays private to this thread on
-                     * deferred_replace until then, so reading its param is
-                     * race-free.
-                     */
-                    pj_list_push_back(&deferred_replace, cancel_op);
-                } else {
-                    cancel_op->type = PJMEDIA_CONF_OP_UNKNOWN;
-                    pj_list_push_back(conf->op_queue_free, cancel_op);
-                }
+                pj_list_push_back(&cancelled_ops, cancel_op);
             }
         }
 
@@ -2442,44 +2469,51 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
          */
         if (found) {
             pjmedia_conf_op_param prm;
+            op_entry *entry;
 
-            /* Mark the port as removing before releasing the mutex, so
-             * other threads can no longer queue any operation on it
-             * (e.g: connect/disconnect) nor remove it again while it is
-             * being destroyed below.
+            /* A callback may modify the queue. Notify it only after the scan,
+             * and keep the replace port alive until after its notification.
              */
-            conf_port->removing = PJ_TRUE;
-
-            /* Release mutex to avoid deadlock */
             pj_mutex_unlock(conf->mutex);
 
-            /* Now outside the mutex, release the queue references held by any
-             * cancelled replace ops, then return their entries to the free
-             * list. Releasing here (not inside the scan) keeps the final
-             * dec_ref - which may run the new port's on_destroy - off the
-             * conference mutex.
-             */
-            if (!pj_list_empty(&deferred_replace)) {
-                op_entry *d;
-                for (d = deferred_replace.next; d != &deferred_replace;
-                     d = d->next)
-                {
-                    if (d->param.replace_port.new_port &&
-                        d->param.replace_port.new_port->grp_lock)
-                    {
-                        pj_grp_lock_dec_ref(
-                            d->param.replace_port.new_port->grp_lock);
-                    }
-                }
+            for (entry = cancelled_ops.next; entry != &cancelled_ops;
+                 entry = entry->next)
+            {
+                pjmedia_conf_op_cb cancel_cb;
+
                 pj_mutex_lock(conf->mutex);
-                while (!pj_list_empty(&deferred_replace)) {
-                    op_entry *e = deferred_replace.next;
-                    pj_list_erase(e);
-                    e->type = PJMEDIA_CONF_OP_UNKNOWN;
-                    pj_list_push_back(conf->op_queue_free, e);
-                }
+                cancel_cb = conf->cb;
                 pj_mutex_unlock(conf->mutex);
+
+                if (cancel_cb) {
+                    pjmedia_conf_op_info op_info = { 0 };
+
+                    op_info.conf = conf;
+                    op_info.user_data = conf->user_data;
+                    op_info.op_type = entry->type;
+                    op_info.status = PJ_ECANCELLED;
+                    op_info.op_param = entry->param;
+                    pj_log_push_indent();
+                    (*cancel_cb)(&op_info);
+                    pj_log_pop_indent();
+                }
+                if (entry->type == PJMEDIA_CONF_OP_REPLACE_PORT &&
+                    entry->param.replace_port.new_port &&
+                    entry->param.replace_port.new_port->grp_lock)
+                {
+                    pj_grp_lock_dec_ref(
+                            entry->param.replace_port.new_port->grp_lock);
+                }
             }
+
+            pj_mutex_lock(conf->mutex);
+            while (!pj_list_empty(&cancelled_ops)) {
+                entry = cancelled_ops.next;
+                pj_list_erase(entry);
+                entry->type = PJMEDIA_CONF_OP_UNKNOWN;
+                pj_list_push_back(conf->op_queue_free, entry);
+            }
+            pj_mutex_unlock(conf->mutex);
 
             /* The port has never been active (its add-op has just been
              * cancelled above), so it has no connection and the clock
@@ -2500,6 +2534,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
 
                 pj_log_push_indent();
                 op_info.conf = conf;
+                op_info.user_data = conf->user_data;
                 op_info.op_type = PJMEDIA_CONF_OP_REMOVE_PORT;
                 op_info.status = status;
                 op_info.op_param = prm;
@@ -2533,13 +2568,20 @@ PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
 on_return:
     pj_mutex_unlock(conf->mutex);
 
-    if (status != PJ_SUCCESS) {
+    if (status != PJ_SUCCESS && status != PJ_ENOTFOUND && status != PJ_EBUSY) {
         PJ_PERROR(3,(THIS_FILE, status, "Remove port %d failed", port));
     }
 
     pj_log_pop_indent();
 
     return status;
+}
+
+
+PJ_DEF(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
+                                              unsigned port )
+{
+    return pjmedia_conf_remove_port2(conf, port, NULL);
 }
 
 
@@ -2852,6 +2894,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_detach_port( pjmedia_conf *conf,
     ope->type = PJMEDIA_CONF_OP_DETACH_PORT;
     ope->param.detach_port.port = slot;
     pj_list_push_back(conf->op_queue, ope);
+    ++conf->ports[slot]->pending_swaps;
     PJ_LOG(4, (THIS_FILE, "Detach port %d queued", slot));
 
     pj_mutex_unlock(conf->mutex);
@@ -2923,6 +2966,7 @@ PJ_DEF(pj_status_t) pjmedia_conf_replace_port( pjmedia_conf *conf,
     ope->param.replace_port.new_port = strm_port;
     ope->param.replace_port.pool = pool;
     pj_list_push_back(conf->op_queue, ope);
+    ++conf->ports[slot]->pending_swaps;
     PJ_LOG(4, (THIS_FILE, "Replace port %d queued", slot));
 
     pj_mutex_unlock(conf->mutex);
@@ -3542,18 +3586,18 @@ static pj_status_t write_port(pjmedia_conf *conf, struct conf_port *cport,
      * transmit NULL frame. 
      */
     else if ((cport->tx_setting == PJMEDIA_PORT_MUTE) ||
-              cport->last_timestamp.u64 != timestamp->u64)/*no data in mix_buf*/
+              cport->last_tick != conf->tick)/*no data in mix_buf*/
     {
         pjmedia_frame frame;
 
-        TRACE_EX( (THIS_FILE, "%s: Transmit heart-beat frames to port %p (%.*s, %d, transmitter_cnt=%d) last_timestamp=%llu, timestamp=%llu",
+        TRACE_EX( (THIS_FILE, "%s: Transmit heart-beat frames to port %p (%.*s, %d, transmitter_cnt=%d) last_tick=%llu, tick=%llu",
                     pj_thread_get_name( pj_thread_this() ),
                     cport,
                     (int)cport->name.slen,
                     cport->name.ptr,
                     cport->slot,
                     cport->transmitter_cnt,
-                    cport->last_timestamp.u64, timestamp->u64) );
+                    cport->last_tick, conf->tick) );
 
         /* Clear left-over samples in tx_buffer, if any, so that it won't
          * be transmitted next time we have audio signal.
@@ -3695,14 +3739,36 @@ static pj_status_t write_port(pjmedia_conf *conf, struct conf_port *cport,
              */
             frame.timestamp = *timestamp;
 
-            TRACE_((THIS_FILE, "put_frame %.*s, count=%d, last_timestamp=%llu, timestamp=%llu",
+            TRACE_((THIS_FILE, "put_frame %.*s, count=%d, last_tick=%llu, timestamp=%llu",
                                (int)cport->name.slen, cport->name.ptr,
                                frame.size / BYTES_PER_SAMPLE,
-                               cport->last_timestamp.u64, timestamp->u64));
+                               cport->last_tick, timestamp->u64));
 
             return pjmedia_port_put_frame(cport->port, &frame);
         } else
             return PJ_SUCCESS;
+    }
+
+    /* Samples this frame adds after resampling and channel conversion. */
+    if (cport->sampling_rate != conf->sampling_rate) {
+        dst_count = (unsigned)(conf->samples_per_frame * 1.0 *
+                               cport->sampling_rate / conf->sampling_rate + 0.5);
+    } else {
+        dst_count = conf->samples_per_frame;
+    }
+    if (conf->channel_count == 1)
+        dst_count *= cport->channel_count;
+    else if (cport->channel_count == 1)
+        dst_count /= conf->channel_count;
+
+    /* The leftover is drained below even when the port fails, so this
+     * should not happen, but never write past the TX buffer.
+     */
+    if (cport->tx_buf_count + dst_count > cport->tx_buf_cap) {
+        PJ_LOG(4,(THIS_FILE, "TX buffer of %.*s overflows, dropping %u "
+                             "samples", (int)cport->name.slen,
+                             cport->name.ptr, cport->tx_buf_count));
+        cport->tx_buf_count = 0;
     }
 
     /* If it has different clock_rate, must resample. */
@@ -3772,6 +3838,13 @@ static pj_status_t write_port(pjmedia_conf *conf, struct conf_port *cport,
                                frame.size / BYTES_PER_SAMPLE));
 
             status = pjmedia_port_put_frame(cport->port, &frame);
+            if (status != PJ_SUCCESS) {
+                /* Drop the rest, otherwise the leftover accumulates and
+                 * overruns the TX buffer while the port keeps failing.
+                 */
+                cport->tx_buf_count = 0;
+                break;
+            }
 
         } else
             status = PJ_SUCCESS;
@@ -3839,6 +3912,7 @@ static pj_status_t get_frame(pjmedia_port *this_port,
     pj_atomic_set(conf->listener_counter, conf->upper_bound_reg);
 
     conf->frame = frame;
+    ++conf->tick;
     conf->sound_port = NULL;
 
     /* Step 2-3
@@ -3915,12 +3989,12 @@ static pj_status_t thread_pool_start(pjmedia_conf *conf)
     pj_assert(conf->is_parallel);
 
     CONF_CHECK_SUCCESS(pj_barrier_create(conf->pool,
-                                      conf->threads,
+                                      (unsigned)conf->threads,
                                       &conf->active_thread),
                        return tmp_status_);
 
     CONF_CHECK_SUCCESS(pj_barrier_create(conf->pool,
-                                      conf->threads,
+                                      (unsigned)conf->threads,
                                       &conf->barrier),
                        return tmp_status_);
 
@@ -3956,6 +4030,7 @@ static pj_status_t thread_pool_start(pjmedia_conf *conf)
 static int conf_thread(void *arg)
 {
     pjmedia_conf *conf = (pjmedia_conf *)arg;
+    pj_thread_t *this_thread = pj_thread_this();
     pj_int32_t rc;
     pj_assert(conf->is_parallel);
 
@@ -3969,6 +4044,35 @@ static int conf_thread(void *arg)
     }
 
     if (conf->running) {
+        int prio = conf->thread_prio;
+
+#if PJMEDIA_DISABLE_DENORMALS
+        /* The worker threads are ours */
+        pjmedia_denormal_disable(NULL);
+#endif
+
+        /* The get_frame() thread waits for the worker threads to finish
+         * mixing, so leaving the workers at a lower priority will delay the
+         * audio frame. Raise it only here: the startup loop above is a busy
+         * wait, and at a real time priority the workers could otherwise
+         * starve the thread that is still creating the pool.
+         * As in the media clock thread, skip the highest priority when it
+         * is not usable, e.g: on Linux without privilege.
+         */
+        if (prio == PJMEDIA_CONF_THREAD_PRIO_MAX) {
+            prio = pj_thread_get_prio_max(this_thread);
+            if (prio <= 0)
+                prio = 0;
+        }
+
+        if (prio) {
+            pj_status_t status = pj_thread_set_prio(this_thread, prio);
+            if (status != PJ_SUCCESS) {
+                PJ_PERROR(3, (THIS_FILE, status,
+                              "%s: unable to set thread priority to %d",
+                              pj_thread_get_name(this_thread), prio));
+            }
+        }
 
         while (1) {
             TRACE_EX((THIS_FILE, "%s: timestamp=%llu, thread at barrier",
@@ -4040,8 +4144,10 @@ static void perform_get_frame(pjmedia_conf *conf)
         }
 
         /* Skip if the slot currently has no attached port (detached and
-         * awaiting a replace); read_port() below would dereference it. */
-        if (conf_port->port == NULL) {
+         * awaiting a replace); read_port() below would dereference it.
+         * A slot with a delay buffer (the master/sound port) is read from
+         * that buffer instead of from the port, so it must not be skipped. */
+        if (conf_port->port == NULL && conf_port->delay_buf == NULL) {
             conf_port->rx_level = 0;
             continue;
         }
@@ -4254,7 +4360,7 @@ static void perform_get_frame(pjmedia_conf *conf)
                         mix_and_transmit(conf,
                                          listener, listener_slot, listener_adj_level,
                                          rx_port, rx_buf, 
-                                         &frame->timestamp);
+                                         conf->tick);
                     }
                 } while (pj_atomic_dec_and_get(listener->requests_to_mix));
             }
@@ -4325,7 +4431,7 @@ static void mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
                              unsigned listener_adj_level, 
                              struct conf_port *conf_port,
                              pj_int16_t *p_in,
-                             const pj_timestamp *timestamp) 
+                             pj_uint64_t tick) 
 {
     pj_int16_t *p_in_conn_leveled;
     unsigned k, samples_per_frame = conf->samples_per_frame;
@@ -4374,7 +4480,7 @@ static void mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
         pj_int32_t mix_buf_min = 0;
         pj_int32_t mix_buf_max = 0;
 
-        if (listener->last_timestamp.u64 == timestamp->u64) {
+        if (listener->last_tick == tick) {
             /* this frame is NOT from the first transmitter */
             //loop vectorized
             for (k = 0; k < samples_per_frame; ++k) {
@@ -4396,7 +4502,7 @@ static void mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
 
         } else {
             /* this frame is from the first transmitter */
-            listener->last_timestamp = *timestamp;
+            listener->last_tick = tick;
             /* Reset auto adjustment level for mixed signal. */
             listener->mix_adj = NORMAL_LEVEL;
 
@@ -4438,14 +4544,14 @@ static void mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
 
     } else {
         /* this frame is from the only transmitter */
-        pj_assert(listener->transmitter_cnt == 1 && listener->last_timestamp.u64 != timestamp->u64);
+        pj_assert(listener->transmitter_cnt == 1 && listener->last_tick != tick);
 
         /* Only 1 transmitter:
          * just copy the samples to the mix buffer
          * no mixing and level adjustment needed
          */
 
-        listener->last_timestamp = *timestamp;
+        listener->last_tick = tick;
         /* Reset auto adjustment level for mixed signal. */
         listener->mix_adj = NORMAL_LEVEL;
 
@@ -4454,7 +4560,7 @@ static void mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
             mix_buf[k] = p_in_conn_leveled[k];  // here copying 16 bit value to 32 bit dst
         }
         TRACE_EX((THIS_FILE, "%s: listener %p (%.*s, %d, transmitter_cnt=%d)"
-            " get audio from the (only) port %p (%.*s, %d, listener_cnt=%d) last_timestamp=%llu, timestamp=%llu",
+            " get audio from the (only) port %p (%.*s, %d, listener_cnt=%d) last_tick=%llu, tick=%llu",
             pj_thread_get_name(pj_thread_this()),
             listener,
             (int)listener->name.slen,
@@ -4465,7 +4571,7 @@ static void mix_and_transmit(pjmedia_conf *conf, struct conf_port *listener,
             (int)conf_port->name.slen,
             conf_port->name.ptr,
             conf_port->slot, conf_port->listener_cnt,
-            listener->last_timestamp.u64, timestamp->u64));
+            listener->last_tick, tick));
 
     }
 

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011-2021 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -42,6 +42,7 @@
 
 using namespace webrtc;
 
+#include "denormal.h"
 #include "echo_internal.h"
 
 #define THIS_FILE               "echo_webrtc_aec3.cpp"
@@ -103,6 +104,23 @@ public:
 
         PJ_LOG(5,("webrtc-aec3", "%s", s.c_str()));
     }
+};
+
+/* Once the far end goes silent, the AEC3 state decays into denormal
+ * floats, which are many times slower to process. WebRTC APM disables
+ * them around its processing, but this snapshot predates that, so do it
+ * here for the duration of one call, regardless of
+ * PJMEDIA_DISABLE_DENORMALS: the echo canceller may also be used from
+ * threads that pjmedia does not cover.
+ */
+class DenormalDisabler
+{
+public:
+    DenormalDisabler()  { pjmedia_denormal_disable(&state_); }
+    ~DenormalDisabler() { pjmedia_denormal_restore(&state_); }
+
+private:
+    pjmedia_denormal_state state_;
 };
 
 /*
@@ -255,6 +273,8 @@ PJ_DEF(pj_status_t) webrtc_aec3_cancel_echo(void *state,
     /* Sanity checks */
     PJ_ASSERT_RETURN(echo && rec_frm && play_frm, PJ_EINVAL);
 
+    DenormalDisabler denormal_disabler;
+
     for (i = 0; i < echo->samples_per_frame;
          i += (echo->frame_length * echo->channel_count))
     {
@@ -270,20 +290,26 @@ PJ_DEF(pj_status_t) webrtc_aec3_cancel_echo(void *state,
 
         echo->aec->AnalyzeCapture(echo->cap_buf);
         echo->aec->AnalyzeRender(echo->rend_buf);
-        
+
+        /* Same order as WebRTC APM: NS analyzes the capture before AEC,
+         * suppresses after it, and AGC2 runs on the merged full band.
+         */
         if (echo->ns) {
             echo->ns->Analyze(*echo->cap_buf);
-            echo->ns->Process(echo->cap_buf);
         }
-        
+
         echo->aec->ProcessCapture(echo->cap_buf, false);
 
-        if (echo->agc) {
-            echo->agc->Process(echo->cap_buf);
+        if (echo->ns) {
+            echo->ns->Process(echo->cap_buf);
         }
 
         if (echo->clock_rate > 16000) {
             echo->cap_buf->MergeFrequencyBands();
+        }
+
+        if (echo->agc) {
+            echo->agc->Process(echo->cap_buf);
         }
 
         echo->cap_buf->CopyTo(scfg, rec_frm + i);

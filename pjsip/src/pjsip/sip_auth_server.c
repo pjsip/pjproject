@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -18,11 +18,13 @@
  */
 
 #include <pjsip/sip_auth.h>
-#include <pjsip/sip_auth_parser.h>      /* just to get pjsip_DIGEST_STR */
+#include <pjsip/sip_auth_parser.h>      /* pjsip_DIGEST_STR, pjsip_AUTH_STR */
 #include <pjsip/sip_auth_msg.h>
 #include <pjsip/sip_errno.h>
 #include <pjsip/sip_transport.h>
+#include <pj/ctype.h>
 #include <pj/log.h>
+#include <pj/rand.h>
 #include <pj/string.h>
 #include <pj/assert.h>
 
@@ -33,6 +35,9 @@
 #else
 #  define AUTH_TRACE_(expr)
 #endif
+
+/* Length, in hexadecimal characters, of a generated nonce or opaque. */
+#define CHALLENGE_RAND_LEN      16
 
 
 /*
@@ -92,7 +97,7 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
         char digest_buf[PJSIP_AUTH_MAX_DIGEST_BUFFER_LENGTH * 2];
         pj_str_t digest;
         pj_status_t status;
-        int result = 0;
+        pj_bool_t matched;
 
         AUTH_TRACE_((THIS_FILE, "Authenticating with realm-digest %.*s-%.*s",
                 (int)dig->realm.slen, dig->realm.ptr,
@@ -103,28 +108,35 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
          * we check anyway in case a client responds with a bad
          * one.
          */
-        PJ_ASSERT_RETURN(response_algorithm
-                && pjsip_auth_is_algorithm_supported(response_algorithm->algorithm_type),
-                PJSIP_EINVALIDALGORITHM);
+        if (!response_algorithm ||
+            !pjsip_auth_is_algorithm_supported(
+                                        response_algorithm->algorithm_type))
+        {
+            return PJSIP_EINVALIDALGORITHM;
+        }
 
         /*
          * Cred info type must be plain password or digest and if it's digest,
          * the algorithm must match the algorithm in the header.
          * We don't support the AKAv1-MD5 algorithm as a server.
          */
-        PJ_ASSERT_RETURN(PJSIP_CRED_DATA_IS_PASSWD(cred_info)
-                || (PJSIP_CRED_DATA_IS_DIGEST(cred_info)
-                && cred_info->algorithm_type == response_algorithm->algorithm_type),
-                PJSIP_EINVALIDALGORITHM);
+        if (!(PJSIP_CRED_DATA_IS_PASSWD(cred_info) ||
+              (PJSIP_CRED_DATA_IS_DIGEST(cred_info) &&
+               cred_info->algorithm_type ==
+                                        response_algorithm->algorithm_type)))
+        {
+            return PJSIP_EINVALIDALGORITHM;
+        }
 
-        /* Check that username and realm match. 
-         * These checks should have been performed before entering this
-         * function.
+        /* Check that username and realm match. The client controls the
+         * case of both, so a mismatch is an authentication failure and
+         * not a programming error.
          */
-        PJ_ASSERT_RETURN(pj_strcmp(&dig->username, &cred_info->username) == 0,
-                         PJ_EINVALIDOP);
-        PJ_ASSERT_RETURN(pj_strcmp(&dig->realm, &cred_info->realm) == 0,
-                         PJ_EINVALIDOP);
+        if (pj_strcmp(&dig->username, &cred_info->username) != 0 ||
+            pj_strcmp(&dig->realm, &cred_info->realm) != 0)
+        {
+            return PJ_EINVALIDOP;
+        }
 
         /* Prepare for our digest calculation. */
         digest.ptr = digest_buf;
@@ -146,16 +158,18 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
         if (status != PJ_SUCCESS)
             return status;
 
-        /* Compare digest. */
-        result = pj_stricmp(&digest, &hdr->credential.digest.response);
+        /* Compare digest. The comparison must not stop at the first
+         * differing character, or the time it takes would tell a client how
+         * much of a guessed response is correct, letting it recover the
+         * expected digest one character at a time.
+         */
+        matched = pj_strieq_ct(&digest, &hdr->credential.digest.response);
         AUTH_TRACE_((THIS_FILE, "Digest comparison: %s",
-                result ? "failed" : "matched"));
+                matched ? "matched" : "failed"));
 
-        return (result == 0) ?
-               PJ_SUCCESS : PJSIP_EAUTHINVALIDDIGEST;
+        return matched? PJ_SUCCESS : PJSIP_EAUTHINVALIDDIGEST;
 
     } else {
-        pj_assert(!"Unsupported authentication scheme");
         return PJSIP_EINVALIDAUTHSCHEME;
     }
 }
@@ -218,8 +232,13 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
     algorithm = pjsip_auth_get_algorithm_by_iana_name(
             &h_auth->credential.digest.algorithm);
 
-    /* Check that algorithm is supported. */
-    if (!algorithm || !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type)) {
+    /* Check that algorithm is supported. AKA is not, as a server. */
+    if (!algorithm ||
+        algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_AKAV1_MD5 ||
+        algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_AKAV2_MD5 ||
+        !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type))
+    {
+        *status_code = auth_srv->is_proxy ? 407 : 401;
         return PJSIP_EINVALIDALGORITHM;
     }
 
@@ -267,11 +286,43 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
 }
 
 
+/* Write CHALLENGE_RAND_LEN hexadecimal characters to buf, from the OS
+ * secure random generator. The nonce is what stops a captured digest
+ * response from being replayed or precomputed, so pj_rand(), which an
+ * application seeds from the clock at best and not at all at worst, is
+ * not strong enough to generate it. Platforms with no OS generator fall
+ * back to pj_rand(); a generator that exists but fails is an error.
+ */
+static pj_status_t create_challenge_random(char *buf)
+{
+    pj_uint8_t bytes[CHALLENGE_RAND_LEN / 2];
+    pj_status_t status;
+    unsigned i;
+
+    status = pj_csrand_bytes(bytes, sizeof(bytes));
+    if (status == PJ_ENOTSUP) {
+        PJ_LOG(3,(THIS_FILE, "Warning: simple random generator is used for "
+                             "generating the digest challenge"));
+        pj_create_random_string(buf, CHALLENGE_RAND_LEN);
+        return PJ_SUCCESS;
+    } else if (status != PJ_SUCCESS) {
+        PJ_PERROR(3,(THIS_FILE, status,
+                     "Failed generating the digest challenge"));
+        return status;
+    }
+
+    for (i=0; i<PJ_ARRAY_SIZE(bytes); ++i)
+        pj_val_to_hex_digit(bytes[i], buf + i*2);
+
+    return PJ_SUCCESS;
+}
+
+
 /*
  * Add authentication challenge headers to the outgoing response in tdata. 
  * Application may specify its customized nonce and opaque for the challenge, 
  * or can leave the value to NULL to make the function fills them in with 
- * random characters.
+ * random characters. A NULL qop sends "auth".
  */
 PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
                                                const pj_str_t *qop,
@@ -282,8 +333,9 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
                                                const pjsip_auth_algorithm_type algorithm_type)
 {
     pjsip_www_authenticate_hdr *hdr;
-    char nonce_buf[16];
+    char nonce_buf[CHALLENGE_RAND_LEN];
     pj_str_t random;
+    pj_status_t status;
     const pjsip_auth_algorithm *algorithm =
             pjsip_auth_get_algorithm_by_type(algorithm_type);
 
@@ -311,19 +363,24 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
     if (nonce) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.nonce, nonce);
     } else {
-        pj_create_random_string(nonce_buf, sizeof(nonce_buf));
+        status = create_challenge_random(nonce_buf);
+        if (status != PJ_SUCCESS)
+            return status;
         pj_strdup(tdata->pool, &hdr->challenge.digest.nonce, &random);
     }
     if (opaque) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.opaque, opaque);
     } else {
-        pj_create_random_string(nonce_buf, sizeof(nonce_buf));
+        status = create_challenge_random(nonce_buf);
+        if (status != PJ_SUCCESS)
+            return status;
         pj_strdup(tdata->pool, &hdr->challenge.digest.opaque, &random);
     }
     if (qop) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.qop, qop);
     } else {
-        hdr->challenge.digest.qop.slen = 0;
+        /* RFC 3261 section 22.4: servers must always send qop */
+        hdr->challenge.digest.qop = pjsip_AUTH_STR;
     }
     pj_strdup(tdata->pool, &hdr->challenge.digest.realm, &auth_srv->realm);
     hdr->challenge.digest.stale = stale;

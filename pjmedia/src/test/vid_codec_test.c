@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,7 +19,9 @@
 #include <pjmedia-codec.h>
 #include <pjmedia-videodev/videodev.h>
 #include <pjmedia/vid_codec.h>
+#include <pjmedia/vid_codec_util.h>
 #include <pjmedia/port.h>
+#include <pj/math.h>
 
 
 #if defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)
@@ -457,6 +459,484 @@ on_return:
     return rc;
 }
 
+#if PJMEDIA_HAS_FFMPEG_CODEC_H264
+/* Open the ffmpeg H264 decoder with "sprop-parameter-sets" in the remote
+ * fmtp, then decode an IDR slice that carries no SPS/PPS of its own. It
+ * only decodes when the parameter sets reached the decoder as extradata.
+ */
+static int h264_sprop_test(pj_pool_t *pool)
+{
+    /* One I_16x16 macroblock, for the 16x16 baseline SPS/PPS in the fmtp */
+    static const pj_uint8_t idr[] = { 0x65, 0x88, 0x84, 0x93, 0xc0 };
+    char id[32];
+    pj_str_t codec_id;
+    const pjmedia_vid_codec_info *info;
+    unsigned cnt = 1;
+    pjmedia_vid_codec_param param;
+    pjmedia_vid_codec *codec = NULL;
+    pj_bool_t opened = PJ_FALSE;
+    pjmedia_frame pkt, out;
+    unsigned out_size;
+    int rc = 0;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  H264 sprop-parameter-sets decoder test"));
+
+    pj_ansi_snprintf(id, sizeof(id), "H264/%d", PJMEDIA_RTP_PT_H264_RSV3);
+    codec_id = pj_str(id);
+    status = pjmedia_vid_codec_mgr_find_codecs_by_id(NULL, &codec_id, &cnt,
+                                                     &info, NULL);
+    if (status != PJ_SUCCESS || (info->dir & PJMEDIA_DIR_DECODING) == 0) {
+        PJ_LOG(3, (THIS_FILE, "    ffmpeg H264 decoder not available"));
+        return 0;
+    }
+
+    status = pjmedia_vid_codec_mgr_get_default_param(NULL, info, &param);
+    if (status != PJ_SUCCESS)
+        return 300;
+
+    param.dir = PJMEDIA_DIR_DECODING;
+    param.packing = PJMEDIA_VID_PACKING_PACKETS;
+    param.enc_fmtp.cnt = 2;
+    param.enc_fmtp.param[0].name = pj_str("profile-level-id");
+    param.enc_fmtp.param[0].val = pj_str("42c00a");
+    param.enc_fmtp.param[1].name = pj_str("sprop-parameter-sets");
+    param.enc_fmtp.param[1].val = pj_str("Z0LACtp5,aM44gA==");
+
+    status = pjmedia_vid_codec_mgr_alloc_codec(NULL, info, &codec);
+    if (status != PJ_SUCCESS)
+        return 310;
+
+    status = pjmedia_vid_codec_init(codec, pool);
+    if (status != PJ_SUCCESS) {
+        rc = 320; goto on_return;
+    }
+
+    /* On failure open() has already closed the codec */
+    status = pjmedia_vid_codec_open(codec, &param);
+    if (status != PJ_SUCCESS) {
+        rc = 330; goto on_return;
+    }
+    opened = PJ_TRUE;
+
+    out_size = param.dec_fmt.det.vid.size.w *
+               param.dec_fmt.det.vid.size.h * 4;
+    pj_bzero(&pkt, sizeof(pkt));
+    pkt.type = PJMEDIA_FRAME_TYPE_VIDEO;
+    pkt.buf = (void*)idr;
+    pkt.size = sizeof(idr);
+    pj_bzero(&out, sizeof(out));
+    out.buf = pj_pool_alloc(pool, out_size);
+
+    status = pjmedia_vid_codec_decode(codec, 1, &pkt, out_size, &out);
+    if (status != PJ_SUCCESS) {
+        rc = 340; goto on_return;
+    }
+    if (out.type != PJMEDIA_FRAME_TYPE_VIDEO || out.size == 0) {
+        rc = 350; goto on_return;
+    }
+
+    /* The picture size can only have come from the sprop SPS */
+    status = pjmedia_vid_codec_get_param(codec, &param);
+    if (status != PJ_SUCCESS) {
+        rc = 360; goto on_return;
+    }
+    if (param.dec_fmt.det.vid.size.w != 16 ||
+        param.dec_fmt.det.vid.size.h != 16)
+    {
+        rc = 370; goto on_return;
+    }
+
+on_return:
+    if (status != PJ_SUCCESS) {
+        PJ_PERROR(3, (THIS_FILE, status, "    error"));
+    }
+    if (opened)
+        pjmedia_vid_codec_close(codec);
+    pjmedia_vid_codec_mgr_dealloc_codec(NULL, codec);
+
+    return rc;
+}
+#endif /* PJMEDIA_HAS_FFMPEG_CODEC_H264 */
+
+/* An fmtp without profile-level-id must parse the same as one that carries
+ * PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID, and an explicit profile-level-id
+ * must still win over the default.
+ */
+static int h264_default_profile_test(void)
+{
+    pjmedia_codec_fmtp fmtp;
+    pjmedia_vid_codec_h264_fmtp parsed, expected;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  H264 default profile-level-id test (%s)",
+               PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID));
+
+    pj_bzero(&fmtp, sizeof(fmtp));
+    fmtp.cnt = 1;
+    fmtp.param[0].name = pj_str("profile-level-id");
+    fmtp.param[0].val = pj_str((char*)PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID);
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &expected);
+    if (status != PJ_SUCCESS)
+        return -500;
+
+    /* No profile-level-id at all */
+    pj_bzero(&fmtp, sizeof(fmtp));
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJ_SUCCESS)
+        return -510;
+    if (parsed.profile_idc != expected.profile_idc ||
+        parsed.profile_iop != expected.profile_iop ||
+        parsed.level != expected.level ||
+        parsed.max_fs != expected.max_fs)
+    {
+        return -520;
+    }
+
+    /* An explicit profile-level-id (Level 3.1) overrides the default */
+    fmtp.cnt = 1;
+    fmtp.param[0].name = pj_str("profile-level-id");
+    fmtp.param[0].val = pj_str("42E01F");
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJ_SUCCESS)
+        return -530;
+    if (parsed.profile_idc != 0x42 || parsed.level != 31)
+        return -540;
+
+    return 0;
+}
+
+/* "sprop-parameter-sets" that does not fit in the parameter set buffer
+ * must be rejected.
+ */
+static int h264_sprop_size_test(void)
+{
+    /* Decodes to 253 bytes, filling the buffer with the 3-byte start code */
+    enum { FULL_LEN = 338 };
+    pjmedia_codec_fmtp fmtp;
+    pjmedia_vid_codec_h264_fmtp parsed;
+    char val[FULL_LEN + 5];
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  H264 sprop-parameter-sets size test"));
+
+    pj_memset(val, 'A', sizeof(val));
+    pj_bzero(&fmtp, sizeof(fmtp));
+    fmtp.cnt = 1;
+    fmtp.param[0].name = pj_str("sprop-parameter-sets");
+    fmtp.param[0].val.ptr = val;
+
+    /* Fills the buffer exactly */
+    fmtp.param[0].val.slen = FULL_LEN;
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJ_SUCCESS)
+        return -600;
+    if (parsed.sprop_param_sets_len != sizeof(parsed.sprop_param_sets))
+        return -610;
+
+    /* One byte too long */
+    fmtp.param[0].val.slen = FULL_LEN + 1;
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJMEDIA_SDP_EINFMTP)
+        return -620;
+
+    /* Another parameter set after a full buffer */
+    val[FULL_LEN] = ',';
+    fmtp.param[0].val.slen = FULL_LEN + 5;
+    status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
+    if (status != PJMEDIA_SDP_EINFMTP)
+        return -630;
+
+    return 0;
+}
+
+/* An out-of-range "max-fs" must not make the resolution that the
+ * apply_fmtp() functions derive from it wrap.
+ */
+static int vpx_max_fs_test(void)
+{
+    /* 0x20000000 and above overflow max-fs * 8, the last one also
+     * overflows a 32-bit parse of max-fs itself
+     */
+    static const char *out_of_range[] = { "536870912", "536870913",
+                                          "4294967295", "4294967304" };
+    pjmedia_codec_fmtp fmtp;
+    pjmedia_vid_codec_vpx_fmtp parsed;
+    unsigned i, in_range_res;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  VPX max-fs range test"));
+
+    pj_bzero(&fmtp, sizeof(fmtp));
+    fmtp.cnt = 1;
+    fmtp.param[0].name = pj_str("max-fs");
+
+    /* 1080p, well within range */
+    fmtp.param[0].val = pj_str("8160");
+    status = pjmedia_vid_codec_vpx_parse_fmtp(&fmtp, &parsed);
+    if (status != PJ_SUCCESS)
+        return -640;
+    if (parsed.max_fs != 8160)
+        return -650;
+    in_range_res = pj_isqrt(parsed.max_fs * 8) * 16;
+
+    /* A larger max-fs must not derive a smaller resolution */
+    for (i = 0; i < PJ_ARRAY_SIZE(out_of_range); ++i) {
+        fmtp.param[0].val = pj_str((char*)out_of_range[i]);
+        status = pjmedia_vid_codec_vpx_parse_fmtp(&fmtp, &parsed);
+        if (status != PJ_SUCCESS)
+            return -660;
+        if (pj_isqrt(parsed.max_fs * 8) * 16 < in_range_res)
+            return -670;
+    }
+
+    return 0;
+}
+
+#if PJMEDIA_HAS_VPX_CODEC && PJMEDIA_HAS_VPX_CODEC_VP8
+typedef struct vp8_loss_test_data
+{
+    unsigned keyframe_missing;
+} vp8_loss_test_data;
+
+static pj_status_t vp8_loss_test_on_event(pjmedia_event *event,
+                                          void *user_data)
+{
+    vp8_loss_test_data *data = (vp8_loss_test_data*)user_data;
+
+    if (event->type == PJMEDIA_EVENT_KEYFRAME_MISSING)
+        data->keyframe_missing++;
+
+    return PJ_SUCCESS;
+}
+
+/* Encode one picture and collect the packets it produces. */
+static pj_status_t vp8_encode_frame(pjmedia_vid_codec *codec,
+                                    const pjmedia_frame *input,
+                                    pj_bool_t force_keyframe,
+                                    pj_uint8_t *buf, unsigned buf_size,
+                                    pjmedia_frame *packets,
+                                    unsigned max_packets,
+                                    unsigned *p_cnt)
+{
+    pjmedia_vid_encode_opt opt;
+    pj_bool_t has_more = PJ_FALSE;
+    pj_uint8_t *p = buf;
+    unsigned left = buf_size;
+    unsigned cnt = 0;
+    pj_status_t status;
+
+    pj_bzero(&opt, sizeof(opt));
+    opt.force_keyframe = force_keyframe;
+
+    packets[cnt].buf = p;
+    packets[cnt].size = left;
+    packets[cnt].type = PJMEDIA_FRAME_TYPE_VIDEO;
+    packets[cnt].timestamp = input->timestamp;
+
+    status = pjmedia_vid_codec_encode_begin(codec, &opt, input, left,
+                                            &packets[cnt], &has_more);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    /* The encoder dropped the frame (rate control). */
+    if (packets[cnt].size == 0)
+        return PJMEDIA_CODEC_EFAILED;
+
+    p += packets[cnt].size;
+    left -= (unsigned)packets[cnt].size;
+    ++cnt;
+
+    while (has_more) {
+        if (cnt >= max_packets)
+            return PJMEDIA_CODEC_EFRMTOOSHORT;
+
+        packets[cnt].buf = p;
+        packets[cnt].size = left;
+        packets[cnt].type = PJMEDIA_FRAME_TYPE_VIDEO;
+        packets[cnt].timestamp = input->timestamp;
+
+        status = pjmedia_vid_codec_encode_more(codec, left, &packets[cnt],
+                                                &has_more);
+        if (status != PJ_SUCCESS)
+            return status;
+
+        p += packets[cnt].size;
+        left -= (unsigned)packets[cnt].size;
+        ++cnt;
+    }
+
+    *p_cnt = cnt;
+    return PJ_SUCCESS;
+}
+
+/* A frame that loses its tail must produce no picture and one
+ * KEYFRAME_MISSING event; following pictures are held back until a
+ * keyframe arrives, then normal output resumes. A later frame cut short
+ * is flagged corrupt by libvpx and starts the hold again.
+ */
+static int vp8_loss_test(pj_pool_t *pool)
+{
+    enum { MAX_PACKETS = 50, ENC_BUF_SIZE = 256 * 1024, SEQ_LEN = 8 };
+    static const pjmedia_frame_type expect_type[SEQ_LEN] = {
+        PJMEDIA_FRAME_TYPE_VIDEO, PJMEDIA_FRAME_TYPE_VIDEO,
+        PJMEDIA_FRAME_TYPE_NONE,  PJMEDIA_FRAME_TYPE_NONE,
+        PJMEDIA_FRAME_TYPE_VIDEO, PJMEDIA_FRAME_TYPE_VIDEO,
+        PJMEDIA_FRAME_TYPE_NONE,  PJMEDIA_FRAME_TYPE_NONE
+    };
+    static const unsigned expect_events[SEQ_LEN] = { 0, 0, 1, 1, 1, 1, 1, 1 };
+    pj_str_t codec_id_st;
+    const pjmedia_vid_codec_info *codec_info;
+    unsigned info_cnt = 1;
+    pjmedia_vid_codec_param param;
+    pjmedia_vid_codec *codec = NULL;
+    vp8_loss_test_data ev_data;
+    pj_bool_t opened = PJ_FALSE, subscribed = PJ_FALSE;
+    pjmedia_frame in_frame, out_frame, lost_frame;
+    pjmedia_frame packets[MAX_PACKETS];
+    pj_uint8_t *in_buf, *enc_buf, *out_buf;
+    unsigned in_size, out_size, enc_cnt, i;
+    pj_uint32_t ts;
+    int rc = 0;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  VP8 packet-loss decoder test"));
+
+    pj_bzero(&ev_data, sizeof(ev_data));
+    pj_cstr(&codec_id_st, "vp8");
+    status = pjmedia_vid_codec_mgr_find_codecs_by_id(NULL, &codec_id_st,
+                                                     &info_cnt, &codec_info,
+                                                     NULL);
+    if (status != PJ_SUCCESS || info_cnt == 0 ||
+        (codec_info->dir & PJMEDIA_DIR_DECODING) == 0)
+    {
+        PJ_LOG(3, (THIS_FILE, "    VP8 codec not available"));
+        return 0;
+    }
+
+    status = pjmedia_vid_codec_mgr_get_default_param(NULL, codec_info,
+                                                     &param);
+    if (status != PJ_SUCCESS)
+        return 460;
+
+    param.packing = PJMEDIA_VID_PACKING_PACKETS;
+    param.ignore_fmtp = PJ_TRUE;
+    param.enc_fmt.det.vid.avg_bps = 2000000;
+    param.enc_fmt.det.vid.max_bps = 2000000;
+
+    status = pjmedia_vid_codec_mgr_alloc_codec(NULL, codec_info, &codec);
+    if (status != PJ_SUCCESS)
+        return 470;
+
+    status = pjmedia_vid_codec_init(codec, pool);
+    if (status != PJ_SUCCESS) {
+        rc = 480; goto on_return;
+    }
+
+    status = pjmedia_vid_codec_open(codec, &param);
+    if (status != PJ_SUCCESS) {
+        rc = 490; goto on_return;
+    }
+    opened = PJ_TRUE;
+
+    status = pjmedia_vid_codec_get_param(codec, &param);
+    if (status != PJ_SUCCESS) {
+        rc = 500; goto on_return;
+    }
+
+    in_size = param.enc_fmt.det.vid.size.w *
+              param.enc_fmt.det.vid.size.h * 3 / 2;
+    out_size = in_size;
+    in_buf = pj_pool_alloc(pool, in_size);
+    enc_buf = pj_pool_alloc(pool, ENC_BUF_SIZE);
+    out_buf = pj_pool_alloc(pool, out_size);
+
+    status = pjmedia_event_subscribe(NULL, &vp8_loss_test_on_event, &ev_data,
+                                     codec);
+    if (status != PJ_SUCCESS) {
+        rc = 510; goto on_return;
+    }
+    subscribed = PJ_TRUE;
+
+    ts = 0;
+    for (i = 0; i < SEQ_LEN; ++i) {
+        /* A shifting luma gradient keeps frames compressible but not
+         * static; chroma stays neutral.
+         */
+        {
+            unsigned w = param.enc_fmt.det.vid.size.w;
+            unsigned h = param.enc_fmt.det.vid.size.h;
+            unsigned x, y;
+            pj_uint8_t *p = in_buf;
+
+            for (y = 0; y < h; ++y) {
+                for (x = 0; x < w; ++x)
+                    *p++ = (pj_uint8_t)(x + y + i * 13);
+            }
+            pj_memset(in_buf + w * h, 128, w * h / 2);
+        }
+
+        pj_bzero(&in_frame, sizeof(in_frame));
+        in_frame.type = PJMEDIA_FRAME_TYPE_VIDEO;
+        in_frame.buf = in_buf;
+        in_frame.size = in_size;
+        in_frame.timestamp.u64 = ts;
+        ts += 3000;
+
+        status = vp8_encode_frame(codec, &in_frame, i == 4, enc_buf,
+                                  ENC_BUF_SIZE, packets, MAX_PACKETS,
+                                  &enc_cnt);
+        if (status != PJ_SUCCESS) {
+            rc = 520 + (int)i; goto on_return;
+        }
+
+        pj_bzero(&out_frame, sizeof(out_frame));
+        out_frame.buf = out_buf;
+        out_frame.size = out_size;
+
+        if (i == 2) {
+            /* A surviving packet too short to unpacketize makes the
+             * decoder treat the frame's input as lost.
+             */
+            lost_frame = packets[0];
+            lost_frame.size = 1;
+            status = pjmedia_vid_codec_decode(codec, 1, &lost_frame,
+                                              out_size, &out_frame);
+        } else {
+            /* A frame cut short decodes, but libvpx flags it as corrupt. */
+            if (i == 6)
+                packets[enc_cnt - 1].size /= 2;
+            status = pjmedia_vid_codec_decode(codec, enc_cnt, packets,
+                                              out_size, &out_frame);
+        }
+        if (status != PJ_SUCCESS) {
+            rc = 540 + (int)i; goto on_return;
+        }
+
+        if (out_frame.type != expect_type[i] ||
+            ev_data.keyframe_missing != expect_events[i])
+        {
+            PJ_LOG(3, (THIS_FILE, "    step %u: got type=%d "
+                       "keyframe_missing=%u", i, out_frame.type,
+                       ev_data.keyframe_missing));
+            rc = 560 + (int)i; goto on_return;
+        }
+    }
+
+on_return:
+    if (status != PJ_SUCCESS)
+        PJ_PERROR(3, (THIS_FILE, status, "    error"));
+    if (subscribed)
+        pjmedia_event_unsubscribe(NULL, &vp8_loss_test_on_event, &ev_data,
+                                  codec);
+    if (opened)
+        pjmedia_vid_codec_close(codec);
+    pjmedia_vid_codec_mgr_dealloc_codec(NULL, codec);
+
+    return rc;
+}
+#endif /* PJMEDIA_HAS_VPX_CODEC && PJMEDIA_HAS_VPX_CODEC_VP8 */
+
 int vid_codec_test(void)
 {
     pj_pool_t *pool;
@@ -506,6 +986,24 @@ int vid_codec_test(void)
     if (rc != 0)
         goto on_return;
 
+    rc = h264_default_profile_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = h264_sprop_size_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = vpx_max_fs_test();
+    if (rc != 0)
+        goto on_return;
+
+#if PJMEDIA_HAS_FFMPEG_CODEC_H264
+    rc = h264_sprop_test(pool);
+    if (rc != 0)
+        goto on_return;
+#endif
+
 #if PJMEDIA_HAS_FFMPEG_VID_CODEC
     rc = encode_decode_test(pool, "h263-1998", PJMEDIA_VID_PACKING_WHOLE);
     if (rc != 0)
@@ -534,6 +1032,10 @@ int vid_codec_test(void)
         goto on_return;
 
     rc = encode_decode_test(pool, "vp8", PJMEDIA_VID_PACKING_PACKETS);
+    if (rc != 0)
+        goto on_return;
+
+    rc = vp8_loss_test(pool);
     if (rc != 0)
         goto on_return;
 #endif

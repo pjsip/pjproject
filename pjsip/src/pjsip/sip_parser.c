@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -837,7 +837,6 @@ PJ_DEF(pjsip_msg *) pjsip_parse_rdata( char *buf, pj_size_t size,
 PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size, 
                                   pj_bool_t is_datagram, pj_size_t *msg_size)
 {
-#if PJ_HAS_TCP
     const char *volatile hdr_end;
     const char *volatile body_start;
     const char *pos;
@@ -945,12 +944,6 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     /* Enough packet received? */
     *msg_size = (body_start - buf) + content_length;
     return (*msg_size) <= size ? PJ_SUCCESS : PJSIP_EPARTIALMSG;
-#else
-    PJ_UNUSED_ARG(buf);
-    PJ_UNUSED_ARG(is_datagram);
-    *msg_size = size;
-    return PJ_SUCCESS;
-#endif
 }
 
 /* Public function to parse URI */
@@ -1516,18 +1509,12 @@ static pjsip_uri *int_parse_uri(pj_scanner *scanner, pj_pool_t *pool,
         }
 
         func = find_uri_handler(&scheme);
-        if (func)  {
-            return (pjsip_uri*)(*func)(scanner, pool, parse_params);
-
-        } else {
+        if (!func)  {
             /* Unsupported URI scheme */
             PJ_THROW(PJSIP_SYN_ERR_EXCEPTION);
-            /* This return is unreachable at runtime (PJ_THROW unwinds via
-             * longjmp), but is needed to satisfy the compiler when
-             * PJ_ATTR_NORETURN is empty (e.g. Apple Clang + ASan on ARM64).
-             */
-            return NULL;
         }
+
+        return (pjsip_uri*)(*func)(scanner, pool, parse_params);
 
     /*
     }
@@ -1812,18 +1799,14 @@ static void parse_generic_array_hdr( pjsip_generic_array_hdr *hdr,
         goto end;
     }
 
-    if (hdr->count >= PJ_ARRAY_SIZE(hdr->values)) {
-        /* Too many elements */
-        on_syntax_error(scanner);
-        return;
-    }
-
     /* Parse array elements, skipping any empty elements (for buggy clients).
      * Scanner is configured with PJ_SCAN_AUTOSKIP_WS_HEADER, so whitespace
-     * is automatically skipped after getting comma or element.
+     * is automatically skipped after getting comma or element. Elements
+     * past the array are scanned and dropped, as sip_msg.h says, except in
+     * Require: a tag the UAS never sees cannot get its 420, so that header
+     * fails instead.
      */
-    while (hdr->count < PJ_ARRAY_SIZE(hdr->values))
-    {
+    for (;;) {
         /* Skip any leading/consecutive commas */
         while (*scanner->curptr == ',') {
             pj_scan_get_char(scanner);
@@ -1838,8 +1821,11 @@ static void parse_generic_array_hdr( pjsip_generic_array_hdr *hdr,
         
         /* Get element */
         pj_scan_get( scanner, &pconst.pjsip_NOT_COMMA_OR_NEWLINE, &elem);
-        if (elem.slen > 0) {
+        if (elem.slen > 0 && hdr->count < PJ_ARRAY_SIZE(hdr->values)) {
             hdr->values[hdr->count++] = elem;
+        } else if (elem.slen > 0 && hdr->type == PJSIP_H_REQUIRE) {
+            on_syntax_error(scanner);
+            return;
         }
         
         /* If not followed by comma, we're done */
@@ -1898,7 +1884,7 @@ static void parse_generic_int_hdr( pjsip_generic_int_hdr *hdr,
 {
     pj_str_t tmp;
     pj_scan_get( scanner, &pconst.pjsip_DIGIT_SPEC, &tmp);
-    hdr->ivalue = pj_strtoul(&tmp);
+    hdr->ivalue = (pj_uint32_t)pj_strtoul(&tmp);
     parse_hdr_end(scanner);
 }
 
@@ -1970,7 +1956,7 @@ static void int_parse_contact_param( pjsip_contact_hdr *hdr,
         } else if (!parser_stricmp(pname, pconst.pjsip_EXPIRES_STR) && 
                    pvalue.slen) 
         {
-            hdr->expires = pj_strtoul(&pvalue);
+            hdr->expires = (pj_uint32_t)pj_strtoul(&pvalue);
             if (hdr->expires == PJSIP_EXPIRES_NOT_SPECIFIED)
                 hdr->expires--;
             //if (hdr->expires > PJSIP_MAX_EXPIRES)

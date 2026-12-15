@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -28,6 +28,19 @@
  */
 
 #define PENDING_RETRY   2
+
+#if defined(PJ_SOCK_NONBLOCK_USE_FCNTL) && PJ_SOCK_NONBLOCK_USE_FCNTL != 0
+#   include <fcntl.h>
+
+/* Returns -1 on error, like ioctl(FIONBIO). */
+static int fcntl_set_nonblock(pj_sock_t sock)
+{
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    return fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+}
+#endif
 
 #if PJ_IOQUEUE_CALLBACK_NO_LOCK
 static unsigned ioqueue_dispatch_read_event_no_lock(pj_ioqueue_key_t* h,
@@ -193,7 +206,12 @@ PJ_INLINE(int) key_has_pending_accept(pj_ioqueue_key_t *key)
 
 PJ_INLINE(int) key_has_pending_connect(pj_ioqueue_key_t *key)
 {
+#if PJ_HAS_TCP
     return key->connecting;
+#else
+    PJ_UNUSED_ARG(key);
+    return 0;
+#endif
 }
 
 
@@ -359,7 +377,7 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
                 {
                     PJ_PERROR(4,(THIS_FILE, send_rc,
                                  "Send error for socket %ld, retrying",
-                                 h->fd));
+                                 (long)h->fd));
                     send_rc = replace_udp_sock(h);
                     continue;
                 }
@@ -428,9 +446,9 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
                     return PJ_TRUE;
                 }
 
-                /* Save the thread invoking the write callback.
-                 * Note that when threading is disabled or concurrency is allowed,
-                 * this will always be NULL.
+                /* Save the thread invoking the write callback. Note that
+                 * when concurrency is allowed this is not reached, so the
+                 * field stays NULL.
                  */
                 h->write_callback_thread = pj_thread_this();
 
@@ -572,6 +590,7 @@ static unsigned ioqueue_dispatch_write_event_no_lock(pj_ioqueue_key_t* h,
 }
 #endif
 
+#if PJ_IOQUEUE_HAS_SAFE_UNREG
 /*
  * Drain pending write callbacks during key unregistration.
  *
@@ -672,6 +691,7 @@ static void ioqueue_drain_pending_writes(pj_ioqueue_key_t *key)
             pj_grp_lock_dec_ref(key->grp_lock);
     }
 }
+#endif  /* PJ_IOQUEUE_HAS_SAFE_UNREG */
 
 static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
                                               pj_ioqueue_key_t *h )
@@ -860,9 +880,9 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
                 return PJ_TRUE;
             }
 
-            /* Save the thread invoking the read callback.
-             * Note that when threading is disabled or concurrency is allowed,
-             * this will always be NULL.
+            /* Save the thread invoking the read callback. Note that when
+             * concurrency is allowed this is not reached, so the field stays
+             * NULL.
              */
             h->read_callback_thread = pj_thread_this();
 
@@ -907,6 +927,7 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
 }
 
 
+#if PJ_HAS_TCP
 static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
                                                    pj_ioqueue_key_t *h )
 {
@@ -974,6 +995,7 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
 
     return PJ_TRUE;
 }
+#endif  /* PJ_HAS_TCP */
 
 /*
  * pj_ioqueue_recv()
@@ -1334,7 +1356,7 @@ retry_on_restart:
                     if (!restart_retry) {
                         PJ_PERROR(4, (THIS_FILE, status,
                                       "Send error for socket %ld, retrying",
-                                      key->fd));
+                                      (long)key->fd));
                         status = replace_udp_sock(key);
                         if (status == PJ_SUCCESS) {
                             restart_retry = PJ_TRUE;
@@ -1507,6 +1529,8 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
     return PJ_EPENDING;
 }
 
+#endif  /* PJ_HAS_TCP */
+
 /*
  * Initiate overlapped connect() operation (well, it's non-blocking actually,
  * since there's no overlapped version of connect()).
@@ -1524,9 +1548,11 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (IS_CLOSING(key))
         return PJ_ECANCELLED;
 
+#if PJ_HAS_TCP
     /* Check if socket has not been marked for connecting */
     if (key->connecting != 0)
         return PJ_EPENDING;
+#endif
     
     status = pj_sock_connect(key->fd, addr, addrlen);
     if (status == PJ_SUCCESS) {
@@ -1534,6 +1560,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         return PJ_SUCCESS;
     } else {
         if (status == PJ_STATUS_FROM_OS(PJ_BLOCKING_CONNECT_ERROR_VAL)) {
+#if PJ_HAS_TCP
             /* Pending! */
             pj_ioqueue_lock_key(key);
             /* Check again. Handle may have been closed after the previous 
@@ -1548,13 +1575,22 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
                                 WRITEABLE_EVENT|EXCEPTION_EVENT);
             pj_ioqueue_unlock_key(key);
             return PJ_EPENDING;
+#else  /* PJ_HAS_TCP */
+            /* Only a connection oriented socket can report that connect()
+             * is still in progress, and the asynchronous completion is
+             * compiled out here, so no callback will ever come. Say so
+             * loudly rather than returning a "would block" status, which
+             * the caller would read as "connecting asynchronously".
+             */
+            pj_assert(!"asynchronous connect() requires PJ_HAS_TCP");
+            return PJ_ENOTSUP;
+#endif  /* PJ_HAS_TCP */
         } else {
             /* Error! */
             return status;
         }
     }
 }
-#endif  /* PJ_HAS_TCP */
 
 
 PJ_DEF(void) pj_ioqueue_op_key_init( pj_ioqueue_op_key_t *op_key,
@@ -1644,12 +1680,14 @@ PJ_DEF(pj_status_t) pj_ioqueue_post_completion( pj_ioqueue_key_t *key,
         op_rec = op_rec->next;
     }
 
+#if PJ_HAS_TCP
     /* Clear connecting operation. */
     if (key->connecting) {
         key->connecting = 0;
         ioqueue_remove_from_set2(key->ioqueue, key,
                                  WRITEABLE_EVENT|EXCEPTION_EVENT);
     }
+#endif
 
     pj_ioqueue_unlock_key(key);
     
@@ -1691,7 +1729,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_clear_key( pj_ioqueue_key_t *key )
             /* Timeout after ~1 second */
             if (++counter > 100) {
                 PJ_LOG(1,(THIS_FILE, "Timeout waiting for read callback "
-                                     "to finish on socket=%ld", key->fd));
+                                     "to finish on socket=%ld", (long)key->fd));
                 break;
             }
         }
@@ -1717,14 +1755,16 @@ PJ_DEF(pj_status_t) pj_ioqueue_clear_key( pj_ioqueue_key_t *key )
             /* Timeout after ~1 second */
             if (++counter > 100) {
                 PJ_LOG(1,(THIS_FILE, "Timeout waiting for write callback "
-                                     "to finish on socket=%ld", key->fd));
+                                     "to finish on socket=%ld", (long)key->fd));
                 break;
             }
         }
     } while (0);
 #endif
 
+#if PJ_HAS_TCP
     key->connecting = 0;
+#endif
 
     /* Remove key from sets */
     ioqueue_remove_from_set2(key->ioqueue, key,

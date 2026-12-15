@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A 180 with To tag, then a 183 with SDP but without To tag. The      -->
+<!-- unreliable tag-less 183 must not reset the remote tag nor the       -->
+<!-- remote target of the early dialog: the UPDATE, ACK and BYE from     -->
+<!-- pjsua must carry the To tag of the 180 and target its Contact.      -->
+
+<scenario name="UAS 180 with tag, then 183 without To tag">
+
+  <recv request="INVITE" crlf="true">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" assign_to="inv_via"/>
+      <ereg regexp=".*" search_in="hdr" header="To:" assign_to="inv_to"/>
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" assign_to="inv_cseq"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 180 Ringing
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:ring@[local_ip]:[local_port]>
+      Allow: INVITE, ACK, CANCEL, BYE, UPDATE
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 183 Session Progress
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:early@[local_ip]:[local_port]>
+      Allow: INVITE, ACK, CANCEL, BYE, UPDATE
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=- 1 1 IN IP4 127.0.0.1
+      s=-
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4004 RTP/AVP 0
+
+    ]]>
+  </send>
+
+  <recv request="UPDATE" crlf="true">
+    <action>
+      <ereg regexp="SIPpTag01" search_in="hdr" header="To:" check_it="true"
+            assign_to="1"/>
+      <ereg regexp="^UPDATE sip:ring@" search_in="msg" check_it="true"
+            assign_to="2"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:ring@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=- 1 2 IN IP4 127.0.0.1
+      s=-
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 4004 RTP/AVP 0
+
+    ]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      Via:[$inv_via]
+      [last_From:]
+      To:[$inv_to];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      CSeq:[$inv_cseq]
+      Contact: <sip:ring@[local_ip]:[local_port]>
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv request="ACK" crlf="true">
+    <action>
+      <ereg regexp="SIPpTag01" search_in="hdr" header="To:" check_it="true"
+            assign_to="3"/>
+      <ereg regexp="^ACK sip:ring@" search_in="msg" check_it="true"
+            assign_to="4"/>
+    </action>
+  </recv>
+
+  <recv request="BYE" crlf="true">
+    <action>
+      <ereg regexp="SIPpTag01" search_in="hdr" header="To:" check_it="true"
+            assign_to="5"/>
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <!-- The variables only carry the checks above. -->
+  <Reference variables="1,2,3,4,5"/>
+
+  <ResponseTimeRepartition value="10, 20, 30, 40, 50, 100, 150, 200"/>
+  <CallLengthRepartition value="10, 50, 100, 500, 1000, 5000, 10000"/>
+
+</scenario>

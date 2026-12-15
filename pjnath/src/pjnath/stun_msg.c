@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -972,7 +972,6 @@ static pj_status_t decode_xored_sockaddr_attr(pj_pool_t *pool,
         for (i=0; i<4; ++i) {
             dst[i] ^= ((const pj_uint8_t*)&magic)[i];
         }
-        pj_assert(sizeof(msghdr->tsx_id[0]) == 1);
         for (i=0; i<12; ++i) {
             dst[i+4] ^= msghdr->tsx_id[i];
         }
@@ -1089,7 +1088,6 @@ static pj_status_t encode_sockaddr_attr(const void *a, pj_uint8_t *buf,
             for (i=0; i<4; ++i) {
                 dst[i] = (pj_uint8_t)(src[i] ^ ((const pj_uint8_t*)&magic)[i]);
             }
-            pj_assert(sizeof(msghdr->tsx_id[0]) == 1);
             for (i=0; i<12; ++i) {
                 dst[i+4] = (pj_uint8_t)(src[i+4] ^ msghdr->tsx_id[i]);
             }
@@ -1333,9 +1331,6 @@ static pj_status_t decode_empty_attr(pj_pool_t *pool,
     pj_stun_empty_attr *attr;
 
     PJ_UNUSED_ARG(msghdr);
-
-    /* Check that the struct address is valid */
-    pj_assert(sizeof(pj_stun_empty_attr) == ATTR_HDR_LEN);
 
     /* Create the attribute */
     attr = PJ_POOL_ZALLOC_T(pool, pj_stun_empty_attr);
@@ -2357,7 +2352,12 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             return status;
     } else {
         /* For safety, verify packet length at least */
-        pj_uint32_t msg_len = GETVAL16H(pdu, 2) + 20;
+        pj_uint32_t msg_len;
+
+        if (pdu_len < sizeof(pj_stun_msg_hdr))
+            return PJNATH_EINSTUNMSGLEN;
+
+        msg_len = GETVAL16H(pdu, 2) + 20;
         if (msg_len > pdu_len ||
             ((options & PJ_STUN_IS_DATAGRAM) && msg_len != pdu_len))
         {
@@ -2411,6 +2411,22 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
                                             &err_msg, p_response);
             }
             return PJNATH_ESTUNINATTRLEN;
+        }
+
+        /* MESSAGE-INTEGRITY is calculated over the message up to and
+         * including itself, so whatever follows it is not authenticated.
+         * RFC 5389 section 15.4 requires ignoring those attributes, with
+         * FINGERPRINT excepted. A duplicate MESSAGE-INTEGRITY and anything
+         * after FINGERPRINT are still rejected below.
+         */
+        if (has_msg_int && !has_fingerprint &&
+            attr_type != PJ_STUN_ATTR_FINGERPRINT &&
+            attr_type != PJ_STUN_ATTR_MESSAGE_INTEGRITY)
+        {
+            PJ_LOG(4,(THIS_FILE, "Ignoring unauthenticated attribute %s "
+                                 "after MESSAGE-INTEGRITY",
+                                 pj_stun_get_attr_name(attr_type)));
+            goto next_attr;
         }
 
         /* Get the attribute descriptor */
@@ -2535,8 +2551,7 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             } else {
                 if (has_fingerprint) {
                     /* Another attribute is found which is not FINGERPRINT
-                     * after FINGERPRINT. Note that non-FINGERPRINT is
-                     * allowed to appear after M-I
+                     * after FINGERPRINT.
                      */
                     if (p_response) {
                         pj_stun_msg_create_response(pool, msg,
@@ -2561,6 +2576,7 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             msg->attr[msg->attr_count++] = (pj_stun_attr_hdr*)attr;
         }
 
+next_attr:
         /* Next attribute */
         if (attr_val_len + 4 >= pdu_len) {
             pdu += pdu_len;

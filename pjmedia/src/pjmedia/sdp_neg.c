@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -62,6 +62,10 @@ struct pjmedia_sdp_neg
     pj_bool_t             answer_with_multiple_codecs;
     pj_bool_t             has_remote_answer;
     pj_bool_t             answer_was_remote;
+    pj_bool_t             passthrough;         /**< See
+                                                 #pjmedia_sdp_neg_set_passthrough()
+                                                 */
+    pj_bool_t             initial_sdp_tmp_valid;
 
     pt_to_codec_map       pt_to_codec[PJMEDIA_MAX_SDP_MEDIA];
     codec_to_pt_map       codec_to_pt[PJMEDIA_MAX_SDP_MEDIA];
@@ -291,6 +295,18 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_set_answer_multiple_codecs(
 
 
 /*
+ * Enable/disable passthrough mode.
+ */
+PJ_DEF(pj_status_t) pjmedia_sdp_neg_set_passthrough(pjmedia_sdp_neg *neg,
+                                                    pj_bool_t passthrough)
+{
+    PJ_ASSERT_RETURN(neg, PJ_EINVAL);
+    neg->passthrough = passthrough;
+    return PJ_SUCCESS;
+}
+
+
+/*
  * Get SDP negotiator state.
  */
 PJ_DEF(pjmedia_sdp_neg_state) pjmedia_sdp_neg_get_state( pjmedia_sdp_neg *neg )
@@ -305,7 +321,10 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_get_active_local( pjmedia_sdp_neg *neg,
                                         const pjmedia_sdp_session **local)
 {
     PJ_ASSERT_RETURN(neg && local, PJ_EINVAL);
-    PJ_ASSERT_RETURN(neg->active_local_sdp, PJMEDIA_SDPNEG_ENOACTIVE);
+
+    /* No active SDP is a valid state, e.g: after a failed negotiation */
+    if (!neg->active_local_sdp)
+        return PJMEDIA_SDPNEG_ENOACTIVE;
 
     *local = neg->active_local_sdp;
     return PJ_SUCCESS;
@@ -316,7 +335,9 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_get_active_remote( pjmedia_sdp_neg *neg,
                                    const pjmedia_sdp_session **remote)
 {
     PJ_ASSERT_RETURN(neg && remote, PJ_EINVAL);
-    PJ_ASSERT_RETURN(neg->active_remote_sdp, PJMEDIA_SDPNEG_ENOACTIVE);
+
+    if (!neg->active_remote_sdp)
+        return PJMEDIA_SDPNEG_ENOACTIVE;
 
     *remote = neg->active_remote_sdp;
     return PJ_SUCCESS;
@@ -387,6 +408,17 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer( pj_pool_t *pool,
     return pjmedia_sdp_neg_modify_local_offer2(pool, neg, 0, local);
 }
 
+static void force_origin_identity(pj_pool_t *pool,
+                                  pjmedia_sdp_session *dst,
+                                  const pjmedia_sdp_session *src)
+{
+    pj_strdup(pool, &dst->origin.user, &src->origin.user);
+    dst->origin.id = src->origin.id;
+    pj_strdup(pool, &dst->origin.net_type, &src->origin.net_type);
+    pj_strdup(pool, &dst->origin.addr_type, &src->origin.addr_type);
+    pj_strdup(pool, &dst->origin.addr, &src->origin.addr);
+}
+
 PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer2(
                                     pj_pool_t *pool,
                                     pjmedia_sdp_neg *neg,
@@ -410,6 +442,12 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer2(
     if (status != PJ_SUCCESS)
         return status;
 
+    if (neg->passthrough && neg->active_local_sdp &&
+        local->media_count < neg->active_local_sdp->media_count)
+    {
+        return PJMEDIA_SDPNEG_EMISMEDIA;
+    }
+
     /* Change state to STATE_LOCAL_OFFER */
     neg->state = PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER;
 
@@ -419,11 +457,14 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer2(
      */
     if (!neg->active_local_sdp) {
         neg->initial_sdp_tmp = NULL;
+        neg->initial_sdp_tmp_valid = PJ_TRUE;
         neg->initial_sdp = pjmedia_sdp_session_clone(pool, local);
 
-        /* Assign PT numbers for our offer and update the mapping. */
-        assign_pt_and_update_map(pool, neg, neg->initial_sdp,
-                                 PJ_TRUE, PJ_FALSE);
+        if (!neg->passthrough) {
+            /* Assign PT numbers for our offer and update the mapping. */
+            assign_pt_and_update_map(pool, neg, neg->initial_sdp,
+                                     PJ_TRUE, PJ_FALSE);
+        }
         neg->neg_local_sdp = pjmedia_sdp_session_clone(pool, neg->initial_sdp);
 
         if (pjmedia_sdp_session_cmp(neg->last_sent, neg->neg_local_sdp, 0) !=
@@ -445,14 +486,10 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer2(
      * previous SDP, except that the version in the origin field MUST
      * increment by one from the previous SDP.
      */
-    pj_strdup(pool, &new_offer->origin.user, &old_offer->origin.user);
-    new_offer->origin.id = old_offer->origin.id;
+    force_origin_identity(pool, new_offer, old_offer);
 
-    pj_strdup(pool, &new_offer->origin.net_type, &old_offer->origin.net_type);
-    pj_strdup(pool, &new_offer->origin.addr_type,&old_offer->origin.addr_type);
-    pj_strdup(pool, &new_offer->origin.addr, &old_offer->origin.addr);
-
-    if ((flags & PJMEDIA_SDP_NEG_ALLOW_MEDIA_CHANGE) == 0) {
+    if (!neg->passthrough &&
+        (flags & PJMEDIA_SDP_NEG_ALLOW_MEDIA_CHANGE) == 0) {
        /* Generating the new offer, in the case media lines doesn't match the
         * active SDP (e.g. current/active SDP's have m=audio and m=video lines,
         * and the new offer only has m=audio line), the negotiator will fix 
@@ -501,7 +538,7 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer2(
                                 new_offer->media_count++, oi, &m);
             }
         }
-    } else {
+    } else if (!neg->passthrough) {
         /* If media type change is allowed, the negotiator only needs to fix 
          * the new offer by adding the missing media line(s) with port number
          * set to zero.
@@ -528,13 +565,14 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_modify_local_offer2(
     /* New_offer fixed */
     new_offer->origin.version = old_offer->origin.version;
 
-    /* Assign PT numbers for our offer and update the mapping. */
-    assign_pt_and_update_map(pool, neg, new_offer, PJ_TRUE, PJ_FALSE);
+    if (!neg->passthrough)
+        assign_pt_and_update_map(pool, neg, new_offer, PJ_TRUE, PJ_FALSE);
 
     if (pjmedia_sdp_session_cmp(neg->last_sent, new_offer, 0) != PJ_SUCCESS) {
         ++new_offer->origin.version;
     }
     neg->initial_sdp_tmp = neg->initial_sdp;
+    neg->initial_sdp_tmp_valid = PJ_TRUE;
     neg->initial_sdp = new_offer;
     neg->neg_local_sdp = pjmedia_sdp_session_clone(pool, new_offer);
     neg->last_sent = neg->neg_local_sdp;
@@ -561,12 +599,13 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_send_local_offer( pj_pool_t *pool,
         pjmedia_sdp_session *new_offer;
 
         /* If in STATE_DONE, set the active SDP as the offer. */
-        PJ_ASSERT_RETURN(neg->active_local_sdp && neg->last_sent,
-                         PJMEDIA_SDPNEG_ENOACTIVE);
+        if (!neg->active_local_sdp || !neg->last_sent)
+            return PJMEDIA_SDPNEG_ENOACTIVE;
 
         /* Retain initial SDP */
         if (neg->initial_sdp) {
             neg->initial_sdp_tmp = neg->initial_sdp;
+            neg->initial_sdp_tmp_valid = PJ_TRUE;
             neg->initial_sdp = pjmedia_sdp_session_clone(pool,
                                                          neg->initial_sdp);
         }
@@ -646,7 +685,7 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_set_local_answer( pj_pool_t *pool,
                                   const pjmedia_sdp_session *local)
 {
     /* Check arguments are valid. */
-    PJ_ASSERT_RETURN(pool && neg && local, PJ_EINVAL);
+    PJ_ASSERT_RETURN(pool && neg, PJ_EINVAL);
 
     /* Can only do this in STATE_REMOTE_OFFER or WAIT_NEGO.
      * If we already provide local offer, then set_remote_answer() should
@@ -655,14 +694,19 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_set_local_answer( pj_pool_t *pool,
     PJ_ASSERT_RETURN(neg->state == PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER ||
                      neg->state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO, 
                      PJMEDIA_SDPNEG_EINSTATE);
+    if (!local && neg->passthrough)
+        return PJ_EINVAL;
+    if (!local && !neg->initial_sdp)
+        return PJMEDIA_SDPNEG_ENOINITIAL;
 
     /* State now is STATE_WAIT_NEGO. */
     neg->state = PJMEDIA_SDP_NEG_STATE_WAIT_NEGO;
     if (local) {
         neg->neg_local_sdp = pjmedia_sdp_session_clone(pool, local);
+        neg->initial_sdp_tmp = neg->initial_sdp;
+        neg->initial_sdp_tmp_valid = PJ_TRUE;
         if (neg->initial_sdp) {
             /* Retain initial_sdp value. */
-            neg->initial_sdp_tmp = neg->initial_sdp;
             neg->initial_sdp = pjmedia_sdp_session_clone(pool,
                                                          neg->initial_sdp);
         
@@ -672,13 +716,18 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_set_local_answer( pj_pool_t *pool,
              * Note that the version will be incremented in 
              * pjmedia_sdp_neg_negotiate()
              */
-            neg->neg_local_sdp->origin.id = neg->initial_sdp->origin.id;
+            if (!neg->passthrough) {
+                neg->neg_local_sdp->origin.id = neg->initial_sdp->origin.id;
+            } else {
+                force_origin_identity(pool, neg->neg_local_sdp,
+                                      neg->initial_sdp);
+            }
         } else {
             neg->initial_sdp = pjmedia_sdp_session_clone(pool, local);
         }
     } else {
-        PJ_ASSERT_RETURN(neg->initial_sdp, PJMEDIA_SDPNEG_ENOINITIAL);
         neg->initial_sdp_tmp = neg->initial_sdp;
+        neg->initial_sdp_tmp_valid = PJ_TRUE;
         neg->initial_sdp = pjmedia_sdp_session_clone(pool, neg->initial_sdp);
         neg->neg_local_sdp = pjmedia_sdp_session_clone(pool, neg->initial_sdp);
     }
@@ -690,6 +739,24 @@ PJ_DEF(pj_bool_t) pjmedia_sdp_neg_has_local_answer(pjmedia_sdp_neg *neg)
 {
     pj_assert(neg && neg->state==PJMEDIA_SDP_NEG_STATE_WAIT_NEGO);
     return !neg->has_remote_answer;
+}
+
+PJ_DEF(pj_status_t)
+pjmedia_sdp_neg_cancel_local_answer(pjmedia_sdp_neg *neg)
+{
+    PJ_ASSERT_RETURN(neg, PJ_EINVAL);
+    PJ_ASSERT_RETURN(neg->state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO &&
+                     !neg->has_remote_answer,
+                     PJMEDIA_SDPNEG_EINSTATE);
+
+    if (neg->initial_sdp_tmp_valid)
+        neg->initial_sdp = neg->initial_sdp_tmp;
+    neg->initial_sdp_tmp = NULL;
+    neg->initial_sdp_tmp_valid = PJ_FALSE;
+    neg->neg_local_sdp = NULL;
+    neg->state = PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER;
+
+    return PJ_SUCCESS;
 }
 
 
@@ -898,7 +965,7 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
             
 
             /* Find matching answer */
-            pt = pj_strtoul(fmt);
+            pt = (unsigned)pj_strtoul(fmt);
 
             if (pt < 96) {
                 for (j=0; j<answer->desc.fmt_count; ++j) {
@@ -1221,8 +1288,8 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
                 unsigned pt_o=0, pt_a=0, buf_len=0;
                 char buf[MAX_FMTP_STR_LEN];
 
-                pt_o = pj_strtoul(&pt_offer[i]);
-                pt_a = pj_strtoul(&pt_answer[i]);
+                pt_o = (unsigned)pj_strtoul(&pt_offer[i]);
+                pt_a = (unsigned)pj_strtoul(&pt_answer[i]);
                 buf_len = pj_ansi_snprintf(buf, MAX_FMTP_STR_LEN, "%d ", pt_o);
                 status = pjmedia_stream_info_parse_fmtp(pool, answer, pt_a, 
                                                         &fmtp);
@@ -1234,10 +1301,10 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
 
                     /* Update the fmtp redundancy PT. */
                     for (j = 0; j < fmtp.cnt; ++j) {
-                        pt_o = pj_strtoul(&fmtp.param[j].val);
+                        pt_o = (unsigned)pj_strtoul(&fmtp.param[j].val);
                         for (k = 0; k < pt_cnt ;++k) {
                             if (!pj_stricmp(&fmtp.param[j].val, &pt_answer[k])){
-                                pt_o = pj_strtoul(&pt_offer[k]);
+                                pt_o = (unsigned)pj_strtoul(&pt_offer[k]);
                                 break;
                             }
                         }
@@ -1273,6 +1340,19 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
         pjmedia_sdp_media_add_attr(answer, a_tmp[i]);
 }
 
+
+/* Check whether a local format has already been put in the answer. */
+static pj_bool_t pt_answer_has(const pj_str_t *pt_answer, unsigned count,
+                               const pj_str_t *fmt)
+{
+    unsigned i;
+
+    for (i = 0; i < count; ++i) {
+        if (!pj_strcmp(&pt_answer[i], fmt))
+            return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
 
 /* Try to match offer with answer. */
 static pj_status_t match_offer(pj_pool_t *pool,
@@ -1341,7 +1421,7 @@ static pj_status_t match_offer(pj_pool_t *pool,
              */
             unsigned pt;
 
-            pt = pj_strtoul(&master->desc.fmt[i]);
+            pt = (unsigned)pj_strtoul(&master->desc.fmt[i]);
             
             if (pt < 96) {
                 /* For static payload type, it's enough to compare just
@@ -1360,9 +1440,20 @@ static pj_status_t match_offer(pj_pool_t *pool,
                 /* Find matching codec in local descriptor. */
                 for (j=0; j<slave->desc.fmt_count; ++j) {
                     unsigned p;
-                    p = pj_strtoul(&slave->desc.fmt[j]);
+                    p = (unsigned)pj_strtoul(&slave->desc.fmt[j]);
                     if (p == pt && pj_isdigit(*slave->desc.fmt[j].ptr)) {
                         unsigned k;
+
+                        /* Skip a repeated offer format, the local format
+                         * is already in the answer.
+                         */
+                        if (pt_answer_has(pt_answer, pt_answer_count,
+                                          prefer_remote_codec_order?
+                                          &slave->desc.fmt[j]:
+                                          &master->desc.fmt[i]))
+                        {
+                            continue;
+                        }
 
                         found_matching_codec = 1;
                         pt_offer[pt_answer_count] = prefer_remote_codec_order?
@@ -1435,6 +1526,18 @@ static pj_status_t match_offer(pj_pool_t *pool,
                                                   *lr.param.ptr=='1'))) 
                         {
                             /* Match! */
+
+                            /* Skip a repeated offer format, the local
+                             * format is already in the answer.
+                             */
+                            if (pt_answer_has(pt_answer, pt_answer_count,
+                                              prefer_remote_codec_order?
+                                              &preanswer->desc.fmt[j]:
+                                              &preanswer->desc.fmt[i]))
+                            {
+                                continue;
+                            }
+
                             if (is_codec) {
                                 pjmedia_sdp_media *o_med, *a_med;
                                 unsigned o_fmt_idx, a_fmt_idx;
@@ -1484,7 +1587,8 @@ static pj_status_t match_offer(pj_pool_t *pool,
 
                                 o_med = (pjmedia_sdp_media *)offer;
                                 o_fmt_idx = prefer_remote_codec_order? i:j;
-                                pt = pj_strtoul(&o_med->desc.fmt[o_fmt_idx]);
+                                pt = (unsigned)pj_strtoul(
+                                         &o_med->desc.fmt[o_fmt_idx]);
                                 status = pjmedia_stream_info_parse_fmtp(
                                              pool, o_med, pt, &fmtp);
                                 if (status != PJ_SUCCESS)
@@ -1577,7 +1681,7 @@ static pj_status_t match_offer(pj_pool_t *pool,
             if (pj_stricmp2(&r.enc_name, "red"))
                 continue;
 
-            pt = pj_strtoul(&preanswer->desc.fmt[i]);
+            pt = (unsigned)pj_strtoul(&preanswer->desc.fmt[i]);
             status = pjmedia_stream_info_parse_fmtp(pool, preanswer,
                                                     pt, &fmtp);
             if (status != PJ_SUCCESS)
@@ -1680,14 +1784,25 @@ static pj_status_t match_offer(pj_pool_t *pool,
      * to suit the offer.
      */
     answer = pjmedia_sdp_media_clone(pool, preanswer);
-    for (i=0; i<pt_answer_count; ++i) {
+    for (i=0; i<pt_answer_count; ) {
         unsigned j;
         for (j=i; j<answer->desc.fmt_count; ++j) {
             if (!pj_strcmp(&answer->desc.fmt[j], &pt_answer[i]))
                 break;
         }
-        pj_assert(j != answer->desc.fmt_count);
+        if (j == answer->desc.fmt_count) {
+            /* Not in the local format list (e.g. a duplicate), drop it so
+             * the answer never refers to formats beyond the clone.
+             */
+            pj_array_erase(pt_answer, sizeof(pt_answer[0]),
+                           pt_answer_count, i);
+            pj_array_erase(pt_offer, sizeof(pt_offer[0]),
+                           pt_answer_count, i);
+            pt_answer_count--;
+            continue;
+        }
         str_swap(&answer->desc.fmt[i], &answer->desc.fmt[j]);
+        ++i;
     }
     
     /* Remove unwanted local formats. */
@@ -1877,10 +1992,15 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
         }
     }
 
-    /* Since SDP has been validated and the number of codecs with dynamic
-     * PTs won't exceed the available slots, this should never happen.
+    /* Only a media with more rtpmaps than dynamic PT numbers, e.g. with
+     * different codecs on one PT, can take all of them. Keep the PT.
      */
-    pj_assert(result != -1);
+    if (result == -1) {
+        PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s, "
+                              "no PT number left", (int)codec->slen,
+                              codec->ptr));
+        return 0;
+    }
 
     if ((*pt_to_codec)[result] != -1) {
         PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s "
@@ -1890,6 +2010,23 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
     }
 
     return START_DYNAMIC_PT + result;
+}
+
+/* Check whether an rtpmap attribute maps the same codec as a parsed one. */
+static pj_bool_t rtpmap_same_codec(const pjmedia_sdp_attr *attr,
+                                   const pjmedia_sdp_rtpmap *rtpmap)
+{
+    pjmedia_sdp_rtpmap r;
+    unsigned ch1, ch2;
+
+    if (pjmedia_sdp_attr_get_rtpmap(attr, &r) != PJ_SUCCESS)
+        return PJ_FALSE;
+
+    ch1 = r.param.slen ? (unsigned)pj_strtoul(&r.param) : 1;
+    ch2 = rtpmap->param.slen ? (unsigned)pj_strtoul(&rtpmap->param) : 1;
+
+    return pj_stricmp(&r.enc_name, &rtpmap->enc_name) == 0 &&
+           r.clock_rate == rtpmap->clock_rate && ch1 == ch2;
 }
 
 /*
@@ -1910,6 +2047,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         pj_str_t *dyn_codecs;
         pj_bool_t pt_used[DYNAMIC_PT_SIZE];
         pj_int8_t pt_change[DYNAMIC_PT_SIZE];
+        pjmedia_sdp_attr *pt_rtpmap[DYNAMIC_PT_SIZE];
         pjmedia_sdp_media *sdp_m = sess->media[i];
 
         if (sdp_m->desc.port == 0) {
@@ -1940,12 +2078,14 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         /* Initialize arrays to keep track of:
          * - which PT numbers have been used, to avoid duplicates
          * - the change of PT numbers
+         * - the last rtpmap handled for each PT number
          */
         pj_bzero(pt_used, PJ_ARRAY_SIZE(pt_used) * sizeof(pj_bool_t));
         pj_bzero(pt_change, PJ_ARRAY_SIZE(pt_change));
+        pj_bzero(pt_rtpmap, sizeof(pt_rtpmap));
 
         for (j = 0; j < sdp_m->attr_count; ++j) {
-            const pjmedia_sdp_attr *attr;
+            pjmedia_sdp_attr *attr;
             pjmedia_sdp_rtpmap rtpmap;
             unsigned pt;
             pjmedia_codec_id codec_id;
@@ -1963,7 +2103,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                 continue;
 
             /* We only need to handle mapping for dynamic PT */
-            pt = pj_strtoul(&rtpmap.pt);
+            pt = (unsigned)pj_strtoul(&rtpmap.pt);
             if (!is_dynamic_pt(pt))
                 continue;
 
@@ -2001,6 +2141,21 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                 neg->pt_to_codec[i][pt - START_DYNAMIC_PT] = codec_idx;
                 if (codec_idx != UNKNOWN_CODEC)
                     neg->codec_to_pt[i][codec_idx] = (pj_int8_t)pt;
+                continue;
+            }
+
+            /* A duplicate rtpmap, i.e. the same codec as the last one on
+             * this PT, follows it, like fmtp does, instead of taking
+             * another PT number, so the PT numbers can't run out.
+             */
+            if (pt_change[pt - START_DYNAMIC_PT] != 0 &&
+                rtpmap_same_codec(pt_rtpmap[pt - START_DYNAMIC_PT], &rtpmap))
+            {
+                new_pt = pt_change[pt - START_DYNAMIC_PT];
+                if (new_pt != (pj_int8_t)pt) {
+                    rewrite_pt2(pool, (pj_str_t *)&attr->value,
+                                pt, new_pt);
+                }
                 continue;
             }
 
@@ -2059,6 +2214,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
              */
             pt_used[new_pt - START_DYNAMIC_PT] = PJ_TRUE;
             pt_change[pt - START_DYNAMIC_PT] = new_pt;
+            pt_rtpmap[pt - START_DYNAMIC_PT] = attr;
 
             /* Update the mapping. */
             neg->pt_to_codec[i][new_pt - START_DYNAMIC_PT] = codec_idx;
@@ -2085,7 +2241,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                 continue;
 
             /* We only need to handle mapping for dynamic PT */
-            pt = pj_strtoul(&fmtp.fmt);
+            pt = (unsigned)pj_strtoul(&fmtp.fmt);
             if (!is_dynamic_pt(pt))
                 continue;
 
@@ -2140,7 +2296,8 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                         continue;
 
                     for (k = 0; k < parsed.cnt; ++k) {
-                        unsigned ref_pt = pj_strtoul(&parsed.param[k].val);
+                        unsigned ref_pt =
+                            (unsigned)pj_strtoul(&parsed.param[k].val);
                         unsigned new_ref = ref_pt;
 
                         if (is_dynamic_pt(ref_pt) &&
@@ -2181,7 +2338,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         for (j = 0; j < sdp_m->desc.fmt_count; ++j) {
             unsigned pt, new_pt = 0;
 
-            pt = pj_strtoul(&sdp_m->desc.fmt[j]);
+            pt = (unsigned)pj_strtoul(&sdp_m->desc.fmt[j]);
             if (!is_dynamic_pt(pt))
                  continue;
 
@@ -2225,17 +2382,33 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_cancel_offer(pjmedia_sdp_neg *neg)
     }
 
     /* Revert back initial SDP */
-    if (neg->state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER)
+    if (neg->state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER &&
+        neg->initial_sdp_tmp_valid)
+    {
         neg->initial_sdp = neg->initial_sdp_tmp;
+    }
 
     /* Clear temporary SDP */
     neg->initial_sdp_tmp = NULL;
+    neg->initial_sdp_tmp_valid = PJ_FALSE;
     neg->neg_local_sdp = neg->neg_remote_sdp = NULL;
     neg->has_remote_answer = PJ_FALSE;
 
     /* Reset state to done */
     neg->state = PJMEDIA_SDP_NEG_STATE_DONE;
 
+    return PJ_SUCCESS;
+}
+
+
+static pj_status_t passthrough_answer(pj_pool_t *pool,
+                                      const pjmedia_sdp_neg *neg,
+                                      pjmedia_sdp_session **local)
+{
+    if (neg->neg_local_sdp->media_count != neg->neg_remote_sdp->media_count)
+        return PJMEDIA_SDPNEG_EMISMEDIA;
+
+    *local = pjmedia_sdp_session_clone(pool, neg->neg_local_sdp);
     return PJ_SUCCESS;
 }
 
@@ -2259,18 +2432,27 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_negotiate( pj_pool_t *pool,
 
 #if PJMEDIA_SDP_NEG_MAINTAIN_REMOTE_PT_MAP
     /* Update PT mapping based on remote SDP as well. */
-    assign_pt_and_update_map(pool, neg, neg->neg_remote_sdp,
-                             !neg->has_remote_answer, PJ_TRUE);
+    if (!neg->passthrough) {
+        assign_pt_and_update_map(pool, neg, neg->neg_remote_sdp,
+                                 !neg->has_remote_answer, PJ_TRUE);
+    }
 #endif
 
     if (neg->has_remote_answer) {
         pjmedia_sdp_session *active;
-        status = process_answer(pool, neg->neg_local_sdp, neg->neg_remote_sdp,
-                                allow_asym, &active);
+
+        if (neg->passthrough) {
+            status = passthrough_answer(pool, neg, &active);
+        } else {
+            status = process_answer(pool, neg->neg_local_sdp,
+                                    neg->neg_remote_sdp, allow_asym, &active);
+        }
         if (status == PJ_SUCCESS) {
             /* Only update active SDPs when negotiation is successfull */
             neg->active_local_sdp = active;
-            neg->active_remote_sdp = neg->neg_remote_sdp;
+            neg->active_remote_sdp = neg->passthrough ?
+                pjmedia_sdp_session_clone(pool, neg->neg_remote_sdp) :
+                neg->neg_remote_sdp;
 
             /* Keep the pool used for allocating the active SDPs */
             neg->pool_active = pool;
@@ -2282,13 +2464,19 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_negotiate( pj_pool_t *pool,
     } else {
         pjmedia_sdp_session *answer = NULL;
 
-        status = create_answer(pool, neg->prefer_remote_codec_order,
-                               neg->answer_with_multiple_codecs,
-                               neg->neg_local_sdp, neg->neg_remote_sdp,
-                               &answer);
+        if (neg->passthrough) {
+            status = passthrough_answer(pool, neg, &answer);
+        } else {
+            status = create_answer(pool, neg->prefer_remote_codec_order,
+                                   neg->answer_with_multiple_codecs,
+                                   neg->neg_local_sdp, neg->neg_remote_sdp,
+                                   &answer);
+        }
         if (status == PJ_SUCCESS) {
             /* Assign PT numbers for our answer and update the mapping. */
-            assign_pt_and_update_map(pool, neg, answer, PJ_FALSE, PJ_FALSE);
+            if (!neg->passthrough)
+                assign_pt_and_update_map(pool, neg, answer, PJ_FALSE,
+                                         PJ_FALSE);
 
             if (neg->last_sent)
                 answer->origin.version = neg->last_sent->origin.version;
@@ -2302,7 +2490,9 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_negotiate( pj_pool_t *pool,
 
             /* Only update active SDPs when negotiation is successfull */
             neg->active_local_sdp = answer;
-            neg->active_remote_sdp = neg->neg_remote_sdp;
+            neg->active_remote_sdp = neg->passthrough ?
+                pjmedia_sdp_session_clone(pool, neg->neg_remote_sdp) :
+                neg->neg_remote_sdp;
 
             /* This answer will be sent, so update the last sent SDP */
             neg->last_sent = answer;
@@ -2319,16 +2509,18 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_negotiate( pj_pool_t *pool,
     neg->answer_was_remote = neg->has_remote_answer;
 
     /* Revert back initial SDP if nego fails */
-    if (status != PJ_SUCCESS)
+    if (status != PJ_SUCCESS && neg->initial_sdp_tmp_valid)
         neg->initial_sdp = neg->initial_sdp_tmp;
 
     /* Clear temporary SDP */
     neg->initial_sdp_tmp = NULL;
+    neg->initial_sdp_tmp_valid = PJ_FALSE;
     neg->neg_local_sdp = neg->neg_remote_sdp = NULL;
     neg->has_remote_answer = PJ_FALSE;
 
     return status;
 }
+
 
 
 static pj_status_t custom_fmt_match(pj_pool_t *pool,
@@ -2417,8 +2609,8 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_fmt_match(pj_pool_t *pool,
     unsigned o_pt;
     unsigned a_pt;
 
-    o_pt = pj_strtoul(&offer->desc.fmt[o_fmt_idx]);
-    a_pt = pj_strtoul(&answer->desc.fmt[a_fmt_idx]);
+    o_pt = (unsigned)pj_strtoul(&offer->desc.fmt[o_fmt_idx]);
+    a_pt = (unsigned)pj_strtoul(&answer->desc.fmt[a_fmt_idx]);
 
     if (o_pt < 96 || a_pt < 96) {
         if (o_pt == a_pt)
@@ -2459,4 +2651,3 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_fmt_match(pj_pool_t *pool,
     return custom_fmt_match(pool, &o_rtpmap.enc_name,
                             offer, o_fmt_idx, answer, a_fmt_idx, option);
 }
-

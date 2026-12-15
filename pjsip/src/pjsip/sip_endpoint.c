@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -422,6 +422,11 @@ PJ_DEF(pj_status_t) pjsip_endpt_add_capability( pjsip_endpoint *endpt,
             return PJ_ENOMEM;
         }
         pj_list_push_back(&endpt->cap_hdr, hdr);
+    } else if (hdr->count + count > PJ_ARRAY_SIZE(hdr->values)) {
+        PJ_LOG(2,(THIS_FILE, "Unable to add %u capabilities: not enough "
+                  "room in %.*s header", count, (int)hdr->name.slen,
+                  hdr->name.ptr));
+        return PJ_ETOOMANY;
     }
 
     /* Add the tags to the header. */
@@ -767,7 +772,7 @@ PJ_DEF(pj_status_t) pjsip_endpt_handle_events2(pjsip_endpoint *endpt,
         if (c < 0) {
             pj_status_t err = pj_get_netos_error();
 #if PJSIP_HANDLE_EVENTS_HAS_SLEEP_ON_ERR
-            unsigned msec = PJ_TIME_VAL_MSEC(timeout);
+            unsigned msec = (unsigned)PJ_TIME_VAL_MSEC(timeout);
             pj_thread_sleep(PJ_MIN(msec, MAX_TIMEOUT_ON_ERR));
 #endif
 
@@ -991,9 +996,10 @@ on_return:
 /*
  * Answer an oversized request with 513 Message Too Large.
  *
- * The transport layer gives up on a stream message larger than
- * PJSIP_MAX_PKT_LEN without ever parsing it, so rdata reaches us with an empty
- * msg_info and the sender is left waiting for a response that never comes.
+ * The transport layer gives up on a message larger than PJSIP_MAX_PKT_LEN
+ * (a stream message it cannot complete, or a datagram the buffer has cut
+ * short) without ever parsing it, so rdata reaches us with an empty msg_info
+ * and the sender is left waiting for a response that never comes.
  * It is the body that overflows in practice while the header block still fits
  * the buffer, so parse the headers back into rdata and answer through the
  * normal stateless path - RFC 3261 section 21.5.7 defines 513 for exactly
@@ -1343,6 +1349,16 @@ PJ_DEF(pj_dns_resolver*) pjsip_endpt_get_resolver(pjsip_endpoint *endpt)
 }
 
 /*
+ * Get the external resolver implementation.
+ */
+PJ_DEF(pjsip_ext_resolver*) pjsip_endpt_get_ext_resolver(
+                                                pjsip_endpoint *endpt)
+{
+    PJ_ASSERT_RETURN(endpt, NULL);
+    return pjsip_resolver_get_ext_resolver(endpt->resolver);
+}
+
+/*
  * Resolve
  */
 PJ_DEF(void) pjsip_endpt_resolve( pjsip_endpoint *endpt,
@@ -1352,6 +1368,46 @@ PJ_DEF(void) pjsip_endpt_resolve( pjsip_endpoint *endpt,
                                   pjsip_resolver_callback *cb)
 {
     pjsip_resolve( endpt->resolver, pool, target, token, cb);
+}
+
+/*
+ * Set or clear a failed server address.
+ */
+PJ_DEF(pj_status_t) pjsip_endpt_set_server_failed(pjsip_endpoint *endpt,
+                                                  const pj_sockaddr_t *addr,
+                                                  unsigned duration)
+{
+    return pjsip_resolver_set_server_failed(endpt->resolver, addr, duration);
+}
+
+/*
+ * Check whether a server address has failed.
+ */
+PJ_DEF(pj_bool_t) pjsip_endpt_is_server_failed(pjsip_endpoint *endpt,
+                                               const pj_sockaddr_t *addr)
+{
+    return pjsip_resolver_is_server_failed(endpt->resolver, addr);
+}
+
+/*
+ * Forget all failed server addresses.
+ */
+PJ_DEF(pj_status_t) pjsip_endpt_clear_failed_servers(pjsip_endpoint *endpt)
+{
+    return pjsip_resolver_clear_failed_servers(endpt->resolver);
+}
+
+unsigned pjsip_endpt_failed_servers_gen(pjsip_endpoint *endpt)
+{
+    return pjsip_resolver_failed_servers_gen(endpt->resolver);
+}
+
+pj_status_t pjsip_endpt_set_server_failed_gen(pjsip_endpoint *endpt,
+                                              const pj_sockaddr_t *addr,
+                                              unsigned duration, unsigned gen)
+{
+    return pjsip_resolver_set_server_failed_gen(endpt->resolver, addr,
+                                                duration, gen);
 }
 
 /*

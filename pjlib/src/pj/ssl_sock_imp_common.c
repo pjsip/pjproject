@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2019-2019 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2019-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -153,29 +153,34 @@ static void circ_read_cancel(circ_buf_t* cb, pj_size_t len)
 static pj_status_t circ_write(circ_buf_t *cb,
                               const pj_uint8_t *src, pj_size_t len)
 {
+    pj_size_t size_after, tbc, rem;
+
     /* Overflow condition: resize */
     if (len > circ_avail(cb)) {
         /* Minimum required capacity */
         pj_size_t min_cap = len + cb->size;
+        pj_pool_t *pool;
+        pj_uint8_t *buf;
+        pj_size_t old_size;
 
         /* Round-up minimum capacity */
         min_cap = next_pow2(min_cap);
 
         /* Create a new pool to hold a bigger buffer, using the same factory */
-        pj_pool_t *pool = pj_pool_create(cb->pool->factory, "tls-circ%p",
-                                         min_cap, min_cap, NULL);
+        pool = pj_pool_create(cb->pool->factory, "tls-circ%p",
+                              min_cap, min_cap, NULL);
         if (!pool)
             return PJ_ENOMEM;
 
         /* Allocate our new buffer */
-        pj_uint8_t *buf = pj_pool_alloc(pool, min_cap);
+        buf = pj_pool_alloc(pool, min_cap);
         if (!buf) {
             pj_pool_release(pool);
             return PJ_ENOMEM;
         }
 
         /* Save old size, which we shall restore after the next read */
-        pj_size_t old_size = cb->size;
+        old_size = cb->size;
 
         /* Copy old data into beginning of new buffer */
         circ_read(cb, buf, cb->size);
@@ -194,9 +199,9 @@ static pj_status_t circ_write(circ_buf_t *cb,
         cb->cap = min_cap;
     }
 
-    pj_size_t size_after = cb->cap - cb->writep;
-    pj_size_t tbc = PJ_MIN(size_after, len);
-    pj_size_t rem = len - tbc;
+    size_after = cb->cap - cb->writep;
+    tbc = PJ_MIN(size_after, len);
+    rem = len - tbc;
 
     pj_memcpy(cb->buf + cb->writep, src, tbc);
     pj_memcpy(cb->buf, src + tbc, rem);
@@ -272,6 +277,44 @@ static void ssl_close_sockets(pj_ssl_sock_t *ssock)
 }
 #endif
 
+/* A backend that may update the verification status from another thread
+ * defines this to merge the bits atomically.
+ */
+#ifndef SSL_SOCK_IMP_VERIFY_STATUS_OR
+#   define SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, bits) \
+            ((ssock)->verify_status |= (bits))
+#endif
+
+/* Verify the server certificate against the server name, if requested.
+ * Returns non-success only if peer verification is mandatory and it failed.
+ */
+static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
+{
+    const pj_str_t *name = &ssock->param.server_name;
+
+    if (ssock->is_server || !ssock->param.verify_server_name)
+        return PJ_SUCCESS;
+
+#ifdef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+    /* The backend verifies a server name that is set */
+    if (name->slen)
+        return PJ_SUCCESS;
+#else
+    if (ssock->remote_cert_info.version && name->slen &&
+        pj_ssl_cert_verify_name(&ssock->remote_cert_info, name, 0)
+                                                        == PJ_SUCCESS)
+    {
+        return PJ_SUCCESS;
+    }
+#endif
+
+    SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EIDENTITY_NOT_MATCH);
+    PJ_LOG(3, (ssock->pool->obj_name, "Server certificate does not match "
+               "server name \"%.*s\"", (int)name->slen, name->ptr));
+
+    return ssock->param.verify_peer? PJ_EINVAL : PJ_SUCCESS;
+}
+
 /* When handshake completed:
  * - notify application
  * - if handshake failed, reset SSL state
@@ -295,8 +338,16 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
     }
 
     /* Update certificates info on successful handshake */
-    if (status == PJ_SUCCESS)
+    if (status == PJ_SUCCESS) {
         ssl_update_certs_info(ssock);
+
+        status = verify_server_name(ssock);
+        if (status != PJ_SUCCESS) {
+            pj_lock_acquire(ssock->write_mutex);
+            ssock->handshake_status = status;
+            pj_lock_release(ssock->write_mutex);
+        }
+    }
 
     /* Accepting */
     if (ssock->is_server) {
@@ -2810,9 +2861,16 @@ PJ_DEF(pj_status_t) pj_ssl_sock_set_certificate(
     pj_strdup_with_null(pool, &cert_->privkey_file, &cert->privkey_file);
     pj_strdup_with_null(pool, &cert_->privkey_pass, &cert->privkey_pass);
 
+#   if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_MBEDTLS)
+    /* Terminate with NUL for Mbed TLS PEM parsing. */
+    pj_strdup_with_null(pool, &cert_->CA_buf, &cert->CA_buf);
+    pj_strdup_with_null(pool, &cert_->cert_buf, &cert->cert_buf);
+    pj_strdup_with_null(pool, &cert_->privkey_buf, &cert->privkey_buf);
+#   else
     pj_strdup(pool, &cert_->CA_buf, &cert->CA_buf);
     pj_strdup(pool, &cert_->cert_buf, &cert->cert_buf);
     pj_strdup(pool, &cert_->privkey_buf, &cert->privkey_buf);
+#   endif
     pj_strdup(pool, &cert_->ocsp_resp_buf, &cert->ocsp_resp_buf);
 
     /* For OpenSSL version >= 3.0, add ref EVP_PKEY & X509 */

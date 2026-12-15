@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -61,7 +61,12 @@ const pj_uint16_t PJ_AF_IRDA    = 0xFFFF;
 const pj_uint16_t PJ_SOCK_STREAM= SOCK_STREAM;
 const pj_uint16_t PJ_SOCK_DGRAM = SOCK_DGRAM;
 const pj_uint16_t PJ_SOCK_RAW   = SOCK_RAW;
+#ifdef SOCK_RDM
 const pj_uint16_t PJ_SOCK_RDM   = SOCK_RDM;
+#else
+/* Invalid socket type, so socket() fails cleanly. */
+const pj_uint16_t PJ_SOCK_RDM   = 0xFFFF;
+#endif
 
 #if defined(SOCK_CLOEXEC)
 const int PJ_SOCK_CLOEXEC = SOCK_CLOEXEC;
@@ -201,10 +206,22 @@ const pj_uint16_t PJ_IP_ADD_MEMBERSHIP  = 0xFFFF;
 const pj_uint16_t PJ_IP_DROP_MEMBERSHIP = 0xFFFF;
 #endif
 
-/* recv() and send() flags */
+/* recv() and send() flags. When a flag is not available it is 0, not
+ * 0xFFFF, since it is OR'd with other flags and must not set their bits.
+ * The trade-off is that the request is then silently ignored rather
+ * than rejected.
+ */
+#ifdef MSG_OOB
 const int PJ_MSG_OOB            = MSG_OOB;
+#else
+const int PJ_MSG_OOB            = 0;
+#endif
 const int PJ_MSG_PEEK           = MSG_PEEK;
+#ifdef MSG_DONTROUTE
 const int PJ_MSG_DONTROUTE      = MSG_DONTROUTE;
+#else
+const int PJ_MSG_DONTROUTE      = 0;
+#endif
 
 
 #if 0
@@ -296,6 +313,16 @@ PJ_DEF(int) pj_inet_aton(const pj_str_t *cp, pj_in_addr *inp)
 
 #if defined(PJ_SOCK_HAS_INET_ATON) && PJ_SOCK_HAS_INET_ATON != 0
     return inet_aton(tempaddr, (struct in_addr*)inp);
+#elif defined(PJ_SOCK_HAS_INET_ADDR) && PJ_SOCK_HAS_INET_ADDR == 0
+#   if !defined(PJ_SOCK_HAS_INET_PTON) || PJ_SOCK_HAS_INET_PTON == 0
+#       error "PJ_SOCK_HAS_INET_ADDR=0 requires PJ_SOCK_HAS_INET_PTON"
+#   endif
+    /* Zephyr's inet_pton() zeroes the output before it fails on a name */
+    if (inet_pton(AF_INET, tempaddr, inp) != 1) {
+        inp->s_addr = PJ_INADDR_NONE;
+        return 0;
+    }
+    return 1;
 #else
     inp->s_addr = inet_addr(tempaddr);
     return inp->s_addr == PJ_INADDR_NONE ? 0 : 1;
@@ -357,7 +384,8 @@ PJ_DEF(pj_status_t) pj_inet_pton(int af, const pj_str_t *src, void *dst)
 
         sock_addr.addr.sa_family = (pj_uint16_t)af;
         rc = WSAStringToAddress(
-                PJ_STRING_TO_NATIVE(tempaddr,wtempaddr,sizeof(wtempaddr)), 
+                PJ_STRING_TO_NATIVE(tempaddr, wtempaddr,
+                                    PJ_ARRAY_SIZE(wtempaddr)),
                 af, NULL, (LPSOCKADDR)&sock_addr, &addr_len);
         if (rc != 0) {
             /* If you get rc 130022 Invalid argument (WSAEINVAL) with IPv6,
@@ -517,6 +545,16 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
     PJ_ASSERT_RETURN((SOCKET)PJ_INVALID_SOCKET==INVALID_SOCKET, 
                      (*sock=PJ_INVALID_SOCKET, PJ_EINVAL));
 
+#if !PJ_HAS_TCP
+    /* No TCP. Stream sockets of other families are not affected. */
+    if ((af == PJ_AF_INET || af == PJ_AF_INET6) &&
+        (type & 0xF) == PJ_SOCK_STREAM)
+    {
+        *sock = PJ_INVALID_SOCKET;
+        return PJ_ENOTSUP;
+    }
+#endif
+
     *sock = WSASocket(af, type, proto, NULL, 0, WSA_FLAG_OVERLAPPED);
 
     if (*sock == PJ_INVALID_SOCKET) 
@@ -569,6 +607,16 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
     PJ_ASSERT_RETURN(PJ_INVALID_SOCKET==-1, 
                      (*sock=PJ_INVALID_SOCKET, PJ_EINVAL));
 
+#if !PJ_HAS_TCP
+    /* No TCP. Stream sockets of other families are not affected. */
+    if ((af == PJ_AF_INET || af == PJ_AF_INET6) &&
+        (type & 0xF) == PJ_SOCK_STREAM)
+    {
+        *sock = PJ_INVALID_SOCKET;
+        return PJ_ENOTSUP;
+    }
+#endif
+
 #if !defined(SOCK_CLOEXEC)
     if ((type0 & pj_SOCK_CLOEXEC()) == pj_SOCK_CLOEXEC())
         type &= ~pj_SOCK_CLOEXEC();
@@ -577,7 +625,8 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 #endif
 
     *sock = socket(af, type, proto);
-    TRACE_((THIS_FILE, "Created new socket of type %d: %ld", type, *sock));
+    TRACE_((THIS_FILE, "Created new socket of type %d: %ld", type,
+            (long)*sock));
     if (*sock == PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
@@ -616,13 +665,24 @@ PJ_DEF(pj_status_t) pj_sock_bind( pj_sock_t sock,
                                   const pj_sockaddr_t *addr,
                                   int len)
 {
+    const struct sockaddr *sa = (const struct sockaddr*)addr;
+    pj_sockaddr copy;
+
     PJ_CHECK_STACK();
 
     PJ_ASSERT_RETURN(addr && len >= (int)sizeof(struct sockaddr_in), PJ_EINVAL);
 
     CHECK_ADDR_LEN(addr, len);
 
-    if (bind(sock, (struct sockaddr*)addr, len) != 0)
+    /* Zephyr's bind() writes the port it picks for port 0 back into the
+     * address, so give it a copy to keep ours const. Larger addresses,
+     * such as a Unix-domain one, are passed through as before.
+     */
+    if (len <= (int)sizeof(copy)) {
+        pj_memcpy(&copy, addr, len);
+        sa = (const struct sockaddr*)&copy;
+    }
+    if (bind(sock, (struct sockaddr*)sa, len) != 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -841,8 +901,9 @@ PJ_DEF(pj_status_t) pj_sock_setsockopt( pj_sock_t sock,
                      (const char*)optval, optlen);
 #else
     status = setsockopt(sock, level, optname, (const char*)optval, optlen);
-    TRACE_((THIS_FILE, "setsockopt %ld level:%d name:%d val:%d(%d)->%d", sock,
-            level, optname, *((const char *)optval), optlen, status));
+    TRACE_((THIS_FILE, "setsockopt %ld level:%d name:%d val:%d(%d)->%d",
+            (long)sock, level, optname, *((const char *)optval), optlen,
+            status));
 #endif
 
     if (status != 0)

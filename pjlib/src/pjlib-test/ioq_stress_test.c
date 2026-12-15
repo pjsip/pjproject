@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2022 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,13 +19,19 @@
 #include <pjlib.h>
 
 #define THIS_FILE       "ioq_stress_test.c"
-#define MAX_THREADS     16
+/* Threads per test, one per 160 KB of RAM: 16 need about 160 KB of
+ * stacks, which a board with 640 KB has neither the room nor a use for.
+ */
+#define MAX_THREADS     PJTEST_RAM_SCALE(160, 4, 16)
 //#define TRACE(log)      PJ_LOG(3,log)
 #define TRACE(log)
 #define MAX_ASYNC       16
 #define MAX_UDP_MISMATCH_LOG    10
 
 #define RETCODE_CONNECT_FAILED  650
+#define RETCODE_TIMEOUT         700
+
+#define PASS_TIMEOUT_MSEC       60000
 
 /* index in socks[], keys[] array */
 #define SERVER  0
@@ -85,7 +91,7 @@ typedef union op_key_user_data {
  */
 struct test_desc
 {
-    struct {
+    struct test_cfg {
         const char *title;
         int expected_ret_code;
         int max_fd;             /* ioqueue's max_fd */
@@ -113,10 +119,14 @@ struct test_desc
         pj_ioqueue_t *ioq;
         pj_grp_lock_t *grp_lock;
         pj_sock_t listen_sock;       /* tcp listening socket */
+        pj_sock_t refuse_sock;       /* to pick a free port */
+        pj_timestamp pass_start;
         pj_ioqueue_key_t *listen_key;/* tcp listening key */
 
         pj_sock_t socks[2];          /* server/client sockets */
         unsigned cnt[2];             /* number of packets sent/received */
+        pj_uint8_t rx_carry[sizeof(int)]; /* TCP bytes of a partial int */
+        unsigned rx_carry_len;
         pj_ioqueue_key_t *keys[2];   /* server/client keys */
         pj_status_t connect_status;
 
@@ -131,6 +141,23 @@ struct test_desc
 };
 
 static pj_ioqueue_callback test_cb;
+
+/* SO_RCVBUF/SO_SNDBUF in multiples of sizeof(int). An OS without them
+ * (Zephyr) keeps its default buffer sizes.
+ */
+static pj_status_t set_so_buf(pj_sock_t sock, pj_uint16_t opt, unsigned n_ints)
+{
+    int value = n_ints * sizeof(int);
+    pj_status_t status;
+
+    status = pj_sock_setsockopt(sock, pj_SOL_SOCKET(), opt,
+                                &value, sizeof(value));
+#if defined(ENOPROTOOPT)
+    if (status == PJ_STATUS_FROM_OS(ENOPROTOOPT))
+        status = PJ_SUCCESS;
+#endif
+    return status;
+}
 
 static op_key_user_data *alloc_okud(test_desc *test, int side)
 {
@@ -150,14 +177,16 @@ static void on_read_complete(pj_ioqueue_key_t *key,
 {
     test_desc *test = (test_desc*)pj_ioqueue_get_user_data(key);
     op_key_user_data *okud = (op_key_user_data*)op_key->user_data;
+    pj_status_t status;
 
     assert(okud->common.side == SERVER);
 
     do {
         unsigned counter = test->state.cnt[SERVER];
 
-        /* can only handle multiple of ints,*/
-        PJ_ASSERT_ON_FAIL(bytes_read<0 || bytes_read%sizeof(int)==0,
+        /* TCP may split an int across reads, it is carried over below */
+        PJ_ASSERT_ON_FAIL(bytes_read<0 || bytes_read%sizeof(int)==0 ||
+                          test->cfg.sock_type==pj_SOCK_STREAM(),
                           {
                              test->state.retcode = 410;
                              okud->server.status = PJ_EBUG;
@@ -166,27 +195,47 @@ static void on_read_complete(pj_ioqueue_key_t *key,
 
         if (bytes_read != -12345 && bytes_read <= 0 && !IGNORE_ERROR(-bytes_read)) {
             TRACE((THIS_FILE, "op_key:%p: stopping due to read=%ld",
-                               op_key, bytes_read));
-            PJ_PERROR(1,(THIS_FILE, (pj_status_t)-bytes_read, "%ld is", -bytes_read));
+                               op_key, (long)bytes_read));
+            PJ_PERROR(1,(THIS_FILE, (pj_status_t)-bytes_read, "%ld is",
+                         (long)-bytes_read));
             okud->server.status = (bytes_read == 0)? PJ_RETURN_OS_ERROR(OSERR_ENOTCONN) :
                                   (pj_status_t)-bytes_read;
             break;
         }
 
         if (bytes_read > 0) {
+            pj_uint8_t *buf = (pj_uint8_t*)okud->server.recv_buf;
+            pj_size_t n_bytes = (pj_size_t)bytes_read;
+            unsigned n_ints;
+
             pj_lock_acquire((pj_lock_t*)test->state.grp_lock);
+
+            /* Prepend the bytes carried from the previous read, recv_buf
+             * has room for one more int. With concur=1 completions may be
+             * reordered, but the byte count stays exact.
+             */
+            if (test->state.rx_carry_len) {
+                pj_memmove(buf + test->state.rx_carry_len, buf, n_bytes);
+                pj_memcpy(buf, test->state.rx_carry, test->state.rx_carry_len);
+                n_bytes += test->state.rx_carry_len;
+            }
+            n_ints = (unsigned)(n_bytes / sizeof(int));
+            test->state.rx_carry_len = (unsigned)(n_bytes % sizeof(int));
+            pj_memcpy(test->state.rx_carry, buf + n_ints * sizeof(int),
+                      test->state.rx_carry_len);
+
             if (test->cfg.sequenced) {
                 unsigned *p, *start, *end;
                 pj_bool_t has_error = PJ_FALSE;
 
                 start = okud->server.recv_buf;
-                end = start + (bytes_read / sizeof(int));
+                end = start + n_ints;
 
                 for (p=start; p!=end; ++p) {
                     counter = test->state.cnt[SERVER]++;
                     if (*p != counter && test->cfg.sock_type==pj_SOCK_STREAM()) {
                         PJ_LOG(3,(THIS_FILE, "  Error: TCP RX sequence mismatch at idx=%ld. Expecting %d, got %d",
-                                  p-start, counter, *p));
+                                  (long)(p-start), counter, *p));
                         test->state.retcode = 412;
                         okud->server.status = PJ_EBUG;
                         pj_lock_release((pj_lock_t*)test->state.grp_lock);
@@ -202,7 +251,7 @@ static void on_read_complete(pj_ioqueue_key_t *key,
                             test->state.udp_rx_mismatch_cnt++;
                             if (test->state.udp_rx_mismatch_cnt <= MAX_UDP_MISMATCH_LOG) {
                                 PJ_LOG(3,(THIS_FILE, "  UDP RX sequence mismatch at idx=%ld. Expecting %d, got %d",
-                                          p-start, counter, *p));
+                                          (long)(p-start), counter, *p));
                             }
                             //test->state.retcode = 413;
                             //okud->server.status = PJ_EBUG;
@@ -215,7 +264,7 @@ static void on_read_complete(pj_ioqueue_key_t *key,
                     }
                 }
             } else {
-                test->state.cnt[SERVER] += (unsigned)(bytes_read / 4);
+                test->state.cnt[SERVER] += n_ints;
             }
             pj_lock_release((pj_lock_t*)test->state.grp_lock);
         }
@@ -227,17 +276,22 @@ static void on_read_complete(pj_ioqueue_key_t *key,
             break;
         }
 
-        /* next read */
+        /* next read. Once pending, the op may complete in another thread,
+         * which then updates okud, so don't touch okud afterwards.
+         */
         bytes_read = test->cfg.pkt_len * sizeof(int);
-        okud->server.status = pj_ioqueue_recv(key, op_key, okud->server.recv_buf,
-                                              &bytes_read, 0);
-        if (okud->server.status != PJ_SUCCESS && okud->server.status != PJ_EPENDING) {
-            PJ_PERROR(1,(THIS_FILE, okud->server.status, "pj_ioqueue_recv() error"));
+        okud->server.status = PJ_EPENDING;
+        status = pj_ioqueue_recv(key, op_key, okud->server.recv_buf,
+                                 &bytes_read, 0);
+        if (status != PJ_EPENDING)
+            okud->server.status = status;
+        if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+            PJ_PERROR(1,(THIS_FILE, status, "pj_ioqueue_recv() error"));
             test->state.retcode = 420;
             return;
         }
 
-    } while (okud->server.status==PJ_SUCCESS &&
+    } while (status==PJ_SUCCESS &&
              test->state.retcode==0  // <= this can be set by other thread
             );
 }
@@ -250,11 +304,15 @@ static void on_write_complete(pj_ioqueue_key_t *key,
     op_key_user_data *okud = (op_key_user_data*)op_key->user_data;
     unsigned *p, *end;
     unsigned counter;
+    pj_ssize_t total, sent;
+    pj_status_t status;
 
     pj_assert(okud != NULL);
     assert(okud->common.side == CLIENT);
 
-    PJ_ASSERT_ON_FAIL(bytes_sent<0 || bytes_sent%sizeof(int)==0,
+    /* A queued TCP remainder may end anywhere in an int */
+    PJ_ASSERT_ON_FAIL(bytes_sent<0 || bytes_sent%sizeof(int)==0 ||
+                      test->cfg.sock_type==pj_SOCK_STREAM(),
                       {
                          test->state.retcode = 501;
                          okud->client.status = PJ_EBUG;
@@ -263,18 +321,21 @@ static void on_write_complete(pj_ioqueue_key_t *key,
 
     if (bytes_sent != -12345 && bytes_sent <= 0 && !IGNORE_ERROR(-bytes_sent)) {
         TRACE((THIS_FILE, "op_key:%p: stopping due to sent=%ld",
-                           op_key, bytes_sent));
+                           op_key, (long)bytes_sent));
         okud->client.status = (bytes_sent == 0)? PJ_RETURN_OS_ERROR(OSERR_ENOTCONN) :
                               (pj_status_t)-bytes_sent;
         return;
     }
 
     /* for TCP, client stop transmission when number of transmitted
-     * count is done. For UDP, continue transmitting indefinitely (until
-     * receiver says to stop) because packets may be dropped.
+     * count is done. For UDP, also continue until the receiver has
+     * received enough, because packets may be dropped.
      */
     counter = test->state.cnt[CLIENT];
-    if (test->cfg.sock_type==pj_SOCK_STREAM() && counter >= test->cfg.tx_cnt) {
+    if (counter >= test->cfg.tx_cnt &&
+        (test->cfg.sock_type==pj_SOCK_STREAM() ||
+         test->state.cnt[SERVER] >= test->cfg.rx_cnt))
+    {
         //TRACE((THIS_FILE, "op_key:%p: TX counter reached (%d)",
         //             op_key, counter));
         okud->client.status = PJ_SUCCESS;
@@ -291,14 +352,25 @@ static void on_write_complete(pj_ioqueue_key_t *key,
     while (p != end)
         *p++ = test->state.cnt[CLIENT]++;
 
-    /* next write */
-    bytes_sent = test->cfg.pkt_len * sizeof(int);
-    okud->client.status = pj_ioqueue_send(key, op_key, okud->client.send_buf,
-                                          &bytes_sent, 0);
-    if (okud->client.status != PJ_SUCCESS && okud->client.status != PJ_EPENDING) {
-        PJ_PERROR(1,(THIS_FILE, okud->client.status, "pj_ioqueue_send() error"));
+    /* next write. Immediate TCP send may be partial, send the rest. */
+    total = test->cfg.pkt_len * sizeof(int);
+    sent = 0;
+    do {
+        bytes_sent = total - sent;
+        okud->client.status = PJ_EPENDING;
+        status = pj_ioqueue_send(key, op_key,
+                                 (char*)okud->client.send_buf+sent,
+                                 &bytes_sent, 0);
+        if (status != PJ_EPENDING)
+            okud->client.status = status;
+        if (status == PJ_SUCCESS)
+            sent += bytes_sent;
+    } while (status == PJ_SUCCESS && bytes_sent > 0 &&
+             sent < total && test->cfg.sock_type == pj_SOCK_STREAM());
+    if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+        PJ_PERROR(1,(THIS_FILE, status, "pj_ioqueue_send() error"));
         test->state.retcode = 520;
-    } else if (okud->client.status == PJ_SUCCESS) {
+    } else if (status == PJ_SUCCESS) {
         counter = test->state.cnt[CLIENT];
         if (test->cfg.sock_type==pj_SOCK_STREAM() && counter >= test->cfg.tx_cnt) {
             //TRACE((THIS_FILE, "op_key:%p: TX counter reached (%d)",
@@ -328,11 +400,8 @@ static void on_accept_complete(pj_ioqueue_key_t *key,
     pj_lock_acquire((pj_lock_t*)test->state.grp_lock);
 
     if (test->cfg.rx_so_buf_size) {
-        int value = test->cfg.rx_so_buf_size * sizeof(int);
-        okud->server.status = pj_sock_setsockopt(sock,
-                                                 pj_SOL_SOCKET(),
-                                                 pj_SO_RCVBUF(),
-                                                 &value, sizeof(value));
+        okud->server.status = set_so_buf(sock, pj_SO_RCVBUF(),
+                                         test->cfg.rx_so_buf_size);
     }
 
     status = pj_ioqueue_register_sock2(test->state.pool,
@@ -350,7 +419,9 @@ static void on_accept_complete(pj_ioqueue_key_t *key,
     }
 
     if (!okud->server.recv_buf) {
-        okud->server.recv_buf = pj_pool_calloc(test->state.pool, test->cfg.pkt_len,
+        /* One more int for the bytes carried over from the previous read */
+        okud->server.recv_buf = pj_pool_calloc(test->state.pool,
+                                               test->cfg.pkt_len + 1,
                                                sizeof(int));
     }
 
@@ -410,6 +481,25 @@ static void on_connect_complete(pj_ioqueue_key_t *key,
     }
 };
 
+static void dump_state(test_desc *test)
+{
+    unsigned side, i;
+
+    PJ_LOG(1,(THIS_FILE, "Error: pass timed out: tx=%u/%u rx=%u/%u "
+                         "connect_status=%d",
+              test->state.cnt[CLIENT], test->cfg.tx_cnt,
+              test->state.cnt[SERVER], test->cfg.rx_cnt,
+              test->state.connect_status));
+    for (side=0; side<2; ++side) {
+        for (i=0; i<test->state.okuds_cnt[side]; ++i) {
+            op_key_user_data *okud = &test->state.okuds[side][i];
+            PJ_LOG(1,(THIS_FILE, "  %s op %u: status=%d",
+                      (side==SERVER? "server" : "client"), i,
+                      okud->common.status));
+        }
+    }
+}
+
 /* worker thread */
 static int worker_thread(void *p)
 {
@@ -424,6 +514,7 @@ static int worker_thread(void *p)
     while (test->state.retcode==0) {
         unsigned i;
         pj_time_val timeout = {0, 10};
+        pj_timestamp now;
 
         int rc = pj_ioqueue_poll(test->state.ioq, &timeout);
         if (rc < 0) {
@@ -432,6 +523,17 @@ static int worker_thread(void *p)
 
         if (rc > 0)
             n_events += rc;
+
+        pj_get_timestamp(&now);
+        if (pj_elapsed_msec(&test->state.pass_start, &now) > PASS_TIMEOUT_MSEC) {
+            pj_lock_acquire((pj_lock_t*)test->state.grp_lock);
+            if (test->state.retcode == 0) {
+                test->state.retcode = RETCODE_TIMEOUT;
+                dump_state(test);
+            }
+            pj_lock_release((pj_lock_t*)test->state.grp_lock);
+            break;
+        }
 
         if (test->state.cnt[CLIENT] >= test->cfg.tx_cnt &&
             test->state.cnt[SERVER] >= test->cfg.rx_cnt)
@@ -450,9 +552,10 @@ static int worker_thread(void *p)
         {
             op_key_user_data *okud = &test->state.okuds[CLIENT][i];
             pj_lock_acquire((pj_lock_t*)test->state.grp_lock);
-            if (!pj_ioqueue_is_pending(test->state.keys[CLIENT],
-                                       &okud->client.send_op))
-            {
+            /* Don't use pj_ioqueue_is_pending(), the op is no longer
+             * pending just before its completion callback is called.
+             */
+            if (okud->client.status != PJ_EPENDING) {
                 on_write_complete(test->state.keys[CLIENT],
                                   &okud->client.send_op, -12345);
             }
@@ -510,6 +613,9 @@ static int perform_single_pass(test_desc *test)
     test->state.connect_status = PJ_EPENDING;
     test->state.listen_key = NULL;
     test->state.listen_sock = PJ_INVALID_SOCKET;
+    test->state.refuse_sock = PJ_INVALID_SOCKET;
+    test->state.rx_carry_len = 0;
+    pj_get_timestamp(&test->state.pass_start);
     for (i=0; i<2; ++i) {
         int j;
 
@@ -527,6 +633,7 @@ static int perform_single_pass(test_desc *test)
      * Init server side
      */
     if (test->cfg.sock_type == pj_SOCK_STREAM()) {
+#if PJ_HAS_TCP
         CHECK(20, pj_sock_socket(pj_AF_INET(), test->cfg.sock_type, 0,
                                  &test->state.listen_sock));
         CHECK(21, pj_sock_bind_in(test->state.listen_sock, 0, 0));
@@ -557,6 +664,7 @@ static int perform_single_pass(test_desc *test)
                 CHECK(26, okud->server.status);
             }
         }
+#endif  /* PJ_HAS_TCP */
     } else {
         CHECK(30, pj_sock_socket(pj_AF_INET(), test->cfg.sock_type, 0,
                                  &test->state.socks[SERVER]));
@@ -571,11 +679,8 @@ static int perform_single_pass(test_desc *test)
                                             &test->state.keys[SERVER]));
 
         if (test->cfg.rx_so_buf_size) {
-            int value = test->cfg.rx_so_buf_size * sizeof(int);
-            CHECK(34, pj_sock_setsockopt(test->state.socks[SERVER],
-                                         pj_SOL_SOCKET(),
-                                         pj_SO_RCVBUF(),
-                                         &value, sizeof(value)));
+            CHECK(34, set_so_buf(test->state.socks[SERVER], pj_SO_RCVBUF(),
+                                 test->cfg.rx_so_buf_size));
         }
 
         /* kick off parallel recvs */
@@ -585,7 +690,7 @@ static int perform_single_pass(test_desc *test)
             okud = alloc_okud(test, SERVER);
             if (!okud->server.recv_buf) {
                 okud->server.recv_buf = pj_pool_calloc(test->state.pool,
-                                                       test->cfg.pkt_len,
+                                                       test->cfg.pkt_len + 1,
                                                        sizeof(int));
             }
             pj_ioqueue_op_key_init(&okud->server.recv_op, sizeof(pj_ioqueue_op_key_t));
@@ -604,11 +709,8 @@ static int perform_single_pass(test_desc *test)
                              &test->state.socks[CLIENT]));
     addr.ipv4.sin_addr = pj_inet_addr(&localhost);
     if (test->cfg.tx_so_buf_size) {
-        int value = test->cfg.tx_so_buf_size * sizeof(int);
-        CHECK(41, pj_sock_setsockopt(test->state.socks[CLIENT],
-                                     pj_SOL_SOCKET(),
-                                     pj_SO_RCVBUF(),
-                                     &value, sizeof(value)));
+        CHECK(41, set_so_buf(test->state.socks[CLIENT], pj_SO_RCVBUF(),
+                             test->cfg.tx_so_buf_size));
     }
 
     /* We cannot use the global group lock for registering keys (here and
@@ -627,7 +729,25 @@ static int perform_single_pass(test_desc *test)
                                         &test->state.keys[CLIENT]));
     if (test->cfg.sock_type == pj_SOCK_STREAM()) {
         if (test->cfg.failed_connect) {
-            pj_sockaddr_in_init((pj_sockaddr_in*)&addr, &localhost, 39275);
+            /* A fixed port may be in use, or picked as the client's own
+             * ephemeral port (TCP self-connect). Bind the client, then
+             * connect to a free port that differs from the client's.
+             * The port must not stay bound, macOS doesn't refuse
+             * connections to a bound, non-listening socket.
+             */
+            pj_sockaddr refuse_addr;
+            int refuse_len = sizeof(refuse_addr);
+
+            CHECK(43, pj_sock_bind_in(test->state.socks[CLIENT], 0, 0));
+            CHECK(43, pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                     &test->state.refuse_sock));
+            CHECK(43, pj_sock_bind_in(test->state.refuse_sock, 0, 0));
+            CHECK(43, pj_sock_getsockname(test->state.refuse_sock,
+                                          &refuse_addr, &refuse_len));
+            pj_sock_close(test->state.refuse_sock);
+            test->state.refuse_sock = PJ_INVALID_SOCKET;
+            pj_sockaddr_in_init((pj_sockaddr_in*)&addr, &localhost,
+                                pj_sockaddr_get_port(&refuse_addr));
             test->state.connect_status = pj_ioqueue_connect(test->state.keys[CLIENT],
                                                             &addr,
                                                             sizeof(pj_sockaddr_in));
@@ -704,6 +824,8 @@ static int perform_single_pass(test_desc *test)
 on_return:
     if (test->state.listen_key)
         pj_ioqueue_unregister(test->state.listen_key);
+    if (test->state.refuse_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(test->state.refuse_sock);
     for (i=0; i<2; ++i) {
         if (test->state.keys[i])
             pj_ioqueue_unregister(test->state.keys[i]);
@@ -770,67 +892,70 @@ on_return:
 }
 
 
-static test_desc tests[128] = {
+/* The configurations only; the run-time state, which is large, is in the
+ * one test_desc that ioqueue_stress_test() reuses for each of them.
+ */
+static const struct test_cfg test_cfgs[] = {
     /* simplest test, no threads, no parallel send/recv, it's good for debugging.
      * max_fd is limited to test management of closing keys in ioqueue safe
      * unregistration.
      */
     {
-        .cfg.title = "basic udp (single thread)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sock_type = SOCK_DGRAM, /* cannot use pj_SOCK_DGRAM (not constant) */
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 512,
-        .cfg.rx_cnt = 512,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic udp (single thread)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sock_type = SOCK_DGRAM, /* cannot use pj_SOCK_DGRAM (not constant) */
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 512,
+        .rx_cnt = 512,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_EPOLL
     {
-        .cfg.title = "basic udp (single thread, EPOLLEXCLUSIVE)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 512,
-        .cfg.rx_cnt = 512,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic udp (single thread, EPOLLEXCLUSIVE)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 512,
+        .rx_cnt = 512,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     {
-        .cfg.title = "basic udp (single thread, EPOLLONESHOT)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 512,
-        .cfg.rx_cnt = 512,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic udp (single thread, EPOLLONESHOT)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 512,
+        .rx_cnt = 512,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     {
-        .cfg.title = "basic udp (single thread, epoll plain)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = 0,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 512,
-        .cfg.rx_cnt = 512,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic udp (single thread, epoll plain)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = 0,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 512,
+        .rx_cnt = 512,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     #endif
     /* simplest test (tcp), no threads, no parallel send/recv, it's good for debugging.
@@ -838,217 +963,217 @@ static test_desc tests[128] = {
      * unregistration.
      */
     {
-        .cfg.title = "basic tcp (single thread)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic tcp (single thread)",
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sock_type = SOCK_STREAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_EPOLL
     {
-        .cfg.title = "basic tcp (single thread, EPOLLEXCLUSIVE)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic tcp (single thread, EPOLLEXCLUSIVE)",
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
+        .sock_type = SOCK_STREAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     {
-        .cfg.title = "basic tcp (single thread, EPOLLONESHOT)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic tcp (single thread, EPOLLONESHOT)",
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
+        .sock_type = SOCK_STREAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     {
-        .cfg.title = "basic tcp (single thread, plain)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = 0,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = 0,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 4
+        .title = "basic tcp (single thread, plain)",
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = 0,
+        .sock_type = SOCK_STREAM,
+        .n_threads = 0,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 4
     },
     #endif
     /* failed TCP connect().
      */
     {
-        .cfg.title = "failed tcp connect (pls wait)",
-        .cfg.expected_ret_code = RETCODE_CONNECT_FAILED,
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.failed_connect = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 2
+        .title = "failed tcp connect (pls wait)",
+        .expected_ret_code = RETCODE_CONNECT_FAILED,
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .failed_connect = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 2
     },
     #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_EPOLL
     {
-        .cfg.title = "failed tcp connect (EPOLLEXCLUSIVE)",
-        .cfg.expected_ret_code = RETCODE_CONNECT_FAILED,
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
-        .cfg.failed_connect = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 2
+        .title = "failed tcp connect (EPOLLEXCLUSIVE)",
+        .expected_ret_code = RETCODE_CONNECT_FAILED,
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
+        .failed_connect = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 2
     },
     {
-        .cfg.title = "failed tcp connect (EPOLLONESHOT)",
-        .cfg.expected_ret_code = RETCODE_CONNECT_FAILED,
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
-        .cfg.failed_connect = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 2
+        .title = "failed tcp connect (EPOLLONESHOT)",
+        .expected_ret_code = RETCODE_CONNECT_FAILED,
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
+        .failed_connect = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 2
     },
     {
-        .cfg.title = "failed tcp connect (plain)",
-        .cfg.expected_ret_code = RETCODE_CONNECT_FAILED,
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = 0,
-        .cfg.failed_connect = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 2
+        .title = "failed tcp connect (plain)",
+        .expected_ret_code = RETCODE_CONNECT_FAILED,
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = 0,
+        .failed_connect = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 2
     },
     #endif
     /* reject TCP connect().
      */
     {
-        .cfg.title = "tcp connect rejected",
-        .cfg.expected_ret_code = RETCODE_CONNECT_FAILED,
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.reject_connect = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 20,
-        .cfg.rx_cnt = 20,
-        .cfg.n_servers = 1,
-        .cfg.n_clients = 1,
-        .cfg.repeat = 2
+        .title = "tcp connect rejected",
+        .expected_ret_code = RETCODE_CONNECT_FAILED,
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .reject_connect = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 20,
+        .rx_cnt = 20,
+        .n_servers = 1,
+        .n_clients = 1,
+        .repeat = 2
     },
     /* quite involved test (udp). Multithreads, parallel send/recv operations,
      * limitation in recv buffer. max_fd is very limited to test management of
      * closing keys in ioqueue safe unregistration.
      */
     {
-        .cfg.title = "udp (multithreads)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*8*512,
-        .cfg.rx_cnt = 4*8*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "udp (multithreads)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 4*8*512,
+        .rx_cnt = 4*8*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_EPOLL
     /* EPOLLEXCLUSIVE (udp).
      */
     {
-        .cfg.title = "udp (multithreads, EPOLLEXCLUSIVE)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = MAX_THREADS,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*8*512,
-        .cfg.rx_cnt = 4*8*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "udp (multithreads, EPOLLEXCLUSIVE)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = MAX_THREADS,
+        .pkt_len = 4,
+        .tx_cnt = 4*8*512,
+        .rx_cnt = 4*8*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     /* EPOLLONESHOT (udp).
      */
     {
-        .cfg.title = "udp (multithreads, EPOLLONESHOT)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = 2,
-        .cfg.rx_so_buf_size = 2,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*8*512,
-        .cfg.rx_cnt = 4*8*512,
-        .cfg.n_servers = 2,
-        .cfg.n_clients = 2,
-        .cfg.repeat = 4
+        .title = "udp (multithreads, EPOLLONESHOT)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = 2,
+        .rx_so_buf_size = 2,
+        .pkt_len = 4,
+        .tx_cnt = 4*8*512,
+        .rx_cnt = 4*8*512,
+        .n_servers = 2,
+        .n_clients = 2,
+        .repeat = 4
     },
     {
-        .cfg.title = "udp (multithreads, plain epoll)",
-        .cfg.max_fd = 4,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = 0,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = 2,
-        .cfg.rx_so_buf_size = 2,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*8*512,
-        .cfg.rx_cnt = 4*8*512,
-        .cfg.n_servers = 2,
-        .cfg.n_clients = 2,
-        .cfg.repeat = 4
+        .title = "udp (multithreads, plain epoll)",
+        .max_fd = 4,
+        .allow_concur = 1,
+        .epoll_flags = 0,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = 2,
+        .rx_so_buf_size = 2,
+        .pkt_len = 4,
+        .tx_cnt = 4*8*512,
+        .rx_cnt = 4*8*512,
+        .n_servers = 2,
+        .n_clients = 2,
+        .repeat = 4
     },
     #endif
     /* quite involved test (tcp). Multithreads, parallel send/recv operations,
@@ -1056,142 +1181,142 @@ static test_desc tests[128] = {
      * closing keys in ioqueue safe unregistration.
      */
     {
-        .cfg.title = "tcp (multithreads)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads)",
+        .max_fd = 6,
+        .allow_concur = 1,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_EPOLL
     {
-        .cfg.title = "tcp (multithreads, EPOLLEXCLUSIVE)",
-        .cfg.max_fd = 6,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
-        .cfg.allow_concur = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, EPOLLEXCLUSIVE)",
+        .max_fd = 6,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
+        .allow_concur = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     {
-        .cfg.title = "tcp (multithreads, EPOLLONESHOT)",
-        .cfg.max_fd = 6,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
-        .cfg.allow_concur = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, EPOLLONESHOT)",
+        .max_fd = 6,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
+        .allow_concur = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     {
-        .cfg.title = "tcp (multithreads, plain epoll)",
-        .cfg.max_fd = 6,
-        .cfg.epoll_flags = 0,
-        .cfg.allow_concur = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, plain epoll)",
+        .max_fd = 6,
+        .epoll_flags = 0,
+        .allow_concur = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,        /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     #endif
     /* when concurrency is disabled, TCP packets should be received in correct
      * order
      */
     {
-        .cfg.title = "tcp (multithreads, sequenced, concur=0)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 0,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sequenced = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, sequenced, concur=0)",
+        .max_fd = 6,
+        .allow_concur = 0,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sequenced = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_EPOLL
     {
-        .cfg.title = "tcp (multithreads, sequenced, concur=0, EPOLLEXCLUSIVE)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 0,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
-        .cfg.sequenced = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, sequenced, concur=0, EPOLLEXCLUSIVE)",
+        .max_fd = 6,
+        .allow_concur = 0,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_EXCLUSIVE,
+        .sequenced = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     {
-        .cfg.title = "tcp (multithreads, sequenced, concur=0, EPOLLONESHOT)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 0,
-        .cfg.epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
-        .cfg.sequenced = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, sequenced, concur=0, EPOLLONESHOT)",
+        .max_fd = 6,
+        .allow_concur = 0,
+        .epoll_flags = PJ_IOQUEUE_EPOLL_ONESHOT,
+        .sequenced = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     {
-        .cfg.title = "tcp (multithreads, sequenced, concur=0, epoll plain)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 0,
-        .cfg.epoll_flags = 0,
-        .cfg.sequenced = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, sequenced, concur=0, epoll plain)",
+        .max_fd = 6,
+        .allow_concur = 0,
+        .epoll_flags = 0,
+        .sequenced = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     #endif
     /* when concurrency is *enabled*, TCP packets are received in correct
@@ -1199,21 +1324,21 @@ static test_desc tests[128] = {
      * all backends)
      */
     {
-        .cfg.title = "tcp (multithreads, sequenced, concur=1)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 1,          /* enabled */
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sequenced = 1,
-        .cfg.sock_type = SOCK_STREAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "tcp (multithreads, sequenced, concur=1)",
+        .max_fd = 6,
+        .allow_concur = 1,          /* enabled */
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sequenced = 1,
+        .sock_type = SOCK_STREAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = 2,         /* Set to small to control flow of tcp */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
     /* when concurrency is disabled, UDP packets should be received in increasing
      * order (although some packets may be lost). Edit: it turns out packets
@@ -1221,21 +1346,21 @@ static test_desc tests[128] = {
      * in the callback (only warning will be printed).
      */
     {
-        .cfg.title = "udp (multithreads, sequenced, concur=0)",
-        .cfg.max_fd = 6,
-        .cfg.allow_concur = 0,
-        .cfg.epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
-        .cfg.sequenced = 1,
-        .cfg.sock_type = SOCK_DGRAM,
-        .cfg.n_threads = MAX_THREADS,
-        .cfg.rx_so_buf_size = MAX_ASYNC, /* Set to small so some packets will be dropped */
-        .cfg.tx_so_buf_size = MAX_ASYNC,
-        .cfg.pkt_len = 4,
-        .cfg.tx_cnt = 4*MAX_THREADS*512,
-        .cfg.rx_cnt = 4*MAX_THREADS*512,
-        .cfg.n_servers = MAX_ASYNC,
-        .cfg.n_clients = MAX_ASYNC,
-        .cfg.repeat = 4
+        .title = "udp (multithreads, sequenced, concur=0)",
+        .max_fd = 6,
+        .allow_concur = 0,
+        .epoll_flags = PJ_IOQUEUE_DEFAULT_EPOLL_FLAGS,
+        .sequenced = 1,
+        .sock_type = SOCK_DGRAM,
+        .n_threads = MAX_THREADS,
+        .rx_so_buf_size = MAX_ASYNC, /* Set to small so some packets will be dropped */
+        .tx_so_buf_size = MAX_ASYNC,
+        .pkt_len = 4,
+        .tx_cnt = 4*MAX_THREADS*512,
+        .rx_cnt = 4*MAX_THREADS*512,
+        .n_servers = MAX_ASYNC,
+        .n_clients = MAX_ASYNC,
+        .repeat = 4
     },
 };
 
@@ -1251,14 +1376,24 @@ int ioqueue_stress_test(void)
     test_cb.on_accept_complete = on_accept_complete;
     test_cb.on_connect_complete = on_connect_complete;
 
-    for (i=0; i<(int)PJ_ARRAY_SIZE(tests); ++i) {
+    for (i=0; i<(int)PJ_ARRAY_SIZE(test_cfgs); ++i) {
+        static test_desc test_buf;
+        test_desc *test = &test_buf;
         int r;
 
-        test_desc *test = &tests[i];
+        test->cfg = test_cfgs[i];
         if (!test->cfg.title)
             break;
 
-        r = perform_test(&tests[i]);
+#if !PJ_HAS_TCP
+        if (test->cfg.sock_type == SOCK_STREAM) {
+            PJ_LOG(3,(THIS_FILE, "%s: skipped (no TCP support)",
+                      test->cfg.title));
+            continue;
+        }
+#endif
+
+        r = perform_test(test);
         if (r && !retcode)
             retcode = r;
     }

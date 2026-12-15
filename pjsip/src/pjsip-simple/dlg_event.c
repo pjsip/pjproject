@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2013 Maxim Kondratenko <max.kondr@gmail.com>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -333,6 +333,12 @@ pjsip_dlg_event_parse_dialog_info2(char *body, unsigned body_len,
     pjsip_dlg_info_dialog *dialog;
 
     dlgev_st->info_cnt = 0;
+    /* dlgev_st is reused for every NOTIFY. Clear the slot completely, so
+     * that fields absent in this NOTIFY (e.g. <local>/<remote> in a
+     * "terminated" dialog) do not keep the length of a previous NOTIFY
+     * while their pointer is reset to NULL.
+     */
+    pj_bzero(&dlgev_st->info[0], sizeof(dlgev_st->info[0]));
     dialog_info = pjsip_dlg_info_parse(pool, body, body_len);
     if (dialog_info == NULL)
         return PJSIP_SIMPLE_EBADPIDF;
@@ -583,11 +589,12 @@ static void dlg_event_on_evsub_rx_notify(pjsip_evsub *sub,
 
 
     /* If application responded NOTIFY with 2xx, copy temporary status
-     * to main status, and mark the temporary status as invalid.
+     * to main status, and mark the temporary status as invalid. A NOTIFY
+     * without body leaves the temporary status invalid: keep main status.
      */
     pj_mutex_lock(dlgev->mutex);
 
-    if ((*p_st_code)/100 == 2) {
+    if ((*p_st_code)/100 == 2 && dlgev->is_ts_valid) {
         pj_pool_t *tmp;
 
         pj_memcpy(&dlgev->status, &dlgev->tmp_status,

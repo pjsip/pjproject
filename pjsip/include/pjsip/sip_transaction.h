@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -147,6 +147,10 @@ struct pjsip_transaction
 
     /** Module specific data. */
     void                       *mod_data[PJSIP_MAX_MODULE];
+
+    /** Status code given by an asynchronous termination, until a final
+     *  response replaces it, or 0. Internal. */
+    int                         term_code;
 };
 
 
@@ -167,7 +171,9 @@ PJ_DECL(pj_status_t) pjsip_tsx_layer_init_module(pjsip_endpoint *endpt);
 PJ_DECL(pjsip_module*) pjsip_tsx_layer_instance(void);
 
 /**
- * Unregister and destroy transaction layer module.
+ * Unregister transaction layer module. Its memory is freed when the
+ * endpoint is destroyed, so it can only be initialized again on a new
+ * endpoint.
  *
  * @return          PJ_SUCCESS on success.
  */
@@ -422,7 +428,9 @@ PJ_DECL(pj_status_t) pjsip_tsx_terminate( pjsip_transaction *tsx,
 
 /**
  * Force terminate transaction asynchronously, using the transaction
- * internal timer.
+ * internal timer. Until then, a client transaction doesn't retransmit
+ * its request, and a provisional response doesn't cancel the termination.
+ * A transaction already terminated is left as it is.
  *
  * @param tsx       The transaction.
  * @param code      The status code to report. This is applied only if
@@ -436,7 +444,9 @@ PJ_DECL(pj_status_t) pjsip_tsx_terminate_async(pjsip_transaction *tsx,
 
 /**
  * Force terminate transaction asynchronously, using the transaction
- * internal timer.
+ * internal timer. Until then, a client transaction doesn't retransmit
+ * its request, and a provisional response doesn't cancel the termination.
+ * A transaction already terminated is left as it is.
  *
  * @param tsx       The transaction.
  * @param code      The status code to report. This is applied only if
@@ -490,7 +500,9 @@ PJ_DECL(pj_status_t) pjsip_tsx_stop_retransmit(pjsip_transaction *tsx);
  * @param tsx       The transaction.
  * @param millisec  Timeout value in milliseconds.
  *
- * @return          PJ_SUCCESS or the appropriate error code.
+ * @return          PJ_SUCCESS, PJ_EEXISTS if a final status or an
+ *                  asynchronous termination already has its timer pending,
+ *                  or the appropriate error code.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_set_timeout(pjsip_transaction *tsx,
                                            unsigned millisec);

@@ -1,0 +1,73 @@
+/*
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ */
+#include <pjmedia/tonegen.h>
+#include <pj/pool.h>
+#include "test.h"
+
+#define THIS_FILE "tonegen_test.c"
+
+int tonegen_test(void)
+{
+    /* A DTMF 1 followed by silence, in three 20 ms frames. */
+    const pjmedia_tone_desc tone = {697, 1209, 40, 20, 12000, 0};
+    pj_int16_t mono[160], stereo[320];
+    pjmedia_port *ports[2] = {NULL, NULL};
+    pjmedia_frame frames[2] = {{0}, {0}};
+    pj_pool_t *pool;
+    pj_status_t status;
+    unsigned i, ch, n;
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "tonegen_test", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, "pool", return -10);
+    frames[0].buf = mono;
+    frames[1].buf = stereo;
+    for (i = 0; i < 2; ++i) {
+        unsigned channels = i + 1;
+        status = pjmedia_tonegen_create(pool, 8000, channels, 160 * channels,
+                                        16, 0, &ports[i]);
+        PJ_TEST_SUCCESS(status, "create", {rc = -20; goto cleanup;});
+        status = pjmedia_tonegen_play(ports[i], 1, &tone, 0);
+        PJ_TEST_SUCCESS(status, "play", {rc = -30; goto cleanup;});
+    }
+
+    for (n = 0; n < 3; ++n) {
+        for (i = 0; i < 2; ++i) {
+            frames[i].size = i == 0 ? sizeof(mono) : sizeof(stereo);
+            status = pjmedia_port_get_frame(ports[i], &frames[i]);
+            PJ_TEST_SUCCESS(status, "get frame", {rc = -40; goto cleanup;});
+            PJ_TEST_EQ(frames[i].type, PJMEDIA_FRAME_TYPE_AUDIO, "frame",
+                       {rc = -41; goto cleanup;});
+        }
+        for (i = 0; i < PJ_ARRAY_SIZE(mono); ++i) {
+            for (ch = 0; ch < 2; ++ch) {
+                PJ_TEST_EQ(stereo[2*i + ch], mono[i], "stereo tone",
+                           {rc = -50; goto cleanup;});
+            }
+        }
+    }
+
+cleanup:
+    for (i = 0; i < 2; ++i) {
+        if (ports[i])
+            pjmedia_port_destroy(ports[i]);
+    }
+    pj_pool_release(pool);
+    return rc;
+}

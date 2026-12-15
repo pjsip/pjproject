@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -81,6 +81,7 @@ struct test_server
 
     pj_activesock_t     *stun_sock;
     pj_uint16_t          stun_server_port;
+    pj_bool_t            stun_no_respond;   /* Drop STUN requests   */
 
     pj_activesock_t     *turn_sock;
     pj_uint16_t          turn_server_port;
@@ -117,10 +118,18 @@ struct test_server
     pj_ioqueue_op_key_t  send_key2;
     pj_uint8_t           extra_data[8];
 
+    /* RFC 6062 Connect/ConnectionBind, see conn_bind_test() */
+    pj_bool_t            turn_respond_connect;
+    pj_bool_t            turn_accept_conn_bind;
+    pj_bool_t            turn_stale_conn_bind;
+    pj_activesock_t     *data_conn_sock;
+    pj_ioqueue_op_key_t  data_conn_send_key;
+
     struct turn_stat {
         unsigned         rx_allocate_cnt;
         unsigned         rx_refresh_cnt;
         unsigned         rx_send_ind_cnt;
+        unsigned         rx_conn_bind_cnt;
     } turn_stat;
 
     pj_str_t             domain;

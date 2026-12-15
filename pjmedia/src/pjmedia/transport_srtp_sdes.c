@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2017-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,10 +23,12 @@
 #    if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
 #      include <openssl/opensslv.h>
 #      if OPENSSL_VERSION_NUMBER >= 0x10100000L
-#        pragma comment(lib, "libcrypto")
-#        pragma comment(lib, "libssl")
+#        if PJ_AUTO_LINK_SSL_LIBS
+#          pragma comment(lib, "libcrypto")
+#          pragma comment(lib, "libssl")
+#        endif
 #        pragma comment(lib, "crypt32")
-#      else
+#      elif PJ_AUTO_LINK_SSL_LIBS
 #        pragma comment(lib, "libeay32")
 #        pragma comment(lib, "ssleay32")
 #      endif
@@ -34,11 +36,8 @@
 #  endif
 #endif
 
-#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
-    #include <Security/SecRandom.h>
-#endif
-
 #include <pj/rand.h>
+#include <pj/ssl_sock.h>
 
 
 static pj_status_t sdes_media_create(pjmedia_transport *tp,
@@ -128,36 +127,42 @@ static pj_status_t generate_crypto_attr_value(pj_pool_t *pool,
                          PJ_ETOOSMALL);
 
         do {
-#if defined(PJ_HAS_SSL_SOCK) && (PJ_HAS_SSL_SOCK != 0) && \
-    (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
-            int err = RAND_bytes((unsigned char*)key,
-                                 crypto_suites[cs_idx].cipher_key_len);
-            if (err != 1) {
-                PJ_LOG(4,(THIS_FILE, "Failed generating random key "
-                          "(native err=%d)", err));
-                return PJMEDIA_ERRNO_FROM_LIBSRTP(1);
-            }
-#elif defined(PJ_HAS_SSL_SOCK) && (PJ_HAS_SSL_SOCK != 0) && \
-      (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
-            int err = SecRandomCopyBytes(kSecRandomDefault,
-                                         crypto_suites[cs_idx].cipher_key_len,
-                                         &key);
-            if (err != errSecSuccess) {
-                PJ_LOG(4,(THIS_FILE, "Failed generating random key "
-                          "(native err=%d)", err));
-                return PJMEDIA_ERRNO_FROM_LIBSRTP(1);
-            }
-#else
-            PJ_LOG(3,(THIS_FILE, "Warning: simple random generator is used "
-                                 "for generating SRTP key"));
-            for (i=0; i<crypto_suites[cs_idx].cipher_key_len; ++i) {
-                pj_timestamp ts;
-                if (pj_rand() % 7 < 2)
-                    pj_thread_sleep(pj_rand() % 11);
-                pj_get_timestamp(&ts);
-                key[i] = (char)((pj_rand() + ts.u32.lo) & 0xFF);
+            /* The OS generator first, then the SSL library's. The
+             * timing-mixed stand-in below is only for when neither
+             * exists; a real failure that neither can cover fails key
+             * generation.
+             */
+            status = pj_csrand_bytes(key,
+                                     crypto_suites[cs_idx].cipher_key_len);
+#if defined(PJ_HAS_SSL_SOCK) && (PJ_HAS_SSL_SOCK != 0)
+            if (status != PJ_SUCCESS) {
+                pj_status_t ssl_status;
+
+                if (status != PJ_ENOTSUP) {
+                    PJ_PERROR(3,(THIS_FILE, status, "OS random generator "
+                                 "failed, trying the SSL library's"));
+                }
+                ssl_status = pj_ssl_rand_bytes(key,
+                                         crypto_suites[cs_idx].cipher_key_len);
+                if (ssl_status != PJ_ENOTSUP || status == PJ_ENOTSUP)
+                    status = ssl_status;
             }
 #endif
+            if (status == PJ_ENOTSUP) {
+                PJ_LOG(3,(THIS_FILE, "Warning: simple random generator is "
+                                     "used for generating SRTP key"));
+                for (i=0; i<crypto_suites[cs_idx].cipher_key_len; ++i) {
+                    pj_timestamp ts;
+                    if (pj_rand() % 7 < 2)
+                        pj_thread_sleep(pj_rand() % 11);
+                    pj_get_timestamp(&ts);
+                    key[i] = (char)((pj_rand() + ts.u32.lo) & 0xFF);
+                }
+            } else if (status != PJ_SUCCESS) {
+                PJ_PERROR(4,(THIS_FILE, status,
+                             "Failed generating random key"));
+                return PJMEDIA_ERRNO_FROM_LIBSRTP(1);
+            }
 
             key_ok = PJ_TRUE;
             for (i=0; i<crypto_suites[cs_idx].cipher_key_len && key_ok; ++i)
@@ -234,7 +239,7 @@ static pj_status_t parse_attr_crypto(pj_pool_t *pool,
             return PJMEDIA_SDP_EINATTR;
 
     /* Get tag value. */
-    *tag = pj_strtoul(&token);
+    *tag = (int)pj_strtoul(&token);
 
     /* Crypto-suite */
     found_idx = pj_strtok(&attr->value, &delim, &token, found_idx+token.slen);

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -76,8 +76,9 @@ PJ_DEF(pj_status_t) pjmedia_rtcp_get_ntp_time(const pjmedia_rtcp_session *sess,
     status = pj_get_timestamp(&ts);
 
     /* Fill up the high 32bit part */
-    ntp->hi = (pj_uint32_t)((ts.u64 - sess->ts_base.u64) / sess->ts_freq.u64)
-              + sess->tv_base.sec + JAN_1970;
+    ntp->hi = (pj_uint32_t)((pj_uint32_t)((ts.u64 - sess->ts_base.u64) /
+                                          sess->ts_freq.u64) +
+                            sess->tv_base.sec + JAN_1970);
 
     /* Calculate seconds fractions */
     ts.u64 = (ts.u64 - sess->ts_base.u64) % sess->ts_freq.u64;
@@ -318,7 +319,30 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *sess,
                                   unsigned rtp_ts,
                                   unsigned payload,
                                   pj_bool_t discarded)
-{   
+{
+    pjmedia_rtcp_rx_rtp_param prm;
+
+    pjmedia_rtcp_rx_rtp_param_default(&prm);
+    prm.seq = seq;
+    prm.ts = rtp_ts;
+    prm.payload = payload;
+    prm.discarded = discarded;
+    pjmedia_rtcp_rx_rtp3(sess, &prm);
+}
+
+PJ_DEF(void) pjmedia_rtcp_rx_rtp_param_default(
+                                    pjmedia_rtcp_rx_rtp_param *prm)
+{
+    pj_bzero(prm, sizeof(*prm));
+}
+
+PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
+                                  const pjmedia_rtcp_rx_rtp_param *prm)
+{
+    unsigned seq = prm->seq;
+    unsigned rtp_ts = prm->ts;
+    unsigned payload = prm->payload;
+    pj_bool_t discarded = prm->discarded;
     pj_timestamp ts;
     pj_uint32_t arrival;
     pj_int32_t transit;
@@ -354,7 +378,8 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *sess,
     }
 
     if (seq_st.status.flag.bad) {
-        sess->stat.rx.discard++;
+        if (!prm->bad_used)
+            sess->stat.rx.discard++;
 
 #if defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)
         pjmedia_rtcp_xr_rx_rtp(&sess->xr_session, seq, 
@@ -437,9 +462,13 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *sess,
             pj_int32_t d;
             pj_uint32_t jitter;
 
-            d = transit - sess->transit;
-            if (d < 0) 
-                d = -d;
+            /* The transits wrap with the 32-bit timestamps, so subtract
+             * modulo 2^32.
+             */
+            d = (pj_int32_t)((pj_uint32_t)transit -
+                             (pj_uint32_t)sess->transit);
+            if (d < 0)
+                d = (d == (pj_int32_t)PJ_MININT32) ? PJ_MAXINT32 : -d;
             
             sess->jitter += d - ((sess->jitter + 8) >> 4);
 
@@ -872,7 +901,8 @@ static void parse_rtcp_fb(pjmedia_rtcp_session *sess,
 
     pj_get_timestamp(&ts_now);
 
-    if (pjmedia_rtcp_fb_parse_nack(pkt, size, &cnt, nack)==PJ_SUCCESS)
+    if (pjmedia_rtcp_fb_parse_nack(pkt, size, &cnt, nack)==PJ_SUCCESS &&
+        cnt > 0)
     {
         pjmedia_event_init(&ev, PJMEDIA_EVENT_RX_RTCP_FB, &ts_now, sess);
         ev.data.rx_rtcp_fb.cap.type = PJMEDIA_RTCP_FB_NACK;

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -25,6 +25,7 @@
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_event.h>
 #include <pjsip/sip_multipart.h>
+#include <pjsip/sip_parser.h>
 #include <pjsip/sip_transaction.h>
 #include <pjmedia/sdp.h>
 #include <pjmedia/sdp_neg.h>
@@ -100,11 +101,15 @@ void (*pjsip_inv_process_hparam_ptr)(pjsip_inv_session *sess,
 /*
  * Static prototypes.
  */
+/* Internal 100rel query; the caller holds the dialog lock. */
+pj_bool_t pjsip_100rel_has_pending_sdp(const pjsip_inv_session *inv);
+
 static pj_status_t mod_inv_load(pjsip_endpoint *endpt);
 static pj_status_t mod_inv_unload(void);
 static pj_bool_t   mod_inv_on_rx_request(pjsip_rx_data *rdata);
 static pj_bool_t   mod_inv_on_rx_response(pjsip_rx_data *rdata);
 static void        mod_inv_on_tsx_state(pjsip_transaction*, pjsip_event*);
+static pj_bool_t   tx_data_has_sdp(pjsip_tx_data *tdata);
 
 static void inv_on_state_null( pjsip_inv_session *inv, pjsip_event *e);
 static void inv_on_state_calling( pjsip_inv_session *inv, pjsip_event *e);
@@ -638,12 +643,14 @@ static pj_status_t inv_send_ack(pjsip_inv_session *inv, pjsip_event *e)
               pjsip_rx_data_get_info(rdata)));
 
     /* Check if we have cached ACK request and if we have sent it.
-     * Must not use the cached ACK if it's still marked as pending
-     * by transport (#1011).
+     * Must not use the cached ACK while an earlier send of it is still in
+     * progress, e.g. pending in the transport (#1011) or completing its
+     * destination resolution on another thread. That send holds a
+     * reference, so only ours is left once it is done.
      */
     if (inv->last_ack && rdata->msg_info.cseq->cseq == inv->last_ack_cseq &&
-        inv->last_ack->tp_info.transport != NULL &&
-        !inv->last_ack->is_pending)
+        pj_atomic_get(inv->last_ack->ref_cnt) == 1 &&
+        inv->last_ack->tp_info.transport != NULL)
     {
         pjsip_tx_data_add_ref(inv->last_ack);
 
@@ -669,8 +676,10 @@ static pj_status_t inv_send_ack(pjsip_inv_session *inv, pjsip_event *e)
     /* Send ACK */
     status = pjsip_dlg_send_request(inv->dlg, inv->last_ack, -1, NULL);
     if (status != PJ_SUCCESS) {
-        /* Better luck next time */
-        pj_assert(!"Unable to send ACK!");
+        /* Can be caused by remote, e.g: unroutable Contact in the 2xx.
+         * Better luck next time.
+         */
+        PJ_PERROR(2,(inv->obj_name, status, "Unable to send ACK"));
         return status;
     }
 
@@ -721,6 +730,10 @@ static pj_bool_t mod_inv_on_rx_request(pjsip_rx_data *rdata)
     method = &rdata->msg_info.msg->line.req.method;
 
     if (method->id == PJSIP_INVITE_METHOD) {
+        /* Without invite session, let the dialog layer answer it */
+        if (inv == NULL)
+            return PJ_FALSE;
+
         return PJ_TRUE;
     }
 
@@ -936,6 +949,21 @@ static void mod_inv_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
     if (inv == NULL)
         return;
 
+    /* Track only outgoing UPDATEs carrying an unanswered SDP offer. */
+    if (tsx->role == PJSIP_ROLE_UAC &&
+        pjsip_method_cmp(&tsx->method, &pjsip_update_method)==0)
+    {
+        if (tsx->state == PJSIP_TSX_STATE_CALLING &&
+            tsx->last_tx && tx_data_has_sdp(tsx->last_tx))
+        {
+            inv->update_tsx = tsx;
+        } else if (tsx->state >= PJSIP_TSX_STATE_COMPLETED &&
+                   tsx == inv->update_tsx)
+        {
+            inv->update_tsx = NULL;
+        }
+    }
+
     /* Call on_tsx_state_changed() upon receipt of request (tsx state is
      * PJSIP_TSX_STATE_TRYING). We need to do this before calling the state
      * handler since the handler will send response and change the tsx state.
@@ -983,40 +1011,131 @@ static void mod_inv_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
     }
 }
 
+/*
+ * Check if the local offer awaits a response, ACK, or PRACK.
+ */
+static pj_bool_t inv_offer_tsx_pending(const pjsip_inv_session *inv)
+{
+    pjsip_transaction *tsx = inv->invite_tsx;
+    struct tsx_inv_data *tsx_inv_data;
+
+    if (inv->update_tsx)
+        return PJ_TRUE;
+    if (!tsx)
+        return PJ_FALSE;
+    tsx_inv_data = (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id];
+    if (tsx->role == PJSIP_ROLE_UAC)
+        return !tsx_inv_data || !tsx_inv_data->sdp_done;
+    if (pjsip_100rel_has_pending_sdp(inv))
+        return PJ_TRUE;
+
+    return tsx->last_tx && tx_data_has_sdp(tsx->last_tx) &&
+           (!tsx_inv_data || !tsx_inv_data->sdp_done) &&
+           (tsx->status_code/100 == 2 ||
+            (tsx->status_code/100 == 1 &&
+             (inv->options & PJSIP_INV_REQUIRE_100REL)));
+}
+
+/*
+ * Check if a pending request carries the local offer. An outgoing INVITE
+ * without SDP doesn't.
+ */
+static pj_bool_t inv_offer_carried(const pjsip_inv_session *inv)
+{
+    pjsip_transaction *tsx = inv->invite_tsx;
+    struct tsx_inv_data *tsx_inv_data;
+
+    if (!inv->update_tsx && tsx && tsx->role == PJSIP_ROLE_UAC) {
+        tsx_inv_data = (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id];
+        return tsx_inv_data && tsx_inv_data->has_sdp &&
+               !tsx_inv_data->sdp_done;
+    }
+    return inv_offer_tsx_pending(inv);
+}
+
+/*
+ * Cancel the offer of an ended UAC request if no other request carries it.
+ * The request must no longer be inv->invite_tsx or inv->update_tsx.
+ */
+static void inv_cancel_orphan_offer(pjsip_inv_session *inv,
+                                    struct tsx_inv_data *tsx_inv_data)
+{
+    if (tsx_inv_data && tsx_inv_data->has_sdp && !tsx_inv_data->sdp_done &&
+        !tsx_inv_data->retrying)
+    {
+        if (inv->neg &&
+            pjmedia_sdp_neg_get_state(inv->neg) ==
+                PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER &&
+            !inv_offer_carried(inv))
+        {
+            pjmedia_sdp_neg_cancel_offer(inv->neg);
+        }
+
+        /* Prevent from us cancelling different offer! */
+        tsx_inv_data->sdp_done = PJ_TRUE;
+    }
+}
+
+PJ_DEF(pj_bool_t) pjsip_inv_has_pending_offerless_invite(
+                                                const pjsip_inv_session *inv)
+{
+    const pjsip_transaction *tsx;
+    const struct tsx_inv_data *data;
+
+    PJ_ASSERT_RETURN(inv, PJ_FALSE);
+
+    tsx = inv->invite_tsx;
+    if (!tsx || tsx->role != PJSIP_ROLE_UAS ||
+        tsx->state >= PJSIP_TSX_STATE_COMPLETED)
+    {
+        return PJ_FALSE;
+    }
+    data = (const struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id];
+    return !data || (!data->has_sdp && !data->sdp_done);
+}
+
 /* 
  * Check if tx_data has sdp. 
  */
-static pj_bool_t tx_data_has_sdp(const pjsip_tx_data *tdata)
+static pj_bool_t tx_data_has_sdp(pjsip_tx_data *tdata)
 {
-    pjsip_msg_body *body = tdata->msg->body;
-    pjsip_media_type app_sdp;
+    pjsip_sdp_info *info;
 
     PJ_ASSERT_RETURN(tdata, PJ_FALSE);
 
-    pjsip_media_type_init2(&app_sdp, "application", "sdp");
-
-    if (body &&
-        pj_stricmp(&body->content_type.type, &app_sdp.type)==0 && 
-        pj_stricmp(&body->content_type.subtype, &app_sdp.subtype)==0) 
-    {
-        return PJ_TRUE;
-
-    } else if (body && 
-               pj_stricmp2(&body->content_type.type, "multipart") && 
-               (pj_stricmp2(&body->content_type.subtype, "mixed")==0 ||
-                pj_stricmp2(&body->content_type.subtype, "alternative")==0))    
-    {
-        pjsip_multipart_part *part;
-
-        part = pjsip_multipart_find_part(body, &app_sdp, NULL);
-        if (part) {
-            return PJ_TRUE;
-        }
-    }
-
-    return PJ_FALSE;
+    info = pjsip_tdata_get_sdp_info(tdata);
+    return info->sdp || info->body.ptr;
 }
 
+
+static pj_status_t inv_create_neg_local_offer(pjsip_inv_session *inv,
+                                              const pjmedia_sdp_session *sdp)
+{
+    pj_status_t status;
+
+    status = pjmedia_sdp_neg_create_w_local_offer(inv->pool, sdp, &inv->neg);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_sdp_neg_set_passthrough(
+                    inv->neg,
+                    (inv->options & PJSIP_INV_SDP_PASSTHROUGH) != 0);
+    return status;
+}
+
+static pj_status_t inv_create_neg_remote_offer(
+                                              pjsip_inv_session *inv,
+                                              const pjmedia_sdp_session *local,
+                                              const pjmedia_sdp_session *remote)
+{
+    pj_status_t status;
+
+    status = pjmedia_sdp_neg_create_w_remote_offer(inv->pool, local, remote,
+                                                  &inv->neg);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_sdp_neg_set_passthrough(
+                    inv->neg,
+                    (inv->options & PJSIP_INV_SDP_PASSTHROUGH) != 0);
+    return status;
+}
 
 /*
  * Initialize the invite module.
@@ -1135,9 +1254,10 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uac( pjsip_dialog *dlg,
 
     /* Create negotiator if local_sdp is specified. */
     if (local_sdp) {
-        status = pjmedia_sdp_neg_create_w_local_offer(inv->pool, 
-                                                      local_sdp, &inv->neg);
+        status = inv_create_neg_local_offer(inv, local_sdp);
         if (status != PJ_SUCCESS) {
+            pjsip_endpt_release_pool(dlg->endpt, inv->pool_prov);
+            pjsip_endpt_release_pool(dlg->endpt, inv->pool_active);
             pjsip_dlg_dec_lock(dlg);
             return status;
         }
@@ -1146,6 +1266,8 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uac( pjsip_dialog *dlg,
     /* Register invite as dialog usage. */
     status = pjsip_dlg_add_usage(dlg, &mod_inv.mod, inv);
     if (status != PJ_SUCCESS) {
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_prov);
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_active);
         pjsip_dlg_dec_lock(dlg);
         return status;
     }
@@ -1153,6 +1275,8 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uac( pjsip_dialog *dlg,
     /* Create 100rel handler */
     status = pjsip_100rel_attach(inv);
     if (status != PJ_SUCCESS) {
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_prov);
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_active);
         pjsip_dlg_dec_lock(dlg);
         return status;
     }
@@ -1315,12 +1439,15 @@ PJ_DEF(pjsip_tdata_sdp_info*) pjsip_tdata_get_sdp_info2(
         return (pjsip_tdata_sdp_info *)tdata->mod_data[mod_inv.mod.id];
     }
     /*
-     * tdata won't usually have a Content-Type header at this point
-     * but we'll check just the same,
+     * The body's own content type is the one sent, a Content-Type header
+     * only counts for a body without one.
      */
-    ctype_hdr = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE, NULL);
-    if (ctype_hdr) {
-        msg_media_type = &ctype_hdr->media;
+    if (tdata->msg->body && tdata->msg->body->content_type.type.slen == 0) {
+        ctype_hdr = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE,
+                                       NULL);
+        if (ctype_hdr) {
+            msg_media_type = &ctype_hdr->media;
+        }
     }
 
     sdp_info = pjsip_get_sdp_info(tdata->pool,
@@ -1418,6 +1545,36 @@ PJ_DEF(pj_status_t) pjsip_inv_verify_request3(pjsip_rx_data *rdata,
         code = PJSIP_SC_BAD_REQUEST;
         status = PJSIP_ERRNO_FROM_SIP_STATUS(code);
         goto on_return;
+    }
+
+    /* RFC 3261 section 16.6: every Record-Route value must be a SIP/SIPS
+     * URI, the route set built from them is otherwise unusable.
+     */
+    if (msg) {
+        const pjsip_rr_hdr *rr = (const pjsip_rr_hdr*)
+                       pjsip_msg_find_hdr(msg, PJSIP_H_RECORD_ROUTE, NULL);
+        while (rr) {
+            if (!PJSIP_URI_SCHEME_IS_SIP(rr->name_addr.uri) &&
+                !PJSIP_URI_SCHEME_IS_SIPS(rr->name_addr.uri))
+            {
+                pjsip_warning_hdr *w;
+                pj_str_t warn_text = pj_str("Bad Record-Route header");
+
+                w = pjsip_warning_hdr_create(tmp_pool, 399,
+                                             pjsip_endpt_name(endpt),
+                                             &warn_text);
+                if (w)
+                    pj_list_push_back(&res_hdr_list, w);
+
+                code = PJSIP_SC_BAD_REQUEST;
+                status = PJSIP_ERRNO_FROM_SIP_STATUS(code);
+                goto on_return;
+            }
+            if (rr->next == (void*)&msg->hdr)
+                break;
+            rr = (const pjsip_rr_hdr*)
+                 pjsip_msg_find_hdr(msg, PJSIP_H_RECORD_ROUTE, rr->next);
+        }
     }
 
     /* Ticket #1735: Check Contact/Record-Route header in a secure dialog. */
@@ -1925,13 +2082,10 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uas( pjsip_dialog *dlg,
 
     /* Create negotiator. */
     if (sdp_info->sdp) {
-        status = pjmedia_sdp_neg_create_w_remote_offer(inv->pool, local_sdp,
-                                                       sdp_info->sdp,
-                                                       &inv->neg);
+        status = inv_create_neg_remote_offer(inv, local_sdp, sdp_info->sdp);
                                                 
     } else if (local_sdp) {
-        status = pjmedia_sdp_neg_create_w_local_offer(inv->pool, 
-                                                      local_sdp, &inv->neg);
+        status = inv_create_neg_local_offer(inv, local_sdp);
     } else {
         status = PJ_SUCCESS;
     }
@@ -2730,14 +2884,20 @@ static pj_status_t inv_check_sdp_in_incoming_msg( pjsip_inv_session *inv,
                 return PJ_SUCCESS;
             }
 
+            /* Retrieve original SDP offer from INVITE request */
+            tdata_sdp_info = pjsip_tdata_get_sdp_info(tsx->last_tx);
+            reoffer_sdp = tdata_sdp_info->sdp;
+            if (!reoffer_sdp) {
+                PJ_LOG(4,(inv->obj_name, "No SDP offer in the request, "
+                          "message body in %s response is ignored",
+                          (st_code/10==18? "early" : "final" )));
+                return PJ_SUCCESS;
+            }
+
             PJ_LOG(4,(inv->obj_name, "Received %s response "
                       "after SDP negotiation has been done in early "
                       "media. Renegotiating SDP..",
                       (st_code/10==18? "early" : "final" )));
-
-            /* Retrieve original SDP offer from INVITE request */
-            tdata_sdp_info = pjsip_tdata_get_sdp_info(tsx->last_tx);
-            reoffer_sdp = tdata_sdp_info->sdp;
 
             /* Feed the original offer to negotiator */
             status = pjmedia_sdp_neg_modify_local_offer2(inv->pool_prov, 
@@ -2779,9 +2939,7 @@ static pj_status_t inv_check_sdp_in_incoming_msg( pjsip_inv_session *inv,
                   pjsip_rx_data_get_info(rdata)));
 
         if (inv->neg == NULL) {
-            status=pjmedia_sdp_neg_create_w_remote_offer(inv->pool, NULL,
-                                                         sdp_info->sdp,
-                                                         &inv->neg);
+            status = inv_create_neg_remote_offer(inv, NULL, sdp_info->sdp);
         } else {
             status=pjmedia_sdp_neg_set_remote_offer(inv->pool_prov, inv->neg, 
                                                     sdp_info->sdp);
@@ -2899,9 +3057,7 @@ static pj_status_t process_answer( pjsip_inv_session *inv,
     if (local_sdp && (st_code/100==1 || st_code/100==2)) {
 
         if (inv->neg == NULL) {
-            status = pjmedia_sdp_neg_create_w_local_offer(inv->pool, 
-                                                          local_sdp,
-                                                          &inv->neg);
+            status = inv_create_neg_local_offer(inv, local_sdp);
         } else if (pjmedia_sdp_neg_get_state(inv->neg)==
                    PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER)
         {
@@ -3118,6 +3274,59 @@ PJ_DEF(pj_status_t) pjsip_inv_answer(   pjsip_inv_session *inv,
         last_res->msg->body = NULL;
     }
 
+    /* An asynchronous confirmed UAS re-INVITE without an SDP offer is
+     * answered with a new local offer in the 2xx response. */
+    if (st_code/100 == 2 && inv->state == PJSIP_INV_STATE_CONFIRMED &&
+        inv->invite_tsx && inv->neg &&
+        pjmedia_sdp_neg_get_state(inv->neg) == PJMEDIA_SDP_NEG_STATE_DONE)
+    {
+        struct tsx_inv_data *tsx_inv_data;
+        const pjmedia_sdp_session *offer = local_sdp;
+        pjmedia_sdp_session *new_offer = NULL;
+        const pjmedia_sdp_session *local_offer = NULL;
+
+        tsx_inv_data = (struct tsx_inv_data*)
+                       inv->invite_tsx->mod_data[mod_inv.mod.id];
+        if (!tsx_inv_data) {
+            tsx_inv_data = PJ_POOL_ZALLOC_T(inv->invite_tsx->pool,
+                                            struct tsx_inv_data);
+            tsx_inv_data->inv = inv;
+            inv->invite_tsx->mod_data[mod_inv.mod.id] = tsx_inv_data;
+        }
+        if (!tsx_inv_data->has_sdp)
+        {
+            if (!offer && mod_inv.cb.on_create_offer) {
+                (*mod_inv.cb.on_create_offer)(inv, &new_offer);
+                if (new_offer)
+                    offer = new_offer;
+            }
+
+            if (offer) {
+                status = pjmedia_sdp_neg_modify_local_offer2(
+                            inv->pool_prov, inv->neg,
+                            inv->sdp_neg_flags, offer);
+            } else {
+                /* Match the synchronous offerless re-INVITE path: if the
+                 * application does not provide a new offer, keep the call
+                 * established by re-offering the active local SDP.
+                 */
+                status = pjmedia_sdp_neg_send_local_offer(
+                            inv->pool_prov, inv->neg, &local_offer);
+                if (status == PJ_SUCCESS)
+                    offer = local_offer;
+            }
+
+            if (status != PJ_SUCCESS) {
+                pjsip_tx_data_dec_ref(last_res);
+                pjsip_tx_data_dec_ref(last_res);
+                goto on_return;
+            }
+
+            /* local_sdp has already been installed as the offer above. */
+            local_sdp = NULL;
+        }
+    }
+
     /* Process SDP in answer */
     status = process_answer(inv, st_code, last_res, local_sdp);
     if (status != PJ_SUCCESS) {
@@ -3160,9 +3369,23 @@ PJ_DEF(pj_status_t) pjsip_inv_set_local_sdp(pjsip_inv_session *inv,
     const pjmedia_sdp_session *offer;
     pj_status_t status;
 
-    PJ_ASSERT_RETURN(inv && sdp, PJ_EINVAL);
+    PJ_ASSERT_RETURN(inv, PJ_EINVAL);
 
     pjsip_inv_add_ref(inv);
+
+    if (!sdp) {
+        if (!inv->neg ||
+            pjmedia_sdp_neg_get_state(inv->neg) !=
+                PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER ||
+            inv_offer_tsx_pending(inv))
+        {
+            PJ_LOG(3,(inv->obj_name, "No unsent local SDP offer to cancel"));
+            status = PJ_EINVALIDOP;
+        } else {
+            status = pjmedia_sdp_neg_cancel_offer(inv->neg);
+        }
+        goto on_return;
+    }
 
     /* If we have remote SDP offer, set local answer to respond to the offer,
      * otherwise we set/modify our local offer (and create an SDP negotiator
@@ -3177,20 +3400,43 @@ PJ_DEF(pj_status_t) pjsip_inv_set_local_sdp(pjsip_inv_session *inv,
         {
             status = pjsip_inv_set_sdp_answer(inv, sdp);
         }  else if (neg_state == PJMEDIA_SDP_NEG_STATE_DONE) {
-            status = pjmedia_sdp_neg_modify_local_offer2(inv->pool, inv->neg,
+            pjsip_transaction *tsx = inv->invite_tsx;
+            struct tsx_inv_data *data = tsx ?
+                (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id] : NULL;
+
+            if (tsx &&
+                ((tsx->role == PJSIP_ROLE_UAC &&
+                  (!data || !data->sdp_done)) ||
+                 (tsx->role == PJSIP_ROLE_UAS && data && data->has_sdp &&
+                  !data->sdp_done)))
+            {
+                PJ_LOG(3,(inv->obj_name, "Cannot stage a local offer "
+                                         "during the pending INVITE"));
+                status = PJ_EINVALIDOP;
+            } else {
+                status = pjmedia_sdp_neg_modify_local_offer2(inv->pool_prov,
+                                                         inv->neg,
                                                          inv->sdp_neg_flags,
                                                          sdp);
+            }
         } else {
-            pjsip_inv_dec_ref(inv);
-            return PJMEDIA_SDPNEG_EINSTATE;
+            status = PJMEDIA_SDPNEG_EINSTATE;
+            goto on_return;
         }
     } else {
-        status = pjmedia_sdp_neg_create_w_local_offer(inv->pool, 
-                                                      sdp, &inv->neg);
+        if (inv->invite_tsx &&
+            inv->invite_tsx->role == PJSIP_ROLE_UAC)
+        {
+            PJ_LOG(3,(inv->obj_name, "Cannot stage a local offer "
+                                     "during the pending INVITE"));
+            status = PJ_EINVALIDOP;
+            goto on_return;
+        }
+        status = inv_create_neg_local_offer(inv, sdp);
     }
 
+on_return:
     pjsip_inv_dec_ref(inv);
-
     return status;
 }
 
@@ -3214,18 +3460,15 @@ PJ_DEF(pj_status_t) pjsip_inv_set_sdp_answer( pjsip_inv_session *inv,
 
 
 /*
- * End session.
+ * End session, the dialog must be locked.
  */
-PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
-                                            int st_code,
-                                            const pj_str_t *st_text,
-                                            pjsip_tx_data **p_tdata )
+static pj_status_t inv_end_session(pjsip_inv_session *inv,
+                                   int st_code,
+                                   const pj_str_t *st_text,
+                                   pjsip_tx_data **p_tdata)
 {
     pjsip_tx_data *tdata;
     pj_status_t status;
-
-    /* Verify arguments. */
-    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
     pj_log_push_indent();
     pjsip_inv_add_ref(inv);
@@ -3346,6 +3589,31 @@ PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
     pjsip_inv_dec_ref(inv);
     pj_log_pop_indent();
     return PJ_SUCCESS;
+}
+
+/*
+ * End session.
+ */
+PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
+                                            int st_code,
+                                            const pj_str_t *st_text,
+                                            pjsip_tx_data **p_tdata )
+{
+    pjsip_dialog *dlg;
+    pj_status_t status;
+
+    /* Verify arguments. */
+    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
+
+    /* Incoming messages may update the session (e.g. its timer) from
+     * another thread, so hold the dialog lock as the other APIs do.
+     */
+    dlg = inv->dlg;
+    pjsip_dlg_inc_lock(dlg);
+    status = inv_end_session(inv, st_code, st_text, p_tdata);
+    pjsip_dlg_dec_lock(dlg);
+
+    return status;
 }
 
 /*
@@ -3574,15 +3842,38 @@ void pjsip_inv_process_hparam(pjsip_inv_session *sess,
         PJSIP_H_CALL_INFO_UNIMP
     };
 
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t j;
     unsigned i;
     pjsip_hdr *hdr;
 
     PJ_UNUSED_ARG(sess);
     PJ_UNUSED_ARG(verify_hdrs);
 
+    /* The header is added as is, so the name must be a token and the value
+     * must not break the line.
+     */
+    for (j = 0; j < hname->slen; ++j) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC, (pj_uint8_t)hname->ptr[j]))
+            break;
+    }
+    if (hname->slen <= 0 || j < hname->slen ||
+        (hvalue->slen > 0 &&
+         (pj_memchr(hvalue->ptr, '\r', hvalue->slen) ||
+          pj_memchr(hvalue->ptr, '\n', hvalue->slen) ||
+          pj_memchr(hvalue->ptr, '\0', hvalue->slen))))
+    {
+        PJ_LOG(4, (THIS_FILE, "Invalid redirection header ignored"));
+        return;
+    }
+
     /* Check if we should reject/ignore the header. */
     for (i = 0; i < PJ_ARRAY_SIZE(ignored_hdrs); i++) {
-        if (!pj_stricmp2(hname, pjsip_hdr_names[ignored_hdrs[i]].name)) {
+        const pjsip_hdr_name_info_t *info = &pjsip_hdr_names[ignored_hdrs[i]];
+
+        if (!pj_stricmp2(hname, info->name) ||
+            (info->sname && !pj_stricmp2(hname, info->sname)))
+        {
             PJ_LOG(4, (THIS_FILE, "Redirection header %.*s ignored",
                                   (int)hname->slen,
                                   hname->ptr));
@@ -3841,8 +4132,8 @@ PJ_DEF(pj_status_t) pjsip_inv_reinvite( pjsip_inv_session *inv,
     /* Check arguments. */
     PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
-    /* Must NOT have a pending INVITE transaction */
-    if (inv->invite_tsx!=NULL)
+    /* Do not overlap INVITEs or an outstanding UPDATE offer. */
+    if (inv->invite_tsx != NULL || inv->update_tsx != NULL)
         return PJ_EINVALIDOP;
 
     pj_log_push_indent();
@@ -3866,9 +4157,7 @@ PJ_DEF(pj_status_t) pjsip_inv_reinvite( pjsip_inv_session *inv,
 
     if (new_offer) {
         if (!inv->neg) {
-            status = pjmedia_sdp_neg_create_w_local_offer(inv->pool, 
-                                                          new_offer,
-                                                          &inv->neg);
+            status = inv_create_neg_local_offer(inv, new_offer);
             if (status != PJ_SUCCESS)
                 goto on_return;
 
@@ -3931,6 +4220,8 @@ PJ_DEF(pj_status_t) pjsip_inv_update (  pjsip_inv_session *inv,
     pjsip_contact_hdr *contact_hdr = NULL;
     pjsip_tx_data *tdata = NULL;
     pjmedia_sdp_session *sdp_copy;
+    const pjmedia_sdp_session *pending_offer;
+    pjmedia_sdp_session comparable_offer;
     const pjsip_hdr *hdr;
     pjsip_supported_hdr *sup_hdr = NULL;
     pj_status_t status = PJ_SUCCESS;
@@ -3963,23 +4254,55 @@ PJ_DEF(pj_status_t) pjsip_inv_update (  pjsip_inv_session *inv,
 #endif
         }
 
-        if (pjmedia_sdp_neg_get_state(inv->neg)!=PJMEDIA_SDP_NEG_STATE_DONE) {
+        switch (pjmedia_sdp_neg_get_state(inv->neg)) {
+        case PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER:
+            if ((inv->options & PJSIP_INV_SDP_PASSTHROUGH) == 0) {
+                PJ_LOG(4,(inv->dlg->obj_name,
+                          "Invalid SDP offer/answer state for UPDATE"));
+                status = PJ_EINVALIDOP;
+                goto on_error;
+            }
+            /* Do not resend an offer awaiting a response, ACK, or PRACK. */
+            if (inv_offer_tsx_pending(inv)) {
+                PJ_LOG(4,(inv->dlg->obj_name,
+                          "Unable to send UPDATE, a pending offer is still "
+                          "outstanding in another transaction"));
+                status = PJ_EINVALIDOP;
+                goto on_error;
+            }
+            status = pjmedia_sdp_neg_get_neg_local(inv->neg, &pending_offer);
+            if (status != PJ_SUCCESS)
+                goto on_error;
+            comparable_offer = *offer;
+            comparable_offer.origin = pending_offer->origin;
+            if (pjmedia_sdp_session_cmp(&comparable_offer, pending_offer, 0) !=
+                PJ_SUCCESS)
+            {
+                PJ_LOG(3,(inv->obj_name, "UPDATE offer differs from "
+                                         "pending local offer"));
+                status = PJMEDIA_SDPNEG_EINSTATE;
+                goto on_error;
+            }
+            offer = pending_offer;
+            break;
+
+        case PJMEDIA_SDP_NEG_STATE_DONE:
+            /* Fix the new offer with the correct SDP origin. */
+            status = pjmedia_sdp_neg_modify_local_offer2(
+                                            inv->pool_prov, inv->neg,
+                                            inv->sdp_neg_flags, offer);
+            if (status != PJ_SUCCESS)
+                goto on_error;
+
+            pjmedia_sdp_neg_get_neg_local(inv->neg, &offer);
+            break;
+
+        default:
             PJ_LOG(4,(inv->dlg->obj_name,
                       "Invalid SDP offer/answer state for UPDATE"));
             status = PJ_EINVALIDOP;
             goto on_error;
         }
-
-        /* Notify negotiator about the new offer. This will fix the offer
-         * with correct SDP origin.
-         */
-        status = pjmedia_sdp_neg_modify_local_offer2(inv->pool_prov, inv->neg,
-                                                     inv->sdp_neg_flags, offer);
-        if (status != PJ_SUCCESS)
-            goto on_error;
-
-        /* Retrieve the "fixed" offer from negotiator */
-        pjmedia_sdp_neg_get_neg_local(inv->neg, &offer);
     }
 
     /* Update Contact if required */
@@ -4461,7 +4784,9 @@ static void inv_respond_incoming_update(pjsip_inv_session *inv,
         goto on_return;
     }
 
-    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    /* No negotiator yet if no offer has been sent or received */
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
 
     /* If UPDATE doesn't contain SDP, just respond with 200/OK.
      * This is a valid scenario according to session-timer draft.
@@ -4728,11 +5053,11 @@ static pj_bool_t inv_handle_update_response( pjsip_inv_session *inv,
 
                 /* Re-send request. */
                 status = pjsip_inv_send_msg(inv, tdata);
+                if (status != PJ_SUCCESS && tsx_inv_data)
+                    tsx_inv_data->retrying = PJ_FALSE;
             }
-            /* Somehow failed. Probably it's not a good idea to
-             * terminate the session since this is just a request
-             * within dialog. And even if we terminate we should
-             * send BYE.
+            /* If the request is not retried, the session goes on without
+             * its offer: this is just a request within dialog.
              */
         }
 
@@ -4801,18 +5126,9 @@ static pj_bool_t inv_handle_update_response( pjsip_inv_session *inv,
     }
 
     /* Cancel the negotiation if we don't get successful negotiation by now,
-     * unless it's authentication challenge and the request is being retried.
+     * unless the request is being retried.
      */
-    if (pjmedia_sdp_neg_get_state(inv->neg) ==
-                PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER &&
-        tsx_inv_data && tsx_inv_data->sdp_done == PJ_FALSE &&
-        !tsx_inv_data->retrying && tsx_inv_data->has_sdp)
-    {
-        pjmedia_sdp_neg_cancel_offer(inv->neg);
-
-        /* Prevent from us cancelling different offer! */
-        tsx_inv_data->sdp_done = PJ_TRUE;
-    }
+    inv_cancel_orphan_offer(inv, tsx_inv_data);
 
     return handled;
 }
@@ -4863,9 +5179,18 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
     if (status == PJSIP_ENOTINITIALIZED)
         return;
 
-    /* Even if something wrong, anyway reply with 200/OK for PRACK
-     * Keeping the same behaviour, that was in sip_100rel.c
-     */
+    /* Missing RAck, or RAck matching no reliable provisional response */
+    if (status == PJSIP_ERRNO_FROM_SIP_STATUS(PJSIP_SC_BAD_REQUEST) ||
+        status == PJSIP_ERRNO_FROM_SIP_STATUS(
+                                    PJSIP_SC_CALL_TSX_DOES_NOT_EXIST))
+    {
+        status = pjsip_dlg_create_response(inv->dlg, rdata,
+                                           PJSIP_ERRNO_TO_SIP_STATUS(status),
+                                           NULL, &tdata);
+        goto on_return;
+    }
+
+    /* PRACK for a response that is no longer pending, reply with 200/OK */
     if (status != PJ_SUCCESS) {
         status = pjsip_dlg_create_response(inv->dlg, rdata, PJSIP_SC_OK, NULL,
                                            &tdata);
@@ -4874,12 +5199,20 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
 
     /* No SDP in the PRACK request, respond with 200/OK without SDP */
     if (rdata->msg_info.msg->body == NULL) {
+        if (inv->neg &&
+            pjmedia_sdp_neg_get_state(inv->neg) ==
+                PJMEDIA_SDP_NEG_STATE_DONE &&
+            !pjsip_100rel_has_pending_sdp(inv))
+        {
+            inv->sdp_done_early_rel = PJ_TRUE;
+        }
         status = pjsip_dlg_create_response(inv->dlg, rdata, PJSIP_SC_OK, NULL,
                                            &tdata);
         goto on_return;
     }
 
-    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
     /* If we're waiting for an answer, respond with 200/OK without SDP */
     if (neg_state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER) {
         status = inv_check_sdp_in_incoming_msg(inv, pjsip_rdata_get_tsx(rdata),
@@ -4923,16 +5256,26 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
      * if PRACK contains SDP offer.
      * So if SDP negotiation failed we terminate INVITE transaction
      * with errror 488 "Not Acceptable Here"
+     *
+     * The offer may have been rejected or not processed at all, e.g: the
+     * body is not a valid SDP, so only negotiate if an answer is ready.
      */
-    prack_sdp_status = inv_negotiate_sdp(inv);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
+    if (neg_state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO)
+        prack_sdp_status = inv_negotiate_sdp(inv);
+    else
+        prack_sdp_status = PJMEDIA_SDPNEG_EINSTATE;
     inv->sdp_done_early_rel = PJ_TRUE;
     status = pjsip_dlg_create_response(inv->dlg, rdata, PJSIP_SC_OK, NULL,
                                        &tdata);
     if (status == PJ_SUCCESS) {
         const pjmedia_sdp_session *sdp;
-        status = pjmedia_sdp_neg_get_active_local(inv->neg, &sdp);
-        if (status == PJ_SUCCESS)
+        if (inv->neg &&
+            pjmedia_sdp_neg_get_active_local(inv->neg, &sdp) == PJ_SUCCESS)
+        {
             tdata->msg->body = create_sdp_body(tdata->pool, sdp);
+        }
         pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
     }
     if (prack_sdp_status != PJ_SUCCESS) {
@@ -4941,9 +5284,13 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
         /* SDP negotiation has failed. If negotiator is still
          * stuck at non-DONE state, cancel any ongoing offer.
          */
-        neg_state = pjmedia_sdp_neg_get_state(inv->neg);
-        if (neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
+        neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                    PJMEDIA_SDP_NEG_STATE_NULL;
+        if (neg_state != PJMEDIA_SDP_NEG_STATE_NULL &&
+            neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
+        {
             pjmedia_sdp_neg_cancel_offer(inv->neg);
+        }
 
         /* Terminate the call as we have no way
          * to reply with error code to PRACK
@@ -5268,20 +5615,21 @@ static pj_bool_t handle_uac_tsx_response(pjsip_inv_session *inv,
                                         &inv->dlg->auth_sess,
                                         e->body.tsx_state.src.rdata,
                                         tsx->last_tx, &tdata);
+            tsx_inv_data =
+                (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id];
             if (status == PJ_SUCCESS) {
-                tsx_inv_data =
-                    (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id];
                 if (tsx_inv_data)
                     tsx_inv_data->retrying = PJ_TRUE;
 
                 /* Re-send request. */
                 status = pjsip_inv_send_msg(inv, tdata);
+                if (status != PJ_SUCCESS && tsx_inv_data)
+                    tsx_inv_data->retrying = PJ_FALSE;
             }
-            /* Somehow failed. Probably it's not a good idea to
-             * terminate the session since this is just a request
-             * within dialog. And even if we terminate we should
-             * send BYE.
+            /* If the request is not retried, the session goes on without
+             * its offer: this is just a request within dialog.
              */
+            inv_cancel_orphan_offer(inv, tsx_inv_data);
         }
 
         return PJ_TRUE; /* Handled */
@@ -5293,6 +5641,12 @@ static pj_bool_t handle_uac_tsx_response(pjsip_inv_session *inv,
     {
         handle_timer_response(inv, e->body.tsx_state.src.rdata, 
                               PJ_FALSE);
+
+        /* The offer is dropped if the request is not resent */
+        if (tsx == inv->invite_tsx)
+            inv->invite_tsx = NULL;
+        inv_cancel_orphan_offer(
+                inv, (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id]);
 
         return PJ_TRUE; /* Handled */
 
@@ -6600,21 +6954,12 @@ static void inv_on_state_confirmed( pjsip_inv_session *inv, pjsip_event *e)
              * been cancelled when tsx state is 'completed'.
              */
 
-            pjmedia_sdp_neg_state neg_state;
-            struct tsx_inv_data *tsx_inv_data;
-
-            tsx_inv_data = (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id];
-
-            /* Outgoing INVITE transaction has failed, cancel SDP nego */
-            neg_state = pjmedia_sdp_neg_get_state(inv->neg);
-            if (neg_state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER &&
-                tsx_inv_data->retrying == PJ_FALSE)
-            {
-                pjmedia_sdp_neg_cancel_offer(inv->neg);
-            }
-
             if (tsx == inv->invite_tsx)
                 inv->invite_tsx = NULL;
+
+            /* Outgoing INVITE transaction has failed, cancel SDP nego */
+            inv_cancel_orphan_offer(
+                inv, (struct tsx_inv_data*)tsx->mod_data[mod_inv.mod.id]);
 
             /* Process 502/503 error for session timer refresh */
             if (tsx->status_code == 503 || tsx->status_code == 502) {
@@ -6696,6 +7041,22 @@ static void inv_on_state_disconnected( pjsip_inv_session *inv, pjsip_event *e)
             status = pjsip_dlg_send_response(dlg, tsx, tdata);
             if (status != PJ_SUCCESS) return;
 
+        } else if (tsx->method.id == PJSIP_INVITE_METHOD) {
+            /*
+             * Respond re-INVITE with 481, the session has ended. The dialog
+             * may outlive it, e.g. kept by the transaction absorbing 2xx
+             * retransmissions (PJSIP_INV_ABSORB_RETRANS_AFTER_ACK).
+             */
+            pjsip_tx_data *tdata;
+            pj_status_t status;
+
+            status = pjsip_dlg_create_response(
+                                dlg, rdata, PJSIP_SC_CALL_TSX_DOES_NOT_EXIST,
+                                NULL, &tdata);
+            if (status != PJ_SUCCESS) return;
+
+            status = pjsip_dlg_send_response(dlg, tsx, tdata);
+            if (status != PJ_SUCCESS) return;
         }
 
     } else if (tsx->role == PJSIP_ROLE_UAC) {
@@ -6705,4 +7066,3 @@ static void inv_on_state_disconnected( pjsip_inv_session *inv, pjsip_event *e)
         handle_uac_tsx_response(inv, e);
     }
 }
-

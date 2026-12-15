@@ -1,3 +1,5 @@
+list(APPEND CMAKE_MESSAGE_CONTEXT "pjlib")
+
 # ##############################################################################
 # Options
 
@@ -7,22 +9,31 @@ include(CMakeDependentOption)
 # Floating point support
 option(PJLIB_WITH_FLOATING_POINT "Enable floating point support" ON)
 
+# Threading support. Turning this off sets PJ_HAS_THREADS to 0 and keeps the
+# threading library off the link line. Components that need threads, such as
+# pjsua-lib and the WebRTC AEC, will not work; disable them separately.
+option(PJLIB_WITH_THREADS "Enable threading support" ON)
+
 # I/O queue backend
 pj_option(PJLIB_WITH_IOQUEUE "I/O Queue implementation backend"
   DEFAULT select
   ALLOWED_VALUES select kqueue epoll iocp
 )
 
-# Use `libuuid` for `UUID` handling implementation
+# Use `libuuid` for `UUID` handling implementation where the OS has no
+# native one, as autoconf
 cmake_dependent_option(PJLIB_WITH_LIBUUID
-  "Enable libuuid (Linux only)" ON
-  "LINUX" OFF
+  "Enable libuuid" ON
+  "UNIX;NOT APPLE;NOT ANDROID;NOT BSD;NOT CYGWIN" OFF
 )
 
-# Enable SSL support with the selected implementation backend
+# Enable SSL support with the selected implementation backend. auto takes the
+# first of OpenSSL, GnuTLS and MbedTLS found, as autoconf; none (or empty)
+# disables SSL, as --disable-ssl. A library backend asked for by name that is
+# not found or cannot be linked stops the configure.
 pj_option(PJLIB_WITH_SSL "Enable SSL support"
-  DEFAULT openssl
-  ALLOWED_VALUES openssl gnutls mbedtls darwin apple schannel
+  DEFAULT auto
+  ALLOWED_VALUES auto none openssl gnutls mbedtls darwin apple schannel
 )
 
 # ##############################################################################
@@ -32,7 +43,6 @@ add_library(pjlib
   src/pj/activesock.c
   src/pj/addr_resolv_sock.c
   src/pj/array.c
-  src/pj/atomic_queue.cpp
   src/pj/atomic_slist.c
   src/pj/config.c
   src/pj/ctype.c
@@ -45,7 +55,6 @@ add_library(pjlib
   src/pj/ioqueue_epoll.c
   src/pj/ioqueue_kqueue.c
   src/pj/ioqueue_select.c
-  src/pj/ip_helper_generic.c
   src/pj/list.c
   src/pj/lock.c
   src/pj/log.c
@@ -77,6 +86,9 @@ add_library(pjlib
   src/pj/types.c
   src/pj/unittest.c
 )
+
+# libpj, as make names it, so a shared build keeps make's libpj.so.2
+set_target_properties(pjlib PROPERTIES OUTPUT_NAME pj)
 
 # Ensure generated headers are found before source headers
 target_include_directories(pjlib
@@ -129,6 +141,7 @@ target_sources(pjlib
         include/pj/compat/os_win32_wince.h
         include/pj/compat/os_winphone8.h
         include/pj/compat/os_winuwp.h
+        include/pj/compat/os_zephyr.h
         include/pj/compat/rand.h
         include/pj/compat/setjmp.h
         include/pj/compat/size_t.h
@@ -174,17 +187,29 @@ target_sources(pjlib
         include/pj/unittest.h
 )
 
+# atomic_queue is C++, used by the Android audio and codec backends only
+if(PJ_WITH_CXX)
+  target_sources(pjlib PRIVATE src/pj/atomic_queue.cpp)
+  target_compile_features(pjlib PRIVATE cxx_std_11)
+  set(PJ_HAS_ATOMIC_QUEUE 1)
+else()
+  set(PJ_HAS_ATOMIC_QUEUE 0)
+endif()
+
 # system APIs
 if(WIN32 OR CYGWIN OR MINGW)
   target_sources(pjlib
     PRIVATE
       src/pj/file_io_win32.c
       src/pj/guid_win32.c
+      src/pj/ioqueue_winnt.c
+      src/pj/ip_helper_win32.c
       src/pj/os_core_win32.c
       src/pj/os_error_win32.c
       src/pj/os_time_win32.c
       src/pj/os_timestamp_win32.c
       src/pj/sock_qos_bsd.c
+      src/pj/ssl_sock_schannel.c
       src/pj/unicode_win32.c
   )
 else()
@@ -197,6 +222,12 @@ else()
       src/pj/os_time_unix.c
       src/pj/os_timestamp_posix.c
   )
+  # Zephyr's sockets cannot enumerate interfaces; its network stack can
+  if(ZEPHYR_BASE)
+    target_sources(pjlib PRIVATE src/pj/ip_helper_zephyr.c)
+  else()
+    target_sources(pjlib PRIVATE src/pj/ip_helper_generic.c)
+  endif()
 endif()
 
 # Apple-specific
@@ -209,7 +240,9 @@ if(APPLE)
   )
 endif()
 
-# UUID
+# UUID: the system's own, else libuuid, else a simple generator. libuuid is
+# looked for before choosing, as a new UUID_ROOT can turn it back on.
+pj_find_optional(PJLIB_WITH_LIBUUID OFF UUID)
 if(ANDROID)
   target_sources(pjlib PRIVATE src/pj/guid_android.c)
 elseif(APPLE)
@@ -218,7 +251,10 @@ elseif(BSD)
   target_sources(pjlib PRIVATE src/pj/guid_bsd.c)
 elseif(WIN32 OR CYGWIN OR MINGW)
   target_sources(pjlib PRIVATE src/pj/file_access_win32.c)
-elseif(NOT PJLIB_WITH_LIBUUID)
+elseif(PJLIB_WITH_LIBUUID)
+  target_link_libraries(pjlib PRIVATE UUID::UUID)
+  target_sources(pjlib PRIVATE src/pj/guid_uuid.c)
+else()
   target_sources(pjlib PRIVATE src/pj/guid_simple.c)
 endif()
 
@@ -230,29 +266,64 @@ include(CheckIncludeFile)
 if(WIN32 OR CYGWIN OR MINGW)
   check_include_file(winsock.h PJ_HAS_WINSOCK_H)
   check_include_file(winsock2.h PJ_HAS_WINSOCK2_H)
-  check_include_file(mswsock.h PJ_HAS_MSWSOCK_H)
+  # mswsock.h does not compile on its own, it needs winsock2.h first. Under
+  # its own cache key: the plain check of it once failed into
+  # PJ_HAS_MSWSOCK_H, and a cached result is never probed again.
+  include(CheckIncludeFiles)
+  check_include_files("winsock2.h;mswsock.h" PJ_HAS_WINSOCK2_MSWSOCK_H)
+  set(PJ_HAS_MSWSOCK_H "${PJ_HAS_WINSOCK2_MSWSOCK_H}")
   check_include_file(ws2tcpip.h PJ_HAS_WS2TCPIP_H)
 
-  target_link_libraries(pjlib PRIVATE ole32 winmm)
+  # iphlpapi for ip_helper_win32.c, mswsock for AcceptEx() in ioqueue_winnt.c,
+  # bcrypt for BCryptGenRandom() in rand.c
+  target_link_libraries(pjlib PRIVATE ole32 winmm iphlpapi bcrypt)
+  if(PJ_HAS_MSWSOCK_H)
+    target_link_libraries(pjlib PRIVATE mswsock)
+  endif()
+  # Public: pjlib's headers bring in Winsock, and code using them, e.g. the
+  # bundled srtp, calls it directly. A shared pjlib does not pass on a
+  # private one; autoconf links it into everything.
   if(PJ_HAS_WINSOCK2_H)
-    target_link_libraries(pjlib PRIVATE ws2_32)
+    target_link_libraries(pjlib PUBLIC ws2_32)
   elseif(PJ_HAS_WINSOCK_H)
-    target_link_libraries(pjlib PRIVATE wsock32)
+    target_link_libraries(pjlib PUBLIC wsock32)
   endif()
 endif()
 
 # apple
 if(APPLE)
-  find_library(CoreFoundation_LIBRARY CoreFoundation)
-  if (CoreFoundation_LIBRARY)
-    target_link_libraries(pjlib PRIVATE "${CoreFoundation_LIBRARY}")
+  # The autotools build links these globally (aconfigure.ac). pjlib has
+  # Objective-C sources of its own -- os_info_iphone.m uses UIDevice,
+  # ssl_sock_apple.m uses NSLock -- and because pjlib is a static library the
+  # missing frameworks surface only when an application is finally linked.
+  #
+  # Through an imported target rather than the paths find_library() returns:
+  # those carry the SDK version of the machine that built the package, so an
+  # installed Pj would not relocate to another Xcode.
+  pj_find_package(AppleFoundation)
+  if(AppleFoundation_FOUND)
+    target_link_libraries(pjlib PUBLIC AppleFoundation::AppleFoundation)
+  endif()
+
+  # pjlib compiles a C++ source of its own (atomic_queue.cpp), so a consumer
+  # needs the C++ runtime even when the consumer is pure C. Nothing surfaces
+  # this while building the archive; it appears as undefined std::terminate()
+  # when an application is linked. A C++ link adds it already, and ld warns
+  # about the duplicate.
+  if(PJ_WITH_CXX)
+    target_link_libraries(pjlib PUBLIC
+      "$<$<NOT:$<LINK_LANGUAGE:CXX,OBJCXX>>:c++>")
   endif()
 endif()
 
-# math library
-if(NOT (WIN32 OR CYGWIN OR MINGW))
+# math library. Zephyr's own libc provides it (and the host's static libm
+# does not link into native_sim).
+if(NOT (WIN32 OR CYGWIN OR MINGW OR DEFINED ZEPHYR_BASE))
   find_library(MATH_LIBRARY m)
-  if(MATH_LIBRARY)
+  # A toolchain for a Generic system (no OS, or an RTOS such as Zephyr)
+  # ships libm beside its libc and resolves -lm through its multilib specs,
+  # where find_library() does not look.
+  if(MATH_LIBRARY OR CMAKE_SYSTEM_NAME STREQUAL "Generic")
     target_link_libraries(pjlib PUBLIC m)
   elseif(PJLIB_WITH_FLOATING_POINT)
     pj_force_set(PJLIB_WITH_FLOATING_POINT OFF "math library not found")
@@ -260,53 +331,210 @@ if(NOT (WIN32 OR CYGWIN OR MINGW))
 endif()
 
 # threading library
-find_package(Threads)
-if(Threads_FOUND)
-  target_link_libraries(pjlib PRIVATE Threads::Threads)
+if(PJLIB_WITH_THREADS)
+  pj_find_package(Threads)
+  if(Threads_FOUND)
+    target_link_libraries(pjlib PRIVATE Threads::Threads)
+  endif()
+else()
+  target_compile_definitions(pjlib PUBLIC PJ_HAS_THREADS=0)
 endif()
 
-# uuid
-if(PJLIB_WITH_LIBUUID)
-  find_package(UUID)
-  if(UUID_FOUND)
-    target_link_libraries(pjlib PRIVATE UUID::UUID)
-    target_sources(pjlib PRIVATE src/pj/guid_uuid.c)
-  else()
-    pj_force_set(PJLIB_WITH_LIBUUID OFF "libuuid not found")
-    target_sources(pjlib PRIVATE src/pj/guid_simple.c)
+# Functions libc may not hold, as autoconf: socket() and gethostbyname() are
+# in libsocket and libnsl on Solaris, clock_gettime() in librt before glibc
+# 2.17. Each library is linked only when the function needs it.
+if(UNIX)
+  include(CheckSymbolExists)
+  include(CheckLibraryExists)
+
+  check_symbol_exists(socket "sys/types.h;sys/socket.h" PJ_LIBC_HAS_SOCKET)
+  if(NOT PJ_LIBC_HAS_SOCKET)
+    check_library_exists(socket socket "" PJ_LIBSOCKET_HAS_SOCKET)
+    if(PJ_LIBSOCKET_HAS_SOCKET)
+      target_link_libraries(pjlib PUBLIC socket)
+    endif()
+  endif()
+
+  check_symbol_exists(gethostbyname "netdb.h" PJ_LIBC_HAS_GETHOSTBYNAME)
+  if(NOT PJ_LIBC_HAS_GETHOSTBYNAME)
+    check_library_exists(nsl gethostbyname "" PJ_LIBNSL_HAS_GETHOSTBYNAME)
+    if(PJ_LIBNSL_HAS_GETHOSTBYNAME)
+      target_link_libraries(pjlib PUBLIC nsl)
+    endif()
+  endif()
+
+  check_symbol_exists(clock_gettime "time.h" PJ_LIBC_HAS_CLOCK_GETTIME)
+  if(NOT PJ_LIBC_HAS_CLOCK_GETTIME)
+    check_library_exists(rt clock_gettime "" PJ_LIBRT_HAS_CLOCK_GETTIME)
+    if(PJ_LIBRT_HAS_CLOCK_GETTIME)
+      target_link_libraries(pjlib PUBLIC rt)
+    endif()
   endif()
 endif()
 
 # ssl
 add_library(pjlib-ssl INTERFACE) # a target to expose SSL deps
-if(PJLIB_WITH_SSL STREQUAL "openssl")
-  find_package(OpenSSL COMPONENTS Crypto SSL MODULE)
+
+# FindOpenSSL does no link test; reject an OpenSSL that is found but cannot be
+# linked, e.g. built for another architecture, as autoconf's AC_CHECK_LIB does
+function(_pj_check_openssl_usable)
+  include(Pj/CheckLibraryUsable)
+  pj_check_library_usable(OpenSSL ${PJ_FIND_QUIET}
+    CODE [=[
+      #include <openssl/err.h>
+      #include <openssl/ssl.h>
+      int main(void) { SSL_CTX_free(0); ERR_clear_error(); return 0; }
+    ]=]
+    INCLUDE_DIRS ${OPENSSL_INCLUDE_DIR}
+    LIBRARIES OpenSSL::SSL OpenSSL::Crypto
+  )
+endfunction()
+
+function(_pj_check_gnutls_usable)
+  include(Pj/CheckLibraryUsable)
+  pj_check_library_usable(GnuTLS ${PJ_FIND_QUIET}
+    CODE [=[
+      #include <gnutls/gnutls.h>
+      int main(void) { gnutls_global_deinit(); return 0; }
+    ]=]
+    INCLUDE_DIRS ${GNUTLS_INCLUDE_DIR}
+    LIBRARIES GnuTLS::GnuTLS
+  )
+endfunction()
+
+# Mbed TLS 4.x moved the crypto library to TF-PSA-Crypto
+function(_pj_mbedtls_libraries out)
+  if(TARGET MbedTLS::tfpsacrypto)
+    set(_crypto MbedTLS::tfpsacrypto)
+  else()
+    set(_crypto MbedTLS::mbedcrypto)
+  endif()
+  set(${out} MbedTLS::mbedtls MbedTLS::mbedx509 ${_crypto} PARENT_SCOPE)
+endfunction()
+
+function(_pj_check_mbedtls_usable)
+  # Zephyr builds Mbed TLS in this same build, which a test project cannot
+  # link; the library is known to be usable
+  if(DEFINED ZEPHYR_BASE)
+    set(MbedTLS_USABLE TRUE PARENT_SCOPE)
+    return()
+  endif()
+  include(Pj/CheckLibraryUsable)
+  _pj_mbedtls_libraries(_libs)
+  pj_check_library_usable(MbedTLS ${PJ_FIND_QUIET}
+    CODE [=[
+      #include <mbedtls/ssl.h>
+      int main(void) {
+          mbedtls_ssl_config conf;
+          mbedtls_ssl_config_init(&conf);
+          mbedtls_ssl_config_free(&conf);
+          return 0;
+      }
+    ]=]
+    LIBRARIES ${_libs}
+  )
+endfunction()
+
+function(_pj_ssl_fail reason)
+  message(FATAL_ERROR "PJLIB_WITH_SSL=${PJLIB_WITH_SSL} cannot be used: "
+    "${reason}. Set PJLIB_WITH_SSL to auto, none or another backend.")
+endfunction()
+
+pj_retry_on_new_root(PJLIB_WITH_SSL OpenSSL)
+pj_retry_on_new_root(PJLIB_WITH_SSL GnuTLS)
+pj_retry_on_new_root(PJLIB_WITH_SSL MbedTLS)
+set(_pj_ssl "${PJLIB_WITH_SSL}")
+if(_pj_ssl STREQUAL "none")
+  set(_pj_ssl "")
+elseif(_pj_ssl STREQUAL "auto")
+  pj_find_openssl(COMPONENTS Crypto SSL QUIET)
+  if(OPENSSL_FOUND)
+    _pj_check_openssl_usable()
+    if(NOT OpenSSL_USABLE)
+      message(STATUS "[!] OpenSSL was found but cannot be linked")
+    endif()
+  endif()
+  if(OPENSSL_FOUND AND OpenSSL_USABLE)
+    set(_pj_ssl openssl)
+  else()
+    find_package(GnuTLS QUIET)
+    if(GNUTLS_FOUND)
+      _pj_check_gnutls_usable()
+      if(NOT GnuTLS_USABLE)
+        message(STATUS "[!] GnuTLS was found but cannot be linked")
+      endif()
+    endif()
+    if(GNUTLS_FOUND AND GnuTLS_USABLE)
+      set(_pj_ssl gnutls)
+    else()
+      find_package(MbedTLS CONFIG QUIET)
+      if(MbedTLS_FOUND)
+        _pj_check_mbedtls_usable()
+        if(NOT MbedTLS_USABLE)
+          message(STATUS "[!] MbedTLS was found but cannot be linked")
+        endif()
+      endif()
+      if(MbedTLS_FOUND AND MbedTLS_USABLE)
+        set(_pj_ssl mbedtls)
+      else()
+        set(_pj_ssl "")
+        message(STATUS "[!] No usable OpenSSL, GnuTLS or MbedTLS found. building without SSL")
+      endif()
+    endif()
+  endif()
+endif()
+# Each backend is searched here unless it already was, by auto above or by a
+# parent project
+if(_pj_ssl STREQUAL "openssl")
   if(NOT OPENSSL_FOUND)
-    find_package(OpenSSL COMPONENTS Crypto SSL CONFIG)
+    pj_find_openssl(COMPONENTS Crypto SSL ${PJ_FIND_QUIET})
   endif()
   if(OPENSSL_FOUND)
-    target_link_libraries(pjlib-ssl INTERFACE OpenSSL::Crypto OpenSSL::SSL)
-  else()
-    pj_force_set(PJLIB_WITH_SSL "" "OpenSSL not found")
+    _pj_check_openssl_usable()
   endif()
-elseif(PJLIB_WITH_SSL STREQUAL "gnutls")
-  find_package(GnuTLS REQUIRED)
-  target_link_libraries(pjlib-ssl INTERFACE GnuTLS::GnuTLS)
-elseif(PJLIB_WITH_SSL STREQUAL "mbedtls")
-  find_package(MbedTLS CONFIG REQUIRED)
-  target_link_libraries(pjlib-ssl
-    INTERFACE
-      MbedTLS::mbedtls
-      MbedTLS::mbedcrypto
-      MbedTLS::mbedx509
-  )
-elseif(PJLIB_WITH_SSL STREQUAL "darwin")
+  if(OPENSSL_FOUND AND OpenSSL_USABLE)
+    target_link_libraries(pjlib-ssl INTERFACE OpenSSL::Crypto OpenSSL::SSL)
+  elseif(OPENSSL_FOUND)
+    _pj_ssl_fail("OpenSSL found but cannot be linked")
+  else()
+    _pj_ssl_fail("OpenSSL not found")
+  endif()
+elseif(_pj_ssl STREQUAL "gnutls")
+  if(NOT GNUTLS_FOUND)
+    find_package(GnuTLS ${PJ_FIND_QUIET})
+  endif()
+  if(GNUTLS_FOUND)
+    _pj_check_gnutls_usable()
+  endif()
+  if(GNUTLS_FOUND AND GnuTLS_USABLE)
+    target_link_libraries(pjlib-ssl INTERFACE GnuTLS::GnuTLS)
+  elseif(GNUTLS_FOUND)
+    _pj_ssl_fail("GnuTLS found but cannot be linked")
+  else()
+    _pj_ssl_fail("GnuTLS not found")
+  endif()
+elseif(_pj_ssl STREQUAL "mbedtls")
+  if(NOT MbedTLS_FOUND)
+    find_package(MbedTLS CONFIG ${PJ_FIND_QUIET})
+  endif()
+  if(MbedTLS_FOUND)
+    _pj_check_mbedtls_usable()
+  endif()
+  if(MbedTLS_FOUND AND MbedTLS_USABLE)
+    _pj_mbedtls_libraries(_pj_mbedtls_libs)
+    target_link_libraries(pjlib-ssl INTERFACE ${_pj_mbedtls_libs})
+  elseif(MbedTLS_FOUND)
+    _pj_ssl_fail("MbedTLS found but cannot be linked")
+  else()
+    _pj_ssl_fail("MbedTLS not found")
+  endif()
+elseif(_pj_ssl STREQUAL "darwin")
   if(NOT APPLE)
     message(FATAL_ERROR "PJLIB_WITH_SSL=darwin requires an Apple platform")
   endif()
   find_library(Security_LIBRARY Security REQUIRED)
   target_link_libraries(pjlib-ssl INTERFACE "${Security_LIBRARY}")
-elseif(PJLIB_WITH_SSL STREQUAL "apple")
+elseif(_pj_ssl STREQUAL "apple")
   if(NOT APPLE)
     message(FATAL_ERROR "PJLIB_WITH_SSL=apple requires an Apple platform")
   endif()
@@ -330,10 +558,32 @@ elseif(PJLIB_WITH_SSL STREQUAL "apple")
       "${Network_LIBRARY}"
       "${Foundation_LIBRARY}"
   )
-elseif(PJLIB_WITH_SSL STREQUAL "schannel")
-  message(FATAL_ERROR "TODO")
+elseif(_pj_ssl STREQUAL "schannel")
+  # ssl_sock_schannel.c compiles to nothing on other Windows compilers
+  if(NOT MSVC)
+    message(FATAL_ERROR "PJLIB_WITH_SSL=schannel requires MSVC")
+  endif()
+  target_link_libraries(pjlib-ssl INTERFACE secur32 crypt32 bcrypt shlwapi)
 endif()
 target_link_libraries(pjlib PRIVATE pjlib-ssl)
+
+# The backend in use, for the configured header, pjsip and PjConfig.cmake.in
+if(_pj_ssl)
+  message(STATUS "SSL backend: ${_pj_ssl}")
+else()
+  message(STATUS "SSL backend: none")
+endif()
+# A value given with -D would win over the INTERNAL one, and the configured
+# header would then claim a backend that is not built; drop it first
+get_property(_pj_type CACHE PJ_SSL_BACKEND PROPERTY TYPE)
+if(_pj_type AND NOT _pj_type STREQUAL "INTERNAL")
+  message(WARNING "PJ_SSL_BACKEND is ignored; PJLIB_WITH_SSL chooses the SSL "
+    "backend")
+endif()
+unset(_pj_type)
+unset(PJ_SSL_BACKEND CACHE)
+set(PJ_SSL_BACKEND "${_pj_ssl}" CACHE INTERNAL "SSL backend in use")
+unset(_pj_ssl)
 
 # ##############################################################################
 # Configuration
@@ -401,8 +651,8 @@ block(SCOPE_FOR VARIABLES)
     set(WIN32_LEAN_AND_MEAN 1)
     set(NOMINMAX 1)
 
-    if(CMAKE_SYSTEM_NAME MATCHES "_64-w64-mingw"
-      OR CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "AMD64")
+    # the target's, not the build machine's: it sizes pj_ssize_t
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
       set(PJ_WIN64 1)
     endif()
   elseif(APPLE)
@@ -413,10 +663,9 @@ block(SCOPE_FOR VARIABLES)
     set(PJ_BSD 1)
   else()
     # manual system name checks
-    string(TOLOWER "${CMAKE_SYSTEM_NAME}" _system_name_lower)
     if(PJ_OS_NAME MATCHES "rtems")
       set(PJ_RTEMS 1)
-    elseif(PJ_OS_NAME STREQUAL "sunos|solaris")
+    elseif(PJ_OS_NAME MATCHES "sunos|solaris")
       set(PJ_SUNOS 1)
     endif()
   endif()
@@ -448,7 +697,6 @@ block(SCOPE_FOR VARIABLES)
   endif()
 
   check_include_file(fcntl.h PJ_HAS_FCNTL_H)
-  check_include_file(ifaddrs.h PJ_HAS_IFADDRS_H)
   check_include_file(limits.h PJ_HAS_LIMITS_H)
   check_include_file(linux/socket.h PJ_HAS_LINUX_SOCKET_H)
   check_include_file(malloc.h PJ_HAS_MALLOC_H)
@@ -466,6 +714,7 @@ block(SCOPE_FOR VARIABLES)
   check_include_file(stdint.h PJ_HAS_STDINT_H)
   check_include_file(stdlib.h PJ_HAS_STDLIB_H)
   check_include_file(string.h PJ_HAS_STRING_H)
+  check_include_file(strings.h PJ_HAS_STRINGS_H)
   check_include_file(inttypes.h PJ_HAS_INTTYPES_H)
   check_include_file(sys/ioctl.h PJ_HAS_SYS_IOCTL_H)
   check_include_file(sys/select.h PJ_HAS_SYS_SELECT_H)
@@ -490,12 +739,48 @@ block(SCOPE_FOR VARIABLES)
 
   include(CheckSymbolExists)
   check_symbol_exists(localtime_r time.h PJ_HAS_LOCALTIME_R)
-  check_symbol_exists(getifaddrs ifaddrs.h PJ_HAS_IFADDRS_H)
-  check_symbol_exists(inet_aton arpa/inet.h PJ_SOCK_HAS_INET_ATON)
-  check_symbol_exists(inet_pton arpa/inet.h PJ_SOCK_HAS_INET_PTON)
-  check_symbol_exists(inet_ntop arpa/inet.h PJ_SOCK_HAS_INET_NTOP)
-  check_symbol_exists(getaddrinfo netdb.h PJ_SOCK_HAS_GETADDRINFO)
-  check_symbol_exists(socketpair sys/socket.h PJ_SOCK_HAS_SOCKETPAIR)
+  # OS secure random generators for pj_csrand_bytes()
+  check_symbol_exists(getrandom sys/random.h PJ_HAS_GETRANDOM)
+  check_symbol_exists(arc4random_buf stdlib.h PJ_HAS_ARC4RANDOM_BUF)
+  # The header alone is not enough: bionic ships <ifaddrs.h> at every API
+  # level but declares getifaddrs() only from API 24.
+  #
+  # Probed under its own cache key, not straight into PJ_HAS_IFADDRS_H. That
+  # name once held the result of a check_include_file() probe, and these
+  # checks skip their test whenever the result variable is already cached, so
+  # reusing it would leave every build tree configured before this change
+  # stuck on the old answer.
+  check_symbol_exists(getifaddrs ifaddrs.h PJ_HAS_GETIFADDRS)
+  # Quoted: a failed check leaves PJ_HAS_GETIFADDRS empty, and an unquoted
+  # empty expansion would turn this into an unset(), which would let that
+  # stale cache entry show through again.
+  set(PJ_HAS_IFADDRS_H "${PJ_HAS_GETIFADDRS}")
+  if(WIN32)
+    # Probed against the same _WIN32_WINNT the build uses, as ws2tcpip.h
+    # declares inet_pton() and inet_ntop() only from Vista (0x0600). Under
+    # their own cache keys, for the same reason as PJ_HAS_GETIFADDRS above:
+    # the POSIX probes once failed into the PJ_SOCK_HAS_* names here.
+    include(CMakePushCheckState)
+    cmake_push_check_state()
+    set(CMAKE_REQUIRED_DEFINITIONS -D_WIN32_WINNT=${PJ_WIN32_WINNT})
+    set(CMAKE_REQUIRED_LIBRARIES ws2_32)
+    check_symbol_exists(inet_pton "winsock2.h;ws2tcpip.h"
+      PJ_WS2_HAS_INET_PTON)
+    check_symbol_exists(inet_ntop "winsock2.h;ws2tcpip.h"
+      PJ_WS2_HAS_INET_NTOP)
+    check_symbol_exists(getaddrinfo "winsock2.h;ws2tcpip.h"
+      PJ_WS2_HAS_GETADDRINFO)
+    cmake_pop_check_state()
+    set(PJ_SOCK_HAS_INET_PTON "${PJ_WS2_HAS_INET_PTON}")
+    set(PJ_SOCK_HAS_INET_NTOP "${PJ_WS2_HAS_INET_NTOP}")
+    set(PJ_SOCK_HAS_GETADDRINFO "${PJ_WS2_HAS_GETADDRINFO}")
+  else()
+    check_symbol_exists(inet_aton arpa/inet.h PJ_SOCK_HAS_INET_ATON)
+    check_symbol_exists(inet_pton arpa/inet.h PJ_SOCK_HAS_INET_PTON)
+    check_symbol_exists(inet_ntop arpa/inet.h PJ_SOCK_HAS_INET_NTOP)
+    check_symbol_exists(getaddrinfo netdb.h PJ_SOCK_HAS_GETADDRINFO)
+    check_symbol_exists(socketpair sys/socket.h PJ_SOCK_HAS_SOCKETPAIR)
+  endif()
 
   #
   # compilation checks
@@ -577,16 +862,26 @@ block(SCOPE_FOR VARIABLES)
     ]=] _has_pthread_rwlock)
 
     # if rwmutex is not detected, check again but this time with
-    # _POSIX_READER_WRITER_LOCKS defined (newlib needs this)
+    # _POSIX_READER_WRITER_LOCKS defined (newlib needs this), and build with
+    # it if that works, as autoconf
     if(NOT _has_pthread_rwlock)
       check_source_compiles(C [=[
+        #define _POSIX_READER_WRITER_LOCKS
         #include <pthread.h>
 
         int main(void) {
             pthread_rwlock_t *x;
             return 0;
         }
-      ]=] _has_pthread_rwlock)
+      ]=] _has_pthread_rwlock_posix)
+      if(_has_pthread_rwlock_posix)
+        set(_has_pthread_rwlock 1)
+        target_compile_definitions(pjlib
+          PUBLIC
+            _POSIX_THREADS
+            _POSIX_READER_WRITER_LOCKS
+        )
+      endif()
     endif()
 
     if(_has_pthread_rwlock)
@@ -627,6 +922,19 @@ block(SCOPE_FOR VARIABLES)
     check_symbol_exists(pthread_set_name_np pthread_np.h
       PJ_HAS_PTHREAD_SET_NAME_NP
     )
+  else()
+    # declared in pthread.h on Linux, Android and Darwin (glibc: _GNU_SOURCE)
+    include(CMakePushCheckState)
+    cmake_push_check_state()
+    set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+    # glibc < 2.34 has it in libpthread only
+    if(TARGET Threads::Threads)
+      set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+    endif()
+    check_symbol_exists(pthread_setname_np pthread.h
+      PJ_HAS_PTHREAD_SETNAME_NP
+    )
+    cmake_pop_check_state()
   endif()
 
   #
@@ -680,6 +988,9 @@ block(SCOPE_FOR VARIABLES)
   #
 
   # i/o queue implementation
+  if(PJLIB_WITH_IOQUEUE STREQUAL "iocp" AND NOT WIN32)
+    message(FATAL_ERROR "PJLIB_WITH_IOQUEUE=iocp requires Windows")
+  endif()
   if(NOT PJLIB_WITH_IOQUEUE STREQUAL "")
     string(TOUPPER "PJ_IOQUEUE_IMP_${PJLIB_WITH_IOQUEUE}" PJ_IOQUEUE_IMP)
   else()
@@ -687,9 +998,9 @@ block(SCOPE_FOR VARIABLES)
   endif()
 
   # ssl
-  if(NOT PJLIB_WITH_SSL STREQUAL "")
+  if(NOT PJ_SSL_BACKEND STREQUAL "")
     set(PJ_HAS_SSL_SOCK 1)
-    string(TOUPPER "PJ_SSL_SOCK_IMP_${PJLIB_WITH_SSL}" PJ_SSL_SOCK_IMP)
+    string(TOUPPER "PJ_SSL_SOCK_IMP_${PJ_SSL_BACKEND}" PJ_SSL_SOCK_IMP)
   else()
     set(PJ_HAS_SSL_SOCK 0)
     set(PJ_SSL_SOCK_IMP "PJ_SSL_SOCK_IMP_NONE")
@@ -717,58 +1028,80 @@ target_sources(pjlib
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
       FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/include/pj/config_site.h"
+        # config_site.h is where a build states its overrides, and the
+        # documented way to write one is to include config_site_sample.h and
+        # pick a profile from it. Installing the former without the latter
+        # leaves such a config_site.h dangling in the installed tree.
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/pj/config_site_sample.h"
         "${CMAKE_CURRENT_BINARY_DIR}/include/pj/compat/m_auto.h"
         "${CMAKE_CURRENT_BINARY_DIR}/include/pj/compat/os_auto.h"
 )
 
 # ##############################################################################
-# pjlib test application
+# pjlib test application. The sources, except main, are an INTERFACE
+# target so that another build (the Zephyr test app) compiles the same list.
+
+add_library(pjlib-test-sources INTERFACE)
+target_sources(pjlib-test-sources INTERFACE
+  src/pjlib-test/activesock.c
+  src/pjlib-test/atomic.c
+  src/pjlib-test/atomic_slist.c
+  src/pjlib-test/echo_clt.c
+  src/pjlib-test/errno.c
+  src/pjlib-test/exception.c
+  src/pjlib-test/fifobuf.c
+  src/pjlib-test/file.c
+  src/pjlib-test/hash_test.c
+  src/pjlib-test/ioq_perf.c
+  src/pjlib-test/ioq_udp.c
+  src/pjlib-test/ioq_stress_test.c
+  src/pjlib-test/ioq_unreg.c
+  src/pjlib-test/ioq_tcp.c
+  src/pjlib-test/ioq_iocp_unreg_test.c
+  src/pjlib-test/list.c
+  src/pjlib-test/mutex.c
+  src/pjlib-test/os.c
+  src/pjlib-test/pool.c
+  src/pjlib-test/pool_perf.c
+  src/pjlib-test/rand.c
+  src/pjlib-test/rbtree.c
+  src/pjlib-test/select.c
+  src/pjlib-test/sleep.c
+  src/pjlib-test/sock.c
+  src/pjlib-test/sock_perf.c
+  src/pjlib-test/ssl_sock.c
+  src/pjlib-test/ssl_sock_apple_test.c
+  src/pjlib-test/ssl_sock_stress.c
+  src/pjlib-test/string.c
+  src/pjlib-test/test.c
+  src/pjlib-test/thread.c
+  src/pjlib-test/timer.c
+  src/pjlib-test/timestamp.c
+  src/pjlib-test/udp_echo_srv_sync.c
+  src/pjlib-test/udp_echo_srv_ioqueue.c
+  src/pjlib-test/unittest_test.c
+  src/pjlib-test/util.c
+)
 
 if(BUILD_TESTING)
-  add_executable(pjlib-test
-    src/pjlib-test/activesock.c
-    src/pjlib-test/atomic.c
-    src/pjlib-test/atomic_slist.c
-    src/pjlib-test/echo_clt.c
-    src/pjlib-test/errno.c
-    src/pjlib-test/exception.c
-    src/pjlib-test/fifobuf.c
-    src/pjlib-test/file.c
-    src/pjlib-test/hash_test.c
-    src/pjlib-test/ioq_perf.c
-    src/pjlib-test/ioq_udp.c
-    src/pjlib-test/ioq_stress_test.c
-    src/pjlib-test/ioq_unreg.c
-    src/pjlib-test/ioq_tcp.c
-    src/pjlib-test/ioq_iocp_unreg_test.c
-    src/pjlib-test/list.c
-    src/pjlib-test/mutex.c
-    src/pjlib-test/os.c
-    src/pjlib-test/pool.c
-    src/pjlib-test/pool_perf.c
-    src/pjlib-test/rand.c
-    src/pjlib-test/rbtree.c
-    src/pjlib-test/select.c
-    src/pjlib-test/sleep.c
-    src/pjlib-test/sock.c
-    src/pjlib-test/sock_perf.c
-    src/pjlib-test/ssl_sock.c
-    src/pjlib-test/ssl_sock_stress.c
-    src/pjlib-test/string.c
-    src/pjlib-test/test.c
-    src/pjlib-test/thread.c
-    src/pjlib-test/timer.c
-    src/pjlib-test/timestamp.c
-    src/pjlib-test/udp_echo_srv_sync.c
-    src/pjlib-test/udp_echo_srv_ioqueue.c
-    src/pjlib-test/unittest_test.c
-    src/pjlib-test/util.c
-    src/pjlib-test/${PJ_TEST_MAIN}
+  add_executable(pjlib-test src/pjlib-test/${PJ_TEST_MAIN})
+
+  target_link_libraries(pjlib-test PRIVATE pjlib-test-sources pjlib pjlib-ssl)
+  if(APPLE)
+    # ssl_sock_apple_test.c calls Security.framework directly,
+    # independent of which SSL backend was configured.
+    find_library(Security_LIBRARY Security REQUIRED)
+    find_library(CoreFoundation_LIBRARY CoreFoundation REQUIRED)
+    target_link_libraries(pjlib-test PRIVATE
+      "${Security_LIBRARY}" "${CoreFoundation_LIBRARY}")
+  endif()
+
+  # The test certificates are found relative to pjlib/build, where make
+  # runs it
+  add_test(NAME pjlib-test
+    COMMAND pjlib-test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build"
   )
-
-  target_link_libraries(pjlib-test PRIVATE pjlib pjlib-ssl)
-
-  add_test(NAME pjlib-test COMMAND pjlib-test)
 endif()
 
 # ##############################################################################
@@ -814,3 +1147,6 @@ if(BUILD_TESTING AND FALSE) # does not compile
 
   add_test(NAME pjlib++-test COMMAND pjlib++-test)
 endif()
+
+# For the pkg-config file: the files of the dependencies found here
+pj_pc_remember_imported_targets()

@@ -11,9 +11,7 @@ tmp/
 *.resw
 .vs/
 .vscode/
-**/build/**/*.vcproj.*.user
 **/build/**/*.vcxproj.*.user
-**/build/**/*.vcproj.user
 **/build/**/*.vcxproj.user
 **/Win32/Debug
 **/x64/Debug
@@ -111,3 +109,9 @@ configure.out
 workload-install.ps1
 
 **/problems-report.html
+
+# Apple XCFramework distribution build output
+/out/
+
+# Android AAR distribution build output
+/out-android/

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -27,7 +27,38 @@
 
 
 #define THIS_FILE       "vid_dev_test.c"
-#define LOOP_DURATION   10
+#define LOOP_DURATION   2
+
+/* Name of a capture device streaming the test pattern below, e.g. a
+ * v4l2loopback device in CI. If set, the test fails unless that device
+ * delivers the pattern.
+ */
+#ifndef PJMEDIA_TEST_VID_PATTERN_DEV
+#   define PJMEDIA_TEST_VID_PATTERN_DEV ""
+#endif
+
+/* The pattern is YUY2 with eight horizontal bars, in reverse order in the
+ * right half. The YUV values must match tests/videodev/vid_pattern.py,
+ * which generates the pattern.
+ */
+#define PATTERN_W       640
+#define PATTERN_H       480
+#define PATTERN_FPS     30
+#define PATTERN_FRAMES  30
+#define PATTERN_TIMEOUT 10
+#define PATTERN_TOL     2
+
+static const pj_uint8_t pattern_yuv[8][3] =
+{
+    { 29, 184, 119},    /* RGB   0,  0,128 */
+    { 49, 109, 184},    /* RGB 128,  0,  0 */
+    { 74, 221, 166},    /* RGB 128,  0,255 */
+    {105, 203,  63},    /* RGB   0,128,255 */
+    {146,  53, 193},    /* RGB 255,128,  0 */
+    {171, 165, 175},    /* RGB 255,128,255 */
+    {202, 147,  72},    /* RGB 128,255,255 */
+    {223,  72, 137}     /* RGB 255,255,128 */
+};
 
 static pj_bool_t is_quitting = PJ_FALSE;
 
@@ -78,10 +109,12 @@ static int enum_devs(void)
 static pj_status_t vid_event_cb(pjmedia_event *event,
                                 void *user_data)
 {
-    PJ_UNUSED_ARG(user_data);
+    pj_atomic_t *dev_err = (pj_atomic_t*)user_data;
 
     if (event->type == PJMEDIA_EVENT_WND_CLOSED)
         is_quitting = PJ_TRUE;
+    else if (event->type == PJMEDIA_EVENT_VID_DEV_ERROR)
+        pj_atomic_set(dev_err, event->data.vid_dev_err.status);
 
     return PJ_SUCCESS;
 }
@@ -94,18 +127,26 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
     pjmedia_vid_dev_info cdi, rdi;
     pjmedia_vid_port_param param;
     pjmedia_video_format_detail *vfd;
-    pj_status_t status;
+    pj_atomic_t *dev_err = NULL;
+    pj_status_t status, flush_status;
     int rc = 0, i;
 
     pool = pj_pool_create(mem, "vidloop", 1000, 1000, NULL);
 
+    status = pj_atomic_create(pool, PJ_SUCCESS, &dev_err);
+    if (status != PJ_SUCCESS) {
+        rc = 80; goto on_return;
+    }
+
     status = pjmedia_vid_dev_get_info(cap_dev_id, &cdi);
-    if (status != PJ_SUCCESS)
-        goto on_return;
+    if (status != PJ_SUCCESS) {
+        rc = 85; goto on_return;
+    }
 
     status = pjmedia_vid_dev_get_info(rend_dev_id, &rdi);
-    if (status != PJ_SUCCESS)
-        goto on_return;
+    if (status != PJ_SUCCESS) {
+        rc = 90; goto on_return;
+    }
 
     PJ_LOG(3,(THIS_FILE,
               "  %s (%s) ===> %s (%s)\t%s\t%dx%d\t@%d:%d fps",
@@ -140,6 +181,11 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
         rc = 110; goto on_return;
     }
 
+    status = pjmedia_event_subscribe(NULL, &vid_event_cb, dev_err, capture);
+    if (status != PJ_SUCCESS) {
+        rc = 115; goto on_return;
+    }
+
     /* Create renderer, set it to passive (slave)  */
     status = pjmedia_vid_dev_default_param(pool, rend_dev_id,
                                            &param.vidparam);
@@ -158,8 +204,10 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
         rc = 130; goto on_return;
     }
 
-    /* Set event handler */
-    pjmedia_event_subscribe(NULL, &vid_event_cb, NULL, renderer);
+    status = pjmedia_event_subscribe(NULL, &vid_event_cb, dev_err, renderer);
+    if (status != PJ_SUCCESS) {
+        rc = 135; goto on_return;
+    }
 
     /* Connect capture to renderer */
     status = pjmedia_vid_port_connect(
@@ -181,24 +229,42 @@ static int capture_render_loopback(int cap_dev_id, int rend_dev_id,
     }
 
     /* Sleep while the webcam is being displayed... */
-    for (i = 0; i < LOOP_DURATION*10 && (!is_quitting); i++) {
+    for (i = 0; i < LOOP_DURATION*10 && (!is_quitting) &&
+                pj_atomic_get(dev_err) == PJ_SUCCESS; i++)
+    {
         pj_thread_sleep(100);
     }
 
 on_return:
-    if (status != PJ_SUCCESS)
-        PJ_PERROR(3, (THIS_FILE, status, "   error"));
-
     if (capture)
         pjmedia_vid_port_stop(capture);
     if (renderer)
         pjmedia_vid_port_stop(renderer);
-    if (capture)
+    flush_status = flush_media_events(pool);
+    if (capture) {
+        pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, capture);
         pjmedia_vid_port_destroy(capture);
+    }
     if (renderer) {
-        pjmedia_event_unsubscribe(NULL, &vid_event_cb, NULL, renderer);
+        pjmedia_event_unsubscribe(NULL, &vid_event_cb, dev_err, renderer);
         pjmedia_vid_port_destroy(renderer);
     }
+    /* Read after unsubscribing so a late error is not missed */
+    if (dev_err) {
+        if (rc == 0) {
+            status = (pj_status_t)pj_atomic_get(dev_err);
+            if (status != PJ_SUCCESS)
+                rc = 170;
+        }
+        pj_atomic_destroy(dev_err);
+    }
+    if (rc == 0 && flush_status != PJ_SUCCESS) {
+        status = flush_status;
+        rc = 175;
+    }
+
+    if (status != PJ_SUCCESS)
+        PJ_PERROR(3, (THIS_FILE, status, "   error"));
 
     pj_pool_release(pool);
     return rc;
@@ -224,6 +290,7 @@ static int loopback_test(void)
         {30, 1},
     };
     pj_status_t status;
+    int rc;
 
     PJ_LOG(3, (THIS_FILE, " Loopback tests (prepare you webcams):"));
 
@@ -268,7 +335,9 @@ static int loopback_test(void)
                                                   test_fpses[m].num,
                                                   test_fpses[m].denum);
 
-                        capture_render_loopback(i, j, &fmt);
+                        rc = capture_render_loopback(i, j, &fmt);
+                        if (rc != 0)
+                            return rc;
                     }
                 }
             } /* k */
@@ -279,11 +348,185 @@ static int loopback_test(void)
     return 0;
 }
 
+typedef struct pattern_port
+{
+    pjmedia_port     base;
+    pj_atomic_t     *good;
+    pj_atomic_t     *bad;
+} pattern_port;
+
+static pj_bool_t near_value(int val, int expected)
+{
+    return (val > expected ? val - expected : expected - val) <= PATTERN_TOL;
+}
+
+static pj_bool_t check_pattern(const pjmedia_frame *frame, pj_bool_t verbose)
+{
+    /* Even, so the pixel is the first of a YUY2 pair */
+    static const unsigned cols[] = {
+        PATTERN_W / 8, PATTERN_W * 3 / 8, PATTERN_W * 5 / 8, PATTERN_W * 7 / 8
+    };
+    const pj_uint8_t *buf = (const pj_uint8_t*)frame->buf;
+    unsigned i, b;
+
+    if (frame->size != PATTERN_W * PATTERN_H * 2) {
+        if (verbose) {
+            PJ_LOG(3, (THIS_FILE, "   frame size %lu, expected %d",
+                       (unsigned long)frame->size,
+                       PATTERN_W * PATTERN_H * 2));
+        }
+        return PJ_FALSE;
+    }
+
+    /* Check the middle row of each bar, in both halves */
+    for (b = 0; b < 8; ++b) {
+        unsigned y = (2 * b + 1) * PATTERN_H / 16;
+
+        for (i = 0; i < PJ_ARRAY_SIZE(cols); ++i) {
+            unsigned bar = (cols[i] < PATTERN_W / 2) ? b : 7 - b;
+            const pj_uint8_t *p = buf + (y * PATTERN_W + cols[i]) * 2;
+            const pj_uint8_t *yuv = pattern_yuv[bar];
+
+            if (!near_value(p[0], yuv[0]) || !near_value(p[1], yuv[1]) ||
+                !near_value(p[3], yuv[2]))
+            {
+                if (verbose) {
+                    PJ_LOG(3, (THIS_FILE, "   pixel %u,%u is YUV %d,%d,%d, "
+                               "expected %d,%d,%d", cols[i], y,
+                               p[0], p[1], p[3], yuv[0], yuv[1], yuv[2]));
+                }
+                return PJ_FALSE;
+            }
+        }
+    }
+
+    return PJ_TRUE;
+}
+
+static pj_status_t pattern_put_frame(pjmedia_port *this_port,
+                                     pjmedia_frame *frame)
+{
+    pattern_port *pp = (pattern_port*)this_port;
+
+    if (frame->type != PJMEDIA_FRAME_TYPE_VIDEO || !frame->buf)
+        return PJ_SUCCESS;
+
+    /* Log the details of the first bad frame only */
+    if (check_pattern(frame, pj_atomic_get(pp->bad) == 0))
+        pj_atomic_inc(pp->good);
+    else
+        pj_atomic_inc(pp->bad);
+
+    return PJ_SUCCESS;
+}
+
+static int pattern_test(const char *dev_name)
+{
+    pj_pool_t *pool;
+    pjmedia_vid_dev_index id;
+    pjmedia_vid_dev_info di;
+    pjmedia_vid_port_param param;
+    pjmedia_vid_port *capture = NULL;
+    pattern_port *pp;
+    pj_str_t name = pj_str("pattern");
+    unsigned i, count;
+    pj_status_t status = PJ_SUCCESS;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, " Pattern test with \"%s\":", dev_name));
+
+    count = pjmedia_vid_dev_count();
+    for (id = 0; id < (int)count; ++id) {
+        if (pjmedia_vid_dev_get_info(id, &di) == PJ_SUCCESS &&
+            (di.dir & PJMEDIA_DIR_CAPTURE) &&
+            pj_ansi_strcmp(di.name, dev_name) == 0)
+        {
+            break;
+        }
+    }
+    if (id == (int)count) {
+        PJ_LOG(3, (THIS_FILE, "   capture device not found"));
+        return -400;
+    }
+
+    pool = pj_pool_create(mem, "vidpattern", 1000, 1000, NULL);
+    pp = PJ_POOL_ZALLOC_T(pool, pattern_port);
+
+    status = pj_atomic_create(pool, 0, &pp->good);
+    if (status != PJ_SUCCESS) {
+        rc = -405; goto on_return;
+    }
+    status = pj_atomic_create(pool, 0, &pp->bad);
+    if (status != PJ_SUCCESS) {
+        rc = -410; goto on_return;
+    }
+
+    pjmedia_vid_port_param_default(&param);
+    status = pjmedia_vid_dev_default_param(pool, id, &param.vidparam);
+    if (status != PJ_SUCCESS) {
+        rc = -415; goto on_return;
+    }
+    param.vidparam.dir = PJMEDIA_DIR_CAPTURE;
+    pjmedia_format_init_video(&param.vidparam.fmt, PJMEDIA_FORMAT_YUY2,
+                              PATTERN_W, PATTERN_H, PATTERN_FPS, 1);
+    param.active = PJ_TRUE;
+
+    status = pjmedia_vid_port_create(pool, &param, &capture);
+    if (status != PJ_SUCCESS) {
+        rc = -420; goto on_return;
+    }
+
+    pjmedia_port_info_init2(&pp->base.info, &name, PJMEDIA_SIG_VID_PORT,
+                            PJMEDIA_DIR_DECODING, &param.vidparam.fmt);
+    pp->base.put_frame = &pattern_put_frame;
+
+    status = pjmedia_vid_port_connect(capture, &pp->base, PJ_FALSE);
+    if (status != PJ_SUCCESS) {
+        rc = -425; goto on_return;
+    }
+
+    status = pjmedia_vid_port_start(capture);
+    if (status != PJ_SUCCESS) {
+        rc = -430; goto on_return;
+    }
+
+    for (i = 0; i < PATTERN_TIMEOUT * 10 &&
+                pj_atomic_get(pp->good) < PATTERN_FRAMES &&
+                pj_atomic_get(pp->bad) == 0; ++i)
+    {
+        pj_thread_sleep(100);
+    }
+
+    pjmedia_vid_port_stop(capture);
+
+    PJ_LOG(3, (THIS_FILE, "   %ld good and %ld bad frames in %u ms",
+               (long)pj_atomic_get(pp->good), (long)pj_atomic_get(pp->bad),
+               i * 100));
+    if (pj_atomic_get(pp->bad) != 0)
+        rc = -435;
+    else if (pj_atomic_get(pp->good) < PATTERN_FRAMES)
+        rc = -440;
+
+on_return:
+    if (status != PJ_SUCCESS)
+        PJ_PERROR(3, (THIS_FILE, status, "   error"));
+
+    if (capture)
+        pjmedia_vid_port_destroy(capture);
+    if (pp->bad)
+        pj_atomic_destroy(pp->bad);
+    if (pp->good)
+        pj_atomic_destroy(pp->good);
+
+    pj_pool_release(pool);
+    return rc;
+}
+
 int vid_dev_test(void)
 {
     int rc = 0;
     pj_status_t status;
-    
+
     status = pjmedia_vid_dev_subsys_init(mem);
     if (status != PJ_SUCCESS)
         return -10;
@@ -291,6 +534,12 @@ int vid_dev_test(void)
     rc = enum_devs();
     if (rc != 0)
         goto on_return;
+
+    if (PJMEDIA_TEST_VID_PATTERN_DEV[0]) {
+        rc = pattern_test(PJMEDIA_TEST_VID_PATTERN_DEV);
+        if (rc != 0)
+            goto on_return;
+    }
 
     rc = loopback_test();
     if (rc != 0)

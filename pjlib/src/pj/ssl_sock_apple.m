@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2020 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2019-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,6 +32,15 @@
 
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 #define SSL_SOCK_IMP_USE_OWN_NETWORK
+
+#include "TargetConditionals.h"
+
+/* On iOS, the certificate info has no SubjectAltName to match the server
+ * name against, so the backend keeps verifying it.
+ */
+#if TARGET_OS_IPHONE
+#   define SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+#endif
 
 #include "ssl_sock_imp_common.h"
 #include "ssl_sock_imp_common.c"
@@ -424,16 +433,13 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
     SecIdentityRef identity = NULL;
     OSStatus err;
     pj_status_t status;
+    const char *import_name;
 
     /* Init */
     *p_identity = NULL;
 
-    if (cert->privkey_file.slen || cert->privkey_buf.slen ||
-        cert->privkey_pass.slen)
-    {
-        PJ_LOG(5, (THIS_FILE, "Ignoring supplied private key. Private key "
-                              "must be placed in the keychain instead."));
-    }
+    if (cert->privkey_file.slen || cert->privkey_buf.slen)
+        log_privkey_ignored();
 
     if (cert->cert_file.slen) {
         status = create_data_from_file(&cert_data, &cert->cert_file, NULL);
@@ -470,6 +476,7 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
         }
         
 #if TARGET_OS_IPHONE
+        import_name = "SecPKCS12Import";
         err = SecPKCS12Import(cert_data, options, &items);
 #else
         {
@@ -478,10 +485,11 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
                                                kSecFormatX509Cert/* DER */};
             SecExternalItemType ext_type = kSecItemTypeCertificate;
             SecItemImportExportKeyParameters key_params;
-    
+
             pj_bzero(&key_params, sizeof(key_params));
             key_params.version = SEC_KEY_IMPORT_EXPORT_PARAMS_VERSION;
             key_params.passphrase = password;
+            import_name = "SecItemImport";
 
             for (i = 0; i < (CFIndex)PJ_ARRAY_SIZE(ext_format); i++) {
                 items = NULL;
@@ -499,7 +507,7 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
             CFRelease(password);
         CFRelease(cert_data);
         if (err != noErr || !items) {
-            return pj_status_from_err(assock, "SecItemImport", err);
+            return pj_status_from_err(assock, import_name, err);
         }
     
         count = CFArrayGetCount(items);
@@ -561,12 +569,73 @@ static pj_status_t create_identity_from_cert(applessl_sock_t *assock,
     return PJ_SUCCESS;
 }
 
+/* Map the error of a failed trust evaluation to the verification status,
+ * or return 0 if it has no specific mapping.
+ */
+static pj_uint32_t trust_error_to_verify_status(CFErrorRef error)
+{
+    if (!error || !CFEqual(CFErrorGetDomain(error), kCFErrorDomainOSStatus))
+        return 0;
+
+    switch (CFErrorGetCode(error)) {
+    case errSecCertificateExpired:
+    case errSecCertificateNotValidYet:
+        return PJ_SSL_CERT_EVALIDITY_PERIOD;
+    case errSecHostNameMismatch:
+        return PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
+    case errSecNotTrusted:
+    case errSecInvalidRoot:
+    case errSecTrustSettingDeny:
+        return PJ_SSL_CERT_EUNTRUSTED;
+    case errSecCreateChainFailed:
+        return PJ_SSL_CERT_EISSUER_NOT_FOUND;
+    case errSecInvalidExtendedKeyUsage:
+    case errSecInvalidKeyUsageForPolicy:
+    case errSecCertificatePolicyNotAllowed:
+    /* Over Apple's limit for a TLS server certificate */
+    case errSecCertificateValidityPeriodTooLong:
+        return PJ_SSL_CERT_EINVALID_PURPOSE;
+    case errSecCertificateRevoked:
+        return PJ_SSL_CERT_EREVOKED;
+    case errSecIncompleteCertRevocationCheck:
+        return PJ_SSL_CERT_ECRL_FAILURE;
+    default:
+        return 0;
+    }
+}
+
+/* Evaluate the trust again without the server name, and return the
+ * verification status of any other failure.
+ */
+static pj_uint32_t verify_without_name(SecTrustRef trust)
+{
+    SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
+    CFErrorRef error = NULL;
+    bool result = false;
+    pj_uint32_t verify_status = 0;
+
+    if (policy && SecTrustSetPolicies(trust, policy) == noErr)
+        result = SecTrustEvaluateWithError(trust, &error);
+    if (!result) {
+        verify_status = trust_error_to_verify_status(error);
+        if (!verify_status)
+            verify_status = PJ_SSL_CERT_EUNKNOWN;
+    }
+
+    if (error)
+        CFRelease(error);
+    if (policy)
+        CFRelease(policy);
+
+    return verify_status;
+}
+
 static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust = assock->trust;
     bool result;
-    CFErrorRef error;
+    CFErrorRef error = NULL;
     pj_status_t status = PJ_SUCCESS;
     OSStatus err = noErr;
     
@@ -618,13 +687,63 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             pj_status_from_err(assock, "SetAnchorCertsOnly", err);
     }
 
+    /* The server name is verified by the common code, if requested. On
+     * iOS, it is verified here instead, whenever it is set: an IP address
+     * is not given to the backend, so set it in the policy explicitly.
+     */
+    if (trust && !assock->base.is_server) {
+        CFStringRef name = NULL;
+
+#ifdef SSL_SOCK_IMP_VERIFIES_SERVER_NAME
+        if (assock->base.param.server_name.slen) {
+            name = CFStringCreateWithBytes(NULL,
+                        (const UInt8 *)assock->base.param.server_name.ptr,
+                        assock->base.param.server_name.slen,
+                        kCFStringEncodingUTF8, false);
+        }
+        if (!assock->base.param.server_name.slen || name)
+#endif
+        {
+            SecPolicyRef policy = SecPolicyCreateSSL(true, name);
+
+            if (policy) {
+                err = SecTrustSetPolicies(trust, policy);
+                CFRelease(policy);
+                if (err != noErr)
+                    pj_status_from_err(assock, "SetPolicies", err);
+            }
+        }
+        if (name)
+            CFRelease(name);
+    }
+
     result = SecTrustEvaluateWithError(trust, &error);
     if (!result) {
         pj_ssl_sock_t *ssock = &assock->base;
+        pj_uint32_t verify_status = trust_error_to_verify_status(error);
         SecTrustResultType trust_result;
-        
-        err = SecTrustGetTrustResult(trust, &trust_result);
-        if (err == noErr) {
+
+        if (error) {
+            CFStringRef desc = CFErrorCopyDescription(error);
+            char buf[256];
+
+            if (desc && cfstr_to_cstr(desc, buf, sizeof(buf))) {
+                PJ_LOG(4, (THIS_FILE, "Certificate trust evaluation failed: "
+                           "%s (%ld)", buf, (long)CFErrorGetCode(error)));
+            }
+            if (desc)
+                CFRelease(desc);
+        }
+
+        /* Only one error is reported, and a name mismatch outranks an
+         * expired or a not yet valid certificate.
+         */
+        if (verify_status == PJ_SSL_CERT_EIDENTITY_NOT_MATCH)
+            verify_status |= verify_without_name(trust);
+
+        if (verify_status) {
+            ssock->verify_status |= verify_status;
+        } else if (SecTrustGetTrustResult(trust, &trust_result) == noErr) {
 #if SSL_DEBUG
             PJ_LOG(3, (THIS_FILE, "SSL trust evaluation: %d", trust_result));
 #endif
@@ -638,16 +757,10 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
                     ssock->verify_status |= PJ_SSL_CERT_EUNTRUSTED;
                     break;
 
+                /* An expired or a not yet valid certificate has its own
+                 * error code, mapped above.
+                 */
                 case kSecTrustResultRecoverableTrustFailure:
-                    /* Doc: "If you receive this result, you can retry
-                     * after changing settings. For example, if trust is
-                     * denied because the certificate has expired, ..."
-                     * But this error can also mean another (recoverable)
-                     * failure, though.
-                     */
-                    ssock->verify_status |= PJ_SSL_CERT_EVALIDITY_PERIOD;
-                    break;
-        
                 case kSecTrustResultOtherError:
                     ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
                     break;
@@ -657,7 +770,7 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             }
         }
 
-        if (error) 
+        if (error)
             CFRelease(error);
 
         /* Evaluation failed */
@@ -1763,7 +1876,8 @@ static void ssl_update_certs_info(pj_ssl_sock_t *ssock)
                 elmt = (CFTypeRef) CFArrayGetValueAtIndex(cert_arr, 0);
                 if (CFGetTypeID(elmt) == SecCertificateGetTypeID()) {
                     cert = (SecCertificateRef)elmt;
-                    get_cert_info(ssock->pool, &ssock->local_cert_info, cert);
+                    get_cert_info(ssock->pool, &ssock->local_cert_info,
+                                  cert, PJ_FALSE);
                 }
             }               
             CFRelease(cert_arr);
@@ -1775,7 +1889,8 @@ static void ssl_update_certs_info(pj_ssl_sock_t *ssock)
         count = SecTrustGetCertificateCount(trust);
         if (count > 0) {
             cert = SecTrustGetCertificateAtIndex(trust, 0);
-            get_cert_info(ssock->pool, &ssock->remote_cert_info, cert);
+            get_cert_info(ssock->info_pool, &ssock->remote_cert_info,
+                          cert, PJ_TRUE);
         }
     }
 }
@@ -1852,6 +1967,20 @@ static pj_status_t ssl_renegotiate(pj_ssl_sock_t *ssock)
      * But we can't trigger renegotiation manually, or can we?
      */
     return PJ_ENOTSUP;
+}
+
+
+PJ_DEF(pj_status_t) pj_ssl_rand_bytes(void *buf, pj_size_t len)
+{
+    PJ_ASSERT_RETURN(buf || len == 0, PJ_EINVAL);
+
+    if (len && SecRandomCopyBytes(kSecRandomDefault, len, buf) !=
+               errSecSuccess)
+    {
+        return PJ_EUNKNOWN;
+    }
+
+    return PJ_SUCCESS;
 }
 
 

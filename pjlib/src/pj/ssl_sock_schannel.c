@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -240,6 +240,15 @@ static pj_str_t sch_err_print(pj_status_t e, char *msg, pj_size_t max)
     /* Trim new line chars */
     while (len > 0 && (msg[len-1] == '\r' || msg[len-1] == '\n'))
         msg[--len] = 0;
+
+    /* FormatMessageA() returns 0 and leaves msg untouched when the
+     * message does not fit.
+     */
+    if (len == 0) {
+        int n = pj_ansi_snprintf(msg, max, "Schannel error 0x%08x",
+                                 (unsigned)ss);
+        len = (n < 1 || n >= (int)max) ? (DWORD)(max - 1) : (DWORD)n;
+    }
 
     pj_strset(&pjstr, msg, len);
 
@@ -503,10 +512,12 @@ static void ssl_ciphers_populate()
         char tmp_buf[SZ_ALG_MAX_SIZE] = {0};
         pj_str_t tmp_st;
 
-        pj_unicode_to_ansi(fn->rgpszFunctions[i], -1,
-                           tmp_buf, sizeof(tmp_buf));
-        if (tmp_buf[0] == '\0')
+        if (pj_unicode_to_ansi2(fn->rgpszFunctions[i], -1, tmp_buf,
+                                sizeof(tmp_buf), NULL, NULL) != PJ_SUCCESS ||
+            tmp_buf[0] == '\0')
+        {
             continue;
+        }
         pj_strdup2_with_null(sch_ssl.pool, &tmp_st, tmp_buf);
 
         /* Unfortunately we do not get the ID here.
@@ -543,10 +554,13 @@ static pj_ssl_cipher ssl_get_cipher(pj_ssl_sock_t *ssock)
             char tmp_buf[SZ_ALG_MAX_SIZE+1] = {0};
             unsigned i;
 
-            pj_unicode_to_ansi(ci.szCipherSuite, -1,
-                               tmp_buf, sizeof(tmp_buf));
-            if (tmp_buf[0] == '\0')
+            if (pj_unicode_to_ansi2(ci.szCipherSuite, -1, tmp_buf,
+                                    sizeof(tmp_buf), NULL,
+                                    NULL) != PJ_SUCCESS ||
+                tmp_buf[0] == '\0')
+            {
                 return c;
+            }
 
             /* If cipher is actually in the list and:
              * - if ID is 0, update it, or
@@ -591,6 +605,27 @@ static pj_status_t blob_to_str(DWORD enc_type, CERT_NAME_BLOB* blob,
 }
 
 
+/* Get the Common Name of the certificate subject or issuer.
+ *
+ * Note that the whole DN string must not be used here, as the peer identity
+ * check compares the requested host name against this field.
+ */
+static pj_status_t cert_get_cn(const CERT_CONTEXT *cert, pj_bool_t is_issuer,
+                               char *buf, unsigned buf_len)
+{
+    DWORD ret;
+
+    ret = CertGetNameStringA((PCCERT_CONTEXT)cert, CERT_NAME_ATTR_TYPE,
+                             (is_issuer? CERT_NAME_ISSUER_FLAG : 0),
+                             (void*)szOID_COMMON_NAME, buf, buf_len);
+    if (ret <= 1) {
+        PJ_LOG(3,(SENDER, "Failed to get cert common name"));
+        return PJ_ENOTFOUND;
+    }
+    return PJ_SUCCESS;
+}
+
+
 static pj_status_t file_time_to_time_val(const FILETIME* file_time,
                                          pj_time_val* time_val)
 {
@@ -624,23 +659,40 @@ static void cert_parse_info(pj_pool_t* pool, pj_ssl_cert_info* ci,
 {
     PCERT_INFO cert_info = cert->pCertInfo;
     char buf[512];
-    pj_uint8_t serial_no[20];
-    unsigned serial_size;
+    const pj_uint8_t *serial = cert_info->SerialNumber.pbData;
+    unsigned serial_size = cert_info->SerialNumber.cbData;
+    pj_uint8_t serial_no[sizeof(ci->serial_no)] = { 0 };
+    pj_bool_t serial_truncated = PJ_FALSE;
     pj_bool_t update_needed;
     pj_status_t status;
+    unsigned i;
 
     /* Get issuer & serial no first */
     status = blob_to_str(cert->dwCertEncodingType, &cert_info->Issuer,
-                         CERT_SIMPLE_NAME_STR,
+                         CERT_X500_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG,
                          buf, sizeof(buf));
 
-    serial_size = PJ_MIN(cert_info->SerialNumber.cbData, sizeof(serial_no));
-    pj_memcpy(&serial_no, cert_info->SerialNumber.pbData, serial_size);
+    /* CERT_INFO holds the serial least significant octet first; reverse it
+     * right-aligned, as the OpenSSL backend stores it. A DER sign octet is
+     * dropped only if the serial won't fit.
+     */
+    while (serial_size > sizeof(serial_no) && serial[serial_size - 1] == 0)
+        --serial_size;
+    if (serial_size > sizeof(serial_no)) {
+        serial += serial_size - sizeof(serial_no);
+        serial_size = sizeof(serial_no);
+        serial_truncated = PJ_TRUE;
+    }
+    for (i = 0; i < serial_size; ++i)
+        serial_no[sizeof(serial_no) - 1 - i] = serial[i];
 
-    /* Check if the contents need to be updated */
+    /* Check if the contents need to be updated; a truncated serial cannot
+     * be proven equal, so it always refreshes.
+     */
     update_needed = status == PJ_SUCCESS &&
                     (pj_strcmp2(&ci->issuer.info, buf) ||
-                     pj_memcmp(ci->serial_no, serial_no, serial_size));
+                     pj_memcmp(ci->serial_no, serial_no, sizeof(serial_no)) ||
+                     serial_truncated);
     if (!update_needed)
         return;
 
@@ -653,25 +705,21 @@ static void cert_parse_info(pj_pool_t* pool, pj_ssl_cert_info* ci,
 
     /* Issuer */
     pj_strdup2(pool, &ci->issuer.info, buf);
-    status = blob_to_str(cert->dwCertEncodingType, &cert_info->Issuer,
-                         CERT_X500_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG,
-                         buf, sizeof(buf));
+    status = cert_get_cn(cert, PJ_TRUE, buf, sizeof(buf));
     if (status == PJ_SUCCESS)
         pj_strdup2(pool, &ci->issuer.cn, buf);
 
     /* Serial number */
-    pj_memcpy(ci->serial_no, serial_no, serial_size);
+    pj_memcpy(ci->serial_no, serial_no, sizeof(ci->serial_no));
 
     /* Subject */
     status = blob_to_str(cert->dwCertEncodingType, &cert_info->Subject,
-                         CERT_SIMPLE_NAME_STR,
+                         CERT_X500_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG,
                          buf, sizeof(buf));
     if (status == PJ_SUCCESS)
         pj_strdup2(pool, &ci->subject.info, buf);
 
-    status = blob_to_str(cert->dwCertEncodingType, &cert_info->Subject,
-                         CERT_X500_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG,
-                         buf, sizeof(buf));
+    status = cert_get_cn(cert, PJ_FALSE, buf, sizeof(buf));
     if (status == PJ_SUCCESS)
         pj_strdup2(pool, &ci->subject.cn, buf);
 
@@ -712,43 +760,80 @@ static void cert_parse_info(pj_pool_t* pool, pj_ssl_cert_info* ci,
             break;
         }
 
-        for (unsigned i = 0; i < alt_name_info->cAltEntry; ++i) {
+        for (i = 0; i < alt_name_info->cAltEntry; ++i) {
             CERT_ALT_NAME_ENTRY *ane = &alt_name_info->rgAltEntry[i];
             pj_ssl_cert_name_type type;
-            unsigned len = 0;
+            const wchar_t *wname = NULL;
+            pj_bool_t is_wide = PJ_FALSE;
+            pj_bool_t present = PJ_FALSE;
+            pj_size_t name_len = 0;
 
             switch (ane->dwAltNameChoice) {
             case CERT_ALT_NAME_DNS_NAME:
                 type = PJ_SSL_CERT_NAME_DNS;
-                len = pj_unicode_to_ansi(ane->pwszDNSName, -1,
-                                         buf, sizeof(buf)) != NULL;
+                wname = ane->pwszDNSName;
+                is_wide = PJ_TRUE;
                 break;
             case CERT_ALT_NAME_IP_ADDRESS:
                 type = PJ_SSL_CERT_NAME_IP;
-                pj_inet_ntop2(ane->IPAddress.cbData == sizeof(pj_in6_addr)?
-                                    pj_AF_INET6() : pj_AF_INET(),
-                              ane->IPAddress.pbData, buf, sizeof(buf));
+                /* Ignore malformed IP address */
+                if (ane->IPAddress.cbData == sizeof(pj_in_addr) ||
+                    ane->IPAddress.cbData == sizeof(pj_in6_addr))
+                {
+                    if (pj_inet_ntop(ane->IPAddress.cbData ==
+                                         sizeof(pj_in6_addr)?
+                                         pj_AF_INET6() : pj_AF_INET(),
+                                     ane->IPAddress.pbData, buf,
+                                     sizeof(buf)) == PJ_SUCCESS)
+                    {
+                        name_len = pj_ansi_strlen(buf);
+                        present = PJ_TRUE;
+                    }
+                }
                 break;
             case CERT_ALT_NAME_URL:
                 type = PJ_SSL_CERT_NAME_URI;
-                len = pj_unicode_to_ansi(ane->pwszURL, -1,
-                                         buf, sizeof(buf)) != NULL;
+                wname = ane->pwszURL;
+                is_wide = PJ_TRUE;
                 break;
             case CERT_ALT_NAME_RFC822_NAME:
                 type = PJ_SSL_CERT_NAME_RFC822;
-                len = pj_unicode_to_ansi(ane->pwszRfc822Name, -1,
-                                         buf, sizeof(buf)) != NULL;
+                wname = ane->pwszRfc822Name;
+                is_wide = PJ_TRUE;
                 break;
             default:
                 type = PJ_SSL_CERT_NAME_UNKNOWN;
                 break;
             }
 
-            if (len && type != PJ_SSL_CERT_NAME_UNKNOWN) {
+            if (is_wide) {
+                pj_status_t st = PJ_EINVAL;
+
+                if (wname) {
+                    st = pj_unicode_to_ansi2(wname, -1, buf, sizeof(buf),
+                                             NULL, &name_len);
+                }
+                if (st != PJ_SUCCESS) {
+                    /* Keep the entry so the certificate still counts as
+                     * having a SubjectAltName.
+                     */
+                    PJ_PERROR(4,(SENDER, st, "SubjectAltName entry (type=%d) "
+                                 "not converted, kept with an empty name",
+                                 type));
+                    name_len = 0;
+                }
+                present = PJ_TRUE;
+            }
+
+            if (present && type != PJ_SSL_CERT_NAME_UNKNOWN) {
+                pj_str_t name;
+
+                name.ptr = buf;
+                name.slen = (pj_ssize_t)name_len;
                 ci->subj_alt_name.entry[ci->subj_alt_name.cnt].type = type;
-                pj_strdup2(pool,
-                        &ci->subj_alt_name.entry[ci->subj_alt_name.cnt].name,
-                        buf);
+                pj_strdup(pool,
+                          &ci->subj_alt_name.entry[ci->subj_alt_name.cnt].name,
+                          &name);
                 ci->subj_alt_name.cnt++;
             }
         }
@@ -906,12 +991,15 @@ static PCCERT_CONTEXT find_cert_in_stores(pj_ssl_cert_lookup_type type,
                             cert, CERT_FRIENDLY_NAME_PROP_ID, buf, &buf_size))
                     {
                         char buf2[256];
-                        pj_ssize_t buf2_len;
+                        pj_size_t buf2_len;
 
                         /* The output buf is null-terminated */
-                        pj_unicode_to_ansi(buf, -1, buf2, sizeof(buf2));
-                        buf2_len = pj_ansi_strlen(buf2);
-                        if (keyword->slen == buf2_len &&
+                        if (pj_unicode_to_ansi2(buf, -1, buf2, sizeof(buf2),
+                                                NULL, &buf2_len) != PJ_SUCCESS)
+                        {
+                            continue;
+                        }
+                        if (keyword->slen == (pj_ssize_t)buf2_len &&
                             !pj_memcmp(buf2, keyword->ptr, buf2_len))
                         {
                             /* Found it */
@@ -1002,8 +1090,11 @@ static pj_status_t init_creds(pj_ssl_sock_t* ssock)
         creds.paCred = &sch_ssock->cert_ctx;
     }
 
-    /* Verification */
+    /* Verification. The server name is verified by the common code, if
+     * requested.
+     */
     if (!ssock->is_server) {
+        creds.dwFlags |= SCH_CRED_NO_SERVERNAME_CHECK;
         if (ssock->param.verify_peer)
             creds.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION |
                              SCH_CRED_REVOCATION_CHECK_CHAIN;
@@ -1098,8 +1189,11 @@ static pj_status_t init_creds_old(pj_ssl_sock_t* ssock)
         creds.paCred = &sch_ssock->cert_ctx;
     }
 
-    /* Verification */
+    /* Verification. The server name is verified by the common code, if
+     * requested.
+     */
     if (!ssock->is_server) {
+        creds.dwFlags |= SCH_CRED_NO_SERVERNAME_CHECK;
         if (ssock->param.verify_peer)
             creds.dwFlags |= SCH_CRED_AUTO_CRED_VALIDATION |
                              SCH_CRED_REVOCATION_CHECK_CHAIN;
@@ -1165,7 +1259,7 @@ static void verify_remote_cert(pj_ssl_sock_t* ssock)
 
     if (err == CERT_TRUST_NO_ERROR) {
         ssock->verify_status = PJ_SUCCESS;
-        return;
+        goto on_return;
     }
 
     if (err & CERT_TRUST_IS_NOT_TIME_VALID)
@@ -1642,6 +1736,15 @@ static pj_status_t ssl_write(pj_ssl_sock_t* ssock, const void* data,
     *nwritten = (int)total;
 
     return status;
+}
+
+
+PJ_DEF(pj_status_t) pj_ssl_rand_bytes(void *buf, pj_size_t len)
+{
+    PJ_UNUSED_ARG(buf);
+    PJ_UNUSED_ARG(len);
+    PJ_TODO(IMPLEMENT_PJ_SSL_RAND_BYTES);
+    return PJ_ENOTSUP;
 }
 
 

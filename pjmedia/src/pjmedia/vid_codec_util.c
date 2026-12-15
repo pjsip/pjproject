@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -20,6 +20,7 @@
 #include <pjmedia/errno.h>
 #include <pjmedia/stream_common.h>
 #include <pjlib-util/base64.h>
+#include <pj/assert.h>
 #include <pj/ctype.h>
 #include <pj/math.h>
 
@@ -28,6 +29,12 @@
 
 
 #define THIS_FILE   "vid_codec_util.c"
+
+/* PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID must be a string literal of six
+ * hex digits; the level itself is only checked at run time.
+ */
+PJ_STATIC_ASSERT(sizeof(PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID) == 7,
+                 h264_default_profile_level_id_must_be_6_hex_digits);
 
 /* If this is set to non-zero, H.264 custom negotiation will require
  * "profile-level-id" and "packetization-mode" to be exact match to
@@ -80,7 +87,7 @@ static pj_status_t parse_custom_res_fmtp(const pj_str_t *fmtp_val,
     p_end = p + fmtp_val->slen;
 
     while (p<=p_end && i<PJ_ARRAY_SIZE(val)) {
-        if (*p==',' || p==p_end) {
+        if (p==p_end || *p==',') {
             token.slen = (char*)p - token.ptr;
             val[i++] = pj_strtoul(&token);
             token.ptr = (char*)p+1;
@@ -94,15 +101,15 @@ static pj_status_t parse_custom_res_fmtp(const pj_str_t *fmtp_val,
     if (val[2]<1 || val[2]>32)
         return PJ_EINVAL;
 
-    size->w = val[0];
-    size->h = val[1];
-    *mpi = val[2];
+    size->w = (unsigned)val[0];
+    size->h = (unsigned)val[1];
+    *mpi = (unsigned)val[2];
     return PJ_SUCCESS;
 }
 
 
 /* H263 fmtp parser */
-PJ_DEF(pj_status_t) pjmedia_vid_codec_parse_h263_fmtp(
+PJ_DEF(pj_status_t) pjmedia_vid_codec_h263_parse_fmtp(
                                     const pjmedia_codec_fmtp *fmtp,
                                     pjmedia_vid_codec_h263_fmtp *h263_fmtp)
 {
@@ -126,7 +133,7 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_parse_h263_fmtp(
             {
                 unsigned mpi;
 
-                mpi = pj_strtoul(&fmtp->param[i].val);
+                mpi = (unsigned)pj_strtoul(&fmtp->param[i].val);
                 if (mpi<1 || mpi>32)
                     return PJMEDIA_SDP_EINFMTP;
 
@@ -190,7 +197,7 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h263_apply_fmtp(
         /* Get local param */
         // Local param should be fetched from "param->enc_fmt" instead of
         // "param->dec_fmtp".
-        //status = pjmedia_vid_codec_parse_h263_fmtp(&param->dec_fmtp,
+        //status = pjmedia_vid_codec_h263_parse_fmtp(&param->dec_fmtp,
         //                                         &fmtp_loc);
         //if (status != PJ_SUCCESS)
         //    return status;
@@ -199,7 +206,7 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h263_apply_fmtp(
         fmtp_loc.mpi[0].val  = fps_to_mpi(&vfd->fps);
 
         /* Get remote param */
-        status = pjmedia_vid_codec_parse_h263_fmtp(&param->enc_fmtp,
+        status = pjmedia_vid_codec_h263_parse_fmtp(&param->enc_fmtp,
                                                    &fmtp_rem);
         if (status != PJ_SUCCESS)
             return status;
@@ -265,7 +272,7 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h263_apply_fmtp(
         pjmedia_video_format_detail *vfd;
         pj_status_t status;
         
-        status = pjmedia_vid_codec_parse_h263_fmtp(&param->dec_fmtp,
+        status = pjmedia_vid_codec_h263_parse_fmtp(&param->dec_fmtp,
                                                    &fmtp);
         if (status != PJ_SUCCESS)
             return status;
@@ -348,7 +355,7 @@ static pj_status_t init_h264_profile(const pj_str_t *profile,
     if (profile->slen != 6)
         return PJMEDIA_SDP_EINFMTP;
 
-    tmp = pj_strtoul2(profile, &endst, 16);
+    tmp = (unsigned)pj_strtoul2(profile, &endst, 16);
     if (endst.slen)
         return PJMEDIA_SDP_EINFMTP;
 
@@ -403,25 +410,25 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_parse_fmtp(
             if (status != PJ_SUCCESS)
                 return status;
         } else if (pj_stricmp(&fmtp->param[i].name, &PACKETIZATION_MODE)==0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             if (tmp <= 2) 
                 h264_fmtp->packetization_mode = (pj_uint8_t)tmp;
             else
                 return PJMEDIA_SDP_EINFMTP;
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_MBPS)==0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             h264_fmtp->max_mbps = PJ_MAX(tmp, h264_fmtp->max_mbps);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_FS)==0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             h264_fmtp->max_fs = PJ_MAX(tmp, h264_fmtp->max_fs);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_CPB)==0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             h264_fmtp->max_cpb = PJ_MAX(tmp, h264_fmtp->max_cpb);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_DPB)==0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             h264_fmtp->max_dpb = PJ_MAX(tmp, h264_fmtp->max_dpb);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_BR)==0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             h264_fmtp->max_br = PJ_MAX(tmp, h264_fmtp->max_br);
         } else if (pj_stricmp(&fmtp->param[i].name, &SPROP_PARAMETER_SETS)==0)
         {
@@ -447,11 +454,14 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_parse_fmtp(
                 }
 
                 /* Decode field and build NAL unit for this param */
-                nal = &h264_fmtp->sprop_param_sets[
-                                          h264_fmtp->sprop_param_sets_len];
                 tmp_len = PJ_ARRAY_SIZE(h264_fmtp->sprop_param_sets) -
                           (int)h264_fmtp->sprop_param_sets_len -
                           PJ_ARRAY_SIZE(start_code);
+                if (tmp_len < PJ_BASE64_TO_BASE256_LEN(tmp_st.slen))
+                    return PJMEDIA_SDP_EINFMTP;
+
+                nal = &h264_fmtp->sprop_param_sets[
+                                          h264_fmtp->sprop_param_sets_len];
                 status = pj_base64_decode(&tmp_st,
                                           nal + PJ_ARRAY_SIZE(start_code),
                                           &tmp_len);
@@ -465,9 +475,14 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_parse_fmtp(
         }
     }
 
-    /* When profile-level-id is not specified, use default value "42000A" */
+    /* When profile-level-id is not specified, use the configured default
+     * (RFC 6184 default "42000A", see PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID).
+     */
     if (h264_fmtp->profile_idc == 0) {
-        const pj_str_t DEF_PROFILE = {"42000A", 6};
+        const pj_str_t DEF_PROFILE = {
+            PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID,
+            sizeof(PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID) - 1
+        };
 
         status = init_h264_profile(&DEF_PROFILE, h264_fmtp);
         if (status != PJ_SUCCESS)
@@ -494,9 +509,9 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_match_sdp(pj_pool_t *pool,
 
     /* Parse offer */
     status = pjmedia_stream_info_parse_fmtp(
-                                    NULL, offer, 
-                                    pj_strtoul(&offer->desc.fmt[o_fmt_idx]),
-                                    &o_fmtp_raw);
+                NULL, offer,
+                (unsigned)pj_strtoul(&offer->desc.fmt[o_fmt_idx]),
+                &o_fmtp_raw);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -506,9 +521,9 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_match_sdp(pj_pool_t *pool,
 
     /* Parse answer */
     status = pjmedia_stream_info_parse_fmtp(
-                                    NULL, answer, 
-                                    pj_strtoul(&answer->desc.fmt[a_fmt_idx]),
-                                    &a_fmtp_raw);
+                NULL, answer,
+                (unsigned)pj_strtoul(&answer->desc.fmt[a_fmt_idx]),
+                &a_fmtp_raw);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -767,6 +782,12 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_apply_fmtp(
 }
 
 
+/* Upper bound for "max-fs" from an fmtp. The callers derive the resolution
+ * from it as pj_isqrt(max-fs * 8) * 16; a larger value only makes the
+ * max-fs * 8 multiply wrap.
+ */
+#define VPX_MAX_FS                  131072
+
 /* VPX fmtp parser */
 PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
                                     const pjmedia_codec_fmtp *fmtp,
@@ -782,15 +803,20 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
 
     for (i = 0; i < fmtp->cnt; ++i) {
         unsigned tmp;
+        unsigned long ul = 0;
 
         if (pj_stricmp(&fmtp->param[i].name, &MAX_FS) == 0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
-            vpx_fmtp->max_fs = PJ_MAX(tmp, vpx_fmtp->max_fs);
+            /* pj_strtoul3() yields ULONG_MAX on overflow */
+            if (pj_strtoul3(&fmtp->param[i].val, &ul, 10) == PJ_EINVAL)
+                continue;
+            if (ul > VPX_MAX_FS)
+                ul = VPX_MAX_FS;
+            vpx_fmtp->max_fs = PJ_MAX((unsigned)ul, vpx_fmtp->max_fs);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_FR) == 0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             vpx_fmtp->max_fr = PJ_MAX(tmp, vpx_fmtp->max_fr);
         } else if (pj_stricmp(&fmtp->param[i].name, &PROFILE_ID) == 0) {
-            tmp = pj_strtoul(&fmtp->param[i].val);
+            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             vpx_fmtp->profile_id = (pj_uint8_t)
                                    PJ_MAX(tmp, vpx_fmtp->profile_id);
         }

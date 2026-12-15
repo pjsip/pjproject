@@ -1034,6 +1034,7 @@
     <ClInclude Include="..\include\pj\types.h" />
     <ClInclude Include="..\include\pj\unicode.h" />
     <ClInclude Include="..\include\pj\unittest.h" />
+    <ClInclude Include="..\src\pj\file_path_win32.h" />
     <ClInclude Include="..\src\pj\ioqueue_common_abs.h" />
     <ClInclude Include="..\src\pj\ssl_sock_imp_common.h" />
   </ItemGroup>

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -19,6 +19,9 @@
 #include "test.h"
 #include <pjlib.h>
 #include <pj/compat/socket.h>
+#if defined(PJ_SOCK_NONBLOCK_USE_FCNTL) && PJ_SOCK_NONBLOCK_USE_FCNTL != 0
+#   include <fcntl.h>
+#endif
 
 #define THIS_FILE   "test.c"
 
@@ -42,6 +45,10 @@ void app_set_sock_nb(pj_sock_t sock)
     defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0
     u_long value = 1;
     ioctlsocket(sock, FIONBIO, &value);
+#elif defined(PJ_SOCK_NONBLOCK_USE_FCNTL) && PJ_SOCK_NONBLOCK_USE_FCNTL != 0
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 #else
     pj_uint32_t value = 1;
     ioctl(sock, FIONBIO, &value);
@@ -231,7 +238,10 @@ static int test_inner(int argc, char *argv[])
 
 #if INCLUDE_STUN_TEST
     UT_ADD_TEST(&test_app.ut_app, stun_test, 0);
+#if PJ_HAS_THREADS
+    /* Its server and client are threads */
     UT_ADD_TEST(&test_app.ut_app, sess_auth_test, 0);
+#endif
 #endif
 
 #if INCLUDE_STUN_SOCK_TEST
@@ -249,17 +259,27 @@ static int test_inner(int argc, char *argv[])
 
 #if INCLUDE_ICE_TEST
     UT_ADD_TEST(&test_app.ut_app, ice_wait_valid_pair_test, 0);
+#if INCLUDE_ICE_VALID_LIST_FULL_TEST
+    UT_ADD_TEST(&test_app.ut_app, ice_valid_list_full_test, 0);
+#endif
+    UT_ADD_TEST(&test_app.ut_app, ice_shared_tp_nom_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, ice_rx_data_stop_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, ice_stun_ka_fail_test, 0);
 #endif
 
 #if INCLUDE_TURN_SOCK_TEST
     UT_ADD_TEST1(&test_app.ut_app, turn_sock_test, (void*)(intptr_t)0, 0);
+#if PJ_HAS_TCP
+    /* TURN over TCP and TLS need a TCP test server */
     UT_ADD_TEST1(&test_app.ut_app, turn_sock_test, (void*)(intptr_t)1, 0);
     UT_ADD_TEST1(&test_app.ut_app, turn_sock_test, (void*)(intptr_t)2, 0);
-#endif
+#endif  /* PJ_HAS_TCP */
+#endif  /* INCLUDE_TURN_SOCK_TEST */
 
 #if INCLUDE_CONCUR_TEST
     UT_ADD_TEST(&test_app.ut_app, ice_conc_test, 0);
-
+#endif
+#if INCLUDE_CONCUR_STRESS_TEST
     for (i=0; i<50; ++i) {
         UT_ADD_TEST(&test_app.ut_app, concur_test, 0);
     }
@@ -271,6 +291,7 @@ static int test_inner(int argc, char *argv[])
         rc = 5;
     } else {
         rc = 0;
+        PJ_LOG(3,("test", "Looks like everything is okay!"));
     }
 
     ut_app_destroy(&test_app.ut_app);

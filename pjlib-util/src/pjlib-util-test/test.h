@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -18,6 +18,7 @@
  */
 #include <pj/types.h>
 #include <pj/unittest.h>
+#include "../../../pjlib/src/pjlib-test/test_profile.h"
 
 #if defined(PJ_EXCLUDE_BENCHMARK_TESTS) && (PJ_EXCLUDE_BENCHMARK_TESTS==1)
 #   define WITH_BENCHMARK           0
@@ -30,9 +31,12 @@
 #define INCLUDE_ENCRYPTION_TEST     1
 #define INCLUDE_STUN_TEST           1
 #define INCLUDE_RESOLVER_TEST       1
-#define INCLUDE_HTTP_CLIENT_TEST    1
-#define INCLUDE_WEBSOCK_TEST        1
+#define INCLUDE_DNS_PACKET_TEST     1
+/* The HTTP client and WebSocket tests run their server on a thread */
+#define INCLUDE_HTTP_CLIENT_TEST    (PJ_HAS_TCP && PJ_HAS_THREADS)
+#define INCLUDE_WEBSOCK_TEST        (PJ_HAS_TCP && PJ_HAS_THREADS)
 #define INCLUDE_WEBSOCK_ONLINE_TEST 0
+#define INCLUDE_CLI_TELNET_TEST     (PJ_HAS_TCP && PJ_HAS_THREADS)
 
 extern int xml_test(void);
 extern int json_test(void);
@@ -41,8 +45,11 @@ extern int encryption_benchmark();
 extern int stun_test();
 extern int test_main(int argc, char *argv[]);
 extern int resolver_test(void);
+extern int resolver_nothreads_test(void);
+extern int dns_packet_test(void);
 extern int http_client_test();
 extern int websock_test(void);
+extern int cli_telnet_test(void);
 
 extern void app_perror(const char *title, pj_status_t rc);
 extern pj_pool_factory *mem;

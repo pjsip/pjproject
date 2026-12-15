@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -27,7 +27,9 @@
 
 #define HFIND(msg,h,H) ((pjsip_##h##_hdr*) pjsip_msg_find_hdr(msg, PJSIP_H_##H, NULL))
 
-#if defined(PJ_DEBUG) && PJ_DEBUG!=0
+#if PJTEST_SLOW_CPU
+#   define LOOP     1000
+#elif defined(PJ_DEBUG) && PJ_DEBUG!=0
 #   define LOOP     10000
 #else
 #   define LOOP     100000
@@ -470,7 +472,7 @@ static int txdata_test_uri_params(void)
 
     PJ_LOG(5,(THIS_FILE, "%ld bytes request created:--begin-msg--\n"
                          "%s\n"
-                         "--end-msg--", len, msgbuf));
+                         "--end-msg--", (long)len, msgbuf));
 
     /* Now parse the message. */
     pj_list_init(&err_list);
@@ -629,7 +631,8 @@ static int txdata_test_uri_params(void)
  */
 static int create_request_bench(pj_timestamp *p_elapsed)
 {
-    enum { COUNT = 100 };
+    /* Messages alive at once, their pools on the heap: one per 64 KB of RAM */
+    enum { COUNT = PJTEST_RAM_SCALE(64, 10, 100) };
     unsigned i, j;
     pjsip_tx_data *tdata[COUNT];
     pj_timestamp t1, t2, elapsed;
@@ -684,7 +687,8 @@ on_error:
  */
 static int create_response_bench(pj_timestamp *p_elapsed)
 {
-    enum { COUNT = 100 };
+    /* Messages alive at once, their pools on the heap: one per 64 KB of RAM */
+    enum { COUNT = PJTEST_RAM_SCALE(64, 10, 100) };
     unsigned i, j;
     pjsip_via_hdr *via;
     pjsip_rx_data rdata;
@@ -770,6 +774,175 @@ on_error:
 }
 
 
+/* Regression test for GHSA-j4c2-253v-jgxw: a non-SIP URI at the head of
+ * the route set must never be read as a SIP URI when the destination of
+ * a request is computed.
+ */
+static int route_uri_scheme_test(void)
+{
+    char tel_buf[] = "tel:+1;isub=AAAAAAAAAAAAAAAA";
+    char sips_buf[] = "sips:bob@example.com";
+    char sip_buf[] = "sip:proxy.example.com;lr";
+    pj_pool_t *pool;
+    pjsip_uri *tel_uri, *sips_uri, *sip_uri;
+    pjsip_host_info dest;
+    pjsip_tx_data *tdata;
+    pjsip_route_hdr *route;
+    pj_str_t target, from, to, contact;
+    pj_status_t status;
+
+    PJ_LOG(3,(THIS_FILE, "   route URI scheme test"));
+
+    pool = pjsip_endpt_create_pool(endpt, "rturi", 1000, 1000);
+    if (!pool)
+        return -200;
+
+    tel_uri = pjsip_parse_uri(pool, tel_buf, strlen(tel_buf), 0);
+    sips_uri = pjsip_parse_uri(pool, sips_buf, strlen(sips_buf), 0);
+    sip_uri = pjsip_parse_uri(pool, sip_buf, strlen(sip_buf), 0);
+    if (!tel_uri || !sips_uri || !sip_uri) {
+        PJ_LOG(3,(THIS_FILE, "   error: unable to parse test URIs"));
+        pjsip_endpt_release_pool(endpt, pool);
+        return -202;
+    }
+
+    /* A tel: target is never resolvable, whatever the Request-URI is. */
+    status = pjsip_get_dest_info(tel_uri, sips_uri, pool, &dest);
+    if (status != PJSIP_ENOROUTESET) {
+        PJ_LOG(3,(THIS_FILE, "   error: tel: target with sips: Request-URI "
+                             "returned %d", status));
+        pjsip_endpt_release_pool(endpt, pool);
+        return -204;
+    }
+    status = pjsip_get_dest_info(tel_uri, NULL, pool, &dest);
+    if (status != PJSIP_ENOROUTESET) {
+        PJ_LOG(3,(THIS_FILE, "   error: tel: target returned %d", status));
+        pjsip_endpt_release_pool(endpt, pool);
+        return -206;
+    }
+
+    /* The secure transport switch still works for a sip: target. */
+    status = pjsip_get_dest_info(sip_uri, sips_uri, pool, &dest);
+    if (status != PJ_SUCCESS ||
+        (pjsip_cfg()->endpt.disable_tls_switch == 0 &&
+         (dest.flag & PJSIP_TRANSPORT_SECURE) == 0))
+    {
+        PJ_LOG(3,(THIS_FILE, "   error: sip: target with sips: Request-URI "
+                             "returned %d, flag %d", status, dest.flag));
+        pjsip_endpt_release_pool(endpt, pool);
+        return -208;
+    }
+
+    /* An in-dialog request whose first Route is a tel: URI. */
+    target = pj_str("sips:bob@example.com");
+    from = pj_str("sip:alice@example.com");
+    to = pj_str("sip:bob@example.com");
+    contact = pj_str("sip:alice@127.0.0.1");
+    status = pjsip_endpt_create_request(endpt, &pjsip_bye_method, &target,
+                                        &from, &to, &contact, NULL, 10, NULL,
+                                        &tdata);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to create request", status);
+        pjsip_endpt_release_pool(endpt, pool);
+        return -210;
+    }
+    route = pjsip_route_hdr_create(tdata->pool);
+    route->name_addr.uri = (pjsip_uri*)pjsip_uri_clone(tdata->pool, tel_uri);
+    pjsip_msg_insert_first_hdr(tdata->msg, (pjsip_hdr*)route);
+
+    status = pjsip_get_request_dest(tdata, &dest);
+    if (status != PJSIP_EINVALIDROUTEURI) {
+        PJ_LOG(3,(THIS_FILE, "   error: pjsip_get_request_dest() with tel: "
+                             "Route returned %d", status));
+        pjsip_tx_data_dec_ref(tdata);
+        pjsip_endpt_release_pool(endpt, pool);
+        return -212;
+    }
+    status = pjsip_process_route_set(tdata, &dest);
+    if (status != PJSIP_EINVALIDROUTEURI) {
+        PJ_LOG(3,(THIS_FILE, "   error: pjsip_process_route_set() with tel: "
+                             "Route returned %d", status));
+        pjsip_tx_data_dec_ref(tdata);
+        pjsip_endpt_release_pool(endpt, pool);
+        return -214;
+    }
+
+    pjsip_tx_data_dec_ref(tdata);
+    pjsip_endpt_release_pool(endpt, pool);
+    return 0;
+}
+
+
+/* A sips Request-URI must be sent over secure transport, also when the
+ * first route is a sip URI used as a strict route (RFC 5630 5.1.1).
+ */
+static int sips_route_transport_test(void)
+{
+    static const char *routes[] = {
+        "<sip:proxy.example.com>",
+        "<sip:proxy.example.com;lr>"
+    };
+    pj_str_t hname = { "Route", 5 };
+    unsigned i, j;
+
+    PJ_LOG(3,(THIS_FILE, "   sips Request-URI with sip route test"));
+
+    for (i = 0; i < PJ_ARRAY_SIZE(routes); ++i) {
+        pjsip_tx_data *tdata;
+        pjsip_hdr *route;
+        pjsip_host_info dest;
+        pj_str_t target, from, to, contact;
+        char hdr_line[64];
+        int parsed_len = 0;
+        pj_status_t status;
+
+        target = pj_str("sips:bob@example.com");
+        from = pj_str("sips:alice@example.com");
+        to = pj_str("sips:bob@example.com");
+        contact = pj_str("sips:alice@127.0.0.1");
+        status = pjsip_endpt_create_request(endpt, &pjsip_bye_method,
+                                            &target, &from, &to, &contact,
+                                            NULL, 10, NULL, &tdata);
+        if (status != PJ_SUCCESS) {
+            app_perror("   error: unable to create request", status);
+            return -220;
+        }
+
+        pj_ansi_snprintf(hdr_line, sizeof(hdr_line), "%s\r\n", routes[i]);
+        route = (pjsip_hdr*) pjsip_parse_hdr(tdata->pool, &hname, hdr_line,
+                                             pj_ansi_strlen(hdr_line),
+                                             &parsed_len);
+        if (!route) {
+            PJ_LOG(3,(THIS_FILE, "   error: unable to parse %s", routes[i]));
+            pjsip_tx_data_dec_ref(tdata);
+            return -222;
+        }
+        pjsip_msg_add_hdr(tdata->msg, route);
+        pj_bzero(&dest, sizeof(dest));
+
+        /* The second pass restores a strict route first, as a resent
+         * request does.
+         */
+        for (j = 0; j < 2; ++j) {
+            status = pjsip_process_route_set(tdata, &dest);
+            if (status != PJ_SUCCESS ||
+                (pjsip_cfg()->endpt.disable_tls_switch == 0 &&
+                 (dest.flag & PJSIP_TRANSPORT_SECURE) == 0))
+            {
+                PJ_LOG(3,(THIS_FILE, "   error: route %s, pass %u: status "
+                                     "%d, flag %u", routes[i], j, status,
+                                     dest.flag));
+                pjsip_tx_data_dec_ref(tdata);
+                return -224;
+            }
+        }
+
+        pjsip_tx_data_dec_ref(tdata);
+    }
+
+    return 0;
+}
+
 int txdata_test(void)
 {
     enum { REPEAT = 4 };
@@ -783,6 +956,14 @@ int txdata_test(void)
 
     status = core_txdata_test();
     if (status  != 0)
+        return status;
+
+    status = route_uri_scheme_test();
+    if (status != 0)
+        return status;
+
+    status = sips_route_transport_test();
+    if (status != 0)
         return status;
 
 #if INCLUDE_GCC_TEST
@@ -813,7 +994,8 @@ int txdata_test(void)
         if (usec[i].u64 < min.u64) min.u64 = usec[i].u64;
     }
 
-    msgs = (unsigned)(freq.u64 * LOOP / min.u64);
+    /* The clock may not advance while the CPU is busy (native_sim) */
+    msgs = min.u64 ? (unsigned)(freq.u64 * LOOP / min.u64) : 0;
 
     PJ_LOG(3,(THIS_FILE, "    Requests created at %d requests/sec", msgs));
 
@@ -840,7 +1022,8 @@ int txdata_test(void)
         if (usec[i].u64 < min.u64) min.u64 = usec[i].u64;
     }
 
-    msgs = (unsigned)(freq.u64 * LOOP / min.u64);
+    /* The clock may not advance while the CPU is busy (native_sim) */
+    msgs = min.u64 ? (unsigned)(freq.u64 * LOOP / min.u64) : 0;
 
     PJ_LOG(3,(THIS_FILE, "    Responses created at %d responses/sec", msgs));
 

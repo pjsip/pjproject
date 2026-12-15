@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -92,6 +92,8 @@ struct registrar_cfg
     unsigned        expires;        /* non-zero to put in Expires header*/
 
     pj_str_t        more_contacts;  /* Additional Contact headers to put*/
+    pj_uint32_t     min_expires;    /* non-zero to put in Min-Expires   */
+    pj_bool_t       min_expires_inc;/* increment Min-Expires each time  */
 };
 
 static struct registrar
@@ -99,6 +101,7 @@ static struct registrar
     pjsip_module            mod;
     struct registrar_cfg    cfg;
     unsigned                response_cnt;
+    pj_uint32_t             last_expires;   /* Expires of last REGISTER */
 } registrar = 
 {
     {
@@ -128,6 +131,13 @@ static pj_bool_t regs_rx_request(pjsip_rx_data *rdata)
     if ((rdata->msg_info.msg->line.req.method.id != PJSIP_REGISTER_METHOD) ||
         !is_user_equal(rdata->msg_info.from, "regc-test"))
         return PJ_FALSE;
+
+    {
+        const pjsip_expires_hdr *hexp = (const pjsip_expires_hdr*)
+                                pjsip_msg_find_hdr(msg, PJSIP_H_EXPIRES, NULL);
+        registrar.last_expires = hexp? hexp->ivalue :
+                                       PJSIP_EXPIRES_NOT_SPECIFIED;
+    }
 
     if (!registrar.cfg.respond)
         return PJ_TRUE;
@@ -200,6 +210,16 @@ static pj_bool_t regs_rx_request(pjsip_rx_data *rdata)
             pj_list_push_back(&hdr_list, hexp);
         }
 
+        if (registrar.cfg.min_expires) {
+            pjsip_min_expires_hdr *hme;
+
+            hme = pjsip_min_expires_hdr_create(rdata->tp_info.pool,
+                                               registrar.cfg.min_expires);
+            pj_list_push_back(&hdr_list, hme);
+            if (registrar.cfg.min_expires_inc)
+                registrar.cfg.min_expires++;
+        }
+
         registrar.response_cnt++;
 
         code = registrar.cfg.status_code;
@@ -234,6 +254,7 @@ struct client
     /* Additional results */
     unsigned    interval;
     unsigned    next_reg;
+    pj_int32_t  cseq;
 };
 
 /* regc callback */
@@ -251,6 +272,7 @@ static void client_cb(struct pjsip_regc_cbparam *param)
 
     client->error = (param->status != PJ_SUCCESS);
     client->code = param->code;
+    client->cseq = param->cseq;
 
     if (client->error)
         return;
@@ -546,6 +568,28 @@ static int refresh_error(const pj_str_t *registrar_uri,
 }
 
 
+/* Print a Contact's URI into buf, of PJSIP_MAX_URL_SIZE chars, and if prev
+ * is given, require the same URI.
+ */
+static int check_contact_uri(const pjsip_contact_hdr *h, const char *prev,
+                             char *buf)
+{
+    int len;
+
+    len = pjsip_uri_print(PJSIP_URI_IN_CONTACT_HDR, h->uri, buf,
+                          PJSIP_MAX_URL_SIZE-1);
+    if (len < 1)
+        return -1;
+    buf[len] = '\0';
+
+    if (prev && pj_ansi_strcmp(prev, buf) != 0) {
+        PJ_LOG(3,(THIS_FILE, "    error: Contact %s went out as %s",
+                  prev, buf));
+        return -1;
+    }
+    return 0;
+}
+
 /* Send error on refresh */
 static int update_test(const pj_str_t *registrar_uri)
 {
@@ -559,23 +603,46 @@ static int update_test(const pj_str_t *registrar_uri)
     pj_str_t contacts[] = {
         { "<sip:a>", 7 },
         { "<sip:b>", 7 },
-        { "<sip:c>", 7 }
+        { "<sip:c>", 7 },
+        { "<sip:d;x-uid=U>", 15 }
     };
 
     pjsip_regc *regc;
     pjsip_contact_hdr *h1, *h2;
     pjsip_sip_uri *u1;
+    char uri[3][PJSIP_MAX_URL_SIZE], tmp[PJSIP_MAX_URL_SIZE];
+    pj_bool_t add_xuid_param;
     unsigned i;
     pj_status_t status;
     pjsip_tx_data *tdata = NULL;
     int ret = 0;
 
-    /* initially only has 1 contact */
+    /* initially only has 1 contact. The regc takes add_xuid_param on
+     * creation, and the Contact checks below need it on.
+     */
+    add_xuid_param = pjsip_cfg()->regc.add_xuid_param;
+    pjsip_cfg()->regc.add_xuid_param = PJ_TRUE;
     ret = do_test("update test", &server_cfg, &client_cfg, registrar_uri,
                   1, &contacts[0], TIMEOUT, PJ_TRUE, &regc);
+    pjsip_cfg()->regc.add_xuid_param = add_xuid_param;
     if (ret != 0) {
         return -600;
     }
+
+    /* The URI <sip:a> is registered with */
+    status = pjsip_regc_register(regc, PJ_TRUE, &tdata);
+    if (status != PJ_SUCCESS) {
+        ret = -602;
+        goto on_return;
+    }
+    h1 = (pjsip_contact_hdr*)
+          pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTACT, NULL);
+    if (!h1 || check_contact_uri(h1, NULL, uri[0]) != 0) {
+        ret = -604;
+        goto on_return;
+    }
+    pjsip_tx_data_dec_ref(tdata);
+    tdata = NULL;
 
     /*****
      * replace the contact with new one 
@@ -644,6 +711,14 @@ static int update_test(const pj_str_t *registrar_uri)
         }
     }
 
+    /* <sip:a> is removed with the x-uid it was registered with */
+    if (check_contact_uri(*u1->host.ptr == 'a' ? h1 : h2, uri[0], tmp) != 0 ||
+        check_contact_uri(*u1->host.ptr == 'a' ? h2 : h1, NULL, uri[1]) != 0)
+    {
+        ret = -685;
+        goto on_return;
+    }
+
     /* Destroy tdata */
     pjsip_tx_data_dec_ref(tdata);
     tdata = NULL;
@@ -709,7 +784,57 @@ static int update_test(const pj_str_t *registrar_uri)
             goto on_return;
         }
 
+        /* A Contact set again goes out unchanged, x-uid included, or the
+         * registrar keeps its old binding: <sip:b> in both passes, <sip:c>
+         * in the second.
+         */
+        if (check_contact_uri(h1, uri[1], tmp) != 0 ||
+            check_contact_uri(h2, (i==0 ? NULL : uri[2]),
+                              (i==0 ? uri[2] : tmp)) != 0)
+        {
+            ret = -770;
+            goto on_return;
+        }
+
         /* Destroy tdata */
+        pjsip_tx_data_dec_ref(tdata);
+        tdata = NULL;
+    }
+
+    /*****
+     * A Contact with an x-uid of its own goes out as given, also when set
+     * again
+     */
+    PJ_LOG(3,(THIS_FILE, "   updating with a Contact that has an x-uid"));
+    for (i=0; i<2; ++i) {
+        status = pjsip_regc_update_contact(regc, 1, &contacts[3]);
+        if (status != PJ_SUCCESS) {
+            ret = -790;
+            goto on_return;
+        }
+
+        status = pjsip_regc_register(regc, PJ_TRUE, &tdata);
+        if (status != PJ_SUCCESS) {
+            ret = -792;
+            goto on_return;
+        }
+
+        h1 = (pjsip_contact_hdr*)
+              pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTACT, NULL);
+        if (!h1 || h1->expires == 0 ||
+            check_contact_uri(h1, contacts[3].ptr, tmp) != 0)
+        {
+            ret = -794;
+            goto on_return;
+        }
+        /* The second pass removes nothing */
+        if (i==1 && (void*)h1->next != (void*)&tdata->msg->hdr &&
+            pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTACT, h1->next) != NULL)
+        {
+            ret = -796;
+            goto on_return;
+        }
+
         pjsip_tx_data_dec_ref(tdata);
         tdata = NULL;
     }
@@ -752,6 +877,888 @@ static int auth_send_error(const pj_str_t *registrar_uri,
 }
 
 
+/* Create a REGISTER and reserve the regc for it */
+static pj_status_t reserve_new(pjsip_regc *regc, pjsip_tx_data **p_tdata)
+{
+    pj_status_t status;
+
+    status = pjsip_regc_register(regc, PJ_TRUE, p_tdata);
+    if (status == PJ_SUCCESS) {
+        status = pjsip_regc_reserve(regc, *p_tdata);
+        if (status != PJ_SUCCESS)
+            pjsip_tx_data_dec_ref(*p_tdata);
+    }
+    if (status != PJ_SUCCESS)
+        *p_tdata = NULL;
+    return status;
+}
+
+/* Send tdata, which the send consumes, and wait for the callback */
+static pj_status_t send_and_wait(pjsip_regc *regc, pjsip_tx_data **p_tdata)
+{
+    pj_status_t status;
+    unsigned i;
+
+    client_result.done = PJ_FALSE;
+    status = pjsip_regc_send(regc, *p_tdata);
+    *p_tdata = NULL;
+    for (i=0; status == PJ_SUCCESS && i<600 && !client_result.done; ++i)
+        flush_events(100);
+    return client_result.done? status : PJ_ETIMEDOUT;
+}
+
+/* A reserved request is the next one sent, other requests are refused */
+static int reserve_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      60,     {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata = NULL, *tdata2 = NULL;
+    pjsip_regc_info info;
+    pj_bool_t destroyed = PJ_FALSE;
+    pj_size_t pools;
+    unsigned cnt, i;
+    pj_status_t status;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  reserve test"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -800;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        60) != PJ_SUCCESS ||
+        reserve_new(regc, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata2) != PJ_SUCCESS)
+    {
+        ret = -805;
+        goto on_return;
+    }
+
+    if (pjsip_regc_get_info(regc, &info) != PJ_SUCCESS || !info.is_busy) {
+        ret = -810;
+        goto on_return;
+    }
+
+    /* Another request is refused and not sent */
+    cnt = registrar.response_cnt;
+    status = pjsip_regc_send(regc, tdata2);
+    tdata2 = NULL;
+    flush_events(200);
+    if (status != PJSIP_EBUSY || registrar.response_cnt != cnt) {
+        ret = -820;
+        goto on_return;
+    }
+    if (reserve_new(regc, &tdata2) != PJSIP_EBUSY) {
+        ret = -830;
+        goto on_return;
+    }
+    if (pjsip_regc_destroy2(regc, PJ_FALSE) != PJ_EBUSY) {
+        destroyed = PJ_TRUE;
+        ret = -840;
+        goto on_return;
+    }
+
+    /* The reserved request goes out */
+    cnt = registrar.response_cnt;
+    if (send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200 || registrar.response_cnt != cnt + 1)
+    {
+        ret = -850;
+        goto on_return;
+    }
+
+    /* No reservation while a transaction is pending */
+    registrar.cfg.respond = PJ_FALSE;
+    if (pjsip_regc_register(regc, PJ_TRUE, &tdata2) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata2) != PJ_SUCCESS)
+    {
+        tdata2 = NULL;
+        ret = -865;
+        goto on_return;
+    }
+    tdata2 = NULL;
+    client_result.done = PJ_FALSE;
+    if (reserve_new(regc, &tdata) != PJSIP_EBUSY) {
+        ret = -870;
+        goto on_return;
+    }
+    /* Answered on retransmission */
+    registrar.cfg.respond = PJ_TRUE;
+    for (cnt=0; cnt<600 && !client_result.done; ++cnt)
+        flush_events(100);
+
+    /* A send that fails ends the reservation */
+    send_mod.count = 0;
+    send_mod.count_before_reject = 0;
+    if (!client_result.done || reserve_new(regc, &tdata) != PJ_SUCCESS) {
+        ret = -875;
+        goto on_return;
+    }
+    status = send_and_wait(regc, &tdata);
+    send_mod.count_before_reject = 0xFFFF;
+    if ((status == PJ_SUCCESS && !client_result.error) ||
+        reserve_new(regc, &tdata) != PJ_SUCCESS)
+    {
+        ret = -880;
+        goto on_return;
+    }
+
+    /* A reserved request is not sent once the regc is destroyed, and the
+     * pools of the regc and the request are released.
+     */
+    cnt = registrar.response_cnt;
+    client_result.done = PJ_FALSE;
+    destroyed = PJ_TRUE;
+    if (pjsip_regc_destroy(regc) != PJ_SUCCESS) {
+        ret = -885;
+        goto on_return;
+    }
+    pools = caching_pool.used_count;
+    status = pjsip_regc_send(regc, tdata);
+    tdata = NULL;
+    if (caching_pool.used_count + 2 != pools) {
+        ret = -887;
+        goto on_return;
+    }
+    flush_events(200);
+    if (status != PJ_ECANCELLED || registrar.response_cnt != cnt ||
+        client_result.done)
+    {
+        ret = -890;
+        goto on_return;
+    }
+
+    /* A reserved un-REGISTER is still sent, without a callback */
+    destroyed = PJ_FALSE;
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        destroyed = PJ_TRUE;
+        ret = -891;
+        goto on_return;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        60) != PJ_SUCCESS ||
+        pjsip_regc_unregister(regc, &tdata2) != PJ_SUCCESS)
+    {
+        ret = -892;
+        goto on_return;
+    }
+    if (pjsip_regc_reserve(regc, tdata2) != PJ_SUCCESS) {
+        ret = -893;
+        goto on_return;
+    }
+    tdata = tdata2;
+    tdata2 = NULL;
+    cnt = registrar.response_cnt;
+    destroyed = PJ_TRUE;
+    if (pjsip_regc_destroy(regc) != PJ_SUCCESS) {
+        ret = -894;
+        goto on_return;
+    }
+    status = pjsip_regc_send(regc, tdata);
+    tdata = NULL;
+    for (i=0; i<50 && registrar.response_cnt == cnt; ++i)
+        flush_events(100);
+    flush_events(200);
+    if (status != PJ_SUCCESS || registrar.response_cnt != cnt + 1 ||
+        client_result.done)
+    {
+        ret = -895;
+    }
+
+on_return:
+    registrar.cfg.respond = PJ_TRUE;
+    send_mod.count_before_reject = 0xFFFF;
+    if (tdata2)
+        pjsip_tx_data_dec_ref(tdata2);
+    /* A reservation must end with a send */
+    if (tdata)
+        pjsip_regc_send(regc, tdata);
+    if (!destroyed)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* A destroyed regc that is still referenced doesn't refresh */
+static int refresh_after_destroy_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      3,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned cnt;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  refresh after destroy test"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -900;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        3) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200)
+    {
+        pjsip_regc_destroy(regc);
+        return -905;
+    }
+
+    /* The refresh is due in about two seconds */
+    pjsip_regc_add_ref(regc);
+    pjsip_regc_destroy(regc);
+    cnt = registrar.response_cnt;
+    flush_events(3500);
+    if (registrar.response_cnt != cnt)
+        ret = -910;
+
+    pjsip_regc_dec_ref(regc);
+    return ret;
+}
+
+
+/* Once destroyed, a regc that is still referenced only sends an
+ * un-REGISTER, e.g. from a refresh that was already running.
+ */
+static int send_after_destroy_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      300,    {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    pj_size_t pools;
+    unsigned cnt, i;
+    pj_status_t status;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  send after destroy test"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -920;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200)
+    {
+        pjsip_regc_destroy(regc);
+        return -925;
+    }
+
+    pjsip_regc_add_ref(regc);
+    pjsip_regc_destroy(regc);
+    client_result.done = PJ_FALSE;
+
+    /* A REGISTER is not sent, and its request is released */
+    if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS) {
+        ret = -930;
+        goto on_return;
+    }
+    cnt = registrar.response_cnt;
+    pools = caching_pool.used_count;
+    status = pjsip_regc_send(regc, tdata);
+    if (caching_pool.used_count + 1 != pools) {
+        ret = -935;
+        goto on_return;
+    }
+    flush_events(200);
+    if (status != PJ_ECANCELLED || registrar.response_cnt != cnt) {
+        ret = -940;
+        goto on_return;
+    }
+
+    /* An un-REGISTER is still sent, without a callback */
+    if (pjsip_regc_unregister(regc, &tdata) != PJ_SUCCESS) {
+        ret = -945;
+        goto on_return;
+    }
+    status = pjsip_regc_send(regc, tdata);
+    for (i=0; i<50 && registrar.response_cnt == cnt; ++i)
+        flush_events(100);
+    flush_events(200);
+    if (status != PJ_SUCCESS || registrar.response_cnt != cnt + 1 ||
+        client_result.done)
+    {
+        ret = -950;
+    }
+
+on_return:
+    pjsip_regc_dec_ref(regc);
+    return ret;
+}
+
+
+/* A failure result of a request ends the regc only while no newer request
+ * has been sent or reserved.
+ */
+static int destroy_if_latest_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      300,    {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata = NULL;
+    pj_int32_t cseq;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  destroy if latest test"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -960;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200)
+    {
+        ret = -961;
+        goto on_return;
+    }
+    cseq = client_result.cseq;
+
+    /* The result tells the CSeq of its request */
+    if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200 || client_result.cseq != cseq + 1)
+    {
+        ret = -962;
+        goto on_return;
+    }
+
+    /* A newer request has been sent */
+    if (pjsip_regc_is_latest(regc, cseq)) {
+        ret = -968;
+        goto on_return;
+    }
+    if (pjsip_regc_destroy_if_latest(regc, cseq) != PJ_EBUSY) {
+        regc = NULL;
+        ret = -963;
+        goto on_return;
+    }
+
+    /* A request is reserved */
+    cseq = client_result.cseq;
+    if (reserve_new(regc, &tdata) != PJ_SUCCESS) {
+        ret = -964;
+        goto on_return;
+    }
+    if (pjsip_regc_is_latest(regc, cseq)) {
+        ret = -969;
+        goto on_return;
+    }
+    if (pjsip_regc_destroy_if_latest(regc, cseq) != PJ_EBUSY) {
+        regc = NULL;
+        ret = -965;
+        goto on_return;
+    }
+    if (send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200)
+    {
+        ret = -966;
+        goto on_return;
+    }
+
+    if (pjsip_regc_destroy_if_latest(regc, client_result.cseq) !=
+        PJ_SUCCESS)
+    {
+        ret = -967;
+        goto on_return;
+    }
+    regc = NULL;
+
+on_return:
+    /* A reservation must end with a send */
+    if (tdata && regc)
+        pjsip_regc_send(regc, tdata);
+    else if (tdata)
+        pjsip_tx_data_dec_ref(tdata);
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* Results of a challenged REGISTER whose retry fails to be sent, while an
+ * un-REGISTER is sent from the callback of that failure.
+ */
+static struct
+{
+    unsigned    cnt;
+    struct {
+        pj_status_t status;
+        int         code;
+        pj_int32_t  cseq;
+        pj_bool_t   is_unreg;
+    } res[8];
+} retry_result;
+
+static void retry_cb(struct pjsip_regc_cbparam *param)
+{
+    pjsip_tx_data *tdata;
+
+    if (retry_result.cnt < PJ_ARRAY_SIZE(retry_result.res)) {
+        retry_result.res[retry_result.cnt].status = param->status;
+        retry_result.res[retry_result.cnt].code = param->code;
+        retry_result.res[retry_result.cnt].cseq = param->cseq;
+        retry_result.res[retry_result.cnt].is_unreg = param->is_unreg;
+    }
+    if (retry_result.cnt++ == 0) {
+        /* Answered at once, so no retry sets its operation again */
+        send_mod.count_before_reject = 0xFFFF;
+        registrar.cfg.authenticate = PJ_FALSE;
+        if (pjsip_regc_unregister(param->regc, &tdata) == PJ_SUCCESS)
+            pjsip_regc_send(param->regc, tdata);
+    }
+}
+
+static int retry_send_error_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_TRUE,  EXACT,   0,      300,    {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_cred_info cred;
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  retry send error test"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&retry_result, sizeof(retry_result));
+    pj_bzero(&cred, sizeof(cred));
+    cred.realm = pj_str("*");
+    cred.scheme = pj_str("digest");
+    cred.username = pj_str("user");
+    cred.data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
+    cred.data = pj_str("password");
+
+    if (pjsip_regc_create(endpt, NULL, &retry_cb, &regc) != PJ_SUCCESS)
+        return -970;
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_set_credentials(regc, 1, &cred) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS)
+    {
+        ret = -971;
+        goto on_return;
+    }
+
+    /* The retry with credentials fails to be sent */
+    send_mod.count = 0;
+    send_mod.count_before_reject = 1;
+    if (pjsip_regc_send(regc, tdata) != PJ_SUCCESS) {
+        ret = -972;
+        goto on_return;
+    }
+    for (i=0; retry_result.cnt < 3 && i<100; ++i)
+        flush_events(100);
+    flush_events(100);
+    /* The retry's failure, the challenged request's, then the un-REGISTER */
+    if (retry_result.cnt != 3 || retry_result.res[2].code != 200) {
+        PJ_LOG(3,(THIS_FILE, "    error: %u results reported",
+                             retry_result.cnt));
+        ret = -973;
+        goto on_return;
+    }
+
+    /* The failure is reported with the CSeq of the retry */
+    if (retry_result.res[1].status == PJ_SUCCESS ||
+        retry_result.res[1].cseq != retry_result.res[0].cseq)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: retry failure reported with CSeq "
+                             "%d, not %d", retry_result.res[1].cseq,
+                             retry_result.res[0].cseq));
+        ret = -974;
+        goto on_return;
+    }
+
+    /* The un-REGISTER keeps its operation */
+    if (!retry_result.res[2].is_unreg) {
+        PJ_LOG(3,(THIS_FILE, "    error: un-REGISTER reported as REGISTER"));
+        ret = -975;
+    }
+
+on_return:
+    send_mod.count_before_reject = 0xFFFF;
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* A request sent while the result of the REGISTER before it is handled:
+ * an un-REGISTER sent from the transaction callback of a 200, or created
+ * there and sent from the callback, or a REGISTER sent from the
+ * transaction callback of a 423. The earlier result must not leave its
+ * refresh, its 423 retry or its state to the newer request.
+ */
+typedef enum window_kind
+{
+    WINDOW_UNREG_SENT,
+    WINDOW_UNREG_CREATED,
+    WINDOW_REG_AFTER_423,
+} window_kind;
+
+static struct
+{
+    window_kind     kind;
+    pj_bool_t       created;
+    pjsip_tx_data  *unreg;
+    unsigned        cnt;
+    struct {
+        pj_status_t status;
+        int         code;
+        pj_bool_t   is_unreg;
+        pj_uint32_t expiration;
+        pj_uint32_t interval;
+    } res[4];
+} window_result;
+
+static void window_tsx_cb(struct pjsip_regc_tsx_cb_param *param)
+{
+    pjsip_regc *regc = param->cbparam.regc;
+    pjsip_tx_data *tdata;
+    pj_status_t status;
+
+    if (window_result.created)
+        return;
+    if (window_result.kind == WINDOW_REG_AFTER_423)
+        status = pjsip_regc_register(regc, PJ_TRUE, &tdata);
+    else
+        status = pjsip_regc_unregister(regc, &tdata);
+    if (status != PJ_SUCCESS)
+        return;
+
+    window_result.created = PJ_TRUE;
+    registrar.cfg.status_code = 200;
+    if (window_result.kind == WINDOW_UNREG_CREATED)
+        window_result.unreg = tdata;
+    else
+        pjsip_regc_send(regc, tdata);
+}
+
+static void window_cb(struct pjsip_regc_cbparam *param)
+{
+    pjsip_tx_data *tdata = window_result.unreg;
+    pjsip_regc_info info;
+
+    if (window_result.cnt < PJ_ARRAY_SIZE(window_result.res) &&
+        pjsip_regc_get_info(param->regc, &info) == PJ_SUCCESS)
+    {
+        window_result.res[window_result.cnt].interval = info.interval;
+        window_result.res[window_result.cnt].status = param->status;
+        window_result.res[window_result.cnt].code = param->code;
+        window_result.res[window_result.cnt].is_unreg = param->is_unreg;
+        window_result.res[window_result.cnt].expiration = param->expiration;
+    }
+    window_result.cnt++;
+    if (tdata) {
+        window_result.unreg = NULL;
+        pjsip_regc_send(param->regc, tdata);
+    }
+}
+
+static int window_test(const pj_str_t *registrar_uri, window_kind kind)
+{
+    static const char *title[] = {
+        "un-REGISTER sent while a 200",
+        "un-REGISTER created while a 200",
+        "REGISTER sent while a 423" };
+    /* A refresh left by the 200 would be sent after a second */
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      2,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_regc_info info;
+    pjsip_tx_data *tdata;
+    pj_bool_t reg = (kind == WINDOW_REG_AFTER_423);
+    pj_uint32_t interval;
+    unsigned i, responses;
+    int base = -980 - 5 * (int)kind;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  %s is handled", title[kind]));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    /* Differs from the Expires header, which a wrong result falls back to */
+    if (kind == WINDOW_UNREG_SENT)
+        registrar.cfg.expires_param = 3;
+    if (reg) {
+        registrar.cfg.status_code = PJSIP_SC_INTERVAL_TOO_BRIEF;
+        registrar.cfg.expires = 300;
+    }
+    pj_bzero(&window_result, sizeof(window_result));
+    window_result.kind = kind;
+    responses = registrar.response_cnt;
+
+    if (pjsip_regc_create(endpt, NULL, &window_cb, &regc) != PJ_SUCCESS)
+        return base;
+    if (pjsip_regc_set_reg_tsx_cb(regc, &window_tsx_cb) != PJ_SUCCESS ||
+        pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_get_info(regc, &info) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = base - 1;
+        goto on_return;
+    }
+    /* Only an earlier result handled before the newer request is sent
+     * updates the registration
+     */
+    interval = (kind == WINDOW_UNREG_CREATED)? 2 : info.interval;
+
+    for (i=0; window_result.cnt < 2 && i<100; ++i)
+        flush_events(100);
+    /* Past the refresh, if one was left */
+    flush_events(2500);
+    if (window_result.cnt < 2 ||
+        window_result.res[0].status != PJ_SUCCESS ||
+        window_result.res[0].code != (reg? 423 : 200) ||
+        window_result.res[0].is_unreg ||
+        window_result.res[0].interval != interval ||
+        (kind == WINDOW_UNREG_SENT && window_result.res[0].expiration != 3) ||
+        window_result.res[1].code != 200)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: the earlier result is reported "
+                             "as %d, status %d, expiration %u, interval %u",
+                             window_result.res[0].code,
+                             window_result.res[0].status,
+                             window_result.res[0].expiration,
+                             window_result.res[0].interval));
+        ret = base - 2;
+        goto on_return;
+    }
+
+    /* The newer request is handled as itself */
+    if (window_result.res[1].is_unreg == reg ||
+        window_result.res[1].expiration != (reg? 300u : 0u))
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: the newer request is reported as "
+                             "%s of %u s",
+                             window_result.res[1].is_unreg?
+                                "an unregistration" : "a registration",
+                             window_result.res[1].expiration));
+        ret = base - 3;
+        goto on_return;
+    }
+    if (window_result.cnt != 2 ||
+        registrar.response_cnt - responses != 2)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: %u results reported, %u requests "
+                             "answered", window_result.cnt,
+                             registrar.response_cnt - responses));
+        ret = base - 4;
+    }
+
+on_return:
+    registrar.cfg.status_code = 200;
+    if (window_result.unreg)
+        pjsip_tx_data_dec_ref(window_result.unreg);
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+static unsigned reserved_reports;
+static pj_bool_t reserved_is_unreg;
+
+static void reserved_cb(struct pjsip_regc_cbparam *param)
+{
+    reserved_reports++;
+    reserved_is_unreg = param->is_unreg;
+    client_cb(param);
+}
+
+/* A reserved request whose send fails before a transaction is created,
+ * here because a transaction already has its branch, reports the failure
+ * to the callback. One that is not reserved leaves it to its caller.
+ */
+static int reserved_send_fail_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      300,    {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    const pj_str_t branch = pj_str(PJSIP_RFC3261_BRANCH_ID "-regc-dup");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_transaction *tsx = NULL;
+    pjsip_tx_data *tdata = NULL;
+    pjsip_via_hdr *via;
+    pj_status_t status;
+    pj_int32_t cseq;
+    int i, ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  reserved request fails to be sent"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &reserved_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1000;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        send_and_wait(regc, &tdata) != PJ_SUCCESS ||
+        client_result.code != 200)
+    {
+        ret = -1001;
+        goto on_return;
+    }
+    cseq = client_result.cseq;
+
+    for (i=0; i<3; ++i) {
+        if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS) {
+            ret = -1002;
+            goto on_return;
+        }
+        via = pjsip_via_hdr_create(tdata->pool);
+        via->branch_param = branch;
+        pjsip_msg_insert_first_hdr(tdata->msg, (pjsip_hdr*)via);
+        if (i == 0) {
+            status = pjsip_tsx_create_uac(&registrar.mod, tdata, &tsx);
+            pjsip_tx_data_dec_ref(tdata);
+            tdata = NULL;
+            if (status != PJ_SUCCESS) {
+                tsx = NULL;
+                ret = -1003;
+                goto on_return;
+            }
+        } else if (i == 1) {
+            reserved_reports = 0;
+            status = pjsip_regc_send(regc, tdata);
+            tdata = NULL;
+            flush_events(200);
+            if (status == PJ_SUCCESS || reserved_reports != 0) {
+                PJ_LOG(3,(THIS_FILE, "    error: a request not reserved "
+                                     "is reported"));
+                ret = -1011;
+                goto on_return;
+            }
+        }
+    }
+    if (pjsip_regc_reserve(regc, tdata) != PJ_SUCCESS) {
+        ret = -1004;
+        goto on_return;
+    }
+
+    client_result.done = PJ_FALSE;
+    reserved_reports = 0;
+    if (pjsip_regc_send(regc, tdata) == PJ_SUCCESS) {
+        tdata = NULL;
+        ret = -1005;
+        goto on_return;
+    }
+    tdata = NULL;
+    flush_events(200);
+    if (reserved_reports != 1 || !client_result.error ||
+        client_result.code != PJSIP_SC_TSX_TRANSPORT_ERROR ||
+        client_result.cseq != cseq + 2 ||
+        !pjsip_regc_is_latest(regc, client_result.cseq))
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: the failure is not reported with "
+                             "the CSeq of the request"));
+        ret = -1006;
+        goto on_return;
+    }
+
+    /* One that fails inside its transaction is reported once, by it */
+    if (reserve_new(regc, &tdata) != PJ_SUCCESS) {
+        ret = -1007;
+        goto on_return;
+    }
+    reserved_reports = 0;
+    send_mod.count = 0;
+    send_mod.count_before_reject = 0;
+    status = pjsip_regc_send(regc, tdata);
+    tdata = NULL;
+    send_mod.count_before_reject = 0xFFFF;
+    flush_events(200);
+    if (status == PJ_SUCCESS || reserved_reports != 1) {
+        PJ_LOG(3,(THIS_FILE, "    error: %u reports of a failure inside "
+                             "the transaction", reserved_reports));
+        ret = -1008;
+        goto on_return;
+    }
+
+    /* An un-REGISTER is reported as one */
+    if (pjsip_regc_unregister(regc, &tdata) != PJ_SUCCESS) {
+        ret = -1009;
+        goto on_return;
+    }
+    via = pjsip_via_hdr_create(tdata->pool);
+    via->branch_param = branch;
+    pjsip_msg_insert_first_hdr(tdata->msg, (pjsip_hdr*)via);
+    if (pjsip_regc_reserve(regc, tdata) != PJ_SUCCESS) {
+        ret = -1009;
+        goto on_return;
+    }
+    reserved_reports = 0;
+    status = pjsip_regc_send(regc, tdata);
+    tdata = NULL;
+    flush_events(200);
+    if (status == PJ_SUCCESS || reserved_reports != 1 || !reserved_is_unreg) {
+        PJ_LOG(3,(THIS_FILE, "    error: a failed un-REGISTER is not "
+                             "reported as one"));
+        ret = -1010;
+    }
+
+on_return:
+    send_mod.count_before_reject = 0xFFFF;
+    if (tdata)
+        pjsip_tx_data_dec_ref(tdata);
+    if (tsx)
+        pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
 
 
 /************************************************************************/
@@ -761,6 +1768,248 @@ enum
     ON      = 2,
     ON_OFF  = 3,
 };
+
+/* A registrar that keeps answering 423 must not make the client retry
+ * without end, whether it raises Min-Expires each time or sends one that
+ * matches PJSIP_EXPIRES_NOT_SPECIFIED.
+ */
+static int too_brief_loop_test(const pj_str_t *registrar_uri,
+                               pj_uint32_t min_expires, pj_bool_t inc,
+                               unsigned exp_responses)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  423,  PJ_FALSE, NONE,    0,      0,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i, n, responses;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  repeated 423 with Min-Expires %u%s",
+              min_expires, (inc? " and up" : "")));
+
+    server_cfg.min_expires = min_expires;
+    server_cfg.min_expires_inc = inc;
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1020;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS)
+    {
+        ret = -1021;
+        goto on_return;
+    }
+
+    /* The second round checks that the count starts again */
+    for (n=0; n<2 && ret==0; ++n) {
+        pj_bzero(&client_result, sizeof(client_result));
+        responses = registrar.response_cnt;
+
+        if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+            pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+        {
+            ret = -1021;
+            break;
+        }
+
+        for (i=0; i<50 && !client_result.done; ++i)
+            flush_events(100);
+
+        responses = registrar.response_cnt - responses;
+        if (!client_result.done || client_result.error ||
+            client_result.code != PJSIP_SC_INTERVAL_TOO_BRIEF ||
+            responses != exp_responses)
+        {
+            PJ_LOG(3,(THIS_FILE, "    error: round %u %s, code %d after "
+                      "%u responses", n,
+                      (client_result.done? "done" : "not done"),
+                      client_result.code, responses));
+            ret = -1022;
+        }
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* The count of 423 retries starts again after three of them end in a 2xx,
+ * for the refresh, or in an authentication failure, for the next request.
+ */
+static struct
+{
+    pj_bool_t   auth_fail;
+    unsigned    cnt;
+} after_423;
+
+static void after_423_tsx_cb(struct pjsip_regc_tsx_cb_param *param)
+{
+    if (param->cbparam.code == PJSIP_SC_INTERVAL_TOO_BRIEF) {
+        if (++after_423.cnt == 3) {
+            if (after_423.auth_fail) {
+                registrar.cfg.authenticate = PJ_TRUE;
+            } else {
+                registrar.cfg.status_code = 200;
+                registrar.cfg.expires = 2;
+            }
+        }
+    } else if (param->cbparam.code/100 == 2) {
+        registrar.cfg.status_code = PJSIP_SC_INTERVAL_TOO_BRIEF;
+        registrar.cfg.expires = 0;
+    }
+}
+
+static int too_brief_after_test(const pj_str_t *registrar_uri,
+                                pj_bool_t auth_fail)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  423,  PJ_FALSE, NONE,    0,      0,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i, responses;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  repeated 423 after 423 retries end in %s",
+              (auth_fail? "an authentication failure" : "a 2xx")));
+
+    server_cfg.min_expires = 301;
+    server_cfg.min_expires_inc = PJ_TRUE;
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+    pj_bzero(&after_423, sizeof(after_423));
+    after_423.auth_fail = auth_fail;
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1030;
+    }
+    if (pjsip_regc_set_reg_tsx_cb(regc, &after_423_tsx_cb) != PJ_SUCCESS ||
+        pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1031;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (!client_result.done || client_result.code != (auth_fail? 401 : 200)) {
+        PJ_LOG(3,(THIS_FILE, "    error: registration %s, code %d",
+                  (client_result.done? "done" : "not done"),
+                  client_result.code));
+        ret = -1032;
+        goto on_return;
+    }
+
+    pj_bzero(&client_result, sizeof(client_result));
+    responses = registrar.response_cnt;
+    if (auth_fail) {
+        registrar.cfg.authenticate = PJ_FALSE;
+        if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+            pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+        {
+            ret = -1033;
+            goto on_return;
+        }
+    }
+    /* Otherwise the refresh is sent about a second later */
+    for (i=0; i<100 && !client_result.done; ++i)
+        flush_events(100);
+
+    responses = registrar.response_cnt - responses;
+    if (!client_result.done || client_result.error ||
+        client_result.code != PJSIP_SC_INTERVAL_TOO_BRIEF || responses != 4)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: %s, code %d after %u responses",
+                  (client_result.done? "done" : "not done"),
+                  client_result.code, responses));
+        ret = -1034;
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* The Expires header is kept when the expiration is set to the one the
+ * registrar has granted.
+ */
+static int same_expires_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, NONE,    0,      600,    {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  update to the granted expiration"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1025;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        60) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_FALSE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1026;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (!client_result.done || client_result.code != 200 ||
+        client_result.expiration != 600)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: registration not granted 600 s"));
+        ret = -1027;
+        goto on_return;
+    }
+
+    pj_bzero(&client_result, sizeof(client_result));
+    if (pjsip_regc_update_expires(regc, 600) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_FALSE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1028;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (registrar.last_expires != 600) {
+        PJ_LOG(3,(THIS_FILE, "    error: REGISTER sent with Expires %u",
+                  registrar.last_expires));
+        ret = -1029;
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
 
 int regc_test(void)
 {
@@ -1021,11 +2270,55 @@ int regc_test(void)
             /* error    code    have_reg    expiration  contact_cnt auth?*/
             { PJ_FALSE, 200,    PJ_TRUE,    600,        0,          PJ_FALSE}
         },
+
+        /* a broken registrar returns a wildcard Contact, which is only
+         * valid in a request. It carries no URI, so it must be ignored
+         * rather than dereferenced. The expiration is taken from the
+         * Expires header.
+         */
+        {
+            ON_OFF,                         /* check_contact    */
+            ON_OFF,                         /* add_xuid_param   */
+            "wildcard Contact in response", /* title            */
+            NULL,                           /* alt_registrar    */
+            1,                              /* contact cnt      */
+            { "<sip:user@127.0.0.1:5060>" },/* contacts[]       */
+            600,                            /* expires          */
+
+            /* registrar config: */
+            /* respond  code    auth      contact   exp_prm expires more_contacts */
+            { PJ_TRUE,  200,    PJ_FALSE, NONE,     0,      65,     {"*", 0}},
+
+            /* client expected results: */
+            /* error    code    have_reg    expiration  contact_cnt auth?*/
+            { PJ_FALSE, 200,    PJ_TRUE,    65,         0,          PJ_FALSE}
+        },
+
+        /* as above, but the wildcard Contact accompanies our own binding.
+         * Our binding must still be found and the wildcard ignored.
+         */
+        {
+            ON_OFF,                         /* check_contact    */
+            ON_OFF,                         /* add_xuid_param   */
+            " as above with our binding",   /* title            */
+            NULL,                           /* alt_registrar    */
+            1,                              /* contact cnt      */
+            { "<sip:user@127.0.0.1:5060>" },/* contacts[]       */
+            600,                            /* expires          */
+
+            /* registrar config: */
+            /* respond  code    auth      contact   exp_prm expires more_contacts */
+            { PJ_TRUE,  200,    PJ_FALSE, EXACT,    75,     65,     {"*", 0}},
+
+            /* client expected results: */
+            /* error    code    have_reg    expiration  contact_cnt auth?*/
+            { PJ_FALSE, 200,    PJ_TRUE,    75,         1,          PJ_FALSE}
+        },
     };
 
     unsigned i;
     pj_sockaddr_in addr;
-    pjsip_transport *udp = NULL;
+    pjsip_transport *udp = NULL, *udp2 = NULL, *sender;
     pj_uint16_t port; 
     char registrar_uri_buf[80];
     pj_str_t registrar_uri;
@@ -1033,22 +2326,38 @@ int regc_test(void)
 
     pj_sockaddr_in_init(&addr, 0, 0);
 
-    /* Acquire existing transport, if any */
+    /* Acquire existing transport, if any, else start one; it is released
+     * at the end either way
+     */
     rc = pjsip_endpt_acquire_transport(endpt, PJSIP_TRANSPORT_UDP, &addr, sizeof(addr), NULL, &udp);
-    if (rc == PJ_SUCCESS) {
-        port = pj_sockaddr_get_port(&udp->local_addr);
-        pjsip_transport_dec_ref(udp);
-        udp = NULL;
-    } else {
+    if (rc != PJ_SUCCESS) {
         rc = pjsip_udp_transport_start(endpt, NULL, NULL, 1, &udp);
         if (rc != PJ_SUCCESS) {
             app_perror("   error creating UDP transport", rc);
             rc = -2;
             goto on_return;
         }
-
-        port = pj_sockaddr_get_port(&udp->local_addr);
     }
+
+    /* The registrar is the UDP transport the manager does not send from:
+     * a datagram whose source and destination endpoints are the same does
+     * not arrive on every platform (Zephyr drops it)
+     */
+    rc = pjsip_udp_transport_start(endpt, NULL, NULL, 1, &udp2);
+    if (rc != PJ_SUCCESS) {
+        app_perror("   error creating UDP transport", rc);
+        rc = -2;
+        goto on_return;
+    }
+    rc = pjsip_endpt_acquire_transport(endpt, PJSIP_TRANSPORT_UDP, &addr, sizeof(addr), NULL, &sender);
+    if (rc != PJ_SUCCESS) {
+        app_perror("   error acquiring UDP transport", rc);
+        rc = -2;
+        goto on_return;
+    }
+    port = pj_sockaddr_get_port(sender == udp2 ? &udp->local_addr :
+                                                 &udp2->local_addr);
+    pjsip_transport_dec_ref(sender);
 
     /* Register registrar module */
     rc = pjsip_endpt_register_module(endpt, &registrar.mod);
@@ -1168,12 +2477,73 @@ int regc_test(void)
     if (rc != 0)
         goto on_return;
 
+    rc = reserve_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    rc = refresh_after_destroy_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    rc = send_after_destroy_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    rc = destroy_if_latest_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    rc = retry_send_error_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    rc = window_test(&registrar_uri, WINDOW_UNREG_SENT);
+    if (rc != 0)
+        goto on_return;
+
+    rc = window_test(&registrar_uri, WINDOW_UNREG_CREATED);
+    if (rc != 0)
+        goto on_return;
+
+    rc = window_test(&registrar_uri, WINDOW_REG_AFTER_423);
+    if (rc != 0)
+        goto on_return;
+
+    rc = reserved_send_fail_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    /* Answered at once, the out of range value is not retried */
+    rc = too_brief_loop_test(&registrar_uri, 0xFFFFFFFFUL, PJ_FALSE, 1);
+    if (rc != 0)
+        goto on_return;
+
+    /* The request and three retries */
+    rc = too_brief_loop_test(&registrar_uri, 301, PJ_TRUE, 4);
+    if (rc != 0)
+        goto on_return;
+
+    rc = too_brief_after_test(&registrar_uri, PJ_FALSE);
+    if (rc != 0)
+        goto on_return;
+
+    rc = too_brief_after_test(&registrar_uri, PJ_TRUE);
+    if (rc != 0)
+        goto on_return;
+
+    rc = same_expires_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
 on_return:
     if (registrar.mod.id != -1) {
         pjsip_endpt_unregister_module(endpt, &registrar.mod);
     }
     if (send_mod.mod.id != -1) {
         pjsip_endpt_unregister_module(endpt, &send_mod.mod);
+    }
+    if (udp2) {
+        pjsip_transport_dec_ref(udp2);
     }
     if (udp) {
         pjsip_transport_dec_ref(udp);

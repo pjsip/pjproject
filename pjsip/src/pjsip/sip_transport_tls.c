@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2009-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2009-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -1117,7 +1117,10 @@ static pj_status_t tls_create( struct tls_listener *listener,
     /* Use listener's published address, if any. */
     tls->base.has_addr_name = listener->factory.has_addr_name;
     if (listener->factory.has_addr_name) {
-        tls->base.local_name = listener->factory.addr_name;
+        /* Copy the host, the listener may be destroyed before us */
+        pj_strdup(pool, &tls->base.local_name.host,
+                  &listener->factory.addr_name.host);
+        tls->base.local_name.port = listener->factory.addr_name.port;
     } else {
         sockaddr_to_host_port(pool, &tls->base.local_name,
                               &tls->base.local_addr);
@@ -1644,7 +1647,7 @@ static pj_bool_t on_accept_complete2(pj_ssl_sock_t *ssock,
             if (new_ssock &&
                 pj_ssl_sock_get_info(new_ssock, &ssi) == PJ_SUCCESS)
             {
-                param.last_native_err = ssi.last_native_err;
+                param.last_native_err = (pj_status_t)ssi.last_native_err;
             }
 
             (*listener->tls_setting.on_accept_fail_cb) (&param);
@@ -1839,8 +1842,8 @@ static pj_bool_t on_data_sent(pj_ssl_sock_t *ssock,
     if (bytes_sent <= 0) {
         pj_status_t status;
 
-        PJ_LOG(5,(tls->base.obj_name, "TLS send() error, sent=%ld", 
-                  bytes_sent));
+        PJ_LOG(5,(tls->base.obj_name, "TLS send() error, sent=%ld",
+                  (long)bytes_sent));
 
         status = (bytes_sent == 0) ? PJ_RETURN_OS_ERROR(OSERR_ENOTCONN) :
                                      (pj_status_t)-bytes_sent;
@@ -1981,8 +1984,8 @@ static pj_status_t tls_send_msg(pjsip_transport *transport,
             /* Shutdown transport on closure/errors */
             if (size <= 0) {
 
-                PJ_LOG(5,(tls->base.obj_name, "TLS send() error, sent=%ld", 
-                          size));
+                PJ_LOG(5,(tls->base.obj_name, "TLS send() error, sent=%ld",
+                          (long)size));
 
                 if (status == PJ_SUCCESS) 
                     status = PJ_RETURN_OS_ERROR(OSERR_ENOTCONN);
@@ -2029,13 +2032,20 @@ static const char tls_crlf_ka_pong[] = { '\r', '\n' };
 /* Count the leading bytes of a received buffer that form CRLF keep-alive
  * "ping"(s), i.e. one or more consecutive ping patterns at the start of the
  * buffer. Returns 0 if the buffer does not begin with a ping.
+ *
+ * A trailing incomplete ping is not retained for reassembly with the next
+ * read. A bare CRLF is both the first half of a ping and the "pong" a peer
+ * sends in reply to a ping of ours, and the two cannot be told apart by
+ * content; retaining it lets two pongs coalesce into a ping nobody sent,
+ * which we would answer with a CRLF the peer never asked for. Incomplete
+ * pings are therefore left to the parser, which drops them as leading
+ * newlines (RFC 3261 Section 7.5), and go unanswered.
  */
-static pj_size_t tls_get_crlf_ka_len(const char *data, pj_size_t size,
-                                     pj_size_t *partial_len)
+static pj_size_t tls_get_crlf_ka_len(const char *data, pj_size_t size)
 {
     const char *ka = tls_crlf_ka_ping;
     const pj_size_t ka_sz = sizeof(tls_crlf_ka_ping);
-    pj_size_t matched = 0, tail;
+    pj_size_t matched = 0;
 
     while (size - matched >= ka_sz &&
            pj_memcmp(data + matched, ka, ka_sz) == 0)
@@ -2043,15 +2053,6 @@ static pj_size_t tls_get_crlf_ka_len(const char *data, pj_size_t size,
         matched += ka_sz;
     }
 
-    /* A ping may be fragmented across reads, leaving a 1..(ka_sz-1) byte
-     * prefix of the pattern at the end. Report it so the caller can retain
-     * and reassemble it with the next read, rather than handing it to the
-     * parser (whose leading-newline skip would drop it, leaving the ping
-     * unanswered).
-     */
-    tail = size - matched;
-    *partial_len = (tail >= 1 && tail < ka_sz &&
-                    pj_memcmp(data + matched, ka, tail) == 0) ? tail : 0;
     return matched;
 }
 #endif
@@ -2096,9 +2097,7 @@ static pj_bool_t on_data_read(pj_ssl_sock_t *ssock,
          * SIP parser (which would otherwise drop them as a malformed message).
          */
         {
-            pj_size_t partial_len;
-            pj_size_t ka_len = tls_get_crlf_ka_len((char*)data, size,
-                                                   &partial_len);
+            pj_size_t ka_len = tls_get_crlf_ka_len((char*)data, size);
 
             if (ka_len) {
                 pj_ssize_t pong_len = sizeof(tls_crlf_ka_pong);
@@ -2123,22 +2122,7 @@ static pj_bool_t on_data_read(pj_ssl_sock_t *ssock,
                                "Error sending CRLF keep-alive response",
                                send_st, &tls->remote_name);
                 }
-            }
 
-            /* A ping fragmented across reads leaves a trailing incomplete
-             * ping: keep those bytes so they reassemble with the next read
-             * (otherwise the parser's leading-newline skip would drop them
-             * and the ping would go unanswered).
-             */
-            if (partial_len) {
-                if (ka_len)
-                    pj_memmove(data, (char*)data + ka_len, partial_len);
-                *remainder = partial_len;
-                pj_pool_reset(rdata->tp_info.pool);
-                return PJ_TRUE;
-            }
-
-            if (ka_len) {
                 if (ka_len == size) {
                     /* Nothing but keep-alive(s) in this buffer. */
                     *remainder = 0;
@@ -2277,6 +2261,7 @@ static pj_bool_t on_connect_complete(pj_ssl_sock_t *ssock,
         pj_str_t *remote_name;
         pj_ssl_cert_info *serv_cert = ssl_info.remote_cert_info;
         pj_bool_t matched = PJ_FALSE;
+        pj_bool_t has_san = PJ_FALSE;
         unsigned i;
 
         /* Remote name may be hostname or IP address */
@@ -2288,12 +2273,13 @@ static pj_bool_t on_connect_complete(pj_ssl_sock_t *ssock,
         /* Start matching remote name with SubjectAltName fields of 
          * server certificate.
          */
-        for (i = 0; i < serv_cert->subj_alt_name.cnt && !matched; ++i) {
+        for (i = 0; i < serv_cert->subj_alt_name.cnt; ++i) {
             pj_str_t *cert_name = &serv_cert->subj_alt_name.entry[i].name;
 
             switch (serv_cert->subj_alt_name.entry[i].type) {
             case PJ_SSL_CERT_NAME_DNS:
             case PJ_SSL_CERT_NAME_IP:
+                has_san = PJ_TRUE;
                 matched = !pj_stricmp(remote_name, cert_name);
                 break;
             case PJ_SSL_CERT_NAME_URI:
@@ -2306,18 +2292,26 @@ static pj_bool_t on_connect_complete(pj_ssl_sock_t *ssock,
                     p = pj_strchr(cert_name, ':') + 1;
                     pj_strset(&host_part, p, cert_name->slen - 
                                              (p - cert_name->ptr));
+                    has_san = PJ_TRUE;
                     matched = !pj_stricmp(remote_name, &host_part);
                 }
                 break;
             default:
                 break;
             }
+
+            if (matched)
+                break;
         }
         
-        /* When still not matched or no SubjectAltName fields in server
-         * certificate, try with Common Name of Subject field.
+        /* Only when the certificate presents no identity in SubjectAltName,
+         * try with Common Name of Subject field. RFC 5922 (section 7.2) and
+         * RFC 6125 (section 6.4.4) forbid falling back to Common Name when
+         * SubjectAltName identities are present but none of them matches.
          */
-        if (!matched) {
+        if (!matched && !has_san && remote_name->slen &&
+            serv_cert->subject.cn.slen)
+        {
             matched = !pj_stricmp(remote_name, &serv_cert->subject.cn);
         }
 

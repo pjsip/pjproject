@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1137,9 +1137,19 @@ static void remove_check(pj_ice_sess *ice, pj_ice_sess_checklist *clist,
                      clist, &clist->checks[check_idx]),
           reason));
 
+    if (clist->checks[check_idx].tdata) {
+        pj_ice_sess_comp *comp;
+
+        comp = find_comp(ice, clist->checks[check_idx].lcand->comp_id);
+        pj_stun_session_cancel_req(comp->stun_sess,
+                                   clist->checks[check_idx].tdata,
+                                   PJ_FALSE, 0);
+    }
+
     pj_array_erase(clist->checks, sizeof(clist->checks[0]),
                    clist->count, check_idx);
     --clist->count;
+    pj_bzero(&clist->checks[clist->count], sizeof(clist->checks[0]));
 }
 
 /* Prune checklist, this must have been done after the checklist
@@ -1591,8 +1601,18 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
      * then mark ICE processing as failed.
      */
     if (!ice->is_trickling) {
+        pj_bool_t regular_nom = ice->is_nominating && !ice->opt.aggressive;
+
         for (i=0; i<ice->clist.count; ++i) {
             pj_ice_sess_check *c = &ice->clist.checks[i];
+
+            /* In regular nomination, only nominated pairs are scheduled */
+            if (regular_nom && c->state < PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS
+                && !(c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
+                     c->nominating))
+            {
+                continue;
+            }
             if (c->state < PJ_ICE_SESS_CHECK_STATE_SUCCEEDED) {
                 break;
             }
@@ -2060,6 +2080,8 @@ static pj_status_t add_rcand_and_update_checklist(
             chk->rcand = rcand;
             chk->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
             chk->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
+            chk->tdata = NULL;
+            chk->nominating = PJ_FALSE;
             chk->foundation_idx = get_check_foundation_idx(ice, lcand, rcand,
                                                            PJ_TRUE);
 
@@ -2383,6 +2405,13 @@ static pj_status_t perform_check(pj_ice_sess *ice,
          dump_check(ice->tmp.txt, sizeof(ice->tmp.txt), clist, check)));
     pj_log_push_indent();
 
+    if (check->tdata) {
+        pj_stun_session_cancel_req(comp->stun_sess, check->tdata,
+                                   PJ_FALSE, 0);
+        check->tdata = NULL;
+    }
+    check->nominating = PJ_FALSE;
+
     /* Create request */
     status = pj_stun_session_create_req(comp->stun_sess, 
                                         PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
@@ -2501,22 +2530,17 @@ static pj_status_t start_periodic_check(pj_timer_heap_t *th,
      *   if no pair is in Waiting.
      */
     if (ice->is_nominating && !ice->opt.aggressive) {
-        /* ICE is nominating in regular nomination, find any first valid pair,
-         * the pair should already be in Waiting state.
+        /* ICE is nominating in regular nomination, find any pair selected
+         * by start_nominated_check(), it should be in Waiting state.
          */
-        for (i=0; i<ice->comp_cnt && !check; ++i) {
-            unsigned j;
-            const pj_ice_sess_check *vc = ice->comp[i].valid_check;
-            for (j=0; j<ice->clist.count; ++j) {
-                pj_ice_sess_check *c = &ice->clist.checks[j];
-                if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
-                    c->lcand->transport_id == vc->lcand->transport_id &&
-                    c->rcand == vc->rcand)
-                {
-                    check = c;
-                    check_idx = j;
-                    break;
-                }
+        for (i=0; i<clist->count; ++i) {
+            pj_ice_sess_check *c = &clist->checks[i];
+            if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
+                c->nominating)
+            {
+                check = c;
+                check_idx = i;
+                break;
             }
         }
 
@@ -2608,13 +2632,20 @@ static void start_nominated_check(pj_ice_sess *ice)
         pj_assert(ice->comp[i].nominated_check == NULL);
         pj_assert(vc->err_code == PJ_SUCCESS);
 
+        /* Find the pair that produced the valid check. Host candidates
+         * may share a transport, so match the base address too.
+         */
         for (j=0; j<ice->clist.count; ++j) {
             pj_ice_sess_check *c = &ice->clist.checks[j];
-            if (c->lcand->transport_id == vc->lcand->transport_id &&
-                c->rcand == vc->rcand)
+            if (c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED &&
+                c->rcand == vc->rcand &&
+                c->lcand->transport_id == vc->lcand->transport_id &&
+                pj_sockaddr_cmp(&c->lcand->base_addr,
+                                &vc->lcand->base_addr) == 0)
             {
                 pj_assert(c->err_code == PJ_SUCCESS);
                 c->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
+                c->nominating = PJ_TRUE;
                 check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_WAITING, 
                                 PJ_SUCCESS);
                 break;
@@ -2839,7 +2870,6 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
     ice = msg_data->data.req.ice;
     clist = msg_data->data.req.clist;
     ckid = msg_data->data.req.ckid;
-    check = &clist->checks[ckid];
 
     pj_grp_lock_acquire(ice->grp_lock);
 
@@ -2849,6 +2879,24 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         return;
     }
 
+    /* Verify check (check ID may change as the list is re-sorted) */
+    if (ckid >= clist->count || tdata != clist->checks[ckid].tdata) {
+        for (i = 0; i < clist->count; ++i) {
+            if (clist->checks[i].tdata == tdata)
+                break;
+        }
+        if (i == clist->count) {
+            /* The check has been pruned or its request replaced */
+            pj_grp_lock_release(ice->grp_lock);
+            return;
+        }
+        ckid = i;
+    }
+    check = &clist->checks[ckid];
+
+    /* Mark STUN transaction as complete */
+    check->tdata = NULL;
+
     /* Check if ICE has been completed */
     if (ice->is_complete) {
         PJ_LOG(5, (ice->obj_name,
@@ -2857,31 +2905,6 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         pj_grp_lock_release(ice->grp_lock);
         return;
     }
-
-    /* Verify check (check ID may change as trickle ICE re-sort the list */
-    if (tdata != check->tdata) {
-        /* Okay, it was re-sorted, lookup using lcand & rcand */
-        for (i = 0; i < clist->count; ++i) {
-            if (clist->checks[i].lcand == msg_data->data.req.lcand &&
-                clist->checks[i].rcand == msg_data->data.req.rcand)
-            {
-                check = &clist->checks[i];
-                ckid = i;
-                break;
-            }
-        }
-        if (i == clist->count) {
-            /* The check may have been pruned (due to low prio) */
-            check->tdata = NULL;
-            pj_grp_lock_release(ice->grp_lock);
-            return;
-        }
-    }
-
-    /* Mark STUN transaction as complete */
-    // Find 'corner case ...'.
-    //pj_assert(tdata == check->tdata);
-    check->tdata = NULL;
 
     /* Init lcand to NULL. lcand will be found from the mapped address
      * found in the response.
@@ -3165,7 +3188,16 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
     }
 
     if (i==ice->valid_list.count) {
-        pj_assert(ice->valid_list.count < PJ_ICE_MAX_CHECKS);
+        if (ice->valid_list.count >= PJ_ICE_MAX_CHECKS) {
+            LOG4((ice->obj_name, "Check %s: valid list is full",
+                  dump_check(ice->tmp.txt, sizeof(ice->tmp.txt),
+                             &ice->clist, check)));
+            check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED,
+                            PJ_ETOOMANY);
+            on_check_complete(ice, check);
+            pj_grp_lock_release(ice->grp_lock);
+            return;
+        }
         new_check = &ice->valid_list.checks[ice->valid_list.count++];
         new_check->lcand = lcand;
         new_check->rcand = check->rcand;
@@ -3655,6 +3687,8 @@ static void handle_incoming_check(pj_ice_sess *ice,
         c->state = PJ_ICE_SESS_CHECK_STATE_WAITING;
         c->nominated = rcheck->use_candidate;
         c->err_code = PJ_SUCCESS;
+        c->tdata = NULL;
+        c->nominating = PJ_FALSE;
         ++ice->clist.count;
 
         LOG4((ice->obj_name, "New triggered check added: %d", check_id));
@@ -3741,6 +3775,8 @@ PJ_DEF(pj_status_t) pj_ice_sess_send_data(pj_ice_sess *ice,
     pj_ice_sess_cand *cand;
     pj_uint8_t transport_id;
     pj_sockaddr addr;
+    pj_grp_lock_t *grp_lock;
+    pj_ice_sess_cb cb;
 
     PJ_ASSERT_RETURN(ice && comp_id, PJ_EINVAL);
     
@@ -3777,18 +3813,21 @@ PJ_DEF(pj_status_t) pj_ice_sess_send_data(pj_ice_sess *ice,
 
     /* Release the mutex now to avoid deadlock (see ticket #1451),
      * but add ref first to avoid premature destruction in the cb.
+     * The session may be gone after the cb, use only local copies.
      */
-    pj_grp_lock_add_ref(ice->grp_lock);
-    pj_grp_lock_release(ice->grp_lock);
+    grp_lock = ice->grp_lock;
+    cb = ice->cb;
+    pj_grp_lock_add_ref(grp_lock);
+    pj_grp_lock_release(grp_lock);
 
     PJ_RACE_ME(5);
 
-    status = (*ice->cb.on_tx_pkt)(ice, comp_id, transport_id, 
-                                  data, data_len, 
-                                  &addr, 
-                                  pj_sockaddr_get_len(&addr));
+    status = (*cb.on_tx_pkt)(ice, comp_id, transport_id,
+                             data, data_len,
+                             &addr,
+                             pj_sockaddr_get_len(&addr));
 
-    pj_grp_lock_dec_ref(ice->grp_lock);
+    pj_grp_lock_dec_ref(grp_lock);
 
 on_return:
     return status;
@@ -3806,6 +3845,8 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
     pj_status_t status = PJ_SUCCESS;
     pj_ice_sess_comp *comp;
     pj_ice_msg_data *msg_data = NULL;
+    pj_grp_lock_t *grp_lock;
+    pj_ice_sess_cb cb;
     unsigned i;
 
     PJ_ASSERT_RETURN(ice, PJ_EINVAL);
@@ -3854,15 +3895,9 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
         }
         pj_grp_lock_release(ice->grp_lock);
     } else {
-        /* Not a STUN packet. Call application's callback instead, but release
-         * the mutex now or otherwise we may get deadlock.
-         * Add ref first to avoid race with session destruction.
+        /* Not a STUN packet. Check the source address while the session
+         * is still locked, then call application's callback.
          */
-        pj_grp_lock_add_ref(ice->grp_lock);
-        pj_grp_lock_release(ice->grp_lock);
-
-        PJ_RACE_ME(5);
-
         if (ice->opt.check_src_addr) {
             pj_bool_t check_addr = PJ_TRUE;
             pj_sockaddr *raddr = &comp->rcand_check_addr;
@@ -3887,7 +3922,7 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
 
                             pj_gettimeofday(&now);
                             PJ_TIME_VAL_SUB(now, ice->time_completed);
-                            duration = PJ_TIME_VAL_MSEC(now);
+                            duration = (pj_uint32_t)PJ_TIME_VAL_MSEC(now);
 
                             if (duration > PJ_ICE_SESS_SET_RADDR_DELAY) {
                                 char psrc_addr[PJ_INET6_ADDRSTRLEN] = {0};
@@ -3916,17 +3951,28 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
                          "or unchecked",
                          comp_id, paddr));
 
-                pj_grp_lock_dec_ref(ice->grp_lock);
+                pj_grp_lock_release(ice->grp_lock);
 
                 return PJ_SUCCESS;
             }
         } 
 
-        (*ice->cb.on_rx_data)(ice, comp_id, transport_id, pkt, pkt_size, 
-                              src_addr, src_addr_len);
+        /* Release the mutex now or otherwise we may get deadlock, but add
+         * ref first to avoid race with session destruction. The session
+         * may be gone after the cb, use only local copies.
+         */
+        grp_lock = ice->grp_lock;
+        cb = ice->cb;
+        pj_grp_lock_add_ref(grp_lock);
+        pj_grp_lock_release(grp_lock);
+
+        PJ_RACE_ME(5);
+
+        (*cb.on_rx_data)(ice, comp_id, transport_id, pkt, pkt_size,
+                         src_addr, src_addr_len);
         status = PJ_SUCCESS;
 
-        pj_grp_lock_dec_ref(ice->grp_lock);
+        pj_grp_lock_dec_ref(grp_lock);
     }
 
     return status;

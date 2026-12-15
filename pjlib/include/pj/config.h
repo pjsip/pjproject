@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -72,7 +72,17 @@
 /********************************************************************
  * Include target OS specific configuration.
  */
-#if defined(PJ_AUTOCONF)
+#if defined(__ZEPHYR__)
+    /*
+     * Zephyr RTOS. CMake always defines PJ_AUTOCONF, but its OS probes
+     * fail under Zephyr, hence a Zephyr specific OS compat layer, checked
+     * first.
+     */
+#   undef PJ_ZEPHYR
+#   define PJ_ZEPHYR        1
+#   include <pj/compat/os_zephyr.h>
+
+#elif defined(PJ_AUTOCONF)
     /*
      * Autoconf
      */
@@ -277,10 +287,24 @@
        defined(_M_ARM) || defined(_M_ARM64) || defined(__aarch64__)
 #   define PJ_HAS_PENTIUM       0
     /*
-     * ARM, bi-endian, so raise error if endianness is not configured
+     * ARM, bi-endian, so raise error if endianness is not configured.
+     * GCC and Clang do say which: __ARMEB__ for big endian, __ARMEL__ for
+     * little endian (and only __ARM_ARCH on the ARM64 big-endian ABI).
      */
 #   if !PJ_IS_LITTLE_ENDIAN && !PJ_IS_BIG_ENDIAN
-#       error Endianness must be declared for this processor
+#       if defined(__ARMEB__) || defined(__AARCH64EB__)
+#           undef PJ_IS_LITTLE_ENDIAN
+#           undef PJ_IS_BIG_ENDIAN
+#           define PJ_IS_LITTLE_ENDIAN  0
+#           define PJ_IS_BIG_ENDIAN     1
+#       elif defined(__ARMEL__) || defined(__AARCH64EL__)
+#           undef PJ_IS_LITTLE_ENDIAN
+#           undef PJ_IS_BIG_ENDIAN
+#           define PJ_IS_LITTLE_ENDIAN  1
+#           define PJ_IS_BIG_ENDIAN     0
+#       else
+#           error Endianness must be declared for this processor
+#       endif
 #   endif
 #   if defined (PJ_M_ARMV7) || defined(ARMV7)
 #       undef PJ_M_ARMV7
@@ -294,6 +318,11 @@
 #       undef PJ_M_ARM64
 #       define PJ_M_ARM64               1
 #       define PJ_M_NAME                "arm64"
+#   elif !defined(PJ_M_NAME)
+        /* Any other ARM the compiler targets, e.g. Cortex-M (ARMv7-M,
+         * ARMv8-M), when the build system has not named it.
+         */
+#       define PJ_M_NAME                "arm"
 #   endif 
 
 #elif defined (PJ_M_POWERPC) || defined(__powerpc) || defined(__powerpc__) || \
@@ -412,6 +441,16 @@
  */
 #ifndef PJ_HAS_FLOATING_POINT
 #  define PJ_HAS_FLOATING_POINT     1
+#endif
+
+/**
+ * Include the atomic queue API (see pj/atomic_queue.h). Its implementation
+ * is C++, so a build without a C++ compiler sets this to 0.
+ *
+ * Default: 1.
+ */
+#ifndef PJ_HAS_ATOMIC_QUEUE
+#  define PJ_HAS_ATOMIC_QUEUE       1
 #endif
 
 /**
@@ -651,6 +690,15 @@
 #  define PJ_GRP_LOCK_DEBUG     0
 #endif
 
+/**
+ * Initial size and increment of the pool each group lock creates for
+ * itself. The lock, its mutex, its reference counter and the handlers and
+ * locks added to it come out of it. Default: 512
+ */
+#ifndef PJ_GRP_LOCK_POOL_SIZE
+#  define PJ_GRP_LOCK_POOL_SIZE 512
+#endif
+
 
 /**
  * Numeric default stack size used by pjlib in legacy code paths and on
@@ -666,6 +714,26 @@
  */
 #ifndef PJ_THREAD_DEFAULT_STACK_SIZE
 #  define PJ_THREAD_DEFAULT_STACK_SIZE    8192
+#endif
+
+
+/**
+ * Keep pj_thread_local_set()/pj_thread_local_get() values in compiler
+ * thread-local storage (#PJ_THREAD_LOCAL, i.e. __thread) rather than in
+ * pthread keys. This applies to the POSIX implementation only (Windows
+ * uses TlsAlloc() and is unaffected).
+ *
+ * Use it on a platform where pthread keys are not available to every
+ * thread, such as Zephyr, which keeps key values only for threads
+ * created with pthread_create() and so rejects them from its main
+ * thread, where pj_init() is usually called. The platform must give
+ * every thread its own thread-local storage; on Zephyr that is
+ * CONFIG_THREAD_LOCAL_STORAGE, which os_core_unix.c checks.
+ *
+ * Default: 0 (pthread keys). os_zephyr.h sets it to 1.
+ */
+#ifndef PJ_THREAD_LOCAL_USE_COMPILER_TLS
+#  define PJ_THREAD_LOCAL_USE_COMPILER_TLS    0
 #endif
 
 
@@ -691,8 +759,30 @@
 
 
 /**
+ * Specify whether the POSIX sched_yield() is available, which is used by
+ * pj_thread_sleep(0) to relinquish the CPU. It is mandatory in POSIX.1-2008
+ * and present on every mainstream POSIX platform, but an embedded RTOS
+ * (e.g. Zephyr or FreeRTOS) may only provide a partial POSIX layer. Set
+ * this to 0 on such a target and usleep(0) will be used instead; note that
+ * usleep(0) is considerably more expensive, as it sleeps for a full timer
+ * slack period rather than merely yielding.
+ *
+ * Default: 1
+ */
+#ifndef PJ_HAS_SCHED_YIELD
+#  define PJ_HAS_SCHED_YIELD        1
+#endif
+
+/**
  * Support TCP in the library.
- * Disabling TCP will reduce the footprint slightly (about 6KB).
+ * Disabling TCP will reduce the footprint slightly (about 4KB). With TCP
+ * disabled:
+ *  - pj_sock_socket() returns PJ_ENOTSUP for AF_INET/AF_INET6 stream
+ *    sockets.
+ *  - pj_ioqueue_connect() and pj_activesock_start_connect() only support
+ *    immediate completion (e.g. for UDP), and never return PJ_EPENDING.
+ *  - PJ_HAS_SSL_SOCK must be disabled (e.g. with --disable-ssl), and the
+ *    UWP ioqueue backend is not supported.
  *
  * Default: 1
  */
@@ -708,6 +798,30 @@
  */
 #ifndef PJ_HAS_IPV6
 #  define PJ_HAS_IPV6               0
+#endif
+
+/**
+ * Specify whether gethostbyname() is available. It was removed from
+ * POSIX.1-2008 and some minimal socket layers provide only getaddrinfo().
+ * When this is 0, pj_gethostbyname() is implemented over getaddrinfo(),
+ * so PJ_SOCK_HAS_GETADDRINFO (auto-detected by configure) must be set.
+ *
+ * Default: 1
+ */
+#ifndef PJ_SOCK_HAS_GETHOSTBYNAME
+#  define PJ_SOCK_HAS_GETHOSTBYNAME 1
+#endif
+
+/**
+ * Specify whether inet_addr() is available. When this is 0 and inet_aton()
+ * is not available either (PJ_SOCK_HAS_INET_ATON is 0), pj_inet_aton()
+ * uses inet_pton(), so PJ_SOCK_HAS_INET_PTON must be set. Both of those
+ * are auto-detected by configure.
+ *
+ * Default: 1
+ */
+#ifndef PJ_SOCK_HAS_INET_ADDR
+#  define PJ_SOCK_HAS_INET_ADDR     1
 #endif
 
  /**
@@ -769,6 +883,20 @@
  */
 #ifndef PJ_IOQUEUE_IMP
 #   define PJ_IOQUEUE_IMP               PJ_IOQUEUE_IMP_SELECT
+#endif
+
+
+/* With PJ_HAS_TCP disabled the ioqueue only supports a connect() that
+ * completes immediately, which is all a datagram socket ever needs. The UWP
+ * backend however performs even a datagram connect() asynchronously, via
+ * DatagramSocket::ConnectAsync(), so it does need the asynchronous connect
+ * completion and therefore requires TCP to be enabled. Reject the
+ * combination here, where both macros are final regardless of whether they
+ * came from autoconf, CMake or config_site.h.
+ */
+#if defined(PJ_HAS_TCP) && PJ_HAS_TCP==0 && \
+    PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_UWP
+#   error PJ_IOQUEUE_IMP_UWP requires PJ_HAS_TCP
 #endif
 
 
@@ -1278,6 +1406,28 @@
 #   endif
 #endif
 
+/**
+ * Link with the OpenSSL or GnuTLS libraries via pragma comment on Visual
+ * Studio. Disable this when the application links them itself, e.g. when
+ * they are part of a combined library. System libraries are still linked.
+ *
+ * Default: 1
+ */
+#ifndef PJ_AUTO_LINK_SSL_LIBS
+#   define PJ_AUTO_LINK_SSL_LIBS            1
+#endif
+
+
+/* Secure socket is connection oriented, i.e. it is implemented on top of
+ * TCP, so it cannot be built when TCP support is disabled. Reject the
+ * combination here, where both macros are final regardless of whether they
+ * came from autoconf, CMake or config_site.h.
+ */
+#if defined(PJ_HAS_TCP) && PJ_HAS_TCP==0 && \
+    defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK!=0
+#   error PJ_HAS_SSL_SOCK requires PJ_HAS_TCP
+#endif
+
 
 /* The Apple Network framework backend delivers every asynchronous event
  * through ssl_network_event_poll(), whose only caller is the select()
@@ -1340,7 +1490,8 @@
 /**
  * Maximum number of TLS client sessions cached for resumption by the OpenSSL
  * backend when pj_ssl_sock_param.enable_session_reuse is set. Sessions are
- * cached per server name; the oldest entry is evicted when the cache is full.
+ * cached per server name and per CA list, certificate and verification
+ * settings; the oldest entry is evicted when the cache is full.
  *
  * Default: 64
  */
@@ -1357,6 +1508,18 @@
  */
 #ifndef PJ_SOCK_DISABLE_WSAECONNRESET
 #   define PJ_SOCK_DISABLE_WSAECONNRESET    1
+#endif
+
+
+/**
+ * Use fcntl(F_SETFL, O_NONBLOCK) instead of ioctl(FIONBIO) to put sockets
+ * registered to the ioqueue in non-blocking mode, for socket layers that
+ * have no FIONBIO.
+ *
+ * Default: 0
+ */
+#ifndef PJ_SOCK_NONBLOCK_USE_FCNTL
+#   define PJ_SOCK_NONBLOCK_USE_FCNTL       0
 #endif
 
 
@@ -1752,7 +1915,7 @@ PJ_BEGIN_DECL
 #define PJ_VERSION_NUM_MAJOR    2
 
 /** PJLIB version minor number. */
-#define PJ_VERSION_NUM_MINOR    17
+#define PJ_VERSION_NUM_MINOR    18
 
 /** PJLIB version revision number. */
 #define PJ_VERSION_NUM_REV      0

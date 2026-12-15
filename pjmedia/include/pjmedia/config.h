@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -146,36 +146,45 @@
  * 2.2. use pjmedia_conf_create2() with pjmedia_conf_param::worker_threads
  * initialized to a value > 0.
  *
- * Default is PJMEDIA_CONF_SERIAL_BRIDGE_BACKEND, 
- * however 
+ * Default is PJMEDIA_CONF_PARALLEL_BRIDGE_BACKEND,
+ * however
  * if PJMEDIA_CONF_USE_SWITCH_BOARD macro was defined, project system
  *   selects PJMEDIA_CONF_SWITCH_BOARD_BACKEND by default,
- * otherwise if PJMEDIA_CONF_THREADS macro was defined, project system 
- *   selects PJMEDIA_CONF_PARALLEL_BRIDGE_BACKEND by default.
+ * otherwise if threads are disabled (PJ_HAS_THREADS is 0), project system
+ *   selects PJMEDIA_CONF_SERIAL_BRIDGE_BACKEND by default.
  */
 #ifndef PJMEDIA_CONF_BACKEND
 #   if defined(PJMEDIA_CONF_USE_SWITCH_BOARD) && PJMEDIA_CONF_USE_SWITCH_BOARD!=0
 #       define PJMEDIA_CONF_BACKEND PJMEDIA_CONF_SWITCH_BOARD_BACKEND
-#   elif defined(PJMEDIA_CONF_THREADS)
+#   elif PJ_HAS_THREADS
 #       define PJMEDIA_CONF_BACKEND PJMEDIA_CONF_PARALLEL_BRIDGE_BACKEND
 #   else
 #       define PJMEDIA_CONF_BACKEND PJMEDIA_CONF_SERIAL_BRIDGE_BACKEND
-#   endif 
+#   endif
 #endif  //PJMEDIA_CONF_BACKEND
 
  /**
  * The default value for the total number of threads, including get_frame()
  * thread, that can be used by the conference bridge.
- * This value is used to determine if the conference bridge should be
- * implemented as a parallel bridge or not.
- * If this value is set to 1, the conference bridge will be implemented as a
- * serial bridge, otherwise it will be implemented as a parallel bridge.
+ * It is only used by the parallel bridge backend
+ * (PJMEDIA_CONF_PARALLEL_BRIDGE_BACKEND): if this value is set to 1, the
+ * bridge processes the ports sequentially in the get_frame() thread without
+ * worker threads, otherwise it processes them in parallel.
  * PJMEDIA_CONF_THREADS should not be less than 1.
  *
- * Default value: 1 - serial bridge
+ * Default value: 1 on iOS, Android, and when threads are disabled, as these
+ * usually handle few calls, 4 otherwise.
  */
 #ifndef PJMEDIA_CONF_THREADS
-#   define PJMEDIA_CONF_THREADS  1
+#   if defined(PJ_DARWINOS) && PJ_DARWINOS!=0
+#       include "TargetConditionals.h"
+#   endif
+#   if !PJ_HAS_THREADS || (defined(PJ_ANDROID) && PJ_ANDROID!=0) || \
+       (defined(PJ_DARWINOS) && PJ_DARWINOS!=0 && TARGET_OS_IPHONE)
+#       define PJMEDIA_CONF_THREADS  1
+#   else
+#       define PJMEDIA_CONF_THREADS  4
+#   endif
 #endif
 
 
@@ -232,6 +241,39 @@
 #   else
 #       define PJMEDIA_SND_DEFAULT_PLAY_LATENCY     140
 #   endif
+#endif
+
+/**
+ * Disable denormal (subnormal) floating-point numbers in the audio
+ * processing threads. Once the signal becomes digital silence, the state
+ * of recursive floating-point processing, such as echo cancellation,
+ * filters and codecs, decays into denormals, which are many times slower
+ * to process on most CPUs. This sets flush-to-zero, which only affects
+ * values far below any audible level:
+ *  - once in the clock thread of a sound port that uses
+ *    #PJMEDIA_SND_PORT_USE_SW_CLOCK and of a master port that is not
+ *    polled by the application (e.g: the null sound device),
+ *  - once in the worker threads of the parallel conference bridge,
+ *  - during each sound device callback of a sound port, restoring the
+ *    previous mode afterwards, as that thread may belong to the OS or
+ *    the audio library.
+ *
+ * Application callbacks invoked by pjmedia in these threads, such as
+ * media ports in the conference bridge, run in the same mode. Threads
+ * created by the application, e.g: one that calls
+ * #pjmedia_master_port_wait() or drives the conference bridge itself,
+ * are left alone.
+ *
+ * This is supported on x86 with SSE and on ARM with hardware floating
+ * point (GCC/Clang). On x86 it only affects SSE arithmetic, not the x87
+ * FPU, which GCC uses for scalar math in 32-bit builds unless
+ * -mfpmath=sse is given. The WebRTC AEC3 echo canceller always disables
+ * denormals while it runs, regardless of this setting.
+ *
+ * Default: 1
+ */
+#ifndef PJMEDIA_DISABLE_DENORMALS
+#   define PJMEDIA_DISABLE_DENORMALS        1
 #endif
 
 
@@ -526,6 +568,18 @@
  */
 #ifndef PJMEDIA_RTP_NAT_PROBATION_CNT   
 #  define PJMEDIA_RTP_NAT_PROBATION_CNT         10
+#endif
+
+
+/**
+ * Maximum number of packets an incoming RTP packet can be behind the
+ * highest sequence received to be treated as a late packet, rather than
+ * a sequence restart (RFC 3550 A.1).
+ *
+ * Default: 100
+ */
+#ifndef PJMEDIA_RTP_MAX_MISORDER
+#  define PJMEDIA_RTP_MAX_MISORDER              100
 #endif
 
 
@@ -1227,15 +1281,14 @@
  *
  * Raising this value below 2672 is free: vid_stream.c's video jitter
  * buffer byte size stays flat, since its slot count shrinks by the same
- * factor this macro grows. Above that, the reassembly capacity it derives
- * would drop below one max-size video frame, so vid_stream.c raises its
- * MIN_CHUNKS_PER_FRM floor to compensate once the shrunk capacity would no
- * longer hold a full frame, which pins the count and makes jitter buffer
- * memory scale with this macro from then on. This default (3000) sits
- * just above that free threshold, keeping the added cost to ~15% of a
- * video stream's jitter buffer instead of the 2x an unconstrained 4000
- * would cost. See vid_stream.c's MIN_CHUNKS_PER_FRM comment for the exact
- * capacity margin this leaves.
+ * factor this macro grows. Above that, vid_stream.c's MIN_CHUNKS_PER_FRM
+ * floor pins the slot count, which makes jitter buffer memory scale with
+ * this macro from then on. This default (3000) sits just above that free
+ * threshold, keeping the added cost to ~15% of a video stream's jitter
+ * buffer instead of the 2x an unconstrained 4000 would cost. The array
+ * that reassembles incoming video frames has at least one entry per
+ * jitter buffer slot, so its size never makes vid_stream.c drop packets
+ * of a frame.
  *
  * 3000 also matches pjnath's PJ_TURN_MAX_PKT_LEN default, so it stops
  * pjsua_media.c's ICE TURN transport buffer from being silently lowered
@@ -1500,6 +1553,12 @@
  * Specify the keep-alive interval of PJMEDIA_STREAM_ENABLE_KA
  * mechanism, in seconds.
  *
+ * Text streams also send keep-alives at this interval until the first text
+ * is sent, even when PJMEDIA_STREAM_ENABLE_KA is disabled; set this to 0 to
+ * turn that off. When PJMEDIA_STREAM_ENABLE_KA is enabled, the stream's
+ * use_ka and ka_cfg settings apply instead. In both cases they are skipped
+ * when ICE is active.
+ *
  * Default: 5 seconds
  */
 #ifndef PJMEDIA_STREAM_KA_INTERVAL
@@ -1634,6 +1693,17 @@
  */
 #ifndef PJMEDIA_HAS_LIBAVDEVICE
 #   define PJMEDIA_HAS_LIBAVDEVICE                      PJMEDIA_HAS_FFMPEG
+#endif
+
+/**
+ * Link with the FFMPEG libraries via pragma comment on Visual Studio.
+ * Disable this when the application links FFMPEG itself, e.g. when FFMPEG
+ * is part of a combined library.
+ *
+ * Default: 1
+ */
+#ifndef PJMEDIA_AUTO_LINK_FFMPEG_LIBS
+#   define PJMEDIA_AUTO_LINK_FFMPEG_LIBS                1
 #endif
 
 /**
@@ -1982,6 +2052,44 @@
 
 #undef PJMEDIA_VID_STREAM_CHECK_RTP_PT
 #define PJMEDIA_VID_STREAM_CHECK_RTP_PT      PJMEDIA_STREAM_CHECK_RTP_PT
+
+
+/**
+ * H.264 profile-level-id assumed when an H.264 fmtp, typically the
+ * remote's, has no profile-level-id parameter. This includes an fmtp that
+ * carries other parameters only (e.g. just packetization-mode or max-fs),
+ * and a local codec fmtp from which the application has removed
+ * profile-level-id.
+ *
+ * The value must be a string literal of exactly six hex digits, and its
+ * last two digits must be a level known to PJMEDIA (e.g. 0A, 1E, 1F).
+ * A wrong length is caught at compile time. An unknown level is not: it
+ * makes H.264 negotiation fail with PJMEDIA_SDP_EINFMTP for every fmtp
+ * that lacks profile-level-id, while peers that send one keep working.
+ *
+ * RFC 6184 defines the default as "42000A" (Baseline profile, Level 1.0),
+ * whose maximum frame size is QCIF (176x144). Some endpoints omit the
+ * parameter yet send larger frames (e.g. CIF or VGA). Those frames do not
+ * fit the negotiated level, and a decoder that sizes itself from that
+ * level (e.g. Android MediaCodec) may render no video although the RTP
+ * stream itself is healthy.
+ *
+ * Set this to e.g. "42E01E" (Constrained Baseline, Level 3.0, up to
+ * 720x576), the value that PJMEDIA's own H.264 codecs advertise, to
+ * interoperate with such endpoints. An explicit profile-level-id is always
+ * used as is.
+ *
+ * The value applies to both directions: the encoder also limits its frame
+ * size and rate to this level when sending to such a remote. With
+ * "42E01E", a remote that omits profile-level-id is sent up to Level 3.0
+ * instead of QCIF, which is too much for an endpoint that really only
+ * supports Level 1.0.
+ *
+ * Default: "42000A" (as specified by RFC 6184)
+ */
+#ifndef PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID
+#   define PJMEDIA_H264_DEFAULT_PROFILE_LEVEL_ID    "42000A"
+#endif
 
 
 /**

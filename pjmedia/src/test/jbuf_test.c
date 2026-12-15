@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <stdio.h>
+#include <limits.h>
 #include <ctype.h>
 #include <pj/pool.h>
 #include "test.h"
@@ -172,6 +173,184 @@ static pj_bool_t process_test_data(char data, pjmedia_jbuf *jb,
     return PJ_TRUE;
 }
 
+/* An empty jitter buffer must zero at most the caller's buffer size, not
+ * its own (possibly larger) frame size.
+ */
+static int jbuf_empty_get_size_test(void)
+{
+    enum { JB_FRAME_SIZE = 1764, BUF_SIZE = 100 };
+    pj_str_t jb_name = {"JBTEST", 6};
+    pj_pool_t *pool;
+    pjmedia_jbuf *jb;
+    char buf[JB_FRAME_SIZE];
+    pj_size_t size = BUF_SIZE;
+    char frm_type;
+    pj_status_t status;
+    unsigned i;
+
+    pool = pj_pool_create(mem, "JBPOOL", 4000, 4000, NULL);
+    status = pjmedia_jbuf_create(pool, &jb_name, JB_FRAME_SIZE, JB_PTIME,
+                                 JB_BUF_SIZE, &jb);
+    PJ_TEST_SUCCESS(status, NULL, { pj_pool_release(pool); return -1; });
+
+    /* No prefetch, so an empty get reaches the frame list */
+    pjmedia_jbuf_set_fixed(jb, 0);
+    pjmedia_jbuf_reset(jb);
+
+    pj_memset(buf, 0x5A, sizeof(buf));
+    pjmedia_jbuf_get_frame2(jb, buf, &size, &frm_type, NULL);
+
+    PJ_TEST_EQ(frm_type, PJMEDIA_JB_ZERO_EMPTY_FRAME, NULL,
+               { pj_pool_release(pool); return -2; });
+    for (i = 0; i < BUF_SIZE; ++i) {
+        PJ_TEST_EQ(buf[i], 0, "empty get did not zero the buffer",
+                   { pj_pool_release(pool); return -3; });
+    }
+    for (i = BUF_SIZE; i < sizeof(buf); ++i) {
+        PJ_TEST_EQ(buf[i], 0x5A, "empty get wrote past the buffer",
+                   { pj_pool_release(pool); return -4; });
+    }
+
+    pjmedia_jbuf_destroy(jb);
+    pj_pool_release(pool);
+    return 0;
+}
+
+
+static int jbuf_negative_seq_test(void)
+{
+    enum { JB_FRAME_SIZE = 100 };
+    pj_str_t jb_name = {"JBTEST", 6};
+    pj_pool_t *pool;
+    pjmedia_jbuf *jb;
+    char buf[JB_FRAME_SIZE];
+    pj_size_t size = sizeof(buf);
+    char frm_type;
+    pj_bool_t discarded;
+    pj_status_t status;
+
+    pool = pj_pool_create(mem, "JBPOOL", 4000, 4000, NULL);
+    status = pjmedia_jbuf_create(pool, &jb_name, JB_FRAME_SIZE, JB_PTIME,
+                                 JB_BUF_SIZE, &jb);
+    PJ_TEST_SUCCESS(status, NULL, { pj_pool_release(pool); return -1; });
+    pjmedia_jbuf_set_fixed(jb, 0);
+    pjmedia_jbuf_reset(jb);
+
+    /* Extreme sequence numbers must not overflow the index arithmetic */
+    pjmedia_jbuf_put_frame2(jb, buf, sizeof(buf), 0, INT_MAX - 100,
+                            &discarded);
+    PJ_TEST_EQ(discarded, PJ_FALSE, NULL,
+               { pj_pool_release(pool); return -2; });
+    pjmedia_jbuf_put_frame2(jb, buf, sizeof(buf), 0, INT_MIN, &discarded);
+    PJ_TEST_EQ(discarded, PJ_TRUE, "negative sequence number accepted",
+               { pj_pool_release(pool); return -3; });
+    pjmedia_jbuf_put_frame2(jb, buf, sizeof(buf), 0, INT_MAX, &discarded);
+    PJ_TEST_EQ(discarded, PJ_FALSE, NULL,
+               { pj_pool_release(pool); return -4; });
+
+    pjmedia_jbuf_get_frame2(jb, buf, &size, &frm_type, NULL);
+    PJ_TEST_EQ(frm_type, PJMEDIA_JB_NORMAL_FRAME, NULL,
+               { pj_pool_release(pool); return -5; });
+
+    /* A sequence restart leaves a negative origin, then a far jump */
+    pjmedia_jbuf_put_frame2(jb, buf, sizeof(buf), 0, 500000, &discarded);
+    PJ_TEST_EQ(discarded, PJ_FALSE, NULL,
+               { pj_pool_release(pool); return -6; });
+    pjmedia_jbuf_put_frame2(jb, buf, sizeof(buf), 0, 0, &discarded);
+    PJ_TEST_EQ(discarded, PJ_FALSE, NULL,
+               { pj_pool_release(pool); return -7; });
+    pjmedia_jbuf_put_frame2(jb, buf, sizeof(buf), 0, INT_MAX, &discarded);
+    PJ_TEST_EQ(discarded, PJ_FALSE, NULL,
+               { pj_pool_release(pool); return -8; });
+    size = sizeof(buf);
+    pjmedia_jbuf_get_frame2(jb, buf, &size, &frm_type, NULL);
+    PJ_TEST_EQ(frm_type, PJMEDIA_JB_NORMAL_FRAME, NULL,
+               { pj_pool_release(pool); return -9; });
+
+    pjmedia_jbuf_destroy(jb);
+    pj_pool_release(pool);
+    return 0;
+}
+
+
+/* Frames carry their own sequence number as content. After a progressive
+ * discard, the sequence number reported by a peek must still match the
+ * frame it returns.
+ */
+static int jbuf_peek_seq_test(void)
+{
+    enum { JB_FRAME_SIZE = 16, JB_MAX_COUNT = 20 };
+    pj_str_t jb_name = {"JBTEST", 6};
+    pj_pool_t *pool;
+    pjmedia_jbuf *jb;
+    char buf[JB_FRAME_SIZE];
+    unsigned skipped = 0;
+    unsigned tick;
+    int idx = 0;
+    int rc = 0;
+    pj_status_t status;
+
+    pool = pj_pool_create(mem, "JBPOOL", 4000, 4000, NULL);
+    status = pjmedia_jbuf_create(pool, &jb_name, JB_FRAME_SIZE, JB_PTIME,
+                                 JB_MAX_COUNT, &jb);
+    PJ_TEST_SUCCESS(status, NULL, { pj_pool_release(pool); return -1; });
+    pjmedia_jbuf_set_adaptive(jb, 2, 1, 4);
+    pjmedia_jbuf_set_discard(jb, PJMEDIA_JB_DISCARD_PROGRESSIVE);
+
+    for (tick = 0; tick < 400 && rc == 0; ++tick) {
+        int put_cnt = (tick < 60 && tick % 5 == 0) ? 2 : 1;
+        pj_size_t size = sizeof(buf);
+        char frm_type;
+        int first_off = -1;
+        int first_content = 0;
+        unsigned off;
+
+        /* Overfill the buffer at first, so progressive discard runs */
+        for (; put_cnt > 0; --put_cnt, ++idx) {
+            pj_bzero(buf, sizeof(buf));
+            pj_memcpy(buf, &idx, sizeof(idx));
+            pjmedia_jbuf_put_frame3(jb, buf, sizeof(buf), 0, idx,
+                                    (pj_uint32_t)(idx * 160), NULL);
+        }
+
+        for (off = 0; off < JB_MAX_COUNT; ++off) {
+            const void *frame = NULL;
+            pj_size_t frame_size = 0;
+            char peek_type;
+            int seq = -1;
+            int content;
+
+            pjmedia_jbuf_peek_frame(jb, off, &frame, &frame_size, &peek_type,
+                                    NULL, NULL, &seq);
+            if (peek_type == PJMEDIA_JB_ZERO_EMPTY_FRAME)
+                break;
+            if (peek_type != PJMEDIA_JB_NORMAL_FRAME)
+                continue;
+
+            pj_memcpy(&content, frame, sizeof(content));
+            if (first_off < 0) {
+                first_off = (int)off;
+                first_content = content;
+            } else if (content - first_content != (int)off - first_off) {
+                /* A discarded slot lies between the two frames */
+                ++skipped;
+            }
+            PJ_TEST_EQ(seq, content, "peek seq does not match the frame",
+                       { rc = -2; break; });
+        }
+
+        pjmedia_jbuf_get_frame3(jb, buf, &size, &frm_type, NULL, NULL, NULL);
+    }
+
+    if (rc == 0) {
+        PJ_TEST_GT(skipped, 0, "no peek crossed a discarded frame", rc = -3);
+    }
+
+    pjmedia_jbuf_destroy(jb);
+    pj_pool_release(pool);
+    return rc;
+}
+
 int jbuf_test(void)
 {
     FILE *input;
@@ -184,6 +363,18 @@ int jbuf_test(void)
         "pjmedia/build",
         "build"
     };
+
+    rc = jbuf_empty_get_size_test();
+    if (rc != 0)
+        return rc;
+
+    rc = jbuf_negative_seq_test();
+    if (rc != 0)
+        return rc;
+
+    rc = jbuf_peek_seq_test();
+    if (rc != 0)
+        return rc;
 
     /* Try to open test data file in the working directory */
     input = fopen(input_filename, "rt");

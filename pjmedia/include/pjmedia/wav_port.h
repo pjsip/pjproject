@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -263,6 +263,8 @@ enum pjmedia_file_writer_option
  * Create a media port to record streams to a WAV file. Note that the port
  * must be closed properly (with #pjmedia_port_destroy()) so that the WAV
  * header can be filled with correct values (such as the file length).
+ * Until then, or if the file is not seekable (such as a pipe), the
+ * length fields are 0xFFFFFFFF (unknown length).
  * WAV writer port supports for writing audio in uncompressed 16 bit PCM format
  * or compressed G.711 U-law/A-law format, this needs to be specified in 
  * \a flags param.

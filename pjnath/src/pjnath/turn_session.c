@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -23,6 +23,7 @@
 #include <pj/assert.h>
 #include <pj/errno.h>
 #include <pj/hash.h>
+#include <pj/list.h>
 #include <pj/lock.h>
 #include <pj/log.h>
 #include <pj/os.h>
@@ -104,6 +105,7 @@ struct perm_t
 
 struct conn_bind_t
 {
+    PJ_DECL_LIST_MEMBER(struct conn_bind_t);
     pj_uint32_t      id;                /* Connection ID.       */
     pj_sockaddr      peer_addr;         /* Peer address.        */
     unsigned         peer_addr_len;
@@ -125,6 +127,7 @@ struct pj_turn_session
     pj_turn_state_t      state;
     pj_status_t          last_status;
     pj_bool_t            pending_destroy;
+    pj_dns_srv_async_query *q;          /* Pending DNS resolution.  */
 
     pj_stun_session     *stun;
 
@@ -151,6 +154,8 @@ struct pj_turn_session
 
     pj_hash_table_t     *ch_table;
     pj_hash_table_t     *perm_table;
+
+    struct conn_bind_t   conn_bind_free;
 
     pj_uint32_t          send_ind_tsx_id[3];
     /* tx_pkt must be 16bit aligned */
@@ -287,6 +292,8 @@ PJ_DEF(pj_status_t) pj_turn_session_create( const pj_stun_config *cfg,
     /* Permission hash table */
     sess->perm_table = pj_hash_create(pool, PJ_TURN_PERM_HTABLE_SIZE);
 
+    pj_list_init(&sess->conn_bind_free);
+
     /* Session lock */
     if (grp_lock) {
         sess->grp_lock = grp_lock;
@@ -385,6 +392,7 @@ static void sess_shutdown(pj_turn_session *sess,
                           pj_status_t status)
 {
     pj_bool_t can_destroy = PJ_TRUE;
+    pj_bool_t dns_cancelled = PJ_FALSE;
 
     PJ_LOG(4,(sess->obj_name, "Request to shutdown in state %s, cause:%d",
               state_names[sess->state], status));
@@ -392,16 +400,29 @@ static void sess_shutdown(pj_turn_session *sess,
     if (sess->last_status == PJ_SUCCESS && status != PJ_SUCCESS)
         sess->last_status = status;
 
+    /* Stop the DNS resolution. Its callback may never be called, e.g. when
+     * the resolver is destroyed, unless a DNS answer or timeout is being
+     * processed.
+     */
+    if (sess->q) {
+        dns_cancelled = (pj_dns_srv_cancel_query(sess->q, PJ_FALSE) ==
+                         PJ_SUCCESS);
+        sess->q = NULL;
+    }
+
     switch (sess->state) {
     case PJ_TURN_STATE_NULL:
         break;
     case PJ_TURN_STATE_RESOLVING:
-        /* Wait for DNS callback invoked, it will call the this function
-         * again. If the callback happens to get pending_destroy==FALSE,
-         * the TURN allocation will call this function again.
+        /* Unless the DNS resolution is cancelled, wait for DNS callback
+         * invoked, it will call the this function again. If the callback
+         * happens to get pending_destroy==FALSE, the TURN allocation will
+         * call this function again.
          */
-        sess->pending_destroy = PJ_TRUE;
-        can_destroy = PJ_FALSE;
+        if (!dns_cancelled) {
+            sess->pending_destroy = PJ_TRUE;
+            can_destroy = PJ_FALSE;
+        }
         break;
     case PJ_TURN_STATE_RESOLVED:
         break;
@@ -442,6 +463,10 @@ static void sess_shutdown(pj_turn_session *sess,
                                           &delay, TIMER_DESTROY,
                                           sess->grp_lock);
     }
+
+    /* The reference of the DNS resolution, see dns_srv_resolver_cb() */
+    if (dns_cancelled)
+        pj_grp_lock_dec_ref(sess->grp_lock);
 }
 
 
@@ -479,10 +504,15 @@ PJ_DEF(pj_status_t) pj_turn_session_destroy( pj_turn_session *sess,
 {
     PJ_ASSERT_RETURN(sess, PJ_EINVAL);
 
+    pj_grp_lock_acquire(sess->grp_lock);
+
     if (last_err != PJ_SUCCESS && sess->last_status == PJ_SUCCESS)
         sess->last_status = last_err;
     set_state(sess, PJ_TURN_STATE_DEALLOCATED);
     sess_shutdown(sess, PJ_SUCCESS);
+
+    pj_grp_lock_release(sess->grp_lock);
+
     return PJ_SUCCESS;
 }
 
@@ -501,7 +531,7 @@ PJ_DEF(pj_status_t) pj_turn_session_get_info( pj_turn_session *sess,
 
     info->state = sess->state;
     info->conn_type = sess->conn_type;
-    info->lifetime = sess->expiry.sec - now.sec;
+    info->lifetime = (int)(sess->expiry.sec - now.sec);
     info->last_status = sess->last_status;
 
     if (sess->srv_addr)
@@ -649,7 +679,7 @@ PJ_DEF(pj_status_t) pj_turn_session_set_server( pj_turn_session *sess,
 
         status = pj_dns_srv_resolve(domain, &res_name, default_port, 
                                     sess->pool, resolver, opt, sess, 
-                                    &dns_srv_resolver_cb, NULL);
+                                    &dns_srv_resolver_cb, &sess->q);
         if (status != PJ_SUCCESS) {
             set_state(sess, PJ_TURN_STATE_NULL);
             pj_grp_lock_dec_ref(sess->grp_lock);
@@ -1038,8 +1068,6 @@ PJ_DEF(pj_status_t) pj_turn_session_sendto( pj_turn_session *sess,
 
         /* Peer is assigned a channel number, we can use ChannelData */
         pj_turn_channel_data *cd = (pj_turn_channel_data*)sess->tx_pkt;
-        
-        pj_assert(sizeof(*cd)==4);
 
         /* Calculate total length, including paddings */
         total_len = (pkt_len + sizeof(*cd) + 3) & (~3);
@@ -1205,7 +1233,12 @@ PJ_DEF(pj_status_t) pj_turn_session_connection_bind(
                               PJ_STUN_ATTR_CONNECTION_ID,
                               conn_id);
 
-    conn_bind = PJ_POOL_ZALLOC_T(tdata->pool, struct conn_bind_t);
+    if (!pj_list_empty(&sess->conn_bind_free)) {
+        conn_bind = sess->conn_bind_free.next;
+        pj_list_erase(conn_bind);
+    } else {
+        conn_bind = PJ_POOL_ZALLOC_T(sess->pool, struct conn_bind_t);
+    }
     conn_bind->id = conn_id;
     pj_sockaddr_cp(&conn_bind->peer_addr, peer_addr);
     conn_bind->peer_addr_len = addr_len;
@@ -1215,6 +1248,8 @@ PJ_DEF(pj_status_t) pj_turn_session_connection_bind(
      */
     status = pj_stun_session_send_msg(sess->stun, conn_bind, PJ_FALSE,
                                       PJ_FALSE, peer_addr, addr_len, tdata);
+    if (status != PJ_SUCCESS && status != PJ_EPENDING)
+        pj_list_push_back(&sess->conn_bind_free, conn_bind);
 
 on_return:
     pj_grp_lock_release(sess->grp_lock);
@@ -1229,6 +1264,7 @@ PJ_DEF(pj_status_t) pj_turn_session_connect(pj_turn_session *sess,
                                             unsigned addr_len)
 {
     pj_stun_tx_data *tdata;
+    struct conn_bind_t *conn;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(sess && peer_addr && addr_len, PJ_EINVAL);
@@ -1246,10 +1282,24 @@ PJ_DEF(pj_status_t) pj_turn_session_connect(pj_turn_session *sess,
                                            PJ_STUN_ATTR_XOR_PEER_ADDR,
                                            PJ_TRUE, peer_addr, addr_len);
     if (status != PJ_SUCCESS) goto on_return;
-    status = pj_stun_session_send_msg(sess->stun, (void *)peer_addr, PJ_FALSE,
+
+    /* The token outlives this call, so it must not refer to peer_addr */
+    if (!pj_list_empty(&sess->conn_bind_free)) {
+        conn = sess->conn_bind_free.next;
+        pj_list_erase(conn);
+    } else {
+        conn = PJ_POOL_ZALLOC_T(sess->pool, struct conn_bind_t);
+    }
+    conn->id = 0;
+    pj_sockaddr_cp(&conn->peer_addr, peer_addr);
+    conn->peer_addr_len = addr_len;
+
+    status = pj_stun_session_send_msg(sess->stun, conn, PJ_FALSE,
                                       PJ_FALSE, sess->srv_addr,
                                       pj_sockaddr_get_len(sess->srv_addr),
                                       tdata);
+    if (status != PJ_SUCCESS && status != PJ_EPENDING)
+        pj_list_push_back(&sess->conn_bind_free, conn);
 
 on_return:
     pj_grp_lock_release(sess->grp_lock);
@@ -1815,9 +1865,10 @@ static void stun_on_request_complete(pj_stun_session *stun,
                         (sess, status, conn_bind->id,
                         &conn_bind->peer_addr, conn_bind->peer_addr_len);
         }
+        pj_list_push_back(&sess->conn_bind_free, conn_bind);
     } else if (method == PJ_STUN_CONNECT_METHOD) {
         /* Handle Connct response */
-        struct pj_sockaddr_t *peer_addr = (struct pj_sockaddr_t*)token;
+        struct conn_bind_t *conn = (struct conn_bind_t*)token;
         pj_uint32_t conn_id = 0;
 
         if (status != PJ_SUCCESS ||
@@ -1856,8 +1907,9 @@ static void stun_on_request_complete(pj_stun_session *stun,
         if (sess->cb.on_connect_complete) {
             (*sess->cb.on_connect_complete)
                         (sess, status, conn_id,
-                        peer_addr, pj_sockaddr_get_len(peer_addr));
+                        &conn->peer_addr, conn->peer_addr_len);
         }
+        pj_list_push_back(&sess->conn_bind_free, conn);
     } else {
         PJ_LOG(4,(sess->obj_name, "Unexpected STUN %s response",
                   pj_stun_get_method_name(response->hdr.type)));
@@ -1972,12 +2024,24 @@ static void dns_srv_resolver_cb(void *user_data,
     pj_turn_session *sess = (pj_turn_session*) user_data;
     unsigned i, cnt, tot_cnt;
 
+    pj_grp_lock_acquire(sess->grp_lock);
+
+    sess->q = NULL;
+
+    /* The session was shut down while this answer was on its way */
+    if (sess->state != PJ_TURN_STATE_RESOLVING)
+        goto on_return;
+
     /* Check failure */
     if (status != PJ_SUCCESS || sess->pending_destroy) {
         set_state(sess, PJ_TURN_STATE_DESTROYING);
-        sess_shutdown(sess, status);
-        pj_grp_lock_dec_ref(sess->grp_lock);
-        return;
+        /* A pending_destroy is an application-requested shutdown, so report
+         * its success, not the PJ_ECANCELLED the cancelled SRV job reports.
+         * A DNS failure which raced the shutdown is still reported.
+         */
+        sess_shutdown(sess, (sess->pending_destroy &&
+                             status == PJ_ECANCELLED) ? PJ_SUCCESS : status);
+        goto on_return;
     }
 
     /* Calculate total number of server entries in the response */
@@ -2031,6 +2095,10 @@ static void dns_srv_resolver_cb(void *user_data,
             on_session_fail(sess, PJ_STUN_ALLOCATE_METHOD, status2, NULL);
     }
 
+on_return:
+    pj_grp_lock_release(sess->grp_lock);
+
+    /* The reference of the DNS resolution */
     pj_grp_lock_dec_ref(sess->grp_lock);
 }
 

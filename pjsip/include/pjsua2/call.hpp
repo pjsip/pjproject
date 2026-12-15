@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012-2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2012-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -221,6 +221,11 @@ struct SdpSession
     void   *pjSdpSession;
 
 public:
+    /**
+     * Default constructor
+     */
+    SdpSession() : pjSdpSession(nullptr) {}
+
     /**
      * Convert from pjsip
      */
@@ -834,6 +839,36 @@ struct OnCallSdpCreatedParam
 };
 
 /**
+ * This structure contains parameters for Call::onCallSendAck() callback.
+ */
+struct OnCallSendAckParam
+{
+    /**
+     * The 2xx response for INVITE that triggered the need to send an ACK
+     * request.
+     */
+    SipRxData rdata;
+
+    /**
+     * Output: application sets this to true if it has sent (or will send)
+     * the ACK itself, to suppress the automatic ACK sending. Default is false,
+     * i.e. the library sends the ACK after this callback returns.
+     */
+    bool suppressSendAck;
+
+    /**
+     * The CSeq of the 2xx response.
+     */
+    pj_int32_t cseq;
+
+    /**
+     * Default constructor
+     */
+    OnCallSendAckParam() : suppressSendAck(false), cseq(-1)
+    {}
+};
+
+/**
  * This structure contains parameters for Call::onStreamPreCreate()
  * callback.
  */
@@ -1153,6 +1188,15 @@ struct OnCallRxOfferParam
      * The new offer received.
      */
     SdpSession          offer;
+
+    /**
+     * SDP answer for application-managed calls only
+     * (PJSUA_CALL_MEDIA_APP_MANAGED). Set #SdpSession::wholeSdp to answer
+     * the offer synchronously. Leave empty for ordinary calls, which use
+     * pjsua's generated answer. On ordinary calls this field is ignored
+     * with a warning.
+     */
+    SdpSession          answer;
     
     /**
      * Status code to be returned for answering the offer. On input,
@@ -1174,7 +1218,9 @@ struct OnCallRxOfferParam
 struct OnCallRxReinviteParam
 {
     /**
-     * The new offer received.
+     * The new offer received. For a re-INVITE without SDP on an
+     * application-managed call or when UaConfig::notifyOfferlessReinvite
+     * is enabled, #SdpSession::wholeSdp is empty.
      */
     SdpSession          offer;
 
@@ -1191,8 +1237,11 @@ struct OnCallRxReinviteParam
     
     /**
      * Status code to be returned for answering the offer. On input,
-     * it contains status code PJSIP_SC_OK (200). Currently, valid values are only
-     * PJSIP_SC_OK (200) and PJSIP_SC_NOT_ACCEPTABLE_HERE (488).
+     * it contains status code PJSIP_SC_OK (200). For a re-INVITE containing
+     * SDP, valid values are PJSIP_SC_OK (200) and
+     * PJSIP_SC_NOT_ACCEPTABLE_HERE (488). For a synchronous offerless
+     * re-INVITE, 2xx is treated as 200, 300-699 rejects the request, and
+     * values outside 200-699 are changed to 500.
      */
     pjsip_status_code   statusCode;
     
@@ -1340,9 +1389,9 @@ struct OnCreateMediaTransportSrtpParam
  */
 
 /**
- * This structure contains parameters for Call::answer(), Call::hangup(),
- * Call::reinvite(), Call::update(), Call::xfer(), Call::xferReplaces(),
- * Call::setHold().
+ * This structure contains parameters for Call::makeCall(), Call::answer(),
+ * Call::hangup(), Call::reinvite(), Call::update(), Call::xfer(),
+ * Call::xferReplaces(), Call::setHold().
  */
 struct CallOpParam
 {
@@ -1374,7 +1423,17 @@ struct CallOpParam
     SipTxOption         txOption;
 
     /**
-     * SDP answer. Currently only used for Call::answer().
+     * Local SDP offer or answer to use verbatim instead of pjsua2's own
+     * generated SDP, bypassing the onCallSdpCreated() callback for this
+     * operation. Used by Call::makeCall() and Call::reinvite()/update() as
+     * the SDP offer, and by Call::answer() as the SDP answer or, for an
+     * application-managed call answering an offerless INVITE or re-INVITE,
+     * as the local SDP offer.
+     * Supplying an offer requires mediaAppManaged to be enabled for the
+     * account or call.
+     * For ordinary calls, leave empty to let pjsua2 generate the SDP as
+     * usual. Application-managed initial outgoing calls require an SDP
+     * offer unless PJSUA_CALL_NO_SDP_OFFER is set.
      */
     SdpSession          sdp;
     
@@ -1536,7 +1595,11 @@ public:
     Call(Account& acc, int call_id = PJSUA_INVALID_ID);
 
     /**
-     * Destructor.
+     * Destructor. If this object still owns its call, the call stops
+     * reporting to it and is hung up, later if the call is busy at the
+     * moment. A call it no longer owns, e.g. a new call that has taken its
+     * call ID, is left alone. Unless the library is being or has been
+     * destroyed, the media objects returned by getMedia() are freed.
      */
     virtual ~Call();
 
@@ -1586,7 +1649,10 @@ public:
      *
      * @param med_idx       Media index.
      *
-     * @return              The media or NULL if invalid or inactive.
+     * @return              The media or NULL if invalid or inactive. It is
+     *                      no longer valid after the media is updated,
+     *                      the call is disconnected, or the Call object
+     *                      is deleted.
      */
     Media *getMedia(unsigned med_idx) const;
 
@@ -1687,7 +1753,16 @@ public:
     pj_stun_nat_type getRemNatType() PJSUA2_THROW(Error);
 
     /**
-     * Make outgoing call to the specified URI.
+     * Make outgoing call to the specified URI. If the call is hung up, its
+     * account deleted or its IP address changed, or the library destroyed,
+     * while the media of the call waits for the STUN server, this fails with
+     * PJ_ECANCELLED. Before that, onCallState() may already have reported
+     * the call disconnected.
+     * Until the call has its INVITE session, i.e. while its media is being
+     * created, waiting for the STUN server or for the ICE candidates,
+     * Endpoint::hangupAllCalls() skips the call, and the call methods that
+     * need the session, e.g. sendRequest(), xfer() or sendInstantMessage(),
+     * fail with PJ_EINVALIDOP.
      *
      * @param dst_uri       URI to be put in the To header (normally is the same
      *                      as the target URI).
@@ -1703,13 +1778,20 @@ public:
      * Depending on the status code specified as parameter, this function may
      * send provisional response, establish the call, or terminate the call.
      * Notes about call setting:
-     *  - if call setting is changed in the subsequent call to this function,
-     *    only the first call setting supplied will applied. So normally
-     *    application will not supply call setting before getting confirmation
-     *    from the user.
+     *  - only the first call setting supplied with a 1xx or 2xx response is
+     *    applied; a call setting supplied in a later call to this function
+     *    is ignored. So normally the application should not supply a call
+     *    setting before getting confirmation from the user, since a call
+     *    setting sent with a 180 cannot be changed when the call is then
+     *    accepted with a 200.
+     *  - a call setting is supplied whenever prm.opt is not empty, e.g. with
+     *    CallOpParam(true). To answer with 180 without supplying one, use a
+     *    default-constructed CallOpParam.
      *  - if no call setting is supplied when SDP has to be sent, i.e: answer
      *    with status code 183 or 2xx, the default call setting will be used,
-     *    check CallSetting for its default values.
+     *    check CallSetting for its default values. If the incoming INVITE
+     *    has no SDP offer, the default call setting then becomes the applied
+     *    one, and a call setting supplied later is ignored.
      *
      * @param prm.opt       Optional call setting.
      * @param prm.statusCode   Status code, (>= PJSIP_SC_TRYING (100)).
@@ -1730,6 +1812,16 @@ public:
      * while answer() only works with incoming calls on EARLY
      * state.
      *
+     * If the call can't be locked because the media of the call,
+     * or of another call during an IP change, is being created and waits
+     * for the STUN server, the hangup is queued as soon as the wait is
+     * detected. This function returns once queued and onCallState()
+     * reports DISCONNECTED once the call can be hung up during event
+     * processing. A wait of the call itself ends for the hangup, apart from a
+     * running STUN query (up to two seconds) and the wait of an incoming
+     * call not answered yet; another call's wait goes on, up to the STUN
+     * timeout.
+     *
      * @param prm.statusCode
      *                      Optional status code to be sent when we're rejecting
      *                      incoming call. If the value is zero, "603/Decline"
@@ -1742,6 +1834,27 @@ public:
      */
     void hangup(const CallOpParam &prm) PJSUA2_THROW(Error);
     
+    /**
+     * Create and send an ACK request for the 2xx response, optionally with
+     * an SDP answer \a sdp attached to it. Application would normally call
+     * this from within onCallSendAck(), to manually take over the ACK
+     * transmission, e.g. to attach an SDP answer to the ACK for a late
+     * SDP offer received in the 2xx response.
+     * When called synchronously from onCallSendAck(), this method may only
+     * be used on the Call whose ACK triggered the callback; another Call
+     * fails with PJ_EINVALIDOP.
+     *
+     * @param cseq      CSeq of the 2xx response that triggered the need to
+     *                  send an ACK request; normally this is the CSeq of
+     *                  the \a rdata received in the onCallSendAck()
+     *                  callback.
+     * @param sdp       Optional SDP answer to be attached to the ACK
+     *                  request. If its wholeSdp is empty, no SDP body
+     *                  will be attached.
+     */
+    void sendAck(int cseq, const SdpSession &sdp = SdpSession())
+                PJSUA2_THROW(Error);
+
     /**
      * Put the specified call on hold. This will send re-INVITE with the
      * appropriate SDP to inform remote that the call is being put on hold.
@@ -2104,6 +2217,22 @@ public:
     { PJ_UNUSED_ARG(prm); }
 
     /**
+     * Notify application when the framework needs to send an ACK request
+     * after it receives an incoming 2xx response for INVITE (e.g. when the
+     * 2xx response carries a late SDP offer). The default implementation
+     * does nothing and lets the framework send the ACK. Application can
+     * set prm.suppressSendAck to true and then the application is responsible
+     * for sending the ACK.
+     *
+     * This callback is enabled only when
+     * UaConfig::enableCallSendAckCallback is set before Endpoint::libInit().
+     *
+     * @param prm       Callback parameter.
+     */
+    virtual void onCallSendAck(OnCallSendAckParam &prm)
+    { PJ_UNUSED_ARG(prm); }
+
+    /**
      * Notify application when an audio media session is about to be created
      * (as opposed to onStreamCreated(), which is called *after* the session
      * has been created). The application may change
@@ -2212,6 +2341,16 @@ public:
      * Notify application about incoming INVITE with Replaces header.
      * Application may reject the request by setting non-2xx code.
      *
+     * The library does not check whether the sender is authorized to
+     * replace the call (RFC 3891 Section 3), as a user agent normally
+     * does not authenticate incoming requests (that is usually done by
+     * the SIP server). Application that needs this check should implement
+     * it in this callback, e.g. based on the P-Asserted-Identity (RFC 3325)
+     * of a request received from a trusted SIP server, and reject the
+     * request when the check fails. By default, the replacement is
+     * accepted without this check. A request to replace a call that is
+     * being hung up is declined with 603 without calling this callback.
+     *
      * In this callback, application should create a new Call instance and
      * return the Call object via prm.newCall. In creating the new Call
      * instance, the account should use the same account as this call and
@@ -2265,9 +2404,9 @@ public:
      * (i.e. re-INVITE/UPDATE with SDP is received). Application can
      * decide to accept/reject the offer by setting the code (default
      * is PJSIP_SC_OK (200)). If the offer is accepted, application can update
-     * the call setting to be applied in the answer. When this callback is
-     * not implemented, the default behavior is to accept the offer using
-     * current call setting.
+     * the call setting and supply the SDP answer to be applied. When this
+     * callback is not implemented, the default behavior is to accept the
+     * offer using current call setting.
      *
      * @param prm       Callback parameter.
      */
@@ -2275,16 +2414,23 @@ public:
     { PJ_UNUSED_ARG(prm); }
     
     /**
-     * Notify application when call has received a re-INVITE offer from
-     * the peer. It allows more fine-grained control over the response to
-     * a re-INVITE. If application sets prm.isAsync to true, it can send
+     * Notify application when call has received a re-INVITE from the peer.
+     * It allows more fine-grained control over the response to a re-INVITE.
+     * If application sets prm.isAsync to true, it can send
      * the reply manually using the function #pj::Call::answer() and setting
      * the SDP answer. Otherwise, by default the re-INVITE will be
      * answered automatically after the callback returns.
      *
-     * Currently, this callback is only called for re-INVITE with
-     * SDP, but app should be prepared to handle the case of re-INVITE
-     * without SDP.
+     * For a re-INVITE without SDP, this callback is called with an empty
+     * prm.offer only for application-managed calls or when
+     * UaConfig::notifyOfferlessReinvite is enabled. Otherwise, ordinary
+     * calls handle the request automatically without invoking this callback.
+     * By default, the active local SDP is re-offered. Application may set
+     * prm.isAsync to true and later call #pj::Call::answer() with its own
+     * local SDP offer.
+     * On the asynchronous path, a successful final response requires an
+     * application-supplied offer; the active local SDP is not automatically
+     * re-offered.
      *
      * Remarks: If manually answering at a later timing, application may
      * need to monitor onCallTsxState() callback to check whether
@@ -2292,8 +2438,8 @@ public:
      * PJSIP_SC_REQUEST_TERMINATED (487) due to being cancelled.
      *
      * Note: onCallRxOffer() will still be called after this callback,
-     * but only if prm.isAsync is false and prm.statusCode is PJSIP_SC_OK
-     * (200).
+     * but only if the re-INVITE contains SDP, prm.isAsync is false and
+     * prm.statusCode is PJSIP_SC_OK (200).
      *
      * Answering manually also allows application to accept media that
      * the library does not manage (e.g. T.38 image/udptl), by answering
@@ -2465,6 +2611,12 @@ private:
     Token                userData;
     std::vector<Media *> medias;
     Call                *child;     /* New outgoing call in call transfer.  */
+    /* Values returned to pjsua from callbacks, kept valid after them. */
+    string               tmpReason;
+    CallSetting          tmpOpt;
+    SrtpCryptoVector     tmpCryptos;
+
+    void clearMedias();
 };
 
 /**
@@ -2474,4 +2626,3 @@ private:
 } // namespace pj
 
 #endif  /* __PJSUA2_CALL_HPP__ */
-

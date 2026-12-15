@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -135,8 +135,11 @@ PJ_DEF(pj_str_t) pjmedia_audiodev_strerror(pj_status_t statcode,
 #if PJ_NATIVE_STRING_IS_UNICODE
         mr = (*waveGetErrText)(native_err, wbuf, PJ_ARRAY_SIZE(wbuf));
         if (mr == MMSYSERR_NOERROR) {
-            int len = wcslen(wbuf);
-            pj_unicode_to_ansi(wbuf, len, buf, bufsize);
+            pj_unicode_conv_param prm;
+
+            pj_unicode_conv_param_default(&prm);
+            prm.on_overflow = PJ_UNICODE_CONV_TRUNCATE;
+            pj_unicode_to_ansi2(wbuf, -1, buf, bufsize, &prm, NULL);
         }
 #else
         mr = (*waveGetErrText)(native_err, buf, (UINT)bufsize);
