@@ -6,23 +6,29 @@
 # Usage: tests/style/check-tabs.sh   (from anywhere in the repository)
 #
 
-cd "$(git rev-parse --show-toplevel)" || exit 2
+top=$(git rev-parse --show-toplevel) || exit 2
+cd "$top" || exit 2
 
 tab=$(printf '\t')
 found=$(git grep -n -I -e "$tab" -- \
             '*.c' '*.h' '*.cpp' '*.hpp' '*.m' '*.java' '*.ac' \
             ':!third_party')
+status=$?
 
-if [ -z "$found" ]; then
+if [ $status -eq 1 ]; then
     echo "No tabs found."
     exit 0
+elif [ $status -ne 0 ]; then
+    echo "git grep failed with status $status." >&2
+    exit 2
 fi
 
-echo "$found" | while IFS=: read -r file line text; do
+printf '%s\n' "$found" | while IFS=: read -r file line text; do
     if [ -n "$GITHUB_ACTIONS" ]; then
-        echo "::error file=$file,line=$line::Tab character, indent with spaces"
+        printf '::error file=%s,line=%s::Tab character, indent with spaces\n' \
+               "$file" "$line"
     fi
-    echo "$file:$line: $text"
+    printf '%s:%s: %s\n' "$file" "$line" "$text"
 done
 
 echo
