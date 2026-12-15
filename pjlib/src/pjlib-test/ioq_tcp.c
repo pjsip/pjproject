@@ -111,11 +111,50 @@ static void on_ioqueue_accept(pj_ioqueue_key_t *key,
     }
 }
 
+/* Check that the connect callback doesn't hold the key's group lock, which
+ * deadlocks when another thread holds an upper layer lock and waits for it.
+ */
+#define CHECK_CONNECT_LOCK  (PJ_HAS_THREADS && PJ_IOQUEUE_CALLBACK_NO_LOCK)
+
+#if CHECK_CONNECT_LOCK
+static pj_pool_t            *connect_lock_pool;
+static pj_grp_lock_t        *connect_grp_lock;
+/* -1: not checked, 0: not held, 1: held */
+static int                   connect_lock_held;
+
+static int connect_trylock_thread(void *arg)
+{
+    pj_grp_lock_t *grp_lock = (pj_grp_lock_t*)arg;
+
+    if (pj_grp_lock_tryacquire(grp_lock) == PJ_SUCCESS) {
+        pj_grp_lock_release(grp_lock);
+        connect_lock_held = 0;
+    } else {
+        connect_lock_held = 1;
+    }
+    return 0;
+}
+#endif
+
 static void on_ioqueue_connect(pj_ioqueue_key_t *key, int status)
 {
     callback_connect_key = key;
     callback_connect_status = status;
     callback_call_count++;
+
+#if CHECK_CONNECT_LOCK
+    if (connect_grp_lock) {
+        pj_thread_t *thread;
+
+        if (pj_thread_create(connect_lock_pool, "connect_trylock",
+                             &connect_trylock_thread, connect_grp_lock,
+                             0, 0, &thread) == PJ_SUCCESS)
+        {
+            pj_thread_join(thread);
+            pj_thread_destroy(thread);
+        }
+    }
+#endif
 }
 
 static pj_ioqueue_callback test_cb = 
@@ -486,6 +525,7 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
     pj_pool_t *pool = NULL;
     pj_ioqueue_t *ioque = NULL;
     pj_ioqueue_key_t *ckey1 = NULL;
+    pj_grp_lock_t *grp_lock = NULL;
     int status = -1;
     int pending_op = 0;
     pj_str_t s;
@@ -499,6 +539,15 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
     if (!ioque) {
         status=-20; goto on_error;
     }
+
+#if CHECK_CONNECT_LOCK
+    rc = pj_grp_lock_create(pool, NULL, &grp_lock);
+    if (rc != PJ_SUCCESS) {
+        app_perror("...ERROR in pj_grp_lock_create()", rc);
+        status=-22; goto on_error;
+    }
+    pj_grp_lock_add_ref(grp_lock);
+#endif
 
     // Create client socket
     rc = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &csock1);
@@ -531,12 +580,18 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
     pj_sockaddr_in_init(&addr, pj_cstr(&s, "127.0.0.1"), port);
 
     // Register client socket.
-    rc = pj_ioqueue_register_sock(pool, ioque, csock1, NULL, 
-                                  &test_cb, &ckey1);
+    rc = pj_ioqueue_register_sock2(pool, ioque, csock1, grp_lock, NULL,
+                                   &test_cb, &ckey1);
     if (rc != PJ_SUCCESS) {
-        app_perror("...ERROR in pj_ioqueue_register_sock()", rc);
+        app_perror("...ERROR in pj_ioqueue_register_sock2()", rc);
         status=-23; goto on_error;
     }
+
+#if CHECK_CONNECT_LOCK
+    connect_lock_pool = pool;
+    connect_grp_lock = grp_lock;
+    connect_lock_held = -1;
+#endif
 
     // Client socket connect()
     status = pj_ioqueue_connect(ckey1, &addr, sizeof(addr));
@@ -572,6 +627,16 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
                     status = -50;
                     goto on_error;
                 }
+#if CHECK_CONNECT_LOCK
+                if (connect_lock_held != 0) {
+                    PJ_LOG(3,(THIS_FILE, "...error: connect callback %s",
+                              connect_lock_held == 1 ?
+                              "holds the key's group lock" :
+                              "lock check failed"));
+                    status = -51;
+                    goto on_error;
+                }
+#endif
             }
 
             if (status > pending_op) {
@@ -612,6 +677,10 @@ static int compliance_test_1(const pj_ioqueue_cfg *cfg)
     status = 0;
 
 on_error:
+#if CHECK_CONNECT_LOCK
+    connect_grp_lock = NULL;
+    connect_lock_pool = NULL;
+#endif
     if (ckey1 != NULL)
         pj_ioqueue_unregister(ckey1);
     else if (csock1 != PJ_INVALID_SOCKET)
@@ -621,6 +690,8 @@ on_error:
 
     if (ioque != NULL)
         pj_ioqueue_destroy(ioque);
+    if (grp_lock)
+        pj_grp_lock_dec_ref(grp_lock);
     pj_pool_release(pool);
     return status;
 }

@@ -985,11 +985,11 @@
 
 
 /**
- * This setting ensures that the read and write callbacks are invoked without
- * holding the key mutex, even when concurrency is disabled.
+ * This setting ensures that the read, write and connect callbacks are invoked
+ * without holding the key mutex, even when concurrency is disabled.
  *
  * Note: This may introduce a race condition between key unregistration
- * and the read/write callbacks. Therefore, the application must be prepared
+ * and these callbacks. Therefore, the application must be prepared
  * to handle these callbacks even after pj_ioqueue_unregister() has returned.
  *
  * Default: 1 (enabled).

@@ -932,6 +932,7 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
                                                    pj_ioqueue_key_t *h )
 {
     pj_bool_t has_lock;
+    pj_status_t status = -1;
     pj_status_t rc;
 
     /* Try lock the key. */
@@ -959,6 +960,21 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
 
     ioqueue_remove_from_set2(ioqueue, h, WRITEABLE_EVENT|EXCEPTION_EVENT);
 
+#if (defined(PJ_HAS_SO_ERROR) && PJ_HAS_SO_ERROR!=0)
+    /* Read the error before unlocking: unregistration closes the socket
+     * with the key locked.
+     */
+    {
+        int value;
+        int vallen = sizeof(value);
+        int gs_rc = pj_sock_getsockopt(h->fd, SOL_SOCKET, SO_ERROR,
+                                       &value, &vallen);
+        if (gs_rc == 0) {
+            status = PJ_RETURN_OS_ERROR(value);
+        }
+    }
+#endif
+
     /* Unlock; from this point we don't need to hold key's mutex
      * (unless concurrency is disabled, which in this case we should
      * hold the mutex while calling the callback) */
@@ -970,24 +986,19 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
         pj_ioqueue_unlock_key(h);
         PJ_RACE_ME(5);
     } else {
+#if PJ_IOQUEUE_CALLBACK_NO_LOCK
+        /* Do not hold mutex while invoking callback */
+        has_lock = PJ_FALSE;
+        pj_ioqueue_unlock_key(h);
+        PJ_RACE_ME(5);
+#else
         has_lock = PJ_TRUE;
+#endif
     }
 
     /* Call callback. */
-    if (h->cb.on_connect_complete && !IS_CLOSING(h)) {
-        pj_status_t status = -1;
-#if (defined(PJ_HAS_SO_ERROR) && PJ_HAS_SO_ERROR!=0)
-        int value;
-        int vallen = sizeof(value);
-        int gs_rc = pj_sock_getsockopt(h->fd, SOL_SOCKET, SO_ERROR, 
-                                       &value, &vallen);
-        if (gs_rc == 0) {
-            status = PJ_RETURN_OS_ERROR(value);
-        }
-#endif
-
+    if (h->cb.on_connect_complete && !IS_CLOSING(h))
         (*h->cb.on_connect_complete)(h, status);
-    }
 
     if (has_lock) {
         pj_ioqueue_unlock_key(h);
