@@ -92,6 +92,8 @@ struct registrar_cfg
     unsigned        expires;        /* non-zero to put in Expires header*/
 
     pj_str_t        more_contacts;  /* Additional Contact headers to put*/
+    pj_uint32_t     min_expires;    /* non-zero to put in Min-Expires   */
+    pj_bool_t       min_expires_inc;/* increment Min-Expires each time  */
 };
 
 static struct registrar
@@ -99,6 +101,7 @@ static struct registrar
     pjsip_module            mod;
     struct registrar_cfg    cfg;
     unsigned                response_cnt;
+    pj_uint32_t             last_expires;   /* Expires of last REGISTER */
 } registrar = 
 {
     {
@@ -128,6 +131,13 @@ static pj_bool_t regs_rx_request(pjsip_rx_data *rdata)
     if ((rdata->msg_info.msg->line.req.method.id != PJSIP_REGISTER_METHOD) ||
         !is_user_equal(rdata->msg_info.from, "regc-test"))
         return PJ_FALSE;
+
+    {
+        const pjsip_expires_hdr *hexp = (const pjsip_expires_hdr*)
+                                pjsip_msg_find_hdr(msg, PJSIP_H_EXPIRES, NULL);
+        registrar.last_expires = hexp? hexp->ivalue :
+                                       PJSIP_EXPIRES_NOT_SPECIFIED;
+    }
 
     if (!registrar.cfg.respond)
         return PJ_TRUE;
@@ -198,6 +208,16 @@ static pj_bool_t regs_rx_request(pjsip_rx_data *rdata)
             hexp = pjsip_expires_hdr_create(rdata->tp_info.pool, 
                                             registrar.cfg.expires);
             pj_list_push_back(&hdr_list, hexp);
+        }
+
+        if (registrar.cfg.min_expires) {
+            pjsip_min_expires_hdr *hme;
+
+            hme = pjsip_min_expires_hdr_create(rdata->tp_info.pool,
+                                               registrar.cfg.min_expires);
+            pj_list_push_back(&hdr_list, hme);
+            if (registrar.cfg.min_expires_inc)
+                registrar.cfg.min_expires++;
         }
 
         registrar.response_cnt++;
@@ -1749,6 +1769,248 @@ enum
     ON_OFF  = 3,
 };
 
+/* A registrar that keeps answering 423 must not make the client retry
+ * without end, whether it raises Min-Expires each time or sends one that
+ * matches PJSIP_EXPIRES_NOT_SPECIFIED.
+ */
+static int too_brief_loop_test(const pj_str_t *registrar_uri,
+                               pj_uint32_t min_expires, pj_bool_t inc,
+                               unsigned exp_responses)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  423,  PJ_FALSE, NONE,    0,      0,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i, n, responses;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  repeated 423 with Min-Expires %u%s",
+              min_expires, (inc? " and up" : "")));
+
+    server_cfg.min_expires = min_expires;
+    server_cfg.min_expires_inc = inc;
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1020;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS)
+    {
+        ret = -1021;
+        goto on_return;
+    }
+
+    /* The second round checks that the count starts again */
+    for (n=0; n<2 && ret==0; ++n) {
+        pj_bzero(&client_result, sizeof(client_result));
+        responses = registrar.response_cnt;
+
+        if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+            pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+        {
+            ret = -1021;
+            break;
+        }
+
+        for (i=0; i<50 && !client_result.done; ++i)
+            flush_events(100);
+
+        responses = registrar.response_cnt - responses;
+        if (!client_result.done || client_result.error ||
+            client_result.code != PJSIP_SC_INTERVAL_TOO_BRIEF ||
+            responses != exp_responses)
+        {
+            PJ_LOG(3,(THIS_FILE, "    error: round %u %s, code %d after "
+                      "%u responses", n,
+                      (client_result.done? "done" : "not done"),
+                      client_result.code, responses));
+            ret = -1022;
+        }
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* The count of 423 retries starts again after three of them end in a 2xx,
+ * for the refresh, or in an authentication failure, for the next request.
+ */
+static struct
+{
+    pj_bool_t   auth_fail;
+    unsigned    cnt;
+} after_423;
+
+static void after_423_tsx_cb(struct pjsip_regc_tsx_cb_param *param)
+{
+    if (param->cbparam.code == PJSIP_SC_INTERVAL_TOO_BRIEF) {
+        if (++after_423.cnt == 3) {
+            if (after_423.auth_fail) {
+                registrar.cfg.authenticate = PJ_TRUE;
+            } else {
+                registrar.cfg.status_code = 200;
+                registrar.cfg.expires = 2;
+            }
+        }
+    } else if (param->cbparam.code/100 == 2) {
+        registrar.cfg.status_code = PJSIP_SC_INTERVAL_TOO_BRIEF;
+        registrar.cfg.expires = 0;
+    }
+}
+
+static int too_brief_after_test(const pj_str_t *registrar_uri,
+                                pj_bool_t auth_fail)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  423,  PJ_FALSE, NONE,    0,      0,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i, responses;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  repeated 423 after 423 retries end in %s",
+              (auth_fail? "an authentication failure" : "a 2xx")));
+
+    server_cfg.min_expires = 301;
+    server_cfg.min_expires_inc = PJ_TRUE;
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+    pj_bzero(&after_423, sizeof(after_423));
+    after_423.auth_fail = auth_fail;
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1030;
+    }
+    if (pjsip_regc_set_reg_tsx_cb(regc, &after_423_tsx_cb) != PJ_SUCCESS ||
+        pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        300) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1031;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (!client_result.done || client_result.code != (auth_fail? 401 : 200)) {
+        PJ_LOG(3,(THIS_FILE, "    error: registration %s, code %d",
+                  (client_result.done? "done" : "not done"),
+                  client_result.code));
+        ret = -1032;
+        goto on_return;
+    }
+
+    pj_bzero(&client_result, sizeof(client_result));
+    responses = registrar.response_cnt;
+    if (auth_fail) {
+        registrar.cfg.authenticate = PJ_FALSE;
+        if (pjsip_regc_register(regc, PJ_TRUE, &tdata) != PJ_SUCCESS ||
+            pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+        {
+            ret = -1033;
+            goto on_return;
+        }
+    }
+    /* Otherwise the refresh is sent about a second later */
+    for (i=0; i<100 && !client_result.done; ++i)
+        flush_events(100);
+
+    responses = registrar.response_cnt - responses;
+    if (!client_result.done || client_result.error ||
+        client_result.code != PJSIP_SC_INTERVAL_TOO_BRIEF || responses != 4)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: %s, code %d after %u responses",
+                  (client_result.done? "done" : "not done"),
+                  client_result.code, responses));
+        ret = -1034;
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
+/* The Expires header is kept when the expiration is set to the one the
+ * registrar has granted.
+ */
+static int same_expires_test(const pj_str_t *registrar_uri)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, NONE,    0,      600,    {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned i;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  update to the granted expiration"));
+
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1025;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        60) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_FALSE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1026;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (!client_result.done || client_result.code != 200 ||
+        client_result.expiration != 600)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: registration not granted 600 s"));
+        ret = -1027;
+        goto on_return;
+    }
+
+    pj_bzero(&client_result, sizeof(client_result));
+    if (pjsip_regc_update_expires(regc, 600) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_FALSE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1028;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (registrar.last_expires != 600) {
+        PJ_LOG(3,(THIS_FILE, "    error: REGISTER sent with Expires %u",
+                  registrar.last_expires));
+        ret = -1029;
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
 int regc_test(void)
 {
     struct test_rec {
@@ -2232,6 +2494,28 @@ int regc_test(void)
         goto on_return;
 
     rc = reserved_send_fail_test(&registrar_uri);
+    if (rc != 0)
+        goto on_return;
+
+    /* Answered at once, the out of range value is not retried */
+    rc = too_brief_loop_test(&registrar_uri, 0xFFFFFFFFUL, PJ_FALSE, 1);
+    if (rc != 0)
+        goto on_return;
+
+    /* The request and three retries */
+    rc = too_brief_loop_test(&registrar_uri, 301, PJ_TRUE, 4);
+    if (rc != 0)
+        goto on_return;
+
+    rc = too_brief_after_test(&registrar_uri, PJ_FALSE);
+    if (rc != 0)
+        goto on_return;
+
+    rc = too_brief_after_test(&registrar_uri, PJ_TRUE);
+    if (rc != 0)
+        goto on_return;
+
+    rc = same_expires_test(&registrar_uri);
     if (rc != 0)
         goto on_return;
 
