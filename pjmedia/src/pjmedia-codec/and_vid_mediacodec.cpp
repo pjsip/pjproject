@@ -1064,8 +1064,8 @@ static pj_status_t and_media_enum_info(pjmedia_vid_codec_factory *factory,
         if (dec_idx == num_dec) {
             get_codec_name(PJ_FALSE, PJ_FALSE, and_media_codec[i].fmt_id,
                            &dec_name, &num_dec);
-            for (enc_idx = 0; enc_idx < num_enc ;++enc_idx, ++enc_name) {
-                if (codec_exists(enc_name)) {
+            for (dec_idx = 0; dec_idx < num_dec ;++dec_idx, ++dec_name) {
+                if (codec_exists(dec_name)) {
                     break;
                 }
             }
@@ -1078,7 +1078,7 @@ static pj_status_t and_media_enum_info(pjmedia_vid_codec_factory *factory,
         PJ_LOG(4, (THIS_FILE, "Found encoder [%d]: %.*s and decoder: %.*s ",
                    *count, (int)enc_name->slen, enc_name->ptr,
                    (int)dec_name->slen, dec_name->ptr));
-        add_codec(&and_media_codec[*count], count, info);
+        add_codec(&and_media_codec[i], count, info);
         and_media_codec[i].enabled = PJ_TRUE;
     }
 
