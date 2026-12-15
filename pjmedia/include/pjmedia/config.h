@@ -243,6 +243,39 @@
 #   endif
 #endif
 
+/**
+ * Disable denormal (subnormal) floating-point numbers in the audio
+ * processing threads. Once the signal becomes digital silence, the state
+ * of recursive floating-point processing, such as echo cancellation,
+ * filters and codecs, decays into denormals, which are many times slower
+ * to process on most CPUs. This sets flush-to-zero, which only affects
+ * values far below any audible level:
+ *  - once in the clock thread of a sound port that uses
+ *    #PJMEDIA_SND_PORT_USE_SW_CLOCK and of a master port that is not
+ *    polled by the application (e.g: the null sound device),
+ *  - once in the worker threads of the parallel conference bridge,
+ *  - during each sound device callback of a sound port, restoring the
+ *    previous mode afterwards, as that thread may belong to the OS or
+ *    the audio library.
+ *
+ * Application callbacks invoked by pjmedia in these threads, such as
+ * media ports in the conference bridge, run in the same mode. Threads
+ * created by the application, e.g: one that calls
+ * #pjmedia_master_port_wait() or drives the conference bridge itself,
+ * are left alone.
+ *
+ * This is supported on x86 with SSE and on ARM with hardware floating
+ * point (GCC/Clang). On x86 it only affects SSE arithmetic, not the x87
+ * FPU, which GCC uses for scalar math in 32-bit builds unless
+ * -mfpmath=sse is given. The WebRTC AEC3 echo canceller always disables
+ * denormals while it runs, regardless of this setting.
+ *
+ * Default: 1
+ */
+#ifndef PJMEDIA_DISABLE_DENORMALS
+#   define PJMEDIA_DISABLE_DENORMALS        1
+#endif
+
 
 /*
  * Types of WSOLA backend algorithm.

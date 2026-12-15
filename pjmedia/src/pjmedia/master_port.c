@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -23,6 +23,8 @@
 #include <pj/lock.h>
 #include <pj/pool.h>
 #include <pj/string.h>
+
+#include "denormal.h"
 
 
 struct pjmedia_master_port
@@ -168,7 +170,14 @@ static void clock_callback(const pj_timestamp *ts, void *user_data)
     pjmedia_frame frame;
     pj_status_t status;
 
-    
+#if PJMEDIA_DISABLE_DENORMALS
+    /* Unless the application polls the clock, this runs in the clock
+     * thread, which is ours.
+     */
+    if ((m->options & PJMEDIA_CLOCK_NO_ASYNC) == 0)
+        pjmedia_denormal_disable(NULL);
+#endif
+
     /* Lock access to ports. */
     pj_lock_acquire(m->lock);
 

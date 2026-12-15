@@ -37,6 +37,8 @@
 #include <pj/string.h>
 #include <pj/atomic_slist.h>
 
+#include "denormal.h"
+
 #if PJMEDIA_CONF_BACKEND == PJMEDIA_CONF_PARALLEL_BRIDGE_BACKEND
 
 /* CONF_DEBUG enables detailed operation of the conference bridge.
@@ -4023,6 +4025,11 @@ static int conf_thread(void *arg)
 
     if (conf->running) {
         int prio = conf->thread_prio;
+
+#if PJMEDIA_DISABLE_DENORMALS
+        /* The worker threads are ours */
+        pjmedia_denormal_disable(NULL);
+#endif
 
         /* The get_frame() thread waits for the worker threads to finish
          * mixing, so leaving the workers at a lower priority will delay the
