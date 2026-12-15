@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -431,33 +431,24 @@ void AudioMediaPort::createPort(const string &name, MediaFormatAudio &fmt)
 static void ai_on_event_cb(pjmedia_ai_port *ai_port,
                             const pjmedia_ai_event *event)
 {
-    pjmedia_port *port = pjmedia_ai_port_get_port(ai_port);
     AudioMediaAiPort *amp;
+    AiMediaEvent ev;
 
-    /* Protect against use-after-free: check the back-pointer under
-     * grp_lock so the callback sees NULL if destructor has run.
+    /* The back-pointer is NULL if the destructor has run. Do not use the
+     * port's group lock here, the port may have been destroyed by another
+     * thread.
      */
-    if (!port || !port->grp_lock)
-        return;
-
-    pj_grp_lock_acquire(port->grp_lock);
     amp = static_cast<AudioMediaAiPort *>(
               pjmedia_ai_port_get_user_data(ai_port));
-    if (!amp) {
-        pj_grp_lock_release(port->grp_lock);
+    if (!amp)
         return;
-    }
 
-    {
-        AiMediaEvent ev;
-        ev.type = event->type;
-        ev.status = event->status;
-        if (event->text.slen > 0)
-            ev.text.assign(event->text.ptr, event->text.slen);
+    ev.type = event->type;
+    ev.status = event->status;
+    if (event->text.slen > 0)
+        ev.text.assign(event->text.ptr, event->text.slen);
 
-        pj_grp_lock_release(port->grp_lock);
-        amp->onEvent(ev);
-    }
+    amp->onEvent(ev);
 }
 
 
@@ -476,15 +467,10 @@ static void ai_wrapper_on_destroy(void *member)
 AudioMediaAiPort::~AudioMediaAiPort()
 {
     if (aiPort) {
-        /* Null the back-pointer under grp_lock so ai_on_event_cb
-         * sees NULL and bails out, preventing use-after-free.
+        /* Null the back-pointer so ai_on_event_cb sees NULL and bails out,
+         * preventing use-after-free.
          */
-        pjmedia_port *port = pjmedia_ai_port_get_port(aiPort);
-        if (port && port->grp_lock) {
-            pj_grp_lock_acquire(port->grp_lock);
-            pjmedia_ai_port_set_user_data(aiPort, NULL);
-            pj_grp_lock_release(port->grp_lock);
-        }
+        pjmedia_ai_port_set_user_data(aiPort, NULL);
 
         PJSUA2_CATCH_IGNORE( disconnect() );
     }
@@ -498,7 +484,7 @@ AudioMediaAiPort::~AudioMediaAiPort()
 
     /* Note: pool is released by ai_wrapper_on_destroy() via
      * grp_lock destroy handler, not here. This ensures the pool
-     * (which holds the backend struct) outlives the port.
+     * outlives the port.
      */
 }
 
@@ -551,9 +537,8 @@ void AudioMediaAiPort::createPort(const AiMediaPortParam &prm)
 
     media_port = pjmedia_ai_port_get_port(aiPort);
 
-    /* Register a grp_lock destroy handler so the wrapper pool (which
-     * holds the backend struct) is released only after the port's
-     * grp_lock ref-count reaches zero and all callbacks have completed.
+    /* Register a grp_lock destroy handler so the wrapper pool is released
+     * only after the port's grp_lock ref-count reaches zero.
      */
     pj_grp_lock_add_handler(media_port->grp_lock, pool,
                             pool, &ai_wrapper_on_destroy);

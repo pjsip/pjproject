@@ -677,6 +677,12 @@ static void on_transport_connected(pj_websock *ws, pj_status_t status)
 {
     pj_grp_lock_acquire(ws->grp_lock);
 
+    /* Another thread may have destroyed us while we waited for the lock */
+    if (ws->destroying) {
+        pj_grp_lock_release(ws->grp_lock);
+        return;
+    }
+
     if (status != PJ_SUCCESS) {
         PJ_PERROR(2, (THIS_FILE, status, "WebSocket TCP connect failed"));
         ws->state = PJ_WEBSOCK_STATE_CLOSED;
@@ -741,6 +747,12 @@ static void on_transport_data(pj_websock *ws, void *data, pj_size_t size,
     *remainder = 0;
 
     pj_grp_lock_acquire(ws->grp_lock);
+
+    /* Another thread may have destroyed us while we waited for the lock */
+    if (ws->destroying) {
+        pj_grp_lock_release(ws->grp_lock);
+        return;
+    }
 
     if (status != PJ_SUCCESS) {
         PJ_PERROR(3, (THIS_FILE, status, "Transport read error"));
@@ -824,8 +836,8 @@ static void on_transport_data(pj_websock *ws, void *data, pj_size_t size,
  */
 /*
  * Process a decoded frame payload (shared by normal and partial paths).
- * Returns PJ_FALSE if caller should stop (e.g. after CLOSE), PJ_TRUE
- * to continue processing.
+ * Returns PJ_FALSE if caller should stop (e.g. after CLOSE, or if a
+ * callback destroyed the WebSocket), PJ_TRUE to continue processing.
  */
 static pj_bool_t handle_frame(pj_websock *ws, pj_bool_t fin,
                                pj_websock_opcode opcode,
@@ -943,7 +955,7 @@ static pj_bool_t handle_frame(pj_websock *ws, pj_bool_t fin,
         break;
     }
 
-    return PJ_TRUE;
+    return ws->destroying ? PJ_FALSE : PJ_TRUE;
 }
 
 static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
@@ -983,7 +995,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
             if (!handle_frame(ws, ws->rx_partial_fin, ws->rx_partial_op,
                               ws->rx_partial_buf, ws->rx_partial_total))
             {
-                return; /* CLOSE received */
+                return; /* CLOSE received or destroyed */
             }
         } else {
             PJ_LOG(5, (THIS_FILE, "Discarded oversized frame (%lu bytes)",
@@ -1100,7 +1112,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
         if (!handle_frame(ws, fin, opcode, (pj_uint8_t*)payload,
                           payload_len))
         {
-            return; /* CLOSE received */
+            return; /* CLOSE received or destroyed */
         }
 
         data += consumed;

@@ -53,6 +53,8 @@ static struct echo_server_t
     volatile unsigned checked_cnt;/* Number of data frames checked */
     volatile unsigned bad_cnt;    /* Number of corrupted frames */
     pj_bool_t       send_masked;  /* Send masked frames (protocol violation) */
+    pj_bool_t       echo_extra;   /* Follow an echo with a short frame */
+    pj_bool_t       split_echo;   /* With echo_extra, split the echo */
     pj_uint8_t     *buf;          /* The thread's buffers, too big for its
                                    * stack on a small target: 3 x
                                    * SERVER_BUF_SIZE */
@@ -314,6 +316,8 @@ static int server_thread(void *p)
                     slen = (pj_ssize_t)out_len;
                     pj_sock_send(csock, out_buf, &slen, 0);
                 } else {
+                    pj_size_t split = 0;
+
                     /* Text/Binary: echo back */
                     if (srv->close_first) {
                         out_len = server_encode_frame(out_buf, 0x8,
@@ -326,8 +330,24 @@ static int server_thread(void *p)
                     }
                     out_len = server_encode_frame(out_buf, opcode,
                                                   frame_payload, plen);
-                    slen = (pj_ssize_t)out_len;
-                    pj_sock_send(csock, out_buf, &slen, 0);
+                    if (srv->echo_extra && out_len + 3 <= SERVER_BUF_SIZE) {
+                        /* Put a short frame after the echo in the same
+                         * write. With split_echo, send the first half of
+                         * the echo in an earlier write.
+                         */
+                        if (srv->split_echo) {
+                            split = out_len / 2;
+                            slen = (pj_ssize_t)split;
+                            pj_sock_send(csock, out_buf, &slen, 0);
+                            pj_thread_sleep(100);
+                        }
+                        out_len += server_encode_frame(out_buf + out_len,
+                                                       0x1,
+                                                       (const pj_uint8_t*)"x",
+                                                       1);
+                    }
+                    slen = (pj_ssize_t)(out_len - split);
+                    pj_sock_send(csock, out_buf + split, &slen, 0);
                 }
 
                 if (consumed < total)
@@ -444,6 +464,7 @@ typedef struct test_state_t
                                                      * is too much for a
                                                      * small stack */
 
+    pj_bool_t               destroy_on_rx;  /* Destroy ws in on_rx_msg */
     pj_bool_t               done;
 } test_state_t;
 
@@ -522,6 +543,11 @@ static void on_rx_msg(pj_websock *ws, pj_websock_opcode opcode,
         if (len > MAX_MSG_SIZE) len = MAX_MSG_SIZE;
         pj_memcpy(st->rx_data[idx], data, len);
         st->rx_count++;
+    }
+    if (st->destroy_on_rx && st->ws) {
+        st->ws = NULL;
+        st->done = PJ_TRUE;
+        pj_websock_destroy(ws);
     }
 }
 
@@ -1289,6 +1315,65 @@ static int test_masked_frame_rejected(void)
 }
 
 
+/* ======== Test: destroy from on_rx_msg with more frames pending ======== */
+static int test_destroy_in_rx_cb(pj_bool_t split)
+{
+    test_state_t st;
+    pj_str_t url;
+    char url_buf[64];
+    const char *msg = "hello";
+    int rc_base = split ? -750 : -700;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  test_destroy_in_rx_cb (%s)",
+               split ? "partial frame" : "whole frames"));
+
+    PJ_TEST_SUCCESS(setup_test_state(&st), NULL, return rc_base);
+
+    pj_ansi_snprintf(url_buf, sizeof(url_buf),
+                     "ws://127.0.0.1:%d/destroy", g_server.port);
+    pj_cstr(&url, url_buf);
+
+    status = pj_websock_connect(st.ws, &url, NULL);
+    PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING, NULL, {
+        teardown_test_state(&st); return rc_base - 10;
+    });
+
+    poll_events_ex(&st, 2000, PJ_TRUE);
+    PJ_TEST_TRUE(st.connected, "WebSocket connect failed", {
+        teardown_test_state(&st); return rc_base - 20;
+    });
+
+    /* The server puts another frame after the echo in the same write, so
+     * the read that completes the echo also has that frame. With split,
+     * the first half of the echo arrives in an earlier read, so the echo
+     * completes in the partial-frame path. The first on_rx_msg() destroys
+     * the WebSocket, so the other frame must not be delivered.
+     */
+    g_server.echo_extra = PJ_TRUE;
+    g_server.split_echo = split;
+    st.destroy_on_rx = PJ_TRUE;
+
+    status = pj_websock_send(st.ws, PJ_WEBSOCK_OP_TEXT,
+                             msg, pj_ansi_strlen(msg));
+    PJ_TEST_SUCCESS(status, NULL, {
+        g_server.echo_extra = g_server.split_echo = PJ_FALSE;
+        teardown_test_state(&st); return rc_base - 30;
+    });
+
+    poll_events(&st, 2000);
+
+    g_server.echo_extra = g_server.split_echo = PJ_FALSE;
+
+    PJ_TEST_EQ(st.rx_count, 1U, "Frame delivered after destroy", {
+        teardown_test_state(&st); return rc_base - 40;
+    });
+
+    teardown_test_state(&st);
+    return 0;
+}
+
+
 int websock_test(void)
 {
     int rc;
@@ -1326,6 +1411,12 @@ int websock_test(void)
     if (rc) goto on_return;
 
     rc = test_masked_frame_rejected();
+    if (rc) goto on_return;
+
+    rc = test_destroy_in_rx_cb(PJ_FALSE);
+    if (rc) goto on_return;
+
+    rc = test_destroy_in_rx_cb(PJ_TRUE);
     if (rc) goto on_return;
 
 on_return:
