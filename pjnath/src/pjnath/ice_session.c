@@ -1537,6 +1537,39 @@ static pj_bool_t wait_valid_pair_or_fail(pj_ice_sess *ice)
     return PJ_TRUE;
 }
 
+/* Called by the controlling agent once each component has a valid pair. */
+static unsigned get_nomination_delay(const pj_ice_sess *ice)
+{
+    const unsigned delay = ice->opt.nominated_check_delay;
+    const unsigned cap = PJ_ICE_DIRECT_NOMINATION_DELAY;
+    const pj_ice_sess_check *best;
+    unsigned i;
+
+    if (!cap || delay <= cap || ice->comp_cnt != 1 || ice->opt.aggressive ||
+        ice->opt.trickle != PJ_ICE_SESS_TRICKLE_DISABLED)
+    {
+        return delay;
+    }
+
+    best = ice->comp[0].valid_check;
+    if (best->lcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
+        best->rcand->type == PJ_ICE_CAND_TYPE_RELAYED)
+    {
+        return delay;
+    }
+
+    for (i=0; i<ice->clist.count; ++i) {
+        const pj_ice_sess_check *c = &ice->clist.checks[i];
+
+        if (c->state < PJ_ICE_SESS_CHECK_STATE_SUCCEEDED &&
+            CMP_CHECK_PRIO(c, best) > 0)
+        {
+            return delay;
+        }
+    }
+    return cap;
+}
+
 /* Check if ICE nego completed */
 static pj_bool_t check_ice_complete(pj_ice_sess *ice)
 {
@@ -1748,9 +1781,10 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             return PJ_FALSE;
         }
 
-        LOG4((ice->obj_name, 
-              "Scheduling nominated check in %d ms",
-              ice->opt.nominated_check_delay));
+        delay.sec = 0;
+        delay.msec = get_nomination_delay(ice);
+        LOG4((ice->obj_name, "Scheduling nominated check in %ld ms",
+              delay.msec));
 
         pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap, &ice->timer,
                                        TIMER_NONE);
@@ -1758,8 +1792,6 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
         /* All components have valid pair. Let connectivity checks run for
          * a little bit more time, then start our nominated check.
          */
-        delay.sec = 0;
-        delay.msec = ice->opt.nominated_check_delay;
         pj_time_val_normalize(&delay);
 
         pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
