@@ -1057,6 +1057,10 @@ PJ_INLINE(pj_status_t) pjmedia_codec_modify(pjmedia_codec *codec,
  * have ptime that is equal to basic frame ptime (i.e. the value of
  * info.frm_ptime/info.frm_ptime_denum in #pjmedia_codec_param).
  *
+ * Frame buffers may point into the input packet or into codec-owned
+ * storage. Decode or copy the frames before releasing or reusing the
+ * packet or calling this function again on the same codec instance.
+ *
  * @param codec     The codec instance
  * @param pkt       The input packet.
  * @param pkt_size  Size of the packet.

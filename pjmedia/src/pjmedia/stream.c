@@ -1673,7 +1673,13 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
                      "Codec parse() error"));
             count = 0;
         } else if (count == 0) {
-                PJ_LOG(2, (c_strm->port.info.name.ptr, "codec parsed 0 frames"));
+            /* G.711 may need more samples to complete a frame. */
+            if (stream->codec_param.info.pt != PJMEDIA_RTP_PT_PCMU &&
+                stream->codec_param.info.pt != PJMEDIA_RTP_PT_PCMA)
+            {
+                PJ_LOG(2, (c_strm->port.info.name.ptr,
+                           "codec parsed 0 frames"));
+            }
         } else if (stream->detect_ptime_change &&
                    frames[0].bit_info > 0xFFFF)
         {

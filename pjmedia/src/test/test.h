@@ -49,6 +49,7 @@
 #   define HAS_CODEC_VECTOR_TEST 1
 #endif
 #define HAS_MIPS_TEST           WITH_BENCHMARK
+#define HAS_G711_PARSE_TEST     PJMEDIA_HAS_G711_CODEC
 #define HAS_OPUS_FMTP_TEST      PJMEDIA_HAS_OPUS_CODEC
 #define HAS_OPUS_PARSE_TEST     PJMEDIA_HAS_OPUS_CODEC
 #define HAS_TONE_DETECTOR_TEST  1
@@ -67,6 +68,7 @@ int sdp_neg_test(void);
 int sdp_attr_test(void);
 int mips_test(void);
 int codec_test_vectors(void);
+int codec_g711_parse_test(void);
 int codec_opus_fmtp_test(void);
 int codec_opus_parse_test(void);
 int vid_codec_test(void);
