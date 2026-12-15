@@ -1,7 +1,8 @@
 # pjsua2maui - pjsip on .net maui 
 
 The app runs on Android, iOS, Mac Catalyst and Windows. It needs the .NET 10
-SDK; the solution is `pjsua2maui.slnx`.
+SDK; the solution is `pjsua2maui.slnx`. Mac Catalyst and Windows support is
+experimental.
 
 ## STEPS FOR BUILDING:
 
@@ -151,7 +152,7 @@ Open the resulting .ipa file in Xcode: ``` pjsip-apps/src/swig/csharp/pjsua2maui
 Drag it to your connected device under "Devices and Simulators."
 Xcode will handle the signing and deployment.
 
-### Mac Catalyst
+### Mac Catalyst (experimental)
 
 Use the same ``` config_site.h ``` as for iOS, and configure pjsip for Mac
 Catalyst (on an Intel Mac, use `x86_64` instead of `arm64` in `ARCH` and in
@@ -176,7 +177,7 @@ dotnet restore
 dotnet build -t:Run -c Debug -f net10.0-maccatalyst
 ```
 
-### Windows
+### Windows (experimental)
 
 Build the bindings with CMake (see below), with SWIG in the PATH:
 
