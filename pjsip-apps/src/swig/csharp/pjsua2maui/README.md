@@ -20,7 +20,7 @@ experimental.
     export ANDROID_SDK_ROOT=/somewhere/there/is/installed/the/sdk/
     sdkmanager --install "ndk;28.0.12674087" --channel=3 --sdk_root=$ANDROID_SDK_ROOT
     sdkmanager --install "cmake;3.31.0" --sdk_root=$ANDROID_SDK_ROOT
-    sdkmanager --install "build-tools;35.0.0" "platform-tools" "platforms;android-35" --sdk_root=$ANDROID_SDK_ROOT
+    sdkmanager --install "build-tools;35.0.0" "platform-tools" "platforms;android-36" --sdk_root=$ANDROID_SDK_ROOT
     echo yes | sdkmanager --licenses --sdk_root=$ANDROID_SDK_ROOT
 ```
 note:
@@ -78,7 +78,7 @@ Start Logcat: View-Command Pallette.
 
 - SETUP:
     - Visual Studio Code & .NET MAUI - [Install steps](https://learn.microsoft.com/en-us/dotnet/maui/get-started/installation?view=net-maui-11.0&tabs=visual-studio-code)
-    - Xcode 16.1 or later
+    - Xcode 26 or later (needed by .NET 10)
     - pjsip v2.14.1 or later
 
 - PREPARING:
@@ -200,6 +200,12 @@ dotnet workload restore
 dotnet restore
 dotnet build -t:Run -c Debug -f net10.0-windows10.0.19041.0
 ```
+
+For video, CMake also needs SDL2 and a video codec (libvpx or OpenH264) where
+it can find them, e.g. installed with vcpkg and passed with
+`-DCMAKE_PREFIX_PATH=<vcpkg>\installed\x64-windows`. The app then needs their
+DLLs, such as `SDL2.dll`, next to it or in the `PATH`: without them the app
+opens, but SIP doesn't start.
 
 On Windows, the incoming video is shown in a window of its own rather than in
 the call page.
