@@ -25,6 +25,7 @@
 #include <pjsip/sip_module.h>
 #include <pjsip/sip_util.h>
 #include <pjsip/sip_transaction.h>
+#include <pjsip/print_util.h>
 #include <pj/assert.h>
 #include <pj/os.h>
 #include <pj/string.h>
@@ -46,6 +47,69 @@ pj_bool_t pjsip_include_allow_hdr_in_dlg = PJSIP_INCLUDE_ALLOW_HDR_IN_DLG;
 /* Contact header string */
 static const pj_str_t HCONTACT = { "Contact", 7 };
 static const pj_str_t HRSEQ = { "RSeq", 4 };
+
+/* Header fields in the target URI not to be honored (RFC 3261 section
+ * 19.1.5), as for a redirection target in pjsip_inv_process_hparam().
+ */
+static const pjsip_hdr_e target_ignored_hdrs[] =
+{
+    PJSIP_H_ACCEPT, PJSIP_H_ACCEPT_ENCODING_UNIMP,
+    PJSIP_H_ACCEPT_LANGUAGE_UNIMP, PJSIP_H_ALLOW,
+    PJSIP_H_CALL_ID, PJSIP_H_CONTACT, PJSIP_H_CSEQ,
+    PJSIP_H_FROM, PJSIP_H_ORGANIZATION_UNIMP,
+    PJSIP_H_RECORD_ROUTE, PJSIP_H_ROUTE,
+    PJSIP_H_SUPPORTED, PJSIP_H_TO,
+    PJSIP_H_USER_AGENT_UNIMP, PJSIP_H_VIA,
+    PJSIP_H_CONTENT_LENGTH, PJSIP_H_CONTENT_TYPE,
+    PJSIP_H_PROXY_AUTHENTICATE, PJSIP_H_PROXY_AUTHORIZATION
+};
+
+static pj_bool_t is_target_hdr_ignored(const pjsip_dialog *dlg,
+                                       const pj_str_t *hname)
+{
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t j;
+    unsigned i;
+
+    /* A name that isn't a token, e.g. "Route " or one with a CRLF, would
+     * be printed as is.
+     */
+    for (j = 0; j < hname->slen; ++j) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC, (pj_uint8_t)hname->ptr[j]))
+            break;
+    }
+    if (hname->slen <= 0 || j < hname->slen) {
+        PJ_LOG(4,(dlg->obj_name, "Ignoring a header with an invalid name "
+                  "in the target URI"));
+        return PJ_TRUE;
+    }
+
+    for (i = 0; i < PJ_ARRAY_SIZE(target_ignored_hdrs); ++i) {
+        const pjsip_hdr_name_info_t *info =
+                                &pjsip_hdr_names[target_ignored_hdrs[i]];
+
+        if (pj_stricmp2(hname, info->name) == 0 ||
+            (info->sname && pj_stricmp2(hname, info->sname) == 0))
+        {
+            PJ_LOG(4,(dlg->obj_name, "Ignoring %.*s header in the target "
+                      "URI", (int)hname->slen, hname->ptr));
+            return PJ_TRUE;
+        }
+    }
+    return PJ_FALSE;
+}
+
+/* The header fields of a remote target would be added to the requests sent
+ * to it, while a dialog's Contact has none (RFC 3261 Table 1).
+ */
+static void remove_hdr_params(pjsip_uri *uri)
+{
+    if (PJSIP_URI_SCHEME_IS_SIP(uri) || PJSIP_URI_SCHEME_IS_SIPS(uri)) {
+        pjsip_sip_uri *sip_uri = (pjsip_sip_uri*) pjsip_uri_get_uri(uri);
+
+        pj_list_init(&sip_uri->header_param);
+    }
+}
 
 /* Remote target update carried by an incoming target refresh request,
  * applied only once the request is accepted (RFC 6141 Section 4.6). The
@@ -239,7 +303,9 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_uac2(
 
         param = uri->header_param.next;
         while (param != &uri->header_param) {
-            if (param->value.ptr) {
+            if (param->value.ptr &&
+                !is_target_hdr_ignored(dlg, &param->name))
+            {
                 pjsip_hdr *hdr;
                 int c;
 
@@ -257,18 +323,7 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_uac2(
                     goto on_error;
                 }
 
-                /* The stack sets these from the message body, as in
-                 * pjsip_inv_process_hparam() (RFC 3261 section 19.1.5).
-                 */
-                if (hdr->type == PJSIP_H_CONTENT_TYPE ||
-                    hdr->type == PJSIP_H_CONTENT_LENGTH)
-                {
-                    PJ_LOG(4,(dlg->obj_name, "Ignoring %.*s header in the "
-                              "target URI", (int)param->name.slen,
-                              param->name.ptr));
-                } else {
-                    pj_list_push_back(&dlg->inv_hdr, hdr);
-                }
+                pj_list_push_back(&dlg->inv_hdr, hdr);
             }
 
             param = param->next;
@@ -552,6 +607,7 @@ pj_status_t create_uas_dialog( pjsip_user_agent *ua,
 
     dlg->remote.contact = (pjsip_contact_hdr*)
                           pjsip_hdr_clone(dlg->pool, (pjsip_hdr*)contact_hdr);
+    remove_hdr_params(dlg->remote.contact->uri);
 
     /* Init remote's CSeq from CSeq header */
     dlg->remote.cseq = dlg->remote.first_cseq = rdata->msg_info.cseq->cseq;
@@ -830,6 +886,7 @@ PJ_DEF(pj_status_t) pjsip_dlg_fork( const pjsip_dialog *first_dlg,
 
     /* Set remote target from the response. */
     dlg->target = (pjsip_uri*) pjsip_uri_clone(dlg->pool, contact->uri);
+    remove_hdr_params(dlg->target);
 
     /* Clone local info. */
     dlg->local.info = (pjsip_fromto_hdr*)
@@ -1959,6 +2016,7 @@ static void dlg_on_target_refresh_tsx_state(pjsip_dialog *dlg,
 
         dlg->remote.contact = (pjsip_contact_hdr*)
                               pjsip_hdr_clone(dlg->pool, r->contact);
+        remove_hdr_params(dlg->remote.contact->uri);
         dlg->target = dlg->remote.contact->uri;
 
         /* Update remote info as well. */
@@ -2482,6 +2540,7 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
         {
             dlg->remote.contact = (pjsip_contact_hdr*)
                                   pjsip_hdr_clone(dlg->pool, contact);
+            remove_hdr_params(dlg->remote.contact->uri);
             dlg->target = dlg->remote.contact->uri;
         }
 
@@ -2534,6 +2593,7 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
         {
             dlg->remote.contact = (pjsip_contact_hdr*)
                                   pjsip_hdr_clone(dlg->pool, contact);
+            remove_hdr_params(dlg->remote.contact->uri);
             dlg->target = dlg->remote.contact->uri;
         }
 
