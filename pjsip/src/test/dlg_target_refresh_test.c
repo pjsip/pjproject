@@ -144,6 +144,11 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
         PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, 200, NULL,
                                                   &tdata),
                         NULL, { pj_assert(0); return PJ_FALSE; });
+        /* Don't retransmit the 200, as nothing here stops that on the ACK:
+         * its Contact would set the UAC's target again (Case 6).
+         */
+        pjsip_rdata_get_tsx(rdata)->handle_200resp = 0;
+
         PJ_TEST_SUCCESS(pjsip_dlg_send_response(dlg, pjsip_rdata_get_tsx(rdata),
                                                 tdata),
                         NULL, { pj_assert(0); return PJ_FALSE; });
