@@ -2095,8 +2095,9 @@ static pj_bool_t on_data_read(pj_ssl_sock_t *ssock,
          * "ping" (double CRLF) with a single CRLF "pong". Handle this before
          * parsing and consume the ping byte(s), so they are not passed to the
          * SIP parser (which would otherwise drop them as a malformed message).
+         * Not while the rest of an oversized message is being discarded.
          */
-        {
+        if (tls->base.rx_skip_len == 0) {
             pj_size_t ka_len = tls_get_crlf_ka_len((char*)data, size);
 
             if (ka_len) {

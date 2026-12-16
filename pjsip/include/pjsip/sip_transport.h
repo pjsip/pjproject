@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -935,6 +935,19 @@ struct pjsip_transport
      * @return              PJ_SUCCESS on success.
      */
     pj_status_t (*destroy)(pjsip_transport *transport);
+
+    /**
+     * Number of incoming bytes still to be discarded, as they belong to a
+     * message that is too large for the receive buffer or has no valid
+     * Content-Length. Only used by stream oriented transports, internal to
+     * the transport manager.
+     */
+    pj_size_t               rx_skip_len;
+
+    /**
+     * Time when the discarding started. Internal to the transport manager.
+     */
+    pj_timestamp            rx_skip_ts;
 
     /*
      * Application may extend this structure..

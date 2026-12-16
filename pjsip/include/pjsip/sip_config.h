@@ -390,6 +390,11 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 /**
  * Maximum packet length. We set it more than MTU since a SIP PDU
  * containing presence information can be quite large (>1500).
+ *
+ * On TCP and TLS, the connection is closed if the headers of an incoming
+ * message do not fit, or if the rest of the message is larger than 65535
+ * bytes or takes longer than PJSIP_TD_TIMEOUT to arrive. Increase this value
+ * if larger messages are expected.
  */
 #ifndef PJSIP_MAX_PKT_LEN
 #   define PJSIP_MAX_PKT_LEN            4000

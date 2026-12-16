@@ -27,6 +27,7 @@
 #include <pj/except.h>
 #include <pj/os.h>
 #include <pj/log.h>
+#include <pj/math.h>
 #include <pj/ioqueue.h>
 #include <pj/hash.h>
 #include <pj/string.h>
@@ -105,6 +106,20 @@ enum timer_id {
     IDLE_TIMER_ID = 1,
     INITIAL_IDLE_TIMER_ID
 };
+
+/* Value of pjsip_transport.rx_skip_len to discard all further input. */
+#define RX_SKIP_ALL     (~(pj_size_t)0)
+
+/* Maximum part of an oversized message to discard while keeping the
+ * connection (the largest message size in RFC 3261 section 18.1.1), and the
+ * maximum time in msec for it to arrive. When exceeded, Content-Length is most
+ * likely wrong, and the messages that follow would be discarded (see also
+ * RFC 4475 section 3.1.2.2). A wrong value within the limits can't be
+ * detected, so messages can still be lost until the first data received after
+ * the timeout.
+ */
+#define RX_SKIP_MAX     65535
+#define RX_SKIP_TIMEOUT PJSIP_TD_TIMEOUT
 
 /* Prototype. */
 static pj_status_t mod_on_tx_msg(pjsip_tx_data *tdata);
@@ -2186,6 +2201,40 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_shutdown_all(
 }
 
 
+/* Shut down a transport whose input can no longer be processed. Transport
+ * users are notified as in a disconnection: unlike in
+ * pjsip_transport_shutdown2(), without holding the manager's lock, as they
+ * may take their own lock (e.g. PJSUA_LOCK), which could deadlock with a
+ * thread that is sending.
+ */
+static void disconnect_transport(pjsip_transport *tp, pj_status_t reason)
+{
+    pjsip_tp_state_callback state_cb;
+
+    tp->rx_skip_len = RX_SKIP_ALL;
+
+    if (tp->is_shutdown || tp->is_destroying)
+        return;
+
+    /* Keep the transport valid during the callback. */
+    pjsip_transport_add_ref(tp);
+
+    /* Before the callback, so that the transport is not reused from there. */
+    pjsip_transport_shutdown(tp);
+
+    state_cb = pjsip_tpmgr_get_state_cb(tp->tpmgr);
+    if (state_cb) {
+        pjsip_transport_state_info state_info;
+
+        pj_bzero(&state_info, sizeof(state_info));
+        state_info.status = reason;
+        (*state_cb)(tp, PJSIP_TP_STATE_DISCONNECTED, &state_info);
+    }
+
+    pjsip_transport_dec_ref(tp);
+}
+
+
 /*
  * pjsip_tpmgr_receive_packet()
  *
@@ -2215,6 +2264,41 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
      * parser etc. 
      */
     current_pkt[remaining_len] = '\0';
+
+    /* Discard the rest of an oversized message, it must not be parsed as
+     * a new message.
+     */
+    if (tr->rx_skip_len > 0) {
+        pj_size_t skip_len;
+
+        if (tr->rx_skip_len != RX_SKIP_ALL &&
+            pj_elapsed_msec64(&tr->rx_skip_ts, &tr->last_recv_ts) >
+                RX_SKIP_TIMEOUT)
+        {
+            PJ_LOG(2, (THIS_FILE, "Timeout in receiving the rest of an "
+                       "oversized message, shutting down transport %s",
+                       tr->obj_name));
+            disconnect_transport(tr, PJSIP_ERXOVERFLOW);
+        }
+
+        skip_len = PJ_MIN(tr->rx_skip_len, remaining_len);
+
+        if (mgr->tp_drop_data_cb) {
+            pjsip_tp_dropped_data dd;
+            pj_bzero(&dd, sizeof(dd));
+            dd.tp = tr;
+            dd.data = current_pkt;
+            dd.len = skip_len;
+            dd.status = PJSIP_ERXOVERFLOW;
+            (*mgr->tp_drop_data_cb)(&dd);
+        }
+
+        if (tr->rx_skip_len != RX_SKIP_ALL)
+            tr->rx_skip_len -= skip_len;
+        current_pkt += skip_len;
+        remaining_len -= skip_len;
+        total_processed += skip_len;
+    }
 
     /* Process all message fragments. */
     while (remaining_len > 0) {
@@ -2297,8 +2381,19 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
                          */
                         return total_processed;
                     }
-                    /* Overflow, buffer too small. */
+                    /* Overflow, buffer too small. Without a complete header
+                     * block or a plausible Content-Length, the end of the
+                     * message is unknown.
+                     */
                     dd_status = PJSIP_ERXOVERFLOW;
+                    if (msg_fragment_size > remaining_len &&
+                        msg_fragment_size - remaining_len <= RX_SKIP_MAX)
+                    {
+                        tr->rx_skip_len = msg_fragment_size - remaining_len;
+                        tr->rx_skip_ts = tr->last_recv_ts;
+                    } else {
+                        tr->rx_skip_len = RX_SKIP_ALL;
+                    }
                     msg_fragment_size = remaining_len;
                 } else {
                     /* msg_status == PJSIP_EMISSINGHDR ||
@@ -2311,6 +2406,9 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
                     errstr.ptr[errstr.slen] = '\0';
                     PJ_LOG(4, (THIS_FILE, "%s Unable to match whole message: %s",
                                rdata->tp_info.transport->obj_name, errstr.ptr));
+
+                    /* No valid Content-Length */
+                    tr->rx_skip_len = RX_SKIP_ALL;
                 }
 
                 if (1) {
@@ -2328,23 +2426,44 @@ PJ_DEF(pj_ssize_t) pjsip_tpmgr_receive_packet( pjsip_tpmgr *mgr,
                     }
                 }
 
-                if (msg_status == PJSIP_EPARTIALMSG) {
-                    if (rdata->tp_info.transport->idle_timer.id == 
-                                                         INITIAL_IDLE_TIMER_ID)
-                    {
-                        /* We are not getting the first valid SIP message 
-                         * as expected, close the transport.
-                         */
-                        PJ_LOG(4, (THIS_FILE, "Unexpected data was received "\
-                            "while waiting for a valid initial SIP messages. "\
-                            "Shutting down transport %s",
-                            rdata->tp_info.transport->obj_name));
+                if (tr->rx_skip_len == RX_SKIP_ALL) {
+                    /* The end of the message is unknown. Close the connection
+                     * rather than try to find the next message:
+                     * - Parsing the rest as new messages would let a remote
+                     *   party pass a request hidden in the message off as
+                     *   coming from the proxy that relayed it.
+                     * - Scanning the rest for the end of the message needs
+                     *   a second header parser, and would reopen that hole if
+                     *   it ever disagrees with the proxy.
+                     * - RFC 4475 sections 3.1.2.3 and 3.3.9 also recommend it
+                     *   for an invalid or missing Content-Length, and
+                     *   RFC 9112 section 6.3 requires it in HTTP for an
+                     *   invalid one.
+                     * A peer that omits Content-Length thus loses the
+                     * connection, without getting a response.
+                     * A remote party can thus cause a disconnection, but only
+                     * if the proxy relays such a message. Users can recover
+                     * from that by reconnecting, and avoid it for oversized
+                     * messages with a larger PJSIP_MAX_PKT_LEN.
+                     */
+                    PJ_LOG(2, (THIS_FILE, "Unable to find the end of a "
+                               "message, shutting down transport %s",
+                               tr->obj_name));
 
-                        pjsip_transport_shutdown(rdata->tp_info.transport);
-                    } else {
-                        PJ_LOG(4, (THIS_FILE, "Insufficient buffer to receive "
-                                              "incoming packet."));
-                    }
+                    disconnect_transport(tr, dd_status);
+                } else if (tr->idle_timer.id == INITIAL_IDLE_TIMER_ID) {
+                    /* We are not getting the first valid SIP message 
+                     * as expected, close the transport.
+                     */
+                    PJ_LOG(4, (THIS_FILE, "Unexpected data was received "\
+                        "while waiting for a valid initial SIP messages. "\
+                        "Shutting down transport %s",
+                        rdata->tp_info.transport->obj_name));
+
+                    pjsip_transport_shutdown(rdata->tp_info.transport);
+                } else {
+                    PJ_LOG(4, (THIS_FILE, "Insufficient buffer to receive "
+                                          "incoming packet."));
                 }
 
                 /* Exhaust all data. */

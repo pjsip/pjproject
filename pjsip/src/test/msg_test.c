@@ -2584,6 +2584,66 @@ static int msg_print_bound_test(void)
 
 /*****************************************************************************/
 
+/*
+ * pjsip_find_msg() must only accept a Content-Length that all elements would
+ * understand in the same way.
+ */
+static int find_msg_test(void)
+{
+    struct test
+    {
+        const char     *hdrs;
+        pj_status_t     status;
+        unsigned        body_len;
+    } tests[] =
+    {
+        { "Content-Length: 4\r\n",                       PJ_SUCCESS, 4 },
+        { "l : 4\r\n",                                   PJ_SUCCESS, 4 },
+        { "Content-Length: 4\r\nSubject: x\r\n",         PJ_SUCCESS, 4 },
+        { "Content-Length: 4\r\nl: 04\r\n",              PJ_SUCCESS, 4 },
+        { "Content-Length-X: y\r\nl: 4\r\n",             PJ_SUCCESS, 4 },
+        { "Content-Length: 9\r\n",                       PJSIP_EPARTIALMSG, 9 },
+        { "Subject: x\r\n",                              PJSIP_EMISSINGHDR, 0 },
+        { "Content-Length-X: 4\r\n",                     PJSIP_EMISSINGHDR, 0 },
+        { "Content-Length:\r\n",                         PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: five\r\n",                    PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: -4\r\n",                      PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: 4 4\r\n",                     PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: 99999999999\r\n",             PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: 4\r\nContent-Length: 0\r\n",  PJSIP_EINVALIDHDR, 0 },
+        { "l: 0\r\nSubject: x\r\nContent-Length: 4\r\n", PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: five\r\nl: 4\r\n",            PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: 4\r\nl: five\r\n",            PJSIP_EINVALIDHDR, 0 }
+    };
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, "  testing Content-Length in pjsip_find_msg().."));
+
+    for (i = 0; i < PJ_ARRAY_SIZE(tests); ++i) {
+        char buf[256];
+        pj_size_t msg_size = 0;
+        int hdr_len, len;
+        pj_status_t status;
+
+        hdr_len = pj_ansi_snprintf(buf, sizeof(buf),
+                                   "OPTIONS sip:a@b SIP/2.0\r\n%s\r\n",
+                                   tests[i].hdrs);
+        len = hdr_len + pj_ansi_snprintf(buf + hdr_len, sizeof(buf) - hdr_len,
+                                         "body");
+        status = pjsip_find_msg(buf, len, PJ_FALSE, &msg_size);
+        if (status != tests[i].status ||
+            (tests[i].body_len && msg_size != hdr_len + tests[i].body_len))
+        {
+            PJ_LOG(3,(THIS_FILE, "   error: test %d: got status %d, size %d",
+                      i, status, (int)msg_size));
+            return -1300 - (int)i;
+        }
+    }
+
+    return 0;
+}
+
+
 int msg_test(void)
 {
     enum { COUNT = 1, DETECT=0, PARSE=1, PRINT=2 };
@@ -2605,6 +2665,10 @@ int msg_test(void)
         return status;
 
     status = malformed_hdr_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = find_msg_test();
     if (status != PJ_SUCCESS)
         return status;
 
