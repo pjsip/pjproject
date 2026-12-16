@@ -107,19 +107,8 @@ public partial class BuddyPage : ContentPage, ISoftObserver
     public BuddyPage()
     {
         InitializeComponent();
-        try
-        {
-            myApp = new SoftApp();
-            String config_path = Environment.GetFolderPath(
-                                      Environment.SpecialFolder.LocalApplicationData);
-            myApp.init(this, config_path);
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine(e.Message);
-        }
-
         BindingContext = buddyViewModel = new BuddyViewModel();
+        InitApp();
 
         WeakReferenceMessenger.Default.Register<SaveAccountConfigMessage>(this, (r, m) =>
         {
@@ -186,6 +175,24 @@ public partial class BuddyPage : ContentPage, ISoftObserver
         });
     }
 
+    async void InitApp()
+    {
+        try
+        {
+            myApp = new SoftApp();
+            String config_path = Environment.GetFolderPath(
+                                      Environment.SpecialFolder.LocalApplicationData);
+            await myApp.init(this, config_path);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine(e.Message);
+        }
+
+        // The page has usually appeared before the buddies are added
+        buddyViewModel.LoadBuddiesCommand.Execute(null);
+    }
+
     async void Settings_Clicked(object sender, EventArgs e)
     {
         await Navigation.PushAsync(new AccountConfigPage(SoftApp.myAccCfg));
@@ -194,10 +201,19 @@ public partial class BuddyPage : ContentPage, ISoftObserver
     void Quit_Clicked(object sender, EventArgs e)
     {
         myApp.deinit();
+        // Does nothing on iOS, where an app can't quit itself
+        Application.Current.Quit();
     }
 
     void Call_Clicked(object sender, EventArgs e)
     {
+        // Return to the call if its page was left
+        if (SoftApp.currentCall != null)
+        {
+            Navigation.PushAsync(new CallPage());
+            return;
+        }
+
         if (buddyViewModel.SelectedBuddy != null)
         {
             SoftCall call = new SoftCall(SoftApp.account, -1);
