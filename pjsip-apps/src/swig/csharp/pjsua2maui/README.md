@@ -207,9 +207,6 @@ it can find them, e.g. installed with vcpkg and passed with
 DLLs, such as `SDL2.dll`, next to it or in the `PATH`: without them the app
 opens, but SIP doesn't start.
 
-On Windows, the incoming video is shown in a window of its own rather than in
-the call page.
-
 ### Building pjsip with CMake instead
 
 CMake can replace the `configure-android`/`configure-iphone`, `make` and

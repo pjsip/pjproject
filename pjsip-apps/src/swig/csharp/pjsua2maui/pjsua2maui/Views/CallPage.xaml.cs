@@ -34,9 +34,10 @@ public partial class CallPage : ContentPage
       {
          WeakReferenceMessenger.Default.Register<UpdateMediaCallStateMessage>(this, (r, m) =>
          {
-            if (SoftApp.currentCall.vidWin != null)
+            if (SoftApp.currentCall?.vidWin != null)
             {
                videoView.IsVisible = true;
+               MainThread.BeginInvokeOnMainThread(videoView.UpdateVideoLayout);
             }
          });
       }

@@ -194,6 +194,7 @@ public partial class BuddyPage : ContentPage, ISoftObserver
     void Quit_Clicked(object sender, EventArgs e)
     {
         myApp.deinit();
+        Application.Current.Quit();
     }
 
     void Call_Clicked(object sender, EventArgs e)

@@ -7,6 +7,11 @@ namespace pjsua2maui.Models
         public VideoWindow vidWin;
         public VideoPreview vidPrev;
 
+        // Sizes of the incoming and outgoing video, for the video layout.
+        // Kept here as the call may be deleted when the UI needs them.
+        public Size vidInSize;
+        public Size vidOutSize;
+
         public SoftCall(SoftAccount acc, int call_id) : base(acc, call_id)
         {
             vidWin = null;
@@ -79,10 +84,47 @@ namespace pjsua2maui.Models
                 {
                     vidWin = new VideoWindow(cmi.videoIncomingWindowId);
                     vidPrev = new VideoPreview(cmi.videoCapDev);
+                    updateVideoSizes(i);
                 }
             }
 
             SoftApp.observer.notifyCallMediaState(this);
+        }
+
+        override public void onCallMediaEvent(OnCallMediaEventParam prm)
+        {
+            if (prm.ev.type != pjmedia_event_type.PJMEDIA_EVENT_FMT_CHANGED ||
+                vidWin == null)
+            {
+                return;
+            }
+
+            updateVideoSizes((int)prm.medIdx);
+            SoftApp.observer.notifyCallMediaState(this);
+        }
+
+        private void updateVideoSizes(int medIdx)
+        {
+            try
+            {
+                StreamInfo si = getStreamInfo((uint)medIdx);
+                if (si.type != pjmedia_type.PJMEDIA_TYPE_VIDEO)
+                    return;
+
+                MediaFormatVideo dec = si.vidCodecParam.decFmt;
+                MediaFormatVideo enc = si.vidCodecParam.encFmt;
+                bool sending = ((int)si.dir &
+                                (int)pjmedia_dir.PJMEDIA_DIR_ENCODING) != 0;
+
+                vidInSize = new Size(dec.width, dec.height);
+                vidOutSize = sending ? new Size(enc.width, enc.height)
+                                     : Size.Zero;
+                GC.KeepAlive(si);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Error : " + ex.Message);
+            }
         }
     }
 }

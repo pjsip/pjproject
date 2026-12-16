@@ -19,6 +19,11 @@ public class SoftApp
     private const int SIP_PORT = 6000;
     private const int LOG_LEVEL = 5;
 
+    /* PJMEDIA_VID_DEV_WND_BORDER | PJMEDIA_VID_DEV_WND_RESIZABLE, which are
+     * not available in C#. SDL can't resize a window without a border.
+     */
+    public const uint WND_RESIZABLE = 3;
+
     public SoftApp()
     {
 
@@ -119,6 +124,12 @@ public class SoftApp
         accountConfig.natConfig.iceEnabled = true;
         accountConfig.videoConfig.autoTransmitOutgoing = true;
         accountConfig.videoConfig.autoShowIncoming = true;
+        if (OperatingSystem.IsWindows())
+        {
+            // The call page embeds the video window, then shows it
+            accountConfig.videoConfig.autoShowIncoming = false;
+            accountConfig.videoConfig.windowFlags = WND_RESIZABLE;
+        }
         accountConfig.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_OPTIONAL;
         accountConfig.mediaConfig.srtpSecureSignaling = 0;
 
@@ -155,6 +166,9 @@ public class SoftApp
 
     public void deinit()
     {
+        if (ep == null)
+            return;
+
         String configPath = appDir + "/" + configName;
         saveConfig(configPath);
 

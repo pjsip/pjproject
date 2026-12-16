@@ -6,5 +6,8 @@ namespace pjsua2maui.Controls
    public interface IVideoViewHandlerBridge
    {
       void ShowVideoWindow(SoftCall inCall, bool show = true);
+
+      // The video size has changed
+      void UpdateVideoLayout() { }
    }
 }
