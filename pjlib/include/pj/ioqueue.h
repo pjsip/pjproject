@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -525,6 +525,9 @@ PJ_DECL(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
  *
  * Note that asynchronous connect operation will automatically be
  * cancelled during the unregistration.
+ *
+ * Also note that when PJ_IOQUEUE_CALLBACK_NO_LOCK is enabled, a callback
+ * may still be invoked after this function has returned.
  *
  * Also note that when I/O Completion Port backend is used, application
  * MUST close the handle immediately after unregistering the key. This is
