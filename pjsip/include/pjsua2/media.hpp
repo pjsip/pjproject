@@ -766,9 +766,10 @@ public:
      * player to the conference bridge.
      *
      * @param file_name  The filename to be played. Currently only
-     *                   WAV files are supported, and the WAV file MUST be
-     *                   formatted as 16bit PCM mono/single channel (any
-     *                   clock rate is supported).
+     *                   WAV files are supported, in 16bit PCM, A-law or
+     *                   U-law format (any clock rate is supported). The
+     *                   file MUST be mono, or have the channel count of
+     *                   the conference bridge.
      * @param options    Optional option flag. Application may specify
      *                   PJMEDIA_FILE_NO_LOOP to prevent playback loop.
      */
