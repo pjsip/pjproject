@@ -52,6 +52,10 @@
 #define AND_MEDIA_KEY_ENCODER       "encoder"
 #define AND_MEDIA_KEY_PRIORITY      "priority"
 #define AND_MEDIA_KEY_STRIDE        "stride"
+/* The decoder's actual output layout, from INFO_OUTPUT_FORMAT_CHANGED. */
+#define AND_MEDIA_KEY_SLICE_HEIGHT  "slice-height"
+#define AND_MEDIA_I420_SEMIPLANAR_FMT          0x15 /* NV12 */
+#define AND_MEDIA_I420_PACKED_SEMIPLANAR_FMT   0x27 /* NV12 too */
 #define AND_MEDIA_KEY_LATENCY       "latency"
 #define AND_MEDIA_KEY_LOW_LATENCY   "low-latency"
 #define AND_MEDIA_I420_PLANAR_FMT   0x13
@@ -238,6 +242,10 @@ typedef struct and_media_codec_data
     pj_bool_t                    format_changed;
     pjmedia_rect_size            new_size;
     int                          new_stride;
+    int                          new_slice_height;
+    int                          new_color_fmt;
+    unsigned                     dec_slice_height;
+    int                          dec_color_fmt;
 
     volatile pj_bool_t           dec_fatal_error;/**< Decoder hit an error
                                                        that leaves it unusable
@@ -343,22 +351,30 @@ static void and_med_on_format_changed(AMediaCodec *codec,
                                       void *userdata,
                                       AMediaFormat *format)
 {
-    int width, height, stride;
+    int width = 0, height = 0, stride = 0, slice_height = 0, color_fmt = 0;
     and_media_codec_data *and_media_data = (and_media_codec_data *) userdata;
 
     AMediaFormat_getInt32(format, AND_MEDIA_KEY_WIDTH, &width);
     AMediaFormat_getInt32(format, AND_MEDIA_KEY_HEIGHT, &height);
     AMediaFormat_getInt32(format, AND_MEDIA_KEY_STRIDE, &stride);
+    /* A hardware decoder may pad the planes' height, and may output another
+     * layout than the I420 requested (e.g. NV12).
+     */
+    AMediaFormat_getInt32(format, AND_MEDIA_KEY_SLICE_HEIGHT, &slice_height);
+    AMediaFormat_getInt32(format, AND_MEDIA_KEY_COLOR_FMT, &color_fmt);
     if(codec==and_media_data->dec){
-        and_media_data->format_changed = PJ_TRUE;
         and_media_data->new_size.w = width;
         and_media_data->new_size.h = height;
         and_media_data->new_stride = stride;
+        and_media_data->new_slice_height = slice_height;
+        and_media_data->new_color_fmt = color_fmt;
+        and_media_data->format_changed = PJ_TRUE;
     }
     __android_log_print(ANDROID_LOG_INFO, THIS_FILE,
-                        "[%s] On format changed w:%d h:%d stride:%d\r\n",
+                        "[%s] On format changed w:%d h:%d stride:%d "
+                        "slice-height:%d color:0x%x\r\n",
                         (codec==and_media_data->enc)?"encoder":"decoder",
-                        width, height, stride);
+                        width, height, stride, slice_height, color_fmt);
 }
 
 /**
@@ -509,6 +525,77 @@ and_media_codec[] = {
     }
 #endif
 };
+
+/**
+ * Decode with the decoder the platform prefers for the codec (usually the
+ * hardware one, e.g. a Codec2 "c2.*" decoder on current devices), instead of
+ * the fixed list of decoder names, which only has OMX ones. The decoder found
+ * in the fixed list is kept as fallback, if the preferred one can't be
+ * configured or outputs a layout write_yuv() can't copy. Requires API 28
+ * (AMediaCodec_getName()); on older devices the fixed list is used.
+ *
+ * Default: 1
+ */
+#ifndef PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC
+#   define PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC    1
+#endif
+
+#define CODEC_NAME_MAX              128
+#define AND_MEDIA_CODEC_CNT         PJ_ARRAY_SIZE(and_media_codec)
+
+static char platform_dec_buf[AND_MEDIA_CODEC_CNT][CODEC_NAME_MAX];
+static pj_str_t platform_dec_name[AND_MEDIA_CODEC_CNT];
+static pj_str_t *fallback_dec_name[AND_MEDIA_CODEC_CNT];
+
+/* The decoder the platform picks for mime_type, or NULL if there is none
+ * or its name can't be read (before API 28).
+ */
+static pj_str_t *platform_decoder(unsigned idx, const char *mime_type)
+{
+    platform_dec_buf[idx][0] = '\0';
+    if (API_AT_LEAST(28)) {
+        AMediaCodec *codec = AMediaCodec_createDecoderByType(mime_type);
+        char *name = NULL;
+
+        if (!codec)
+            return NULL;
+        if (AMediaCodec_getName(codec, &name) == AMEDIA_OK && name) {
+            pj_ansi_strxcpy(platform_dec_buf[idx], name, CODEC_NAME_MAX);
+            AMediaCodec_releaseName(codec, name);
+        }
+        AMediaCodec_delete(codec);
+    }
+    if (!platform_dec_buf[idx][0])
+        return NULL;
+
+    platform_dec_name[idx] = pj_str(platform_dec_buf[idx]);
+    return &platform_dec_name[idx];
+}
+
+/* Uses the fallback decoder of codec idx from now on. PJ_FALSE if there is
+ * none, or it is already in use.
+ */
+static pj_bool_t use_fallback_decoder(unsigned idx)
+{
+    pj_str_t *fallback = fallback_dec_name[idx];
+
+    if (!fallback || and_media_codec[idx].decoder_name == fallback)
+        return PJ_FALSE;
+
+    PJ_LOG(3, (THIS_FILE, "Decoder %s unusable, falling back to %s",
+               and_media_codec[idx].decoder_name->ptr, fallback->ptr));
+    and_media_codec[idx].decoder_name = fallback;
+    return PJ_TRUE;
+}
+
+/* Whether write_yuv() can copy this decoder output layout. */
+static pj_bool_t dec_color_fmt_supported(int color_fmt)
+{
+    return color_fmt == 0 || /* not reported: the I420 asked for */
+           color_fmt == AND_MEDIA_I420_PLANAR_FMT ||
+           color_fmt == AND_MEDIA_I420_SEMIPLANAR_FMT ||
+           color_fmt == AND_MEDIA_I420_PACKED_SEMIPLANAR_FMT;
+}
 
 static pj_status_t configure_encoder(and_media_codec_data *and_media_data)
 {
@@ -1073,6 +1160,17 @@ static pj_status_t and_media_enum_info(pjmedia_vid_codec_factory *factory,
                 continue;
         }
 
+#if PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC
+        {
+            pj_str_t *preferred = platform_decoder(i,
+                                                   and_media_codec[i].mime_type);
+
+            fallback_dec_name[i] = dec_name;
+            if (preferred)
+                dec_name = preferred;
+        }
+#endif
+
         and_media_codec[i].encoder_name = enc_name;
         and_media_codec[i].decoder_name = dec_name;
         PJ_LOG(4, (THIS_FILE, "Found encoder [%d]: %.*s and decoder: %.*s ",
@@ -1280,7 +1378,14 @@ static pj_status_t and_media_codec_open(pjmedia_vid_codec *codec,
     if (status != PJ_SUCCESS) {
         return PJMEDIA_CODEC_EFAILED;
     }
-    status = configure_decoder(and_media_data);
+    status = and_media_data->dec ? configure_decoder(and_media_data) :
+                                   PJMEDIA_CODEC_EFAILED;
+    /* Try the fallback decoder before giving up. */
+    if (status != PJ_SUCCESS &&
+        use_fallback_decoder(and_media_data->codec_idx))
+    {
+        status = do_recreate_decoder(and_media_data);
+    }
     if (status != PJ_SUCCESS) {
         return PJMEDIA_CODEC_EFAILED;
     }
@@ -1513,24 +1618,52 @@ static pj_status_t and_media_codec_encode_more(pjmedia_vid_codec *codec,
     return status;
 }
 
+/* Copies a decoded picture to buf as I420, from I420 or NV12, with planes
+ * possibly padded in width (stride_len) and in height (slice_height), as
+ * hardware decoders output.
+ */
 static int write_yuv(pj_uint8_t *buf,
                      pj_int32_t buf_len, // from "and_med_buf_info.size", it is "pj_int32_t"
                      pj_uint8_t *input,
                      pj_size_t input_len,
                      unsigned stride_len,
+                     unsigned slice_height,
+                     int color_fmt,
                      unsigned input_width,
                      unsigned input_height)
 {
     pj_uint8_t *dst = buf;
     pj_uint8_t *input_ptr = input;
     pj_size_t req_buf_size = input_width * input_height * 3 / 2;
-    pj_size_t req_input_size = stride_len * input_height * 3 / 2;
-    unsigned half_stride = stride_len / 2;
+    pj_size_t req_input_size;
+    unsigned half_stride;
     unsigned half_width = input_width / 2;
     unsigned half_height = input_height / 2;
-    unsigned i;
+    pj_uint8_t *chroma;
+    unsigned i, j;
 
-    if (buf_len < req_buf_size || input_len < req_input_size)
+    if (stride_len < input_width)
+        stride_len = input_width;
+    if (slice_height < input_height)
+        slice_height = input_height;
+    half_stride = stride_len / 2;
+    chroma = input + (pj_size_t)stride_len * slice_height;
+
+    if (color_fmt == AND_MEDIA_I420_SEMIPLANAR_FMT ||
+        color_fmt == AND_MEDIA_I420_PACKED_SEMIPLANAR_FMT)
+    {
+        /* One plane of interleaved U and V, full stride wide. */
+        req_input_size = (pj_size_t)stride_len * slice_height +
+                         (pj_size_t)stride_len * (half_height - 1) +
+                         input_width;
+    } else {
+        /* U then V, half stride wide and half slice height high. */
+        req_input_size = (pj_size_t)stride_len * slice_height +
+                         (pj_size_t)half_stride * (slice_height / 2) +
+                         (pj_size_t)half_stride * (half_height - 1) +
+                         half_width;
+    }
+    if (buf_len < (pj_int32_t)req_buf_size || input_len < req_input_size)
         return -1;
 
     for (i = 0; i < input_height; i++) {
@@ -1539,16 +1672,37 @@ static int write_yuv(pj_uint8_t *buf,
         dst += input_width;
     }
 
-    for (i = 0; i < half_height; i++) {
-        pj_memcpy(dst, input_ptr, half_width);
-        input_ptr += half_stride;
-        dst += half_width;
-    }
+    if (color_fmt == AND_MEDIA_I420_SEMIPLANAR_FMT ||
+        color_fmt == AND_MEDIA_I420_PACKED_SEMIPLANAR_FMT)
+    {
+        pj_uint8_t *u = dst;
+        pj_uint8_t *v = dst + half_width * half_height;
 
-    for (i = 0; i < half_height; i++) {
-        pj_memcpy(dst, input_ptr, half_width);
-        input_ptr += half_stride;
-        dst += half_width;
+        for (i = 0; i < half_height; i++) {
+            const pj_uint8_t *uv = chroma + (pj_size_t)i * stride_len;
+
+            for (j = 0; j < half_width; j++) {
+                u[j] = uv[2 * j];
+                v[j] = uv[2 * j + 1];
+            }
+            u += half_width;
+            v += half_width;
+        }
+        dst += 2 * half_width * half_height;
+    } else {
+        input_ptr = chroma;
+        for (i = 0; i < half_height; i++) {
+            pj_memcpy(dst, input_ptr, half_width);
+            input_ptr += half_stride;
+            dst += half_width;
+        }
+
+        input_ptr = chroma + (pj_size_t)half_stride * (slice_height / 2);
+        for (i = 0; i < half_height; i++) {
+            pj_memcpy(dst, input_ptr, half_width);
+            input_ptr += half_stride;
+            dst += half_width;
+        }
     }
 
     return dst - buf;
@@ -1598,6 +1752,20 @@ static pj_status_t and_media_decode(pjmedia_vid_codec *codec,
         unsigned new_height = and_media_data->new_size.h;
 
         and_media_data->dec_stride_len = and_media_data->new_stride;
+        and_media_data->dec_slice_height = and_media_data->new_slice_height;
+        and_media_data->dec_color_fmt = and_media_data->new_color_fmt;
+        if (!dec_color_fmt_supported(and_media_data->dec_color_fmt)) {
+            /* A layout write_yuv() can't copy, e.g. a vendor tiled one.
+             * Drop this frame; the next decode recreates the decoder, with
+             * the fallback one if there is one.
+             */
+            PJ_LOG(3, (THIS_FILE, "Decoder output colour format 0x%x not "
+                       "supported", and_media_data->dec_color_fmt));
+            and_media_data->format_changed = PJ_FALSE;
+            if (use_fallback_decoder(and_media_data->codec_idx))
+                and_media_data->dec_fatal_error = PJ_TRUE;
+            return status;
+        }
         if (new_width != and_media_data->prm->dec_fmt.det.vid.size.w ||
             new_height != and_media_data->prm->dec_fmt.det.vid.size.h)
         {
@@ -1705,6 +1873,8 @@ static pj_status_t and_media_decode(pjmedia_vid_codec *codec,
                     output_buf, // android media output buffer, here it is used as input for our "output" buffer
                     output_size, // size of android media output buffer
                     and_media_data->dec_stride_len,
+                    and_media_data->dec_slice_height,
+                    and_media_data->dec_color_fmt,
                     and_media_data->prm->dec_fmt.det.vid.size.w,
                     and_media_data->prm->dec_fmt.det.vid.size.h);
 
