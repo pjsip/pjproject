@@ -439,7 +439,7 @@ static void destroy(pj_turn_sock *turn_sock)
 }
 
 static void turn_sock_destroy(pj_turn_sock *turn_sock,
-			                  pj_status_t last_err)
+                              pj_status_t last_err)
 {
     pj_grp_lock_acquire(turn_sock->grp_lock);
     if (turn_sock->is_destroying) {

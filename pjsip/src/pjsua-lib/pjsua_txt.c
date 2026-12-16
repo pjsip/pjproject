@@ -169,7 +169,7 @@ pj_status_t pjsua_txt_channel_update(pjsua_call_media *call_med,
     PJ_UNUSED_ARG(remote_sdp);
 
     PJ_LOG(4,(THIS_FILE,"Text channel update for index %d for call %d...",
-		                call_med->idx, call_med->call->index));
+              call_med->idx, call_med->call->index));
     pj_log_push_indent();
 
     si->rtcp_sdes_bye_disabled = pjsua_var.media_cfg.no_rtcp_sdes_bye;

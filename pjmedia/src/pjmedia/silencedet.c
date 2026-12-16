@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -266,11 +266,11 @@ PJ_DEF(pj_bool_t) pjmedia_silence_det_apply( pjmedia_silence_det *sd,
                     /* Voiced for long time (>recalc_on_voiced), current 
                      * threshold seems to be too low.
                      */
-			unsigned old = sd->threshold;
+                    unsigned old = sd->threshold;
                     sd->threshold = (avg_recent_level + sd->threshold) >> 1;
-			if (sd->threshold != old)
-				TRACE_((THIS_FILE,"%s re-adjust threshold (in talk burst) to %d (was %d)",
-					sd->objname, sd->threshold, old));
+                    if (sd->threshold != old)
+                        TRACE_((THIS_FILE,"%s re-adjust threshold (in talk burst) to %d (was %d)",
+                                sd->objname, sd->threshold, old));
 
                     sd->voiced_timer = 0;
 

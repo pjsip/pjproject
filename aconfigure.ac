@@ -279,13 +279,13 @@ AC_CHECK_HEADER(netinet/in.h,[AC_DEFINE(PJ_HAS_NETINET_IN_H,1)])
 AC_CHECK_HEADER(netinet/ip.h,[AC_DEFINE(PJ_HAS_NETINET_IP_H,1)],[],
     [
         #if PJ_HAS_SYS_TYPES_H
-        #	include <sys/types.h>
+        #   include <sys/types.h>
         #endif
         #if PJ_HAS_NETINET_IN_SYSTM_H
-        #	include <netinet/in_systm.h>
+        #   include <netinet/in_systm.h>
         #endif
         #if PJ_HAS_NETINET_IN_H
-        #	include <netinet/in.h>
+        #   include <netinet/in.h>
         #endif
     ]
 )
@@ -319,9 +319,9 @@ AC_CHECK_HEADER(winsock2.h,[AC_DEFINE(PJ_HAS_WINSOCK2_H,1)])
 AC_CHECK_HEADER(mswsock.h,[AC_DEFINE(PJ_HAS_MSWSOCK_H,1)],[],
     [
         #if PJ_HAS_WINSOCK2_H
-        #	include <winsock2.h>
+        #   include <winsock2.h>
         #elif PJ_HAS_WINSOCK_H
-        #	include <winsock.h>
+        #   include <winsock.h>
         #endif
     ]
 )
@@ -331,10 +331,10 @@ AC_CHECK_HEADER(uuid/uuid.h,[ac_has_uuid_h=1])
 AC_CHECK_HEADER(net/if.h,[AC_DEFINE(PJ_HAS_NET_IF_H,1)],[],
     [
         #if PJ_HAS_SYS_TYPES_H
-        #	include <sys/types.h>
+        #   include <sys/types.h>
         #endif
         #if PJ_HAS_SYS_SOCKET_H
-        #	include <sys/socket.h>
+        #   include <sys/socket.h>
         #endif
     ]
 )
@@ -2828,12 +2828,12 @@ AC_ARG_ENABLE(libyuv,
 dnl proper neon detector
 SAVED_CFLAGS="$CFLAGS"
 case $target_cpu in
-	arm*)
+    arm*)
         CFLAGS="-mfpu=neon $CFLAGS"
-	;;
-	aarch64*)
+        ;;
+    aarch64*)
         CFLAGS="-march=armv8-a+simd $CFLAGS"
-	;;
+        ;;
 esac
 AC_COMPILE_IFELSE(
     [AC_LANG_PROGRAM()],

@@ -100,11 +100,11 @@ typedef struct vconf_port
     pj_timestamp         ts_next;       /**< Time for next put/get_frame(). */
     void                *get_buf;       /**< Buffer for get_frame().        */
     pj_size_t            get_buf_size;  /**< Buffer size for get_frame().   */
-    pj_size_t            get_frm_size;	/**< Frame size for get_frame().    */
+    pj_size_t            get_frm_size;  /**< Frame size for get_frame().    */
     pj_bool_t            got_frame;     /**< Last get_frame() got frame?    */
     void                *put_buf;       /**< Buffer for put_frame().        */
     pj_size_t            put_buf_size;  /**< Buffer size for put_frame().   */
-    pj_size_t            put_frm_size;	/**< Frame size for put_frame().    */
+    pj_size_t            put_frm_size;  /**< Frame size for put_frame().    */
     unsigned             listener_cnt;  /**< Number of listeners.           */
     unsigned            *listener_slots;/**< Array of listeners (for info). */
 

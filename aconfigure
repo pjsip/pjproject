@@ -6188,13 +6188,13 @@ fi
 
 ac_fn_c_check_header_compile "$LINENO" "netinet/ip.h" "ac_cv_header_netinet_ip_h" "
         #if PJ_HAS_SYS_TYPES_H
-        #	include <sys/types.h>
+        #   include <sys/types.h>
         #endif
         #if PJ_HAS_NETINET_IN_SYSTM_H
-        #	include <netinet/in_systm.h>
+        #   include <netinet/in_systm.h>
         #endif
         #if PJ_HAS_NETINET_IN_H
-        #	include <netinet/in.h>
+        #   include <netinet/in.h>
         #endif
 
 
@@ -6395,9 +6395,9 @@ fi
 
 ac_fn_c_check_header_compile "$LINENO" "mswsock.h" "ac_cv_header_mswsock_h" "
         #if PJ_HAS_WINSOCK2_H
-        #	include <winsock2.h>
+        #   include <winsock2.h>
         #elif PJ_HAS_WINSOCK_H
-        #	include <winsock.h>
+        #   include <winsock.h>
         #endif
 
 
@@ -6424,10 +6424,10 @@ fi
 
 ac_fn_c_check_header_compile "$LINENO" "net/if.h" "ac_cv_header_net_if_h" "
         #if PJ_HAS_SYS_TYPES_H
-        #	include <sys/types.h>
+        #   include <sys/types.h>
         #endif
         #if PJ_HAS_SYS_SOCKET_H
-        #	include <sys/socket.h>
+        #   include <sys/socket.h>
         #endif
 
 
@@ -11272,12 +11272,12 @@ fi
 
 SAVED_CFLAGS="$CFLAGS"
 case $target_cpu in
-	arm*)
+    arm*)
         CFLAGS="-mfpu=neon $CFLAGS"
-	;;
-	aarch64*)
+        ;;
+    aarch64*)
         CFLAGS="-march=armv8-a+simd $CFLAGS"
-	;;
+        ;;
 esac
 cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 /* end confdefs.h.  */
