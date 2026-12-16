@@ -750,12 +750,33 @@ static void init_codec(const AVCodec *c, pj_bool_t is_encoder,
     ffmpeg_codec_desc *desc;
     pjmedia_format_id fmt_id;
     int codec_info_idx;
+    const enum AVPixelFormat *pix_fmts = NULL;
+    const AVRational *framerates = NULL;
 
 #if LIBAVCODEC_VERSION_MAJOR <= 52
 #   define AVMEDIA_TYPE_VIDEO   CODEC_TYPE_VIDEO
 #endif
     if (c->type != AVMEDIA_TYPE_VIDEO)
         return;
+
+    /* AVCodec.pix_fmts and AVCodec.supported_framerates are deprecated since
+     * libavcodec 61.13.100 (FFmpeg 7.1) and removed in 63 (FFmpeg 9).
+     */
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    if (avcodec_get_supported_config(NULL, c, AV_CODEC_CONFIG_PIX_FORMAT, 0,
+                                     (const void **)&pix_fmts, NULL) < 0)
+    {
+        pix_fmts = NULL;
+    }
+    if (avcodec_get_supported_config(NULL, c, AV_CODEC_CONFIG_FRAME_RATE, 0,
+                                     (const void **)&framerates, NULL) < 0)
+    {
+        framerates = NULL;
+    }
+#else
+    pix_fmts = c->pix_fmts;
+    framerates = c->supported_framerates;
+#endif
 
     /* Video encoder and decoder are usually implemented in separate
      * AVCodec instances. While the codec attributes (e.g: raw formats,
@@ -785,11 +806,11 @@ static void init_codec(const AVCodec *c, pj_bool_t is_encoder,
     }
 
     /* Get raw/decoded format ids in the encoder */
-    if (c->pix_fmts && is_encoder) {
+    if (pix_fmts && is_encoder) {
         pjmedia_format_id raw_fmt[PJMEDIA_VID_CODEC_MAX_DEC_FMT_CNT];
         unsigned raw_fmt_cnt = 0;
         unsigned raw_fmt_cnt_should_be = 0;
-        const enum AVPixelFormat *p = c->pix_fmts;
+        const enum AVPixelFormat *p = pix_fmts;
 
         for(;(p && *p != -1) &&
              (raw_fmt_cnt < PJMEDIA_VID_CODEC_MAX_DEC_FMT_CNT);
@@ -837,8 +858,8 @@ static void init_codec(const AVCodec *c, pj_bool_t is_encoder,
     }
 
     /* Get supported framerates */
-    if (c->supported_framerates) {
-        const AVRational *fr = c->supported_framerates;
+    if (framerates) {
+        const AVRational *fr = framerates;
         while ((fr->num != 0 || fr->den != 0) && 
                 desc->info.fps_cnt < PJMEDIA_VID_CODEC_MAX_FPS_CNT)
         {
