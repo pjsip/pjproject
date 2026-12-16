@@ -64,7 +64,9 @@ public class SoftApp
         LogConfig log_cfg = epConfig.logConfig;
         logWriter = new SoftLogWriter();
         log_cfg.writer = logWriter;
-        log_cfg.decor += (uint)pj_log_decoration.PJ_LOG_HAS_NEWLINE;
+        /* The log writer adds the newline */
+        log_cfg.decor &= ~(uint)(pj_log_decoration.PJ_LOG_HAS_CR |
+                                 pj_log_decoration.PJ_LOG_HAS_NEWLINE);
 
         UaConfig ua_cfg = epConfig.uaConfig;
         ua_cfg.userAgent = "Softhand " + ep.libVersion().full;
