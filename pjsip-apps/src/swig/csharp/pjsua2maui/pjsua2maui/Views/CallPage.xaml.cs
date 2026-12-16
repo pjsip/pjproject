@@ -15,6 +15,18 @@ public partial class CallPage : ContentPage
 
       acceptCallButton.Clicked += OnAcceptClicked;
       hangupCallButton.Clicked += OnHangupClicked;
+      // When returning to a call, the video can't be shown before this
+      videoView.Loaded += (s, e) =>
+         videoView.ShowVideoWindow(SoftApp.currentCall, true);
+
+      // Example: set initial label values
+      peerLabel.Text = "Peer: <not connected>";
+      statusLabel.Text = "Status: Idle";
+   }
+
+   protected override void OnAppearing()
+   {
+      base.OnAppearing();
 
       if (!WeakReferenceMessenger.Default.IsRegistered<UpdateCallStateMessage>(this))
       {
@@ -46,9 +58,30 @@ public partial class CallPage : ContentPage
          });
       }
 
-      // Example: set initial label values
-      peerLabel.Text = "Peer: <not connected>";
-      statusLabel.Text = "Status: Idle";
+      // Show the current state, as the call may have been going on already
+      CallInfo ci = null;
+      try
+      {
+         ci = SoftApp.currentCall?.getInfo();
+      }
+      catch (Exception ex)
+      {
+         System.Diagnostics.Debug.WriteLine("ERROR: " + ex.Message);
+      }
+
+      if (ci == null ||
+          ci.state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED)
+      {
+         MainThread.BeginInvokeOnMainThread(() => { this.Navigation.PopAsync(); });
+         return;
+      }
+      updateCallState(ci);
+   }
+
+   protected override void OnDisappearing()
+   {
+      WeakReferenceMessenger.Default.UnregisterAll(this);
+      base.OnDisappearing();
    }
 
    private void OnAcceptClicked(object sender, EventArgs e)

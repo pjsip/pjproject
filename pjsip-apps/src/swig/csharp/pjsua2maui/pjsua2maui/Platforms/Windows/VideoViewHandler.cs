@@ -14,6 +14,7 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
     private VideoPreview preview;
     private EmbeddedVideoWindow remoteView;
     private EmbeddedVideoWindow previewView;
+    private Size previewSize;
     private bool embedded;
 
     public static IPropertyMapper<VideoView, VideoViewHandler> Mapper =
@@ -75,8 +76,8 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
 
             call = InCall;
             remoteView = view;
-            EmbeddedVideoWindow local = InCall.vidOutSize.IsZero ?
-                                        null : StartPreview(prev);
+            EmbeddedVideoWindow local = InCall.vidSending ?
+                                        StartPreview(prev) : null;
             previewView = local;
 
             await Task.Run(() =>
@@ -106,7 +107,14 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
             prm.windowFlags = SoftApp.WND_RESIZABLE;
             prev.start(prm);
             preview = prev;
-            return new EmbeddedVideoWindow(prev.getVideoWindow());
+
+            // May differ from the size being sent, as the call may keep the
+            // window when that changes
+            VideoWindow win = prev.getVideoWindow();
+            VidConfPortInfo info = win.getVideoMedia().getPortInfo();
+            previewSize = new Size(info.format.width, info.format.height);
+            GC.KeepAlive(info);
+            return new EmbeddedVideoWindow(win);
         }
         catch (Exception ex)
         {
@@ -139,7 +147,7 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
 
             if (previewView != null)
             {
-                size = Fit(call.vidOutSize, r.Size / 3);
+                size = Fit(previewSize, r.Size / 3);
                 r = new Rect(r.Right - size.Width, r.Bottom - size.Height,
                              size.Width, size.Height);
                 previewView.Move(r, moved);

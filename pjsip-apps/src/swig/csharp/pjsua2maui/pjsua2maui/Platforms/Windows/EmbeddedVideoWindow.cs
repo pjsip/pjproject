@@ -46,14 +46,16 @@ internal sealed class EmbeddedVideoWindow
     // polls its messages
     public void Embed(IntPtr parent)
     {
-        // Without border. Disabled, so that it never takes the input focus.
-        // Layered, as otherwise the WinUI content is drawn over it.
-        SetWindowLongPtrW(hwnd, GWL_STYLE,
-                          WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS);
-        SetParent(hwnd, parent);
+        // Layered, as otherwise the WinUI content is drawn over it. The parent
+        // must never be notified, as its thread may be waiting for the
+        // renderer to destroy the window.
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                           WS_EX_NOPARENTNOTIFY | WS_EX_LAYERED);
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        // Without border. Disabled, so that it never takes the input focus.
+        SetWindowLongPtrW(hwnd, GWL_STYLE,
+                          WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS);
+        SetParent(hwnd, parent);
     }
 
     // Also puts the window on top, and shows it once it has a size. Returns

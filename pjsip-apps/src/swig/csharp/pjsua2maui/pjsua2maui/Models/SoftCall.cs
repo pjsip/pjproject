@@ -7,10 +7,10 @@ namespace pjsua2maui.Models
         public VideoWindow vidWin;
         public VideoPreview vidPrev;
 
-        // Sizes of the incoming and outgoing video, for the video layout.
-        // Kept here as the call may be deleted when the UI needs them.
+        // For the video layout. Kept here as the call may be deleted when the
+        // UI needs them.
         public Size vidInSize;
-        public Size vidOutSize;
+        public bool vidSending;
 
         public SoftCall(SoftAccount acc, int call_id) : base(acc, call_id)
         {
@@ -89,7 +89,7 @@ namespace pjsua2maui.Models
                 {
                     win = new VideoWindow(cmi.videoIncomingWindowId);
                     prev = new VideoPreview(cmi.videoCapDev);
-                    updateVideoSizes(i);
+                    updateVideoInfo(i);
                 }
             }
 
@@ -107,11 +107,11 @@ namespace pjsua2maui.Models
                 return;
             }
 
-            updateVideoSizes((int)prm.medIdx);
+            updateVideoInfo((int)prm.medIdx);
             SoftApp.observer.notifyCallMediaState(this);
         }
 
-        private void updateVideoSizes(int medIdx)
+        private void updateVideoInfo(int medIdx)
         {
             try
             {
@@ -120,13 +120,9 @@ namespace pjsua2maui.Models
                     return;
 
                 MediaFormatVideo dec = si.vidCodecParam.decFmt;
-                MediaFormatVideo enc = si.vidCodecParam.encFmt;
-                bool sending = ((int)si.dir &
-                                (int)pjmedia_dir.PJMEDIA_DIR_ENCODING) != 0;
-
                 vidInSize = new Size(dec.width, dec.height);
-                vidOutSize = sending ? new Size(enc.width, enc.height)
-                                     : Size.Zero;
+                vidSending = ((int)si.dir &
+                              (int)pjmedia_dir.PJMEDIA_DIR_ENCODING) != 0;
                 GC.KeepAlive(si);
             }
             catch (Exception ex)
