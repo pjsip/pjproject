@@ -194,6 +194,7 @@ public partial class BuddyPage : ContentPage, ISoftObserver
     void Quit_Clicked(object sender, EventArgs e)
     {
         myApp.deinit();
+        // Does nothing on iOS, where an app can't quit itself
         Application.Current.Quit();
     }
 

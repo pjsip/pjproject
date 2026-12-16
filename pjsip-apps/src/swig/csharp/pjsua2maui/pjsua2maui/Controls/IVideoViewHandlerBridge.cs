@@ -7,7 +7,7 @@ namespace pjsua2maui.Controls
    {
       void ShowVideoWindow(SoftCall inCall, bool show = true);
 
-      // The video size has changed
-      void UpdateVideoLayout() { }
+      // The video was added, removed or resized
+      void UpdateVideo(SoftCall inCall) { }
    }
 }

@@ -14,9 +14,9 @@ namespace pjsua2maui.Controls
          (Handler as IVideoViewHandlerBridge)?.ShowVideoWindow(myCall, show);
       }
 
-      public void UpdateVideoLayout()
+      public void UpdateVideo(SoftCall inCall)
       {
-         (Handler as IVideoViewHandlerBridge)?.UpdateVideoLayout();
+         (Handler as IVideoViewHandlerBridge)?.UpdateVideo(inCall);
       }
    }
 }

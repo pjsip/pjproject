@@ -26,6 +26,8 @@ internal sealed class EmbeddedVideoWindow
     private const uint SWP_NOACTIVATE = 0x10;
     private const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
+    public IntPtr Handle => hwnd;
+
     private readonly VideoWindow window;
     private readonly IntPtr hwnd;
     private Rect rect;

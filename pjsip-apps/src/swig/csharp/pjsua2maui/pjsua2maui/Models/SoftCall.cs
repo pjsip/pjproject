@@ -53,6 +53,8 @@ namespace pjsua2maui.Models
             }
 
             CallMediaInfoVector cmiv = ci.media;
+            VideoWindow win = null;
+            VideoPreview prev = null;
 
             for (int i = 0; i < cmiv.Count; i++)
             {
@@ -79,15 +81,21 @@ namespace pjsua2maui.Models
                     }
                 }
                 else if (cmi.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
-                           cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE &&
+                           (cmi.status ==
+                              pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                            cmi.status ==
+                              pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD) &&
                            cmi.videoIncomingWindowId != pjsua2.INVALID_ID)
                 {
-                    vidWin = new VideoWindow(cmi.videoIncomingWindowId);
-                    vidPrev = new VideoPreview(cmi.videoCapDev);
+                    win = new VideoWindow(cmi.videoIncomingWindowId);
+                    prev = new VideoPreview(cmi.videoCapDev);
                     updateVideoSizes(i);
                 }
             }
 
+            // Null when the video was removed
+            vidWin = win;
+            vidPrev = prev;
             SoftApp.observer.notifyCallMediaState(this);
         }
 

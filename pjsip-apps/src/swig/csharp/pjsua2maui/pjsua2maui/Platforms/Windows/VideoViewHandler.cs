@@ -11,10 +11,10 @@ namespace pjsua2maui.Platforms.Windows;
 public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoViewHandlerBridge
 {
     private SoftCall call;
-    private VideoWindow remoteWin;
     private VideoPreview preview;
     private EmbeddedVideoWindow remoteView;
     private EmbeddedVideoWindow previewView;
+    private bool embedded;
 
     public static IPropertyMapper<VideoView, VideoViewHandler> Mapper =
         new PropertyMapper<VideoView, VideoViewHandler>(ViewHandler.ViewMapper);
@@ -42,51 +42,57 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
         base.DisconnectHandler(platformView);
     }
 
+    public void UpdateVideo(SoftCall inCall)
+    {
+        ShowVideoWindow(inCall);
+    }
+
     public async void ShowVideoWindow(SoftCall InCall, bool Show = true)
     {
-        if (InCall != null &&
-            InCall.vidWin != null &&
-            InCall.vidPrev != null)
+        VideoWindow win = InCall?.vidWin;
+        VideoPreview prev = InCall?.vidPrev;
+
+        if (!Show || win == null || prev == null)
         {
-            if (Show && remoteWin == InCall.vidWin)
+            CloseVideo();
+            return;
+        }
+
+        try
+        {
+            var view = new EmbeddedVideoWindow(win);
+            if (view.Handle == remoteView?.Handle)
+            {
+                UpdateVideoLayout();
                 return;
+            }
 
             CloseVideo();
-            if (!Show)
+
+            var window = (Microsoft.UI.Xaml.Window)
+                         VirtualView.Window.Handler.PlatformView;
+            IntPtr parent = WinRT.Interop.WindowNative.GetWindowHandle(window);
+
+            call = InCall;
+            remoteView = view;
+            EmbeddedVideoWindow local = InCall.vidOutSize.IsZero ?
+                                        null : StartPreview(prev);
+            previewView = local;
+
+            await Task.Run(() =>
+            {
+                view.Embed(parent);
+                local?.Embed(parent);
+            });
+            // The video may have been closed meanwhile
+            if (remoteView != view)
                 return;
-
-            try
-            {
-                var window = (Microsoft.UI.Xaml.Window)
-                             VirtualView.Window.Handler.PlatformView;
-                IntPtr parent = WinRT.Interop.WindowNative.GetWindowHandle(window);
-
-                VideoWindow win = InCall.vidWin;
-                VideoPreview prev = InCall.vidPrev;
-
-                var remote = new EmbeddedVideoWindow(win);
-
-                call = InCall;
-                remoteWin = win;
-                EmbeddedVideoWindow local = InCall.vidOutSize.IsZero ?
-                                            null : StartPreview(prev);
-
-                await Task.Run(() =>
-                {
-                    remote.Embed(parent);
-                    local?.Embed(parent);
-                });
-                // The video may have been closed meanwhile
-                if (remoteWin != win)
-                    return;
-                remoteView = remote;
-                previewView = local;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"ERROR Windows Video: {ex.Message}");
-            }
+            embedded = true;
             UpdateVideoLayout();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"ERROR Windows Video: {ex.Message}");
         }
     }
 
@@ -111,9 +117,9 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
 
     // Centers the remote video in the view, with a small local preview in its
     // bottom right corner
-    public void UpdateVideoLayout()
+    private void UpdateVideoLayout()
     {
-        if (remoteView == null || PlatformView?.XamlRoot == null)
+        if (!embedded || PlatformView?.XamlRoot == null)
             return;
 
         double scale = PlatformView.XamlRoot.RasterizationScale;
@@ -160,7 +166,7 @@ public partial class VideoViewHandler : ViewHandler<VideoView, Grid>, IVideoView
             System.Diagnostics.Debug.WriteLine($"ERROR Windows Video: {ex.Message}");
         }
         remoteView = previewView = null;
-        remoteWin = null;
+        embedded = false;
         preview = null;
         call = null;
     }
