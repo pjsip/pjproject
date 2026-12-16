@@ -366,6 +366,9 @@ static struct no_neg_test_t
     int                 req_code;           /* Final response to UPDATE or
                                                PRACK                    */
     pj_bool_t           req_resp_has_sdp;
+    pj_bool_t           req_resp_has_se;
+
+    pj_bool_t           timer;              /* Callee supports timers   */
 } no_neg;
 
 /* Callee of inv_no_neg_test(): answer with 180 without SDP, or with 183
@@ -384,8 +387,10 @@ static pj_bool_t no_neg_on_rx_invite(pjsip_rx_data *rdata)
     if (no_neg.offer_in_invite)
         sdp = create_sdp(rdata->tp_info.pool, oa_sdp[0].answer);
     PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata, sdp,
-                                         no_neg.reliable ?
-                                            PJSIP_INV_REQUIRE_100REL : 0,
+                                         (no_neg.reliable ?
+                                            PJSIP_INV_REQUIRE_100REL : 0) |
+                                         (no_neg.timer ?
+                                            PJSIP_INV_SUPPORT_TIMER : 0),
                                          &inv_test.uas),
                     NULL, {pjsip_dlg_dec_lock(dlg); return PJ_TRUE;});
 
@@ -423,9 +428,14 @@ static void no_neg_on_rx_response(pjsip_rx_data *rdata)
             no_neg.inv_code = code;
         }
     } else if (code >= 200) {
+        const pj_str_t se_name = { "Session-Expires", 15 };
+        const pj_str_t se_sname = { "x", 1 };
         pjsip_rdata_sdp_info *sdp_info = pjsip_rdata_get_sdp_info(rdata);
 
         no_neg.req_resp_has_sdp = (sdp_info->sdp != NULL);
+        no_neg.req_resp_has_se = (pjsip_msg_find_hdr_by_names(msg, &se_name,
+                                                              &se_sname,
+                                                              NULL) != NULL);
         no_neg.req_code = code;
     }
 }
@@ -1129,6 +1139,8 @@ static int inv_no_neg_test(void)
         int             exp_code;
         pj_bool_t       exp_answer;
         int             exp_inv_code;       /* 0: call still early      */
+        pj_bool_t       timer;              /* Callee refreshes the session
+                                               and is not offered SDP   */
     } test_vec[] =
     {
         { "UPDATE without body before any offer",
@@ -1143,6 +1155,9 @@ static int inv_no_neg_test(void)
           PJ_FALSE, PJ_TRUE,  NO_NEG_BODY_OTHER, 200, PJ_FALSE, 488 },
         { "PRACK with non-SDP body after the answer",
           PJ_TRUE,  PJ_TRUE,  NO_NEG_BODY_OTHER, 200, PJ_FALSE, 488 },
+        { "UPDATE without body before any offer, with session timer",
+          PJ_FALSE, PJ_FALSE, NO_NEG_BODY_NONE,  200, PJ_FALSE, 0,
+          PJ_TRUE },
     };
     static const pjsip_method update_method =
     {
@@ -1165,6 +1180,7 @@ static int inv_no_neg_test(void)
         pj_bzero(&no_neg, sizeof(no_neg));
         no_neg.offer_in_invite = t->offer_in_invite;
         no_neg.reliable = t->prack;
+        no_neg.timer = t->timer;
 
         PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
                                              &local, &target, &target,
@@ -1215,6 +1231,15 @@ static int inv_no_neg_test(void)
                                                               &rack_name,
                                                               &rack));
         }
+        if (t->timer) {
+            /* The callee is the refresher */
+            pjsip_sess_expires_hdr *se;
+
+            se = pjsip_sess_expires_hdr_create(tdata->pool);
+            se->sess_expires = 90;
+            se->refresher = pj_str("uas");
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)se);
+        }
         if (t->body == NO_NEG_BODY_SDP) {
             PJ_TEST_SUCCESS(pjsip_create_sdp_body(tdata->pool,
                                 create_sdp(tdata->pool, oa_sdp[0].offer),
@@ -1247,6 +1272,20 @@ static int inv_no_neg_test(void)
         }
         PJ_TEST_EQ(no_neg.inv_code, t->exp_inv_code, t->title,
                    { rc = -642; goto on_error; });
+
+        if (t->timer) {
+            /* The refresh is due after half of Session-Expires (45 s). In
+             * the early dialog it is postponed, and the call must survive
+             * it.
+             */
+            PJ_TEST_TRUE(no_neg.req_resp_has_se, t->title,
+                         { rc = -645; goto on_error; });
+            flush_events(50000);
+            PJ_TEST_NEQ(inv_test.uas->state, PJSIP_INV_STATE_DISCONNECTED,
+                        t->title, { rc = -643; goto on_error; });
+            PJ_TEST_EQ(no_neg.inv_code, 0, t->title,
+                       { rc = -644; goto on_error; });
+        }
 
 on_error:
         if (inv_test.uas) {
@@ -1441,6 +1480,9 @@ int inv_offer_answer_test(void)
 
     /* 100rel module */
     pjsip_100rel_init_module(endpt);
+
+    /* Session timer module */
+    pjsip_timer_init_module(endpt);
 
     /* Our module */
     pjsip_endpt_register_module(endpt, &mod_inv_oa_test);
