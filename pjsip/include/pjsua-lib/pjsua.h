@@ -482,7 +482,8 @@ typedef struct pjsua_logging_config
     /**
      * Optional callback function to be called to write log to
      * application specific device. This function will be called for
-     * log messages on input verbosity level.
+     * log messages up to the console verbosity level (\a console_level),
+     * instead of writing them to the console.
      */
     void       (*cb)(int level, const char *data, int len);
 
