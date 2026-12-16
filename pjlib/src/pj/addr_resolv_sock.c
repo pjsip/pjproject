@@ -391,7 +391,7 @@ PJ_DEF(pj_status_t) pj_getaddrinfo(int af, const pj_str_t *nodename,
 
                         /* Store canonical name into ai[].ai_canonname */
                         pj_ansi_strxcpy(ai[resolved_count].ai_canonname,
-                                nodename->ptr,
+                                nodecopy,
                                 sizeof(ai[resolved_count].ai_canonname));
                         resolved_count++;
                     }
