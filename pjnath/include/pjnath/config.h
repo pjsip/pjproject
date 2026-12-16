@@ -439,8 +439,12 @@
 /**
  * Optional upper bound, in milliseconds, on the regular nomination delay
  * for a single component when neither candidate of the best valid pair
- * is relayed and no higher-priority check is pending. This does not apply
- * to Trickle ICE and never increases the session's nominated_check_delay.
+ * is relayed and no higher-priority check is pending. A local peer-reflexive
+ * candidate using a TURN base and any remote peer-reflexive candidate
+ * keep the configured delay. Eligibility is checked again when the cap
+ * expires, without extending the original nomination window.
+ * This does not apply to Trickle ICE and never increases the session's
+ * nominated_check_delay.
  *
  * Default: 0 (disabled).
  */

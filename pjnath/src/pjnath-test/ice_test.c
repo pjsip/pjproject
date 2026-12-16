@@ -2429,9 +2429,13 @@ enum stnom_scenario
     STNOM_SHARED,
     STNOM_LOST_NOMINATION,
     STNOM_DIRECT,
+    STNOM_DIRECT_PRFLX,
     STNOM_BETTER_PENDING,
     STNOM_LOCAL_RELAY,
     STNOM_REMOTE_RELAY,
+    STNOM_RELAY_PRFLX,
+    STNOM_REMOTE_PRFLX,
+    STNOM_LATE_PRFLX,
     STNOM_COUNT
 };
 
@@ -2443,6 +2447,8 @@ struct stnom_test
     pj_ice_sess     *peer;
     pj_sockaddr      laddr[2];
     pj_sockaddr      raddr;
+    pj_sockaddr      srflx;
+    pj_bool_t        answer_srflx;
     unsigned         drop_lcand;
     pj_bool_t        drop_nom;
     unsigned         nom_cnt;
@@ -2500,11 +2506,21 @@ static pj_status_t stnom_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
     }
 
     if (ice == t->peer) {
-        stnom_queue(t, t->victim, &t->raddr, pkt, size);
+        /* In the late case only the first response comes from the
+         * advertised address. The peer's own check uses a new source.
+         */
+        const pj_sockaddr *src = t->answer_srflx ? &t->srflx : &t->raddr;
+        stnom_queue(t, t->victim, src, pkt, size);
+        t->answer_srflx = PJ_FALSE;
         return PJ_SUCCESS;
     }
 
-    if (pj_sockaddr_cmp(dst_addr, &t->raddr) != 0) {
+    if (t->srflx.addr.sa_family &&
+        pj_sockaddr_cmp(dst_addr, &t->srflx) == 0)
+    {
+        if (!t->answer_srflx)
+            return PJ_SUCCESS;
+    } else if (pj_sockaddr_cmp(dst_addr, &t->raddr) != 0) {
         t->shim_err = PJ_TRUE;
         return PJ_EINVAL;
     }
@@ -2543,7 +2559,7 @@ static pj_status_t stnom_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
         }
     }
 
-    /* The shared socket sends from the first host address */
+    /* Sending from address 0 on base 1 yields a local PRFLX. */
     stnom_queue(t, t->peer, &t->laddr[0], pkt, size);
     return PJ_SUCCESS;
 }
@@ -2599,7 +2615,9 @@ static int stnom_run(unsigned scenario)
     pj_ice_sess_cb cb;
     pj_ice_sess_options opt;
     pj_ice_sess_cand rcand[2];
-    pj_ice_cand_type local_type = PJ_ICE_CAND_TYPE_HOST;
+    const pj_ice_sess_check *best;
+    pj_ice_cand_type local_type[2] = { PJ_ICE_CAND_TYPE_HOST,
+                                       PJ_ICE_CAND_TYPE_HOST };
     pj_ice_cand_type remote_type = PJ_ICE_CAND_TYPE_HOST;
     pj_str_t vufrag, vpass, pufrag, ppass, ip, fnd;
     unsigned i, cand_id;
@@ -2625,9 +2643,15 @@ static int stnom_run(unsigned scenario)
          * well beyond the observation period, independent of STUN RTO.
          */
         app_sess.stun_cfg.rto_msec = 30000;
-        t.drop_lcand = scenario == STNOM_BETTER_PENDING ? 0 : 1;
-        if (scenario == STNOM_LOCAL_RELAY)
-            local_type = PJ_ICE_CAND_TYPE_RELAYED;
+        t.drop_lcand = (scenario == STNOM_BETTER_PENDING ||
+                        scenario == STNOM_DIRECT_PRFLX ||
+                        scenario == STNOM_RELAY_PRFLX) ? 0 : 1;
+        if (scenario == STNOM_LOCAL_RELAY || scenario == STNOM_RELAY_PRFLX)
+            local_type[0] = local_type[1] = PJ_ICE_CAND_TYPE_RELAYED;
+        else if (scenario == STNOM_DIRECT_PRFLX) {
+            /* A silent relay sharing only the transport is unrelated. */
+            local_type[0] = PJ_ICE_CAND_TYPE_RELAYED;
+        }
         if (scenario == STNOM_REMOTE_RELAY)
             remote_type = PJ_ICE_CAND_TYPE_RELAYED;
     } else if (scenario == STNOM_LOST_NOMINATION) {
@@ -2681,7 +2705,7 @@ static int stnom_run(unsigned scenario)
         fnd = pj_str(f);
         pj_sockaddr_init(pj_AF_INET(), &t.laddr[i], &ip,
                          (pj_uint16_t)(34401 + i));
-        status = pj_ice_sess_add_cand(t.victim, 1, 1, local_type,
+        status = pj_ice_sess_add_cand(t.victim, 1, 1, local_type[i],
                                       (pj_uint16_t)(65535 - i), &fnd,
                                       &t.laddr[i], &t.laddr[i], &t.laddr[i],
                                       pj_sockaddr_get_len(&t.laddr[i]),
@@ -2699,6 +2723,20 @@ static int stnom_run(unsigned scenario)
     if (status != PJ_SUCCESS) {
         rc = -23; goto on_return;
     }
+    if (scenario == STNOM_REMOTE_PRFLX || scenario == STNOM_LATE_PRFLX) {
+        /* Signal only a lower-priority SRFLX. The check from raddr
+         * must create a remote PRFLX via the triggered check path.
+         */
+        fnd = pj_str((char*)"S");
+        if (pj_sockaddr_init(pj_AF_INET(), &t.srflx, &ip, 34502) ||
+            pj_ice_sess_add_cand(t.peer, 1, 1, PJ_ICE_CAND_TYPE_SRFLX,
+                                 65535, &fnd, &t.srflx, &t.raddr, &t.raddr,
+                                 pj_sockaddr_get_len(&t.srflx), &cand_id))
+        {
+            rc = -26; goto on_return;
+        }
+        t.answer_srflx = scenario == STNOM_LATE_PRFLX;
+    }
     rcand[0] = t.peer->lcand[cand_id];
 
     if (pj_ice_sess_create_check_list(t.victim, &pufrag, &ppass, 1, rcand)) {
@@ -2710,7 +2748,11 @@ static int stnom_run(unsigned scenario)
         rc = -25; goto on_return;
     }
 
-    pj_ice_sess_start_check(t.victim);
+    if (pj_ice_sess_start_check(t.victim) ||
+        (scenario == STNOM_REMOTE_PRFLX && pj_ice_sess_start_check(t.peer)))
+    {
+        rc = -27; goto on_return;
+    }
     stnom_poll(&t, &app_sess.stun_cfg, scenario >= STNOM_DIRECT ? 2000 : 15000);
 
     if (t.shim_err) {
@@ -2718,8 +2760,26 @@ static int stnom_run(unsigned scenario)
                   "unexpected packet"));
         rc = -30; goto on_return;
     }
-    if (scenario > STNOM_DIRECT) {
-        if (!t.victim->comp[0].valid_check || t.nom_cnt || t.completed ||
+    best = t.victim->comp[0].valid_check;
+    if (scenario == STNOM_DIRECT_PRFLX || scenario == STNOM_RELAY_PRFLX) {
+        if (!best || best->lcand->type != PJ_ICE_CAND_TYPE_PRFLX ||
+            pj_sockaddr_cmp(&best->lcand->base_addr, &t.laddr[1]) != 0)
+        {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expected local PRFLX"));
+            rc = -38; goto on_return;
+        }
+    }
+    if (scenario == STNOM_REMOTE_PRFLX || scenario == STNOM_LATE_PRFLX) {
+        if (!best || best->rcand->type != PJ_ICE_CAND_TYPE_PRFLX ||
+            best->rcand->prio <= t.victim->rcand[0].prio ||
+            (scenario == STNOM_LATE_PRFLX && t.victim->valid_list.count < 2))
+        {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: expected remote PRFLX"));
+            rc = -39; goto on_return;
+        }
+    }
+    if (scenario >= STNOM_BETTER_PENDING) {
+        if (!best || t.nom_cnt || t.completed ||
             !pj_timer_entry_running(&t.victim->timer))
         {
             PJ_LOG(1,(THIS_FILE, INDENT "err: expected regular nomination "
