@@ -1939,6 +1939,56 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
             return;
         }
 
+        /* Handle 423 (Interval Too Brief): resend the request with the
+         * Min-Expires value, as long as it is a subscription (not an
+         * unsubscription) and Min-Expires is higher than the Expires just
+         * sent. Each further 423 is handled the same way, as in sip_reg.c.
+         */
+        if (tsx->status_code == PJSIP_SC_INTERVAL_TOO_BRIEF &&
+            tsx->state == PJSIP_TSX_STATE_TERMINATED)
+        {
+            /* Handled when the transaction completed; the subscription
+             * may already be running on the resent request.
+             */
+            return;
+        }
+
+        if (tsx->status_code == PJSIP_SC_INTERVAL_TOO_BRIEF &&
+            tsx->state == PJSIP_TSX_STATE_COMPLETED &&
+            sub->state != PJSIP_EVSUB_STATE_TERMINATED)
+        {
+            pjsip_expires_hdr *sent_exp;
+            pjsip_min_expires_hdr *min_exp;
+            pjsip_tx_data *tdata = tsx->last_tx;
+            pjsip_msg *rmsg = event->body.tsx_state.src.rdata->msg_info.msg;
+
+            sent_exp = (pjsip_expires_hdr*)
+                       pjsip_msg_find_hdr(tdata->msg, PJSIP_H_EXPIRES, NULL);
+            min_exp = (pjsip_min_expires_hdr*)
+                      pjsip_msg_find_hdr(rmsg, PJSIP_H_MIN_EXPIRES, NULL);
+
+            if (sent_exp && sent_exp->ivalue > 0 && min_exp &&
+                min_exp->ivalue > sent_exp->ivalue)
+            {
+                pj_status_t status;
+                pjsip_via_hdr *via;
+
+                sent_exp->ivalue = min_exp->ivalue;
+                sub->expires->ivalue = min_exp->ivalue;
+
+                via = (pjsip_via_hdr*)
+                      pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+                via->branch_param.slen = 0;
+                pjsip_restore_strict_route_set(tdata);
+                pjsip_tx_data_invalidate_msg(tdata);
+                pjsip_tx_data_add_ref(tdata);
+
+                status = pjsip_dlg_send_request(sub->dlg, tdata, -1, NULL);
+                if (status == PJ_SUCCESS)
+                    return;
+            }
+        }
+
         if (tsx->status_code/100 == 2) {
 
             /* Successfull SUBSCRIBE request! 
