@@ -843,7 +843,6 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     const char *volatile line;
     int content_length = -1;
     pj_str_t cur_msg;
-    pj_status_t status = PJSIP_EMISSINGHDR;
     const pj_str_t end_hdr = { "\n\r\n", 3};
 
     *msg_size = size;
@@ -878,6 +877,8 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
         {
             /* Try to parse the header. */
             pj_scanner scanner;
+            volatile pj_bool_t is_clen = PJ_FALSE;
+            int clen = -1;
             PJ_USE_EXCEPTION;
 
             /* The buffer passed to the scanner is not NULL terminated,
@@ -899,6 +900,7 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
                 if (pj_scan_get_char(&scanner) != ':') {
                     PJ_THROW(PJSIP_SYN_ERR_EXCEPTION);
                 }
+                is_clen = PJ_TRUE;
 
                 /* Get number */
                 pj_scan_get(&scanner, &pconst.pjsip_DIGIT_SPEC, &str_clen);
@@ -908,25 +910,29 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
 
                 /* Found a valid Content-Length header. */
                 strtoi_validate(&str_clen, PJSIP_MIN_CONTENT_LENGTH,
-                                PJSIP_MAX_CONTENT_LENGTH, &content_length);
+                                PJSIP_MAX_CONTENT_LENGTH, &clen);
             }
             PJ_CATCH_ANY {
-                int eid = PJ_GET_EXCEPTION();
-                if (eid == PJSIP_SYN_ERR_EXCEPTION) {
-                    status = PJSIP_EMISSINGHDR;
-                } else if (eid == PJSIP_EINVAL_ERR_EXCEPTION) {
-                    status = PJSIP_EINVALIDHDR;
-                }
-                content_length = -1;
+                clen = -1;
             }
             PJ_END
 
             pj_scan_fini(&scanner);
-        }
 
-        /* Found valid Content-Length? */
-        if (content_length != -1)
-            break;
+            if (is_clen) {
+                /* With conflicting values, another element may have used a
+                 * different one, see RFC 4475 section 3.3.9.
+                 */
+                if (clen == -1 ||
+                    (content_length != -1 && clen != content_length))
+                {
+                    PJ_LOG(2, (THIS_FILE, "Invalid or conflicting "
+                                          "Content-Length!"));
+                    return PJSIP_EINVALIDHDR;
+                }
+                content_length = clen;
+            }
+        }
 
         /* Go to next line. */
         cur_msg.slen -= (line - cur_msg.ptr);
@@ -938,7 +944,7 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     if (content_length == -1) {
         /* As per RFC3261 7.4.2, 7.5, 20.14, Content-Length is mandatory over TCP. */
         PJ_LOG(2, (THIS_FILE, "Field Content-Length not found!"));
-        return status;
+        return PJSIP_EMISSINGHDR;
     }
 
     /* Enough packet received? */

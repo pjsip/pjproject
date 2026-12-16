@@ -395,6 +395,11 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
  * headers fit is answered with 513 Message Too Large. A datagram that fills
  * the receive buffer is treated as not fitting, unless its Content-Length
  * shows that it is complete.
+ *
+ * On TCP and TLS, the connection is also closed if the headers do not fit, or
+ * if the rest of the message is larger than 65535 bytes or takes longer than
+ * PJSIP_TD_TIMEOUT to arrive. Increase this value if larger messages are
+ * expected.
  */
 #ifndef PJSIP_MAX_PKT_LEN
 #   define PJSIP_MAX_PKT_LEN            4000
