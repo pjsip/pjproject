@@ -383,7 +383,13 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
          *    is in progress.
          *  - must not send UPDATE with SDP if SDP negotiation is in progress
          */
-        pjmedia_sdp_neg_state neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+        pjmedia_sdp_neg_state neg_state = PJMEDIA_SDP_NEG_STATE_NULL;
+
+        /* There is no negotiator until an offer has been sent or received,
+         * e.g. in the early dialog of an INVITE without an offer.
+         */
+        if (inv->neg)
+            neg_state = pjmedia_sdp_neg_get_state(inv->neg);
 
         inv->timer->timer.id = 0;
 
