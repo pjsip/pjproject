@@ -856,12 +856,15 @@ PJ_DEF(pj_status_t) pjsip_timer_process_resp(pjsip_inv_session *inv,
         add_timer_headers(inv, tdata, PJ_TRUE, PJ_TRUE);
 
         /* Restart UAC if this is initial INVITE, or simply reset tsx for
-         * subsequent INVITE.
+         * subsequent INVITE. An UPDATE, e.g. a refresh in the early dialog,
+         * must leave the pending INVITE alone.
          */
-        if (inv->state < PJSIP_INV_STATE_CONFIRMED)
-            pjsip_inv_uac_restart(inv, PJ_FALSE);
-        else if (tdata->msg->line.req.method.id == PJSIP_INVITE_METHOD)
-            inv->invite_tsx = NULL;
+        if (tdata->msg->line.req.method.id == PJSIP_INVITE_METHOD) {
+            if (inv->state < PJSIP_INV_STATE_CONFIRMED)
+                pjsip_inv_uac_restart(inv, PJ_FALSE);
+            else
+                inv->invite_tsx = NULL;
+        }
 
         /* Resend the updated request */
         pjsip_inv_send_msg(inv, tdata);

@@ -369,6 +369,7 @@ static struct no_neg_test_t
     pj_bool_t           req_resp_has_se;
 
     pj_bool_t           timer;              /* Callee supports timers   */
+    int                 refresh_cnt;        /* UPDATEs sent by callee   */
 } no_neg;
 
 /* Callee of inv_no_neg_test(): answer with 180 without SDP, or with 183
@@ -405,6 +406,37 @@ static pj_bool_t no_neg_on_rx_invite(pjsip_rx_data *rdata)
     PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
                     return PJ_TRUE);
     return PJ_TRUE;
+}
+
+/* Caller of inv_no_neg_test(): reject the session refreshes of the callee,
+ * first with 422, then with 488 as if an UPDATE without SDP is not supported.
+ */
+static void no_neg_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
+{
+    pjsip_dialog *dlg = pjsip_tsx_get_dlg(tsx);
+    pjsip_rx_data *rdata;
+    pjsip_tx_data *tdata;
+    int code;
+
+    if (!no_neg.timer || !dlg || dlg->role != PJSIP_ROLE_UAC ||
+        tsx->role != PJSIP_ROLE_UAS || tsx->state != PJSIP_TSX_STATE_TRYING ||
+        pj_stricmp2(&tsx->method.name, "UPDATE"))
+    {
+        return;
+    }
+
+    rdata = e->body.tsx_state.src.rdata;
+    code = (++no_neg.refresh_cnt == 1) ? PJSIP_SC_SESSION_TIMER_TOO_SMALL :
+                                         PJSIP_SC_NOT_ACCEPTABLE_HERE;
+    PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, code, NULL, &tdata),
+                    NULL, return);
+    if (code == PJSIP_SC_SESSION_TIMER_TOO_SMALL) {
+        pjsip_min_se_hdr *min_se = pjsip_min_se_hdr_create(tdata->pool);
+
+        min_se->min_se = 120;
+        pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)min_se);
+    }
+    PJ_TEST_SUCCESS(pjsip_dlg_send_response(dlg, tsx, tdata), NULL, return);
 }
 
 /* Caller of inv_no_neg_test(): record the responses */
@@ -549,7 +581,7 @@ static pjsip_module mod_inv_oa_test =
     NULL,                           /* on_rx_response()         */
     NULL,                           /* on_tx_request.           */
     NULL,                           /* on_tx_response()         */
-    NULL,                           /* on_tsx_state()           */
+    &no_neg_on_tsx_state,           /* on_tsx_state()           */
 };
 
 
@@ -1183,10 +1215,12 @@ static int inv_no_neg_test(void)
         no_neg.timer = t->timer;
 
         PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
-                                             &local, &target, &target,
+                                             &contact_uri, &target, &target,
                                              &dlg),
                         NULL, return -600);
         pjsip_dlg_inc_session(dlg, &mod_inv_oa_test);
+        PJ_TEST_SUCCESS(pjsip_dlg_add_usage(dlg, &mod_inv_oa_test, NULL),
+                        NULL, { rc = -605; goto on_error; });
 
         /* INVITE, with an offer only if the callee is to answer in 183 */
         PJ_TEST_SUCCESS(pjsip_dlg_create_request(dlg, &pjsip_invite_method,
@@ -1198,6 +1232,14 @@ static int inv_no_neg_test(void)
                                 &tdata->msg->body),
                             NULL, { pjsip_tx_data_dec_ref(tdata);
                                     rc = -611; goto on_error; });
+        }
+        if (t->timer) {
+            /* Let the callee refresh with UPDATE */
+            pjsip_allow_hdr *allow = pjsip_allow_hdr_create(tdata->pool);
+
+            allow->values[allow->count++] = pj_str("INVITE");
+            allow->values[allow->count++] = update_method.name;
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)allow);
         }
         PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, tdata, -1, NULL),
                         NULL, { rc = -612; goto on_error; });
@@ -1274,15 +1316,17 @@ static int inv_no_neg_test(void)
                    { rc = -642; goto on_error; });
 
         if (t->timer) {
-            /* The refresh is due after half of Session-Expires (45 s). In
-             * the early dialog it is postponed, and the call must survive
-             * it.
+            /* The refresh is due after half of Session-Expires (45 s). It is
+             * sent again after the 422, and postponed after the 488, as it
+             * needs SDP then. The call must survive it.
              */
             PJ_TEST_TRUE(no_neg.req_resp_has_se, t->title,
                          { rc = -645; goto on_error; });
             flush_events(50000);
-            PJ_TEST_NEQ(inv_test.uas->state, PJSIP_INV_STATE_DISCONNECTED,
-                        t->title, { rc = -643; goto on_error; });
+            PJ_TEST_EQ(no_neg.refresh_cnt, 2, t->title,
+                       { rc = -646; goto on_error; });
+            PJ_TEST_EQ(inv_test.uas->state, PJSIP_INV_STATE_EARLY,
+                       t->title, { rc = -643; goto on_error; });
             PJ_TEST_EQ(no_neg.inv_code, 0, t->title,
                        { rc = -644; goto on_error; });
         }
