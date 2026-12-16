@@ -21,6 +21,7 @@
 #include <pjmedia/event.h>
 #include <pjmedia/rtcp_fb.h>
 #include <pj/assert.h>
+#include <pj/limits.h>
 #include <pj/log.h>
 #include <pj/os.h>
 #include <pj/sock.h>
@@ -417,12 +418,15 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
 
         /* Update loss period stat */
         if (count > 0) {
-            unsigned period;
+            pj_uint64_t period;
 
             TRACE_((sess->name, "%d packet(s) lost", count));
-            period = count * sess->dec_pkt_size * 1000 / sess->clock_rate;
+            period = (pj_uint64_t)count * sess->dec_pkt_size * 1000 /
+                     sess->clock_rate;
             period *= 1000;
-            pj_math_stat_update(&sess->stat.rx.loss_period, period);
+            if (period > PJ_MAXINT32)
+                period = PJ_MAXINT32;
+            pj_math_stat_update(&sess->stat.rx.loss_period, (int)period);
         }
     }
 
@@ -660,17 +664,22 @@ static void parse_rtcp_report( pjmedia_rtcp_session *sess,
      * best estimation.
      */
     if (sess->stat.tx.loss > last_loss) {
-        unsigned period;
+        pj_uint64_t period;
 
-        /* Loss period in msec */
-        period = (sess->stat.tx.loss - last_loss) * sess->pkt_size *
-                 1000 / sess->clock_rate;
+        /* Loss period in msec. The loss count is whatever the peer reported,
+         * so keep the products in 64 bit: in 32 bit they wrap, and a bigger
+         * loss then yields a shorter period.
+         */
+        period = (pj_uint64_t)(sess->stat.tx.loss - last_loss) *
+                 sess->pkt_size * 1000 / sess->clock_rate;
 
         /* Loss period in usec */
         period *= 1000;
+        if (period > PJ_MAXINT32)
+            period = PJ_MAXINT32;
 
         /* Update loss period stat */
-        pj_math_stat_update(&sess->stat.tx.loss_period, period);
+        pj_math_stat_update(&sess->stat.tx.loss_period, (int)period);
     }
 
     /* Get jitter value in usec */
