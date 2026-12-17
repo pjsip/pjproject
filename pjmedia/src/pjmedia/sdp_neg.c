@@ -1069,7 +1069,10 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                                                      &answer->desc.fmt[j]);
                     if (a) {
                         pjmedia_sdp_rtpmap ar;
-                        pjmedia_sdp_attr_get_rtpmap(a, &ar);
+
+                        /* An rtpmap that can't be parsed matches nothing */
+                        if (pjmedia_sdp_attr_get_rtpmap(a, &ar) != PJ_SUCCESS)
+                            continue;
 
                         /* For audio, channel count is 1 if not specified */
                         if (is_audio && ar.param.slen == 0)
