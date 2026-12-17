@@ -3058,11 +3058,14 @@ static void op_remove_port2(pjmedia_conf *conf,
     /* Remove the port. */
     conf->ports[port] = NULL;
 
-    /* Update port count */
-    if (!conf_port->is_new)
+    /* Update port count. A new port is removed from the app thread while
+     * the clock thread may be updating the counts without the mutex, so
+     * check them only when removing an active port.
+     */
+    if (!conf_port->is_new) {
         --conf->port_cnt;
-
-    pj_assert(conf->port_cnt >= conf->upper_bound_reg);
+        pj_assert(conf->port_cnt >= conf->upper_bound_reg);
+    }
 
     pj_mutex_unlock(conf->mutex);
 

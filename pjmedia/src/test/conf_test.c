@@ -1284,6 +1284,120 @@ on_return:
     return rc;
 }
 
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND && PJ_HAS_THREADS
+
+typedef struct race_clock
+{
+    pjmedia_port        *master;
+    volatile pj_bool_t   quit;
+    pj_status_t          status;
+} race_clock;
+
+static int race_clock_thread(void *arg)
+{
+    race_clock *clk = (race_clock*)arg;
+    pj_uint64_t ts = 0;
+
+    while (!clk->quit && clk->status == PJ_SUCCESS) {
+        clk->status = tick_at(clk->master, ts);
+        ts += SPF;
+    }
+    return 0;
+}
+
+/*
+ * Remove a port whose add-op is still queued while the clock thread adds
+ * another port. Such a port is removed from the calling thread, which must
+ * not depend on the states that the clock thread is updating.
+ */
+static int remove_new_port_race_test(unsigned worker_threads)
+{
+    enum { DURATION = 1000 };
+    pj_pool_t *pool = NULL, *port_pool = NULL, *prev_pool = NULL;
+    pjmedia_conf *conf = NULL;
+    pjmedia_conf_param param;
+    pj_thread_t *thread = NULL;
+    race_clock clk;
+    pj_timestamp t0, t1;
+    unsigned rounds = 0, wait, i;
+    int rc = 0;
+    pj_status_t status;
+
+    pool = pj_pool_create(mem, "conf_race", 4000, 4000, NULL);
+    if (!pool) return -1400;
+
+    conf_param(&param, worker_threads);
+    status = pjmedia_conf_create2(pool, &param, &conf);
+    if (status != PJ_SUCCESS) { rc = -1401; goto on_return; }
+
+    pj_bzero(&clk, sizeof(clk));
+    clk.master = pjmedia_conf_get_master_port(conf);
+    status = pj_thread_create(pool, "conf_race", &race_clock_thread, &clk,
+                              0, 0, &thread);
+    if (status != PJ_SUCCESS) { rc = -1402; goto on_return; }
+
+    pj_get_timestamp(&t0);
+    do {
+        pjmedia_port *port[2];
+        unsigned slot[2];
+
+        port_pool = pj_pool_create(mem, "conf_race_p", 1000, 1000, NULL);
+        if (!port_pool) { rc = -1403; goto on_return; }
+
+        for (i = 0; i < 2; ++i) {
+            status = pjmedia_null_port_create(port_pool, CLOCK_RATE, CHANNELS,
+                                              SPF, BPS, &port[i]);
+            if (status != PJ_SUCCESS) { rc = -1404; goto on_return; }
+            status = pjmedia_conf_add_port(conf, port_pool, port[i], NULL,
+                                           &slot[i]);
+            if (status != PJ_SUCCESS) { rc = -1405; goto on_return; }
+        }
+
+        for (i = 2; i > 0; --i) {
+            status = pjmedia_conf_remove_port(conf, slot[i-1]);
+            if (status != PJ_SUCCESS) { rc = -1406; goto on_return; }
+            pjmedia_port_destroy(port[i-1]);
+        }
+
+        /* Only the master port is left */
+        for (wait = 0; pjmedia_conf_get_port_count(conf) != 1; ++wait) {
+            if (wait == 10000) { rc = -1407; goto on_return; }
+            pj_thread_sleep(wait < 1000 ? 0 : 1);
+        }
+
+        /* The ports of the previous round are no longer in use */
+        if (prev_pool)
+            pj_pool_release(prev_pool);
+        prev_pool = port_pool;
+        port_pool = NULL;
+
+        ++rounds;
+        pj_get_timestamp(&t1);
+    } while (pj_elapsed_msec(&t0, &t1) < DURATION);
+
+    PJ_LOG(3, (THIS_FILE, "  conf remove new port race: %u rounds", rounds));
+
+on_return:
+    if (thread) {
+        clk.quit = PJ_TRUE;
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+        if (rc == 0 && clk.status != PJ_SUCCESS)
+            rc = -1408;
+    }
+    if (conf)
+        pjmedia_conf_destroy(conf);
+    if (port_pool)
+        pj_pool_release(port_pool);
+    if (prev_pool)
+        pj_pool_release(prev_pool);
+    if (pool)
+        pj_pool_release(pool);
+    return rc;
+}
+#endif
+
+
 int conf_test(void)
 {
     int rc;
@@ -1347,6 +1461,16 @@ int conf_test(void)
         rc = op_user_data_test(worker_threads[i]);
         if (rc != 0) {
             PJ_LOG(1,(THIS_FILE, "  conf op user data test failed"
+                              " (rc=%d, worker_threads=%u)",
+                      rc, worker_threads[i]));
+            return rc;
+        }
+#endif
+
+#if PJMEDIA_CONF_BACKEND != PJMEDIA_CONF_SWITCH_BOARD_BACKEND && PJ_HAS_THREADS
+        rc = remove_new_port_race_test(worker_threads[i]);
+        if (rc != 0) {
+            PJ_LOG(1,(THIS_FILE, "  conf remove new port race test failed"
                               " (rc=%d, worker_threads=%u)",
                       rc, worker_threads[i]));
             return rc;
