@@ -437,6 +437,27 @@
 #endif
 
 /**
+ * Optional upper bound, in milliseconds, on the regular nomination delay
+ * for a single component when neither candidate of the best valid pair
+ * is relayed and no higher-priority check is pending. A local peer-reflexive
+ * candidate using a TURN base and any remote peer-reflexive candidate
+ * keep the configured delay. This does not apply to Trickle ICE and
+ * never increases the session's nominated_check_delay.
+ *
+ * The cap is applied only when the nomination timer is first scheduled.
+ * If the full delay was chosen for a lower-priority pair, the timer is
+ * not shortened when a better direct pair becomes valid. When a capped
+ * timer expires, ICE rechecks eligibility and, if necessary, waits only
+ * for the remainder of the original window. ICE can still nominate
+ * immediately once all checks finish.
+ *
+ * Default: 0 (disabled).
+ */
+#ifndef PJ_ICE_DIRECT_NOMINATION_DELAY
+#   define PJ_ICE_DIRECT_NOMINATION_DELAY           0
+#endif
+
+/**
  * Specify whether to check the source address of the incoming messages.
  * The source address will be compared to the remote candidate which has
  * a completed connectivity check or received a connectivity check.

@@ -665,7 +665,8 @@ typedef struct pj_ice_sess_options
      * to perform nominated check (connectivity check with USE-CANDIDATE 
      * attribute) after all components have a valid pair.
      *
-     * Default value is PJ_ICE_NOMINATED_CHECK_DELAY.
+     * Default value is PJ_ICE_NOMINATED_CHECK_DELAY. An optional cap
+     * for direct pairs is described in #PJ_ICE_DIRECT_NOMINATION_DELAY.
      */
     unsigned            nominated_check_delay;
 
