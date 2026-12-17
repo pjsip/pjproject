@@ -1,0 +1,51 @@
+name: Delete superseded master runs
+# A push to master cancels the previous push's CI run if it is pending, or
+# in some workflows still running (see the concurrency groups of the CI
+# workflows). GitHub shows a cancelled run as a failure on the commit, so
+# delete it once a newer commit is the head of master. Keep a cancelled run
+# of the current head, and one with a job that failed in any attempt or was
+# cancelled after running over 90 minutes (likely hung; a queued job that
+# never ran has no steps), so as not to lose its logs.
+on:
+  workflow_run:
+    workflows: ["CI Ubuntu", "CI MacOS", "CI Windows", "CI Android", "CI Zephyr", "Code style"]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  delete:
+    if: >-
+      github.event.workflow_run.conclusion == 'cancelled' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Delete the run if master has moved on
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.event.workflow_run.id }}
+        RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+      # Keep the run on any API error, rather than fail and show a red X on
+      # the head of master. shell: bash sets pipefail, which catches a gh api
+      # error piped into wc.
+      run: |
+        keep() { echo "$1; keeping run $RUN_ID"; exit 0; }
+        head=$(gh api "repos/$REPO/commits/master" --jq .sha) ||
+          keep "::warning::Could not read the head of master"
+        [ "$head" != "$RUN_SHA" ] || keep "It is for the head of master"
+        failed=$(gh api --paginate \
+          "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=all&per_page=100" \
+          --jq '.jobs[] | select(.conclusion == "failure" or
+              .conclusion == "timed_out" or
+              (.conclusion == "cancelled" and (.steps | length) > 0 and
+               (.completed_at | fromdateiso8601) -
+               (.started_at | fromdateiso8601) > 5400)) | .id' | wc -l) ||
+          keep "::warning::Could not list its jobs"
+        [ "$failed" -eq 0 ] || keep "It has failed or hung jobs"
+        gh run delete "$RUN_ID" -R "$REPO" ||
+          echo "::warning::Could not delete run $RUN_ID"
