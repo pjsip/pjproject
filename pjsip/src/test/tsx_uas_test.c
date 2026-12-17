@@ -735,12 +735,19 @@ static void tsx_user_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
                 }
 
             } else {
+                /* The 10th is due 0.5 s before the timeout and each timer
+                 * starts from the previous one, so a slow machine may lose it
+                 */
+                int min_cnt = test_app.ut_app.prm_ci_mode ? 9 : 10;
 
-                if (tsx->retransmit_count != 10) {
+                if (tsx->retransmit_count < min_cnt ||
+                    tsx->retransmit_count > 10)
+                {
                     PJ_LOG(3,(THIS_FILE,
                               "    error: incorrect retransmit count %d "
-                              "(expecting 10)",
-                              tsx->retransmit_count));
+                              "(expecting %s10)",
+                              tsx->retransmit_count,
+                              (min_cnt == 9 ? "9 or " : "")));
                     g[tid].test_complete = -1510;
                 }
 
