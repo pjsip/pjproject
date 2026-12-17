@@ -30,9 +30,6 @@ enum
 #define SRV_DOMAIN      "pjsip.lab.domain"
 #define MAX_THREADS     16
 
-#define STUN_RANDOM_PORT 43478
-#define TURN_RANDOM_PORT 43479
-
 #define THIS_FILE       "ice_test.c"
 #define INDENT          "    "
 
@@ -111,6 +108,12 @@ struct test_sess
 
     test_server         *server1;   /* Test server for IPv4.    */
     test_server         *server2;   /* Test server for IPv6.    */
+
+    /* Never answer, used as the STUN and TURN server when the test server
+     * has none. Index 0 for IPv4, 1 for IPv6.
+     */
+    pj_sock_t            silent_sock[2];
+    pj_uint16_t          silent_port[2];
 
     pj_thread_t         *worker_threads[MAX_THREADS];
 
@@ -263,15 +266,19 @@ static int create_ice_strans(struct test_sess *test_sess,
 
     if (flag & CLIENT_IPV4) {
         set_stun_turn_cfg(ept, &ice_cfg, serveripv4,
-                          OR(test_sess->server1->stun_server_port, STUN_RANDOM_PORT),
-                          OR(test_sess->server1->turn_server_port, TURN_RANDOM_PORT),
+                          OR(test_sess->server1->stun_server_port,
+                             test_sess->silent_port[0]),
+                          OR(test_sess->server1->turn_server_port,
+                             test_sess->silent_port[0]),
                           PJ_FALSE);
     }
 
     if (flag & CLIENT_IPV6) {
         set_stun_turn_cfg(ept, &ice_cfg, serveripv6,
-                          OR(test_sess->server2->stun_server_port, STUN_RANDOM_PORT),
-                          OR(test_sess->server2->turn_server_port, TURN_RANDOM_PORT),
+                          OR(test_sess->server2->stun_server_port,
+                             test_sess->silent_port[1]),
+                          OR(test_sess->server2->turn_server_port,
+                             test_sess->silent_port[1]),
                           PJ_TRUE);
     }
 #undef OR
@@ -287,6 +294,34 @@ static int create_ice_strans(struct test_sess *test_sess,
     /* Looks alright */
     *p_ice = ice;
     return 0;
+}
+
+/* Bind a socket that is never read. A fixed port instead may belong to
+ * another test's server, which answers.
+ */
+static pj_status_t create_silent_sock(int af, pj_sock_t *sock,
+                                      pj_uint16_t *port)
+{
+    pj_sockaddr addr;
+    int addr_len = sizeof(addr);
+    pj_status_t status;
+
+    status = pj_sock_socket(af, pj_SOCK_DGRAM(), 0, sock);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    pj_sockaddr_init(af, &addr, NULL, 0);
+    status = pj_sock_bind(*sock, &addr, pj_sockaddr_get_len(&addr));
+    if (status == PJ_SUCCESS)
+        status = pj_sock_getsockname(*sock, &addr, &addr_len);
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(*sock);
+        *sock = PJ_INVALID_SOCKET;
+        return status;
+    }
+
+    *port = pj_sockaddr_get_port(&addr);
+    return PJ_SUCCESS;
 }
 
 /* Create test session */
@@ -310,6 +345,7 @@ static int create_sess(pj_stun_config *stun_cfg,
     sess->pool = pool;
     sess->stun_cfg = stun_cfg;
     sess->param = test_param;
+    sess->silent_sock[0] = sess->silent_sock[1] = PJ_INVALID_SOCKET;
 
     pj_memcpy(&sess->caller.cfg, caller_cfg, sizeof(*caller_cfg));
     sess->caller.result.init_status = sess->caller.result.nego_status = PJ_EPENDING;
@@ -329,6 +365,19 @@ static int create_sess(pj_stun_config *stun_cfg,
         PJ_TEST_SUCCESS(create_test_server(stun_cfg, (flags & ~SERVER_IPV4), 
                                            SRV_DOMAIN, &sess->server2),
                         NULL, { destroy_sess(sess, 500); return -11; });
+    }
+
+    if (flags & SERVER_IPV4) {
+        PJ_TEST_SUCCESS(create_silent_sock(pj_AF_INET(), &sess->silent_sock[0],
+                                           &sess->silent_port[0]),
+                        NULL, { destroy_sess(sess, 500); return -12; });
+    }
+
+    if (flags & SERVER_IPV6) {
+        PJ_TEST_SUCCESS(create_silent_sock(pj_AF_INET6(),
+                                           &sess->silent_sock[1],
+                                           &sess->silent_port[1]),
+                        NULL, { destroy_sess(sess, 500); return -13; });
     }
 
     if (flags & SERVER_IPV4) {
@@ -420,6 +469,13 @@ static void destroy_sess(struct test_sess *sess, unsigned wait_msec)
     if (sess->server2) {
         destroy_test_server(sess->server2);
         sess->server2 = NULL;
+    }
+
+    for (i=0; i<2; ++i) {
+        if (sess->silent_sock[i] != PJ_INVALID_SOCKET) {
+            pj_sock_close(sess->silent_sock[i]);
+            sess->silent_sock[i] = PJ_INVALID_SOCKET;
+        }
     }
 
     pj_pool_safe_release(&sess->pool);
