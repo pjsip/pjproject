@@ -768,11 +768,12 @@ static void str_swap(pj_str_t *str1, pj_str_t *str2)
     *str2 = tmp;
 }
 
-/* Remove a format, with its rtpmap and fmtp unless another format still
- * has its PT.
+/* Remove a format, with all rtpmap and fmtp of its PT unless another
+ * format still has the PT.
  */
 static void remove_fmt(pjmedia_sdp_media *m, unsigned idx)
 {
+    static const char *attr_names[] = { "rtpmap", "fmtp" };
     const pj_str_t *fmt = &m->desc.fmt[idx];
     pj_bool_t pt_in_use = PJ_FALSE;
     unsigned long pt, pt2;
@@ -788,15 +789,15 @@ static void remove_fmt(pjmedia_sdp_media *m, unsigned idx)
     }
 
     if (!pt_in_use) {
-        pjmedia_sdp_attr *a;
+        for (i = 0; i < PJ_ARRAY_SIZE(attr_names); ++i) {
+            pjmedia_sdp_attr *a;
 
-        a = pjmedia_sdp_media_find_attr2(m, "rtpmap", fmt);
-        if (a)
-            pjmedia_sdp_media_remove_attr(m, a);
-
-        a = pjmedia_sdp_media_find_attr2(m, "fmtp", fmt);
-        if (a)
-            pjmedia_sdp_media_remove_attr(m, a);
+            for (;;) {
+                a = pjmedia_sdp_media_find_attr2(m, attr_names[i], fmt);
+                if (!a || pjmedia_sdp_media_remove_attr(m, a) != PJ_SUCCESS)
+                    break;
+            }
+        }
     }
 
     pj_array_erase(m->desc.fmt, sizeof(m->desc.fmt[0]), m->desc.fmt_count,
