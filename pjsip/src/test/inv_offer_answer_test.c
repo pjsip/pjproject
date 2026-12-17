@@ -215,24 +215,32 @@ static job_t jobs[128];
 #define MAX_WAIT_TIME           10000
 
 
+/* Guards the jobs and the state in inv_test, which the callbacks change from
+ * different worker threads. Not the critical section: the callbacks run with
+ * the endpoint's module lock held, which another test may be waiting for
+ * while in the critical section.
+ */
+static pj_pool_t *oa_pool;
+static pj_mutex_t *oa_mutex;
+
 /* Jobs are added by the callbacks, which may run in other threads */
 static void add_job(job_type type, pjsip_role_e who)
 {
-    pj_enter_critical_section();
+    pj_mutex_lock(oa_mutex);
     pj_assert(job_cnt < PJ_ARRAY_SIZE(jobs));
     jobs[job_cnt].type = type;
     jobs[job_cnt].who = who;
     job_cnt++;
-    pj_leave_critical_section();
+    pj_mutex_unlock(oa_mutex);
 }
 
 static pj_bool_t is_complete(void)
 {
     pj_bool_t complete;
 
-    pj_enter_critical_section();
+    pj_mutex_lock(oa_mutex);
     complete = inv_test.complete;
-    pj_leave_critical_section();
+    pj_mutex_unlock(oa_mutex);
 
     return complete;
 }
@@ -241,14 +249,14 @@ static pj_bool_t get_job(job_t *job)
 {
     pj_bool_t found = PJ_FALSE;
 
-    pj_enter_critical_section();
+    pj_mutex_lock(oa_mutex);
     if (job_cnt) {
         *job = jobs[0];
         pj_array_erase(jobs, sizeof(jobs[0]), job_cnt, 0);
         --job_cnt;
         found = PJ_TRUE;
     }
-    pj_leave_critical_section();
+    pj_mutex_unlock(oa_mutex);
 
     return found;
 }
@@ -338,7 +346,7 @@ static void on_media_update(pjsip_inv_session *inv_ses,
     PJ_UNUSED_ARG(status);
 
     /* Caller and callee may be updated by different threads */
-    pj_enter_critical_section();
+    pj_mutex_lock(oa_mutex);
 
     if (inv_ses == inv_test.uas) {
         inv_test.uas_update_cnt++;
@@ -356,7 +364,7 @@ static void on_media_update(pjsip_inv_session *inv_ses,
     round_done = (inv_test.uac_update_cnt == inv_test.uas_update_cnt);
     if (round_done)
         inv_test.oa_index++;
-    pj_leave_critical_section();
+    pj_mutex_unlock(oa_mutex);
 
     if (round_done) {
 
@@ -400,7 +408,7 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
     if (inv->state != PJSIP_INV_STATE_CONFIRMED)
         return;
 
-    pj_enter_critical_section();
+    pj_mutex_lock(oa_mutex);
     if (inv == inv_test.uas) {
         inv_test.uas_complete = PJ_TRUE;
         who = "Callee";
@@ -414,7 +422,7 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
 
     if (inv_test.uac_complete && inv_test.uas_complete)
         inv_test.complete = PJ_TRUE;
-    pj_leave_critical_section();
+    pj_mutex_unlock(oa_mutex);
 }
 
 
@@ -800,11 +808,11 @@ static int perform_test(inv_test_param_t *param)
             pj_bool_t uac_done, uas_done;
 
             /* The sessions may be gone, if the call has failed */
-            pj_enter_critical_section();
+            pj_mutex_lock(oa_mutex);
             rounds = inv_test.oa_index;
             uac_done = inv_test.uac_complete;
             uas_done = inv_test.uas_complete;
-            pj_leave_critical_section();
+            pj_mutex_unlock(oa_mutex);
 
             PJ_LOG(1,(THIS_FILE, "    timeout: %s, %u of %u rounds, caller %s,"
                       " callee %s", param->title, rounds, param->count,
@@ -1797,6 +1805,14 @@ int inv_offer_answer_test(void)
         contact_uri = pj_str(contact_buf);
     }
 
+    if (!oa_mutex) {
+        oa_pool = pjsip_endpt_create_pool(endpt, "invoatest", 256, 256);
+        PJ_TEST_NOT_NULL(oa_pool, NULL, return -6);
+        PJ_TEST_SUCCESS(pj_mutex_create_simple(oa_pool, "invoatest",
+                                               &oa_mutex),
+                        NULL, return -7);
+    }
+
     /* Do tests */
     for (i=0; i<PJ_ARRAY_SIZE(test_params); ++i) {
         rc = perform_test(&test_params[i]);
@@ -1822,5 +1838,12 @@ int inv_offer_answer_test(void)
 
 
 on_return:
+    /* On failure a call may still be up and call back later */
+    if (rc == 0) {
+        pj_mutex_destroy(oa_mutex);
+        oa_mutex = NULL;
+        pjsip_endpt_release_pool(endpt, oa_pool);
+        oa_pool = NULL;
+    }
     return rc;
 }
