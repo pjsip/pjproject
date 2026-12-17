@@ -226,6 +226,17 @@ static void add_job(job_type type, pjsip_role_e who)
     pj_leave_critical_section();
 }
 
+static pj_bool_t is_complete(void)
+{
+    pj_bool_t complete;
+
+    pj_enter_critical_section();
+    complete = inv_test.complete;
+    pj_leave_critical_section();
+
+    return complete;
+}
+
 static pj_bool_t get_job(job_t *job)
 {
     pj_bool_t found = PJ_FALSE;
@@ -774,7 +785,7 @@ static int perform_test(inv_test_param_t *param)
      */
     pj_gettickcount(&end_time);
     end_time.sec += 40;
-    while (!inv_test.complete) {
+    while (!is_complete()) {
         pj_time_val delay = {0, 20}, now;
         job_t j;
 
@@ -785,11 +796,20 @@ static int perform_test(inv_test_param_t *param)
 
         pj_gettickcount(&now);
         if (PJ_TIME_VAL_GTE(now, end_time)) {
+            unsigned rounds;
+            pj_bool_t uac_done, uas_done;
+
+            /* The sessions may be gone, if the call has failed */
+            pj_enter_critical_section();
+            rounds = inv_test.oa_index;
+            uac_done = inv_test.uac_complete;
+            uas_done = inv_test.uas_complete;
+            pj_leave_critical_section();
+
             PJ_LOG(1,(THIS_FILE, "    timeout: %s, %u of %u rounds, caller %s,"
-                      " callee %s", param->title, inv_test.oa_index,
-                      param->count, pjsip_inv_state_name(inv_test.uac->state),
-                      inv_test.uas ?
-                        pjsip_inv_state_name(inv_test.uas->state) : "-"));
+                      " callee %s", param->title, rounds, param->count,
+                      uac_done ? "confirmed" : "not confirmed",
+                      uas_done ? "confirmed" : "not confirmed"));
             return -55;
         }
     }
