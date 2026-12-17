@@ -1226,24 +1226,36 @@ PJ_INLINE(void) rewrite_pt(pj_pool_t *pool, pj_str_t *attr_val,
     pj_memcpy(attr_val->ptr, new_pt->ptr, new_pt->slen);
 }
 
+/* Rewrite the PT that starts a format or an rtpmap or fmtp attribute value,
+ * however many digits it is spelled with.
+ */
+PJ_INLINE(void) rewrite_lead_pt(pj_pool_t *pool, pj_str_t *attr_val,
+                                const pj_str_t *new_pt)
+{
+    pj_str_t old_pt;
+
+    old_pt.ptr = attr_val->ptr;
+    old_pt.slen = 0;
+    while (old_pt.slen < attr_val->slen && pj_isdigit(old_pt.ptr[old_pt.slen]))
+        ++old_pt.slen;
+
+    rewrite_pt(pool, attr_val, &old_pt, new_pt);
+}
+
 /* Internal function to rewrite the format string in SDP attribute rtpmap
  * and fmtp.
  */
 PJ_INLINE(void) rewrite_pt2(pj_pool_t *pool, pj_str_t *attr_val,
-                            unsigned pt, unsigned new_pt)
+                            unsigned new_pt)
 {
-    pj_str_t new_pt_str, old_pt_str = {0};
+    pj_str_t new_pt_str;
     char buf[4];
 
     /* Rewrite the PT with the new one. */
     pj_utoa(new_pt, buf);
     new_pt_str = pj_str(buf);
 
-    /* This is intentional, rewrite_pt() doesn't need the string content,
-     * only the length.
-     */
-    old_pt_str.slen = pt >= 100? 3: 2;
-    rewrite_pt(pool, attr_val, &old_pt_str, &new_pt_str);
+    rewrite_lead_pt(pool, attr_val, &new_pt_str);
 }
 
 
@@ -1271,27 +1283,35 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
         /* Rewrite payload type in the answer to match to the offer */
         pj_strdup(pool, &answer->desc.fmt[i], &pt_offer[i]);
 
-        /* Also update payload type in rtpmap */
-        a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", &pt_answer[i]);
-        if (a) {
+        /* Also update payload type in every rtpmap of the format */
+        for (;;) {
             pjmedia_sdp_rtpmap r;
 
-            rewrite_pt(pool, &a->value, &pt_answer[i], &pt_offer[i]);
+            a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", &pt_answer[i]);
+            if (!a)
+                break;
+
+            rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
             /* Temporarily remove the attribute in case the new payload
              * type is being used by another format in the media.
              */
-            pjmedia_sdp_media_remove_attr(answer, a);
+            if (pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
+                break;
             a_tmp[a_tmp_cnt++] = a;
 
-            pjmedia_sdp_attr_get_rtpmap(a, &r);
-            if (!pj_stricmp2(&r.enc_name, "red")) {
+            if (pjmedia_sdp_attr_get_rtpmap(a, &r) == PJ_SUCCESS &&
+                !pj_stricmp2(&r.enc_name, "red"))
+            {
                 is_red = PJ_TRUE;
             }
         }
 
-        /* Also update payload type in fmtp */
-        a = pjmedia_sdp_media_find_attr2(answer, "fmtp", &pt_answer[i]);
-        if (a) {
+        /* Also update payload type in every fmtp of the format */
+        for (;;) {
+            a = pjmedia_sdp_media_find_attr2(answer, "fmtp", &pt_answer[i]);
+            if (!a)
+                break;
+
             if (is_red) {
                 enum { MAX_FMTP_STR_LEN = 32 };
                 pjmedia_codec_fmtp fmtp;
@@ -1336,12 +1356,13 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
                     rewrite_pt(pool, &a->value, &a->value, &new_fmtp);
                 }
             } else {
-                rewrite_pt(pool, &a->value, &pt_answer[i], &pt_offer[i]);
+                rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
             }
             /* Temporarily remove the attribute in case the new payload
              * type is being used by another format in the media.
              */
-            pjmedia_sdp_media_remove_attr(answer, a);
+            if (pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
+                break;
             a_tmp[a_tmp_cnt++] = a;
         }
     }
@@ -2148,8 +2169,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             {
                 new_pt = pt_change[pt - START_DYNAMIC_PT];
                 if (new_pt != (pj_int8_t)pt) {
-                    rewrite_pt2(pool, (pj_str_t *)&attr->value,
-                                pt, new_pt);
+                    rewrite_pt2(pool, (pj_str_t *)&attr->value, new_pt);
                 }
                 continue;
             }
@@ -2198,8 +2218,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             }
 
             if (new_pt != 0 && new_pt != (pj_int8_t)pt) {
-                rewrite_pt2(pool, (pj_str_t *)&attr->value,
-                            pt, new_pt);
+                rewrite_pt2(pool, (pj_str_t *)&attr->value, new_pt);
             } else {
                 new_pt = (pj_int8_t)pt;
             }
@@ -2326,7 +2345,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             /* Only the fmtp's own PT needs rewriting. */
             if (new_pt == pt)
                 continue;
-            rewrite_pt2(pool, (pj_str_t *)&attr->value, pt, new_pt);
+            rewrite_pt2(pool, (pj_str_t *)&attr->value, new_pt);
         }
 
         /* Modify format list */
@@ -2342,8 +2361,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             if (new_pt == 0 || new_pt == pt)
                 continue;
 
-            rewrite_pt2(pool, &sdp_m->desc.fmt[j],
-                        pt, new_pt);
+            rewrite_pt2(pool, &sdp_m->desc.fmt[j], new_pt);
         }
     }
 
