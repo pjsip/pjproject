@@ -1406,8 +1406,14 @@ static int inv_no_neg_test(void)
         PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, tdata, -1, NULL),
                         NULL, { rc = -612; goto on_error; });
 
-        for (j = 0; j < 100 && no_neg.prov_code == 0; ++j)
+        /* The logger may see the 18x before the dialog does, in another
+         * thread: wait until the dialog has the To tag for the request.
+         */
+        for (j = 0; j < 100 && dlg->state != PJSIP_DIALOG_STATE_ESTABLISHED;
+             ++j)
+        {
             flush_events(20);
+        }
         PJ_TEST_EQ(no_neg.prov_code, (t->offer_in_invite ? 183 : 180),
                    "provisional response", { rc = -620; goto on_error; });
         if (t->prack) {
