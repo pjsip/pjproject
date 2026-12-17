@@ -3484,9 +3484,120 @@ static int sdp_neg_dup_rtpmap_test(pj_pool_t *pool)
     return 0;
 }
 
+/* Check that each dynamic format of a media has an rtpmap, and that each
+ * rtpmap and fmtp has a format.
+ */
+static int check_fmt_attrs(const pjmedia_sdp_media *m)
+{
+    unsigned i, j;
+
+    for (i = 0; i < m->desc.fmt_count; ++i) {
+        if (pj_strtoul(&m->desc.fmt[i]) < 96)
+            continue;
+        PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(m, "rtpmap",
+                                                      &m->desc.fmt[i]),
+                         NULL, return -4700);
+    }
+
+    for (i = 0; i < m->attr_count; ++i) {
+        const pjmedia_sdp_attr *a = m->attr[i];
+
+        if (pj_strcmp2(&a->name, "rtpmap") != 0 &&
+            pj_strcmp2(&a->name, "fmtp") != 0)
+        {
+            continue;
+        }
+        for (j = 0; j < m->desc.fmt_count; ++j) {
+            if (pj_strtoul(&m->desc.fmt[j]) == pj_strtoul(&a->value))
+                break;
+        }
+        PJ_TEST_LT(j, m->desc.fmt_count, NULL, return -4710);
+    }
+
+    return 0;
+}
+
+/* A local SDP repeating a dynamic PT, answering an offer of that PT, must
+ * give an answer that keeps the PT's rtpmap and fmtp, so that a later
+ * re-offer of it can be negotiated.
+ */
+static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
+{
+    static const char local_str[] =
+        "v=0\r\n"
+        "o=- 0 0 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0 96 96\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n"
+        "a=rtpmap:96 speex/8000\r\n"
+        "a=fmtp:96 vbr=on\r\n";
+    static const char remote_str[] =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.2\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.2\r\n"
+        "t=0 0\r\n"
+        "m=audio 5000 RTP/AVP 96\r\n"
+        "a=rtpmap:96 speex/8000\r\n";
+    const pj_str_t pt = { "96", 2 };
+    int prefer_remote;
+
+    for (prefer_remote = 0; prefer_remote < 2; ++prefer_remote) {
+        pjmedia_sdp_session *local, *offer, *answer;
+        const pjmedia_sdp_session *active, *reoffer;
+        const pjmedia_sdp_media *m;
+        pjmedia_sdp_neg *neg;
+        char *b1, *b2, *b3;
+        int rc;
+
+        b1 = (char*)pj_pool_alloc(pool, sizeof(local_str));
+        pj_memcpy(b1, local_str, sizeof(local_str));
+        b2 = (char*)pj_pool_alloc(pool, sizeof(remote_str));
+        pj_memcpy(b2, remote_str, sizeof(remote_str));
+        b3 = (char*)pj_pool_alloc(pool, sizeof(remote_str));
+        pj_memcpy(b3, remote_str, sizeof(remote_str));
+
+        PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, b1, pj_ansi_strlen(b1),
+                                          &local), NULL, return -4800);
+        PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, b2, pj_ansi_strlen(b2),
+                                          &offer), NULL, return -4810);
+        PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, b3, pj_ansi_strlen(b3),
+                                          &answer), NULL, return -4820);
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_create_w_remote_offer(pool, local,
+                                                             offer, &neg),
+                        NULL, return -4830);
+        pjmedia_sdp_neg_set_prefer_remote_codec_order(neg, prefer_remote);
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_negotiate(pool, neg, 0), NULL,
+                        return -4840);
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(neg, &active),
+                        NULL, return -4850);
+
+        m = active->media[0];
+        PJ_TEST_GT(m->desc.fmt_count, 0, NULL, return -4860);
+        rc = check_fmt_attrs(m);
+        if (rc != 0)
+            return rc;
+        PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(m, "fmtp", &pt),
+                         NULL, return -4870);
+
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_send_local_offer(pool, neg,
+                                                         &reoffer),
+                        NULL, return -4880);
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_set_remote_answer(pool, neg, answer),
+                        NULL, return -4890);
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_negotiate(pool, neg, 0), NULL,
+                        return -4895);
+    }
+
+    return 0;
+}
+
 /* Formats repeated in a local offer and matched by the answer, or
  * repeated in the answer, must not make either active SDP lose the
- * telephone-event or its rtpmap, nor keep an rtpmap of a removed PT.
+ * telephone-event, its rtpmap or its fmtp, nor keep an rtpmap or fmtp of
+ * a removed PT.
  */
 static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
 {
@@ -3499,7 +3610,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "m=audio 4000 RTP/AVP 96 96 97 97 101\r\n"
         "a=rtpmap:96 speex/8000\r\n"
         "a=rtpmap:97 speex/16000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
 
         "v=0\r\n"
         "o=- 0 0 IN IP4 127.0.0.1\r\n"
@@ -3508,7 +3620,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 4000 RTP/AVP 0 0 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
 
         "v=0\r\n"
         "o=- 0 0 IN IP4 127.0.0.1\r\n"
@@ -3517,7 +3630,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 4000 RTP/AVP 0 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
 
         "v=0\r\n"
         "o=- 0 0 IN IP4 127.0.0.1\r\n"
@@ -3526,7 +3640,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 4000 RTP/AVP 0 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
     };
     static const char *answers[] = {
         "v=0\r\n"
@@ -3536,7 +3651,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 5000 RTP/AVP 97 101\r\n"
         "a=rtpmap:97 speex/16000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
 
         "v=0\r\n"
         "o=- 1 1 IN IP4 127.0.0.2\r\n"
@@ -3545,7 +3661,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 5000 RTP/AVP 0 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
 
         "v=0\r\n"
         "o=- 1 1 IN IP4 127.0.0.2\r\n"
@@ -3554,7 +3671,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 5000 RTP/AVP 0 101 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
 
         "v=0\r\n"
         "o=- 1 1 IN IP4 127.0.0.2\r\n"
@@ -3564,8 +3682,11 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "m=audio 5000 RTP/AVP 0 102 102 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
         "a=rtpmap:102 telephone-event/16000\r\n"
+        "a=fmtp:102 0-15\r\n"
         "a=rtpmap:102 telephone-event/16000\r\n"
-        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=fmtp:102 0-15\r\n"
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
     };
     const pj_str_t te_pt = { "101", 3 };
     unsigned t;
@@ -3576,6 +3697,7 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         pjmedia_sdp_neg *neg;
         char *b1, *b2;
         unsigned s;
+        int rc;
 
         b1 = (char*)pj_pool_alloc(pool, pj_ansi_strlen(offers[t]) + 1);
         pj_memcpy(b1, offers[t], pj_ansi_strlen(offers[t]) + 1);
@@ -3607,25 +3729,12 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
                     break;
             }
             PJ_TEST_LT(i, m->desc.fmt_count, NULL, return -4670);
-            PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(m, "rtpmap",
+            PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(m, "fmtp",
                                                           &te_pt),
                              NULL, return -4680);
-
-            for (i = 0; i < m->attr_count; ++i) {
-                pjmedia_sdp_rtpmap r;
-                unsigned j;
-
-                if (pj_strcmp2(&m->attr[i]->name, "rtpmap") != 0)
-                    continue;
-                PJ_TEST_SUCCESS(pjmedia_sdp_attr_get_rtpmap(m->attr[i],
-                                                            &r),
-                                NULL, return -4690);
-                for (j = 0; j < m->desc.fmt_count; ++j) {
-                    if (pj_strtoul(&m->desc.fmt[j]) == pj_strtoul(&r.pt))
-                        break;
-                }
-                PJ_TEST_LT(j, m->desc.fmt_count, NULL, return -4695);
-            }
+            rc = check_fmt_attrs(m);
+            if (rc != 0)
+                return rc;
         }
     }
 
@@ -3634,7 +3743,8 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
 
 /* A local offer repeating a dynamic PT in the m= line, spelled two ways,
  * must be negotiated whether or not the answer has a match for it,
- * leaving no dynamic PT without its rtpmap.
+ * keeping the rtpmap and fmtp of a matched PT and removing those of an
+ * unmatched one.
  */
 static int sdp_neg_dup_dyn_pt_test(pj_pool_t *pool)
 {
@@ -3646,7 +3756,8 @@ static int sdp_neg_dup_dyn_pt_test(pj_pool_t *pool)
         "t=0 0\r\n"
         "m=audio 4000 RTP/AVP 0 96 096\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
-        "a=rtpmap:96 speex/8000\r\n";
+        "a=rtpmap:96 speex/8000\r\n"
+        "a=fmtp:96 vbr=on\r\n";
     static const char *answers[] = {
         "v=0\r\n"
         "o=- 1 1 IN IP4 127.0.0.2\r\n"
@@ -3665,6 +3776,7 @@ static int sdp_neg_dup_dyn_pt_test(pj_pool_t *pool)
         "a=rtpmap:96 speex/8000\r\n",
     };
     unsigned t;
+    int rc;
 
     for (t = 0; t < PJ_ARRAY_SIZE(answers); ++t) {
         pjmedia_sdp_session *offer, *answer;
@@ -3701,13 +3813,20 @@ static int sdp_neg_dup_dyn_pt_test(pj_pool_t *pool)
                 continue;
             }
             PJ_TEST_EQ(t, 1, NULL, return -4580);
-            PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(m, "rtpmap",
+            PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(m, "fmtp",
                                                           &m->desc.fmt[i]),
                              NULL, return -4590);
         }
+        rc = check_fmt_attrs(m);
+        if (rc != 0)
+            return rc;
     }
 
-    return sdp_neg_dup_dyn_pt_te_test(pool);
+    rc = sdp_neg_dup_dyn_pt_te_test(pool);
+    if (rc != 0)
+        return rc;
+
+    return sdp_neg_dup_dyn_pt_answerer_test(pool);
 }
 
 int sdp_neg_test()

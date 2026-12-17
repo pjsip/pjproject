@@ -1817,24 +1817,8 @@ static pj_status_t match_offer(pj_pool_t *pool,
     }
     
     /* Remove unwanted local formats. */
-    for (i=pt_answer_count; i<answer->desc.fmt_count; ++i) {
-        pjmedia_sdp_attr *a;
-
-        /* Remove rtpmap for this format */
-        a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", 
-                                         &answer->desc.fmt[i]);
-        if (a) {
-            pjmedia_sdp_media_remove_attr(answer, a);
-        }
-
-        /* Remove fmtp for this format */
-        a = pjmedia_sdp_media_find_attr2(answer, "fmtp", 
-                                         &answer->desc.fmt[i]);
-        if (a) {
-            pjmedia_sdp_media_remove_attr(answer, a);
-        }
-    }
-    answer->desc.fmt_count = pt_answer_count;
+    while (answer->desc.fmt_count > pt_answer_count)
+        remove_fmt(answer, answer->desc.fmt_count - 1);
 
 #if PJMEDIA_SDP_NEG_ANSWER_SYMMETRIC_PT
     apply_answer_symmetric_pt(pool, answer, pt_answer_count,
