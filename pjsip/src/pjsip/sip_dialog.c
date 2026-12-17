@@ -1958,6 +1958,22 @@ static pj_bool_t dlg_has_target_refresh(pjsip_dialog *dlg)
 }
 
 
+/* Whether a Contact's URI denotes the dialog's current remote target. The
+ * header fields of the stored target were removed, and pjsip_url_compare()
+ * compares the header components last, so a URI that differs in those only
+ * is the same target.
+ */
+static pj_bool_t dlg_contact_is_remote_target(const pjsip_dialog *dlg,
+                                              const pjsip_uri *uri)
+{
+    pj_status_t status;
+
+    status = pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI, dlg->remote.contact->uri,
+                           uri);
+    return status == PJ_SUCCESS || status == PJSIP_ECMPHEADERPARAM;
+}
+
+
 /* Apply or drop the remote target update of an incoming target refresh
  * request, according to the response sent (RFC 6141 Section 4.6): 2xx and
  * reliable provisional responses update the target, error responses must
@@ -2004,8 +2020,7 @@ static void dlg_on_target_refresh_tsx_state(pjsip_dialog *dlg,
 
     if (accepted &&
         (dlg->remote.contact==NULL ||
-         pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI, dlg->remote.contact->uri,
-                       r->contact->uri)))
+         !dlg_contact_is_remote_target(dlg, r->contact->uri)))
     {
         char buf[PJSIP_MAX_URL_SIZE];
         pj_str_t tmp;
@@ -2223,9 +2238,7 @@ void pjsip_dlg_on_rx_request( pjsip_dialog *dlg, pjsip_rx_data *rdata )
          */
         if (contact && contact->uri &&
             (dlg->remote.contact==NULL ||
-             pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI,
-                           dlg->remote.contact->uri,
-                           contact->uri) ||
+             !dlg_contact_is_remote_target(dlg, contact->uri) ||
              dlg_has_target_refresh(dlg)) &&
             dlg_target_refresh_allowed(dlg, contact))
         {
@@ -2533,9 +2546,7 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
                                      NULL);
         if (contact && contact->uri &&
             (dlg->remote.contact==NULL ||
-             pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI,
-                           dlg->remote.contact->uri,
-                           contact->uri)) &&
+             !dlg_contact_is_remote_target(dlg, contact->uri)) &&
             dlg_target_refresh_allowed(dlg, contact))
         {
             dlg->remote.contact = (pjsip_contact_hdr*)
@@ -2586,9 +2597,7 @@ void pjsip_dlg_on_rx_response( pjsip_dialog *dlg, pjsip_rx_data *rdata )
                                                           NULL);
         if (contact && contact->uri &&
             (dlg->remote.contact==NULL ||
-             pjsip_uri_cmp(PJSIP_URI_IN_REQ_URI,
-                           dlg->remote.contact->uri,
-                           contact->uri)) &&
+             !dlg_contact_is_remote_target(dlg, contact->uri)) &&
             dlg_target_refresh_allowed(dlg, contact))
         {
             dlg->remote.contact = (pjsip_contact_hdr*)
