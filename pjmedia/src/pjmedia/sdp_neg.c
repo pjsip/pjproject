@@ -133,6 +133,9 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                                             pj_bool_t is_offer,
                                             pj_bool_t update_only);
 
+static pj_bool_t rtpmap_same_codec(const pjmedia_sdp_attr *attr,
+                                   const pjmedia_sdp_rtpmap *rtpmap);
+
 /* Init PT number mapping variables. */
 static void init_mapping(pjmedia_sdp_neg *neg)
 {
@@ -1211,17 +1214,20 @@ PJ_INLINE(void) rewrite_pt(pj_pool_t *pool, pj_str_t *attr_val,
 {
     int len_diff = (int)(new_pt->slen - old_pt->slen);
 
-    /* Note that attribute value should be null-terminated. */
+    /* The value may not be null-terminated, e.g. a format of a cloned
+     * media, so move only its own bytes and terminate it here.
+     */
     if (len_diff > 0) {
         pj_str_t new_val;
         new_val.ptr = (char*)pj_pool_alloc(pool, attr_val->slen+len_diff+1);
         new_val.slen = attr_val->slen + len_diff;
-        pj_memcpy(new_val.ptr + len_diff, attr_val->ptr, attr_val->slen + 1);
+        pj_memcpy(new_val.ptr + len_diff, attr_val->ptr, attr_val->slen);
+        new_val.ptr[new_val.slen] = '\0';
         *attr_val = new_val;
     } else if (len_diff < 0) {
         attr_val->slen += len_diff;
-        pj_memmove(attr_val->ptr, attr_val->ptr - len_diff,
-                   attr_val->slen + 1);
+        pj_memmove(attr_val->ptr, attr_val->ptr - len_diff, attr_val->slen);
+        attr_val->ptr[attr_val->slen] = '\0';
     }
     pj_memcpy(attr_val->ptr, new_pt->ptr, new_pt->slen);
 }
@@ -1273,7 +1279,7 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
      * the ones in the offer.
      */
     for (i = 0; i < pt_cnt; ++i) {
-        pjmedia_sdp_attr *a;
+        pjmedia_sdp_attr *a, *a_codec = NULL;
         pj_bool_t is_red = PJ_FALSE;
 
         /* Skip if the PTs are the same already, e.g: static PT. */
@@ -1283,27 +1289,30 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
         /* Rewrite payload type in the answer to match to the offer */
         pj_strdup(pool, &answer->desc.fmt[i], &pt_offer[i]);
 
-        /* Also update payload type in every rtpmap of the format */
+        /* Also update payload type in every rtpmap of the matched codec,
+         * the first one, and drop any other codec on the same PT.
+         */
         for (;;) {
             pjmedia_sdp_rtpmap r;
 
             a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", &pt_answer[i]);
-            if (!a)
-                break;
-
-            rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
             /* Temporarily remove the attribute in case the new payload
              * type is being used by another format in the media.
              */
-            if (pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
+            if (!a || pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
                 break;
-            a_tmp[a_tmp_cnt++] = a;
 
-            if (pjmedia_sdp_attr_get_rtpmap(a, &r) == PJ_SUCCESS &&
-                !pj_stricmp2(&r.enc_name, "red"))
-            {
-                is_red = PJ_TRUE;
+            if (pjmedia_sdp_attr_get_rtpmap(a, &r) != PJ_SUCCESS)
+                continue;
+            if (!a_codec) {
+                a_codec = a;
+                is_red = !pj_stricmp2(&r.enc_name, "red");
+            } else if (!rtpmap_same_codec(a_codec, &r)) {
+                continue;
             }
+
+            rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
+            a_tmp[a_tmp_cnt++] = a;
         }
 
         /* Also update payload type in every fmtp of the format */

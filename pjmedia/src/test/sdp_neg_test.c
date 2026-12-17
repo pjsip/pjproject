@@ -3541,6 +3541,7 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
             "a=fmtp:96 vbr=on\r\n",
             "96", "speex"
         },
+#if PJMEDIA_SDP_NEG_ANSWER_SYMMETRIC_PT
         /* Renumbered to the offer's PT from a differently spelled one */
         {
             "m=audio 4000 RTP/AVP 0 096 96\r\n"
@@ -3566,6 +3567,21 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
             "a=fmtp:101 0-15\r\n",
             "101", "telephone-event"
         },
+        /* Renumbered with the matched codec only, not another codec on
+         * the same PT
+         */
+        {
+            "m=audio 4000 RTP/AVP 0 96 96\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:96 speex/8000\r\n"
+            "a=fmtp:96 vbr=on\r\n"
+            "a=rtpmap:96 speex/16000\r\n",
+            "m=audio 5000 RTP/AVP 100\r\n"
+            "a=rtpmap:100 speex/8000\r\n"
+            "a=fmtp:100 vbr=on\r\n",
+            "100", "speex"
+        },
+#endif
     };
     static const char local_hdr[] =
         "v=0\r\n"
@@ -3643,6 +3659,11 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
             PJ_TEST_LT(i, m->attr_count, NULL, return -4840);
             PJ_TEST_EQ(pj_strcmp(&r.pt, &pt), 0, NULL, return -4845);
             PJ_TEST_EQ(r.clock_rate, 8000, NULL, return -4850);
+            for (i = 0; i < m->desc.fmt_count; ++i) {
+                if (pj_strcmp(&m->desc.fmt[i], &pt) == 0)
+                    break;
+            }
+            PJ_TEST_LT(i, m->desc.fmt_count, NULL, return -4852);
 
             a = pjmedia_sdp_media_find_attr2(m, "fmtp", &pt);
             PJ_TEST_NOT_NULL(a, NULL, return -4855);
