@@ -1,0 +1,35 @@
+name: Delete superseded master runs
+# A push to master cancels the CI still running for the previous push (see
+# the concurrency groups of the CI workflows). GitHub shows a cancelled run
+# as a failure on the commit, so delete it once a newer commit is the head
+# of master. A cancelled run of the current head is kept.
+on:
+  workflow_run:
+    workflows: ["CI Ubuntu", "CI MacOS", "CI Windows", "CI Android", "CI Zephyr", "Code style"]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  delete:
+    if: >-
+      github.event.workflow_run.conclusion == 'cancelled' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Delete the run if master has moved on
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.event.workflow_run.id }}
+        RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+      run: |
+        head=$(gh api "repos/$REPO/commits/master" --jq .sha)
+        if [ "$head" != "$RUN_SHA" ]; then
+          gh run delete "$RUN_ID" -R "$REPO"
+        else
+          echo "Run $RUN_ID is for the head of master; keeping it"
+        fi
