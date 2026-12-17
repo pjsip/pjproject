@@ -22,13 +22,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Delete the run if master has moved on
+      shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
         RUN_ID: ${{ github.event.workflow_run.id }}
         RUN_SHA: ${{ github.event.workflow_run.head_sha }}
       # Keep the run on any API error, rather than fail and show a red X on
-      # the head of master.
+      # the head of master. shell: bash sets pipefail, which catches a gh api
+      # error piped into wc.
       run: |
         keep() { echo "$1; keeping run $RUN_ID"; exit 0; }
         head=$(gh api "repos/$REPO/commits/master" --jq .sha) ||
