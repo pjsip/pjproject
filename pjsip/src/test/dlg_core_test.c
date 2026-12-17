@@ -144,7 +144,9 @@ static int target_hdr_test(void)
     pjsip_dialog *dlg;
     pjsip_tx_data *tdata;
     pjsip_hdr *hdr;
-    pj_uint32_t dlg_set_cnt;
+    char call_id_buf[PJ_GUID_MAX_LENGTH];
+    char tag_buf[PJ_GUID_MAX_LENGTH];
+    pj_str_t call_id, local_tag, remote_tag = { NULL, 0 };
     unsigned i, cnt;
     int rc = 0;
 
@@ -161,7 +163,6 @@ static int target_hdr_test(void)
                  NULL, return -102);
     target = pj_str(buf);
 
-    dlg_set_cnt = pjsip_ua_get_dlg_set_count();
     PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
                                          &target, &target, &dlg),
                     NULL, return -110);
@@ -179,9 +180,18 @@ static int target_hdr_test(void)
                    "Subject header not taken from the target URI",
                    rc = -130);
     }
+
+    /* Look for this dialog afterwards, other tests may use the UA layer */
+    PJ_ASSERT_RETURN(dlg->call_id->id.slen <= (int)sizeof(call_id_buf) &&
+                     dlg->local.info->tag.slen <= (int)sizeof(tag_buf), -135);
+    call_id.ptr = call_id_buf;
+    pj_strcpy(&call_id, &dlg->call_id->id);
+    local_tag.ptr = tag_buf;
+    pj_strcpy(&local_tag, &dlg->local.info->tag);
     pjsip_dlg_dec_lock(dlg);
-    PJ_TEST_EQ(pjsip_ua_get_dlg_set_count(), dlg_set_cnt,
-               "the dialog was not destroyed", rc = -140);
+    PJ_TEST_TRUE(pjsip_ua_find_dialog(&call_id, &local_tag, &remote_tag,
+                                      PJ_FALSE) == NULL,
+                 "the dialog was not destroyed", rc = -140);
     if (rc != 0)
         return rc;
 
