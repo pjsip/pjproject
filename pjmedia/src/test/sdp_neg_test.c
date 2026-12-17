@@ -3530,6 +3530,7 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
         const char *remote;
         const char *pt;
         const char *enc_name;
+        pj_bool_t multi;
     } tests[] = {
         {
             "m=audio 4000 RTP/AVP 0 96 96\r\n"
@@ -3541,7 +3542,36 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
             "a=fmtp:96 vbr=on\r\n",
             "96", "speex"
         },
+        /* Answered with the matched codec only, not another codec on the
+         * same PT, also when the PT is not renumbered
+         */
+        {
+            "m=audio 4000 RTP/AVP 0 96 96\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:96 speex/8000\r\n"
+            "a=fmtp:96 vbr=on\r\n"
+            "a=rtpmap:96 speex/16000\r\n",
+            "m=audio 5000 RTP/AVP 96\r\n"
+            "a=rtpmap:96 speex/8000\r\n"
+            "a=fmtp:96 vbr=on\r\n",
+            "96", "speex"
+        },
 #if PJMEDIA_SDP_NEG_ANSWER_SYMMETRIC_PT
+        /* A local PT spelled two ways is answered once, with multiple
+         * codecs too
+         */
+        {
+            "m=audio 4000 RTP/AVP 0 96 096\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:96 speex/8000\r\n"
+            "a=fmtp:96 vbr=on\r\n",
+            "m=audio 5000 RTP/AVP 98 97\r\n"
+            "a=rtpmap:98 speex/8000\r\n"
+            "a=fmtp:98 vbr=on\r\n"
+            "a=rtpmap:97 speex/8000\r\n"
+            "a=fmtp:97 vbr=on\r\n",
+            "98", "speex", PJ_TRUE
+        },
         /* Renumbered to the offer's PT from a differently spelled one */
         {
             "m=audio 4000 RTP/AVP 0 096 96\r\n"
@@ -3611,7 +3641,7 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
             const pj_str_t pt = pj_str((char*)tests[t].pt);
             char *b1, *b2, *b3;
             pj_size_t len;
-            unsigned i;
+            unsigned i, n;
             int rc;
 
             len = sizeof(local_hdr) + pj_ansi_strlen(tests[t].local);
@@ -3634,6 +3664,7 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
                                                                   offer,
                                                                   &neg),
                             NULL, return -4815);
+            pjmedia_sdp_neg_set_answer_multiple_codecs(neg, tests[t].multi);
             pjmedia_sdp_neg_set_prefer_remote_codec_order(neg,
                                                           prefer_remote);
             PJ_TEST_SUCCESS(pjmedia_sdp_neg_negotiate(pool, neg, 0), NULL,
@@ -3659,11 +3690,11 @@ static int sdp_neg_dup_dyn_pt_answerer_test(pj_pool_t *pool)
             PJ_TEST_LT(i, m->attr_count, NULL, return -4840);
             PJ_TEST_EQ(pj_strcmp(&r.pt, &pt), 0, NULL, return -4845);
             PJ_TEST_EQ(r.clock_rate, 8000, NULL, return -4850);
-            for (i = 0; i < m->desc.fmt_count; ++i) {
+            for (i = 0, n = 0; i < m->desc.fmt_count; ++i) {
                 if (pj_strcmp(&m->desc.fmt[i], &pt) == 0)
-                    break;
+                    ++n;
             }
-            PJ_TEST_LT(i, m->desc.fmt_count, NULL, return -4852);
+            PJ_TEST_EQ(n, 1, NULL, return -4852);
 
             a = pjmedia_sdp_media_find_attr2(m, "fmtp", &pt);
             PJ_TEST_NOT_NULL(a, NULL, return -4855);
@@ -3733,6 +3764,17 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "a=rtpmap:0 PCMU/8000\r\n"
         "a=rtpmap:101 telephone-event/8000\r\n"
         "a=fmtp:101 0-15\r\n",
+
+        "v=0\r\n"
+        "o=- 0 0 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 96 97 101\r\n"
+        "a=rtpmap:96 speex/8000\r\n"
+        "a=rtpmap:97 speex/8000\r\n"
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
     };
     static const char *answers[] = {
         "v=0\r\n"
@@ -3776,6 +3818,16 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "a=fmtp:102 0-15\r\n"
         "a=rtpmap:102 telephone-event/16000\r\n"
         "a=fmtp:102 0-15\r\n"
+        "a=rtpmap:101 telephone-event/8000\r\n"
+        "a=fmtp:101 0-15\r\n",
+
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.2\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.2\r\n"
+        "t=0 0\r\n"
+        "m=audio 5000 RTP/AVP 96 101\r\n"
+        "a=rtpmap:96 speex/8000\r\n"
         "a=rtpmap:101 telephone-event/8000\r\n"
         "a=fmtp:101 0-15\r\n",
     };

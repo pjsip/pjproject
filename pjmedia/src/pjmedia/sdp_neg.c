@@ -808,6 +808,35 @@ static void remove_fmt(pjmedia_sdp_media *m, unsigned idx)
     --m->desc.fmt_count;
 }
 
+/* Remove the rtpmap of any codec on the PT of a format other than the one
+ * of its first rtpmap, which is the one matched.
+ */
+static void remove_other_codecs(pjmedia_sdp_media *m, const pj_str_t *fmt)
+{
+    const pjmedia_sdp_attr *a_codec;
+    unsigned long pt, pt2;
+    unsigned i;
+
+    a_codec = pjmedia_sdp_media_find_attr2(m, "rtpmap", fmt);
+    if (!a_codec || pj_strtoul3(fmt, &pt, 10) != PJ_SUCCESS)
+        return;
+
+    for (i = 0; i < m->attr_count; ) {
+        pjmedia_sdp_attr *a = m->attr[i];
+        pjmedia_sdp_rtpmap r;
+
+        if (a != a_codec && pj_strcmp2(&a->name, "rtpmap") == 0 &&
+            pjmedia_sdp_attr_get_rtpmap(a, &r) == PJ_SUCCESS &&
+            pj_strtoul3(&r.pt, &pt2, 10) == PJ_SUCCESS && pt2 == pt &&
+            !rtpmap_same_codec(a_codec, &r))
+        {
+            pjmedia_sdp_media_remove_attr(m, a);
+        } else {
+            ++i;
+        }
+    }
+}
+
 static void remove_all_media_directions(pjmedia_sdp_media *m)
 {
     pjmedia_sdp_media_remove_all_attr(m, "inactive");
@@ -1279,7 +1308,7 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
      * the ones in the offer.
      */
     for (i = 0; i < pt_cnt; ++i) {
-        pjmedia_sdp_attr *a, *a_codec = NULL;
+        pjmedia_sdp_attr *a;
         pj_bool_t is_red = PJ_FALSE;
 
         /* Skip if the PTs are the same already, e.g: static PT. */
@@ -1289,9 +1318,7 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
         /* Rewrite payload type in the answer to match to the offer */
         pj_strdup(pool, &answer->desc.fmt[i], &pt_offer[i]);
 
-        /* Also update payload type in every rtpmap of the matched codec,
-         * the first one, and drop any other codec on the same PT.
-         */
+        /* Also update payload type in every rtpmap of the format */
         for (;;) {
             pjmedia_sdp_rtpmap r;
 
@@ -1302,17 +1329,14 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
             if (!a || pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
                 break;
 
-            if (pjmedia_sdp_attr_get_rtpmap(a, &r) != PJ_SUCCESS)
-                continue;
-            if (!a_codec) {
-                a_codec = a;
-                is_red = !pj_stricmp2(&r.enc_name, "red");
-            } else if (!rtpmap_same_codec(a_codec, &r)) {
-                continue;
-            }
-
             rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
             a_tmp[a_tmp_cnt++] = a;
+
+            if (pjmedia_sdp_attr_get_rtpmap(a, &r) == PJ_SUCCESS &&
+                !pj_stricmp2(&r.enc_name, "red"))
+            {
+                is_red = PJ_TRUE;
+            }
         }
 
         /* Also update payload type in every fmtp of the format */
@@ -1382,15 +1406,25 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
 }
 
 
-/* Check whether a local format has already been put in the answer. */
+/* Check whether a local format has already been put in the answer,
+ * comparing PTs by number as the attribute lookup does, and other
+ * formats as strings.
+ */
 static pj_bool_t pt_answer_has(const pj_str_t *pt_answer, unsigned count,
                                const pj_str_t *fmt)
 {
+    unsigned long pt, pt2;
+    pj_bool_t is_pt;
     unsigned i;
 
+    is_pt = (pj_strtoul3(fmt, &pt, 10) == PJ_SUCCESS);
     for (i = 0; i < count; ++i) {
-        if (!pj_strcmp(&pt_answer[i], fmt))
+        if (is_pt && pj_strtoul3(&pt_answer[i], &pt2, 10) == PJ_SUCCESS) {
+            if (pt2 == pt)
+                return PJ_TRUE;
+        } else if (!pj_strcmp(&pt_answer[i], fmt)) {
             return PJ_TRUE;
+        }
     }
     return PJ_FALSE;
 }
@@ -1849,6 +1883,10 @@ static pj_status_t match_offer(pj_pool_t *pool,
     /* Remove unwanted local formats. */
     while (answer->desc.fmt_count > pt_answer_count)
         remove_fmt(answer, answer->desc.fmt_count - 1);
+
+    /* Answer only the matched codec on each PT. */
+    for (i = 0; i < answer->desc.fmt_count; ++i)
+        remove_other_codecs(answer, &answer->desc.fmt[i]);
 
 #if PJMEDIA_SDP_NEG_ANSWER_SYMMETRIC_PT
     apply_answer_symmetric_pt(pool, answer, pt_answer_count,
