@@ -224,6 +224,7 @@ typedef struct and_media_codec_data
 
     /* Decoder state */
     AMediaCodec         * volatile dec;
+    pj_str_t                    *dec_name;
     pj_uint8_t                  *dec_buf;
     pj_uint8_t                  *dec_input_buf;
     unsigned                     dec_input_buf_len;
@@ -526,26 +527,14 @@ and_media_codec[] = {
 #endif
 };
 
-/**
- * Decode with the decoder the platform prefers for the codec (usually the
- * hardware one, e.g. a Codec2 "c2.*" decoder on current devices), instead of
- * the fixed list of decoder names, which only has OMX ones. The decoder found
- * in the fixed list is kept as fallback, if the preferred one can't be
- * configured or outputs a layout write_yuv() can't copy. Requires API 28
- * (AMediaCodec_getName()); on older devices the fixed list is used.
- *
- * Default: 1
- */
-#ifndef PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC
-#   define PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC    1
-#endif
-
 #define CODEC_NAME_MAX              128
 #define AND_MEDIA_CODEC_CNT         PJ_ARRAY_SIZE(and_media_codec)
 
+static pj_str_t *fallback_dec_name[AND_MEDIA_CODEC_CNT];
+
+#if PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC
 static char platform_dec_buf[AND_MEDIA_CODEC_CNT][CODEC_NAME_MAX];
 static pj_str_t platform_dec_name[AND_MEDIA_CODEC_CNT];
-static pj_str_t *fallback_dec_name[AND_MEDIA_CODEC_CNT];
 
 /* The decoder the platform picks for mime_type, or NULL if there is none
  * or its name can't be read (before API 28).
@@ -571,20 +560,21 @@ static pj_str_t *platform_decoder(unsigned idx, const char *mime_type)
     platform_dec_name[idx] = pj_str(platform_dec_buf[idx]);
     return &platform_dec_name[idx];
 }
+#endif
 
-/* Uses the fallback decoder of codec idx from now on. PJ_FALSE if there is
- * none, or it is already in use.
+/* Makes this codec instance use the fallback decoder from now on. PJ_FALSE
+ * if there is none, or the instance already uses it.
  */
-static pj_bool_t use_fallback_decoder(unsigned idx)
+static pj_bool_t use_fallback_decoder(and_media_codec_data *and_media_data)
 {
-    pj_str_t *fallback = fallback_dec_name[idx];
+    pj_str_t *fallback = fallback_dec_name[and_media_data->codec_idx];
 
-    if (!fallback || and_media_codec[idx].decoder_name == fallback)
+    if (!fallback || and_media_data->dec_name == fallback)
         return PJ_FALSE;
 
     PJ_LOG(3, (THIS_FILE, "Decoder %s unusable, falling back to %s",
-               and_media_codec[idx].decoder_name->ptr, fallback->ptr));
-    and_media_codec[idx].decoder_name = fallback;
+               and_media_data->dec_name->ptr, fallback->ptr));
+    and_media_data->dec_name = fallback;
     return PJ_TRUE;
 }
 
@@ -760,7 +750,7 @@ static pj_status_t do_recreate_decoder(and_media_codec_data *and_media_data)
                                &buf_info) == PJ_SUCCESS)
     {}
 
-    dec_name = and_media_codec[and_media_data->codec_idx].decoder_name;
+    dec_name = and_media_data->dec_name;
     and_media_data->dec = AMediaCodec_createCodecByName(dec_name->ptr);
     if (!and_media_data->dec) {
         PJ_LOG(4, (THIS_FILE, "Failed recreating decoder: %s", dec_name->ptr));
@@ -1186,7 +1176,6 @@ static pj_status_t and_media_enum_info(pjmedia_vid_codec_factory *factory,
 static void create_codec(struct and_media_codec_data *and_media_data)
 {
     char *enc_name;
-    char *dec_name;
 
     if (!and_media_codec[and_media_data->codec_idx].encoder_name ||
         !and_media_codec[and_media_data->codec_idx].decoder_name)
@@ -1195,7 +1184,6 @@ static void create_codec(struct and_media_codec_data *and_media_data)
     }
 
     enc_name = and_media_codec[and_media_data->codec_idx].encoder_name->ptr;
-    dec_name = and_media_codec[and_media_data->codec_idx].decoder_name->ptr;
 
     if (!and_media_data->enc) {
         and_media_data->enc = AMediaCodec_createCodecByName(enc_name);
@@ -1215,9 +1203,17 @@ static void create_codec(struct and_media_codec_data *and_media_data)
     }
 
     if (!and_media_data->dec) {
-        and_media_data->dec = AMediaCodec_createCodecByName(dec_name);
+        and_media_data->dec_name =
+                        and_media_codec[and_media_data->codec_idx].decoder_name;
+        and_media_data->dec =
+                AMediaCodec_createCodecByName(and_media_data->dec_name->ptr);
         if (!and_media_data->dec) {
-            PJ_LOG(4, (THIS_FILE, "Failed creating decoder: %s", dec_name));
+            PJ_LOG(4, (THIS_FILE, "Failed creating decoder: %s",
+                       and_media_data->dec_name->ptr));
+            if (use_fallback_decoder(and_media_data)) {
+                and_media_data->dec = AMediaCodec_createCodecByName(
+                                                and_media_data->dec_name->ptr);
+            }
         }
         pj_atomic_queue_create(and_media_data->pool,
                                BUFFER_MAX_ITEM,
@@ -1232,7 +1228,7 @@ static void create_codec(struct and_media_codec_data *and_media_data)
     }
 
     PJ_LOG(4, (THIS_FILE, "Created encoder: %s, decoder: %s", enc_name,
-               dec_name));
+               and_media_data->dec_name->ptr));
 }
 
 static pj_status_t and_media_alloc_codec(pjmedia_vid_codec_factory *factory,
@@ -1378,11 +1374,9 @@ static pj_status_t and_media_codec_open(pjmedia_vid_codec *codec,
     if (status != PJ_SUCCESS) {
         return PJMEDIA_CODEC_EFAILED;
     }
-    status = and_media_data->dec ? configure_decoder(and_media_data) :
-                                   PJMEDIA_CODEC_EFAILED;
+    status = configure_decoder(and_media_data);
     /* Try the fallback decoder before giving up. */
-    if (status != PJ_SUCCESS &&
-        use_fallback_decoder(and_media_data->codec_idx))
+    if (status != PJ_SUCCESS && use_fallback_decoder(and_media_data))
     {
         status = do_recreate_decoder(and_media_data);
     }
@@ -1755,16 +1749,15 @@ static pj_status_t and_media_decode(pjmedia_vid_codec *codec,
         and_media_data->dec_slice_height = and_media_data->new_slice_height;
         and_media_data->dec_color_fmt = and_media_data->new_color_fmt;
         if (!dec_color_fmt_supported(and_media_data->dec_color_fmt)) {
-            /* A layout write_yuv() can't copy, e.g. a vendor tiled one.
-             * Drop this frame; the next decode recreates the decoder, with
-             * the fallback one if there is one.
-             */
+            /* A layout write_yuv() can't copy, e.g. a vendor tiled one. */
             PJ_LOG(3, (THIS_FILE, "Decoder output colour format 0x%x not "
                        "supported", and_media_data->dec_color_fmt));
-            and_media_data->format_changed = PJ_FALSE;
-            if (use_fallback_decoder(and_media_data->codec_idx))
+            if (use_fallback_decoder(and_media_data)) {
+                /* Drop this frame, the next decode recreates the decoder. */
+                and_media_data->format_changed = PJ_FALSE;
                 and_media_data->dec_fatal_error = PJ_TRUE;
-            return status;
+                return status;
+            }
         }
         if (new_width != and_media_data->prm->dec_fmt.det.vid.size.w ||
             new_height != and_media_data->prm->dec_fmt.det.vid.size.h)

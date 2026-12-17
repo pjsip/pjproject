@@ -832,15 +832,36 @@
 #endif
 
 /**
- * Prioritize to use software video encoder on Android MediaCodec.
- * Set to 0 to prioritize Hardware encoder.
+ * Prioritize to use software video decoder on Android MediaCodec.
+ * Set to 0 to prioritize Hardware decoder.
  * Note: based on test, software decoder configuration provided the most stable
  * configuration.
+ *
+ * While PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC is enabled, this only
+ * selects the fallback decoder, and the platform-preferred decoder is used
+ * first.
  *
  * Default: 1
  */
 #ifndef PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC
 #    define PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC   1
+#endif
+
+/**
+ * Decode with the decoder the platform prefers for the codec on Android
+ * MediaCodec (usually the hardware one, e.g. a Codec2 "c2.*" decoder on
+ * current devices), instead of the decoder selected from the fixed list of
+ * decoder names, which only has OMX ones. That decoder, chosen according to
+ * PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC, is kept as fallback if the preferred one
+ * can't be created or configured, or outputs a layout that can't be copied.
+ * Requires API 28; on older devices the fixed list is used.
+ *
+ * Set to 0 to let PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC choose the decoder.
+ *
+ * Default: 1
+ */
+#ifndef PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC
+#   define PJMEDIA_AND_MEDIA_PREFER_PLATFORM_VID_DEC    1
 #endif
 
 
