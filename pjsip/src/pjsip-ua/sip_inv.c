@@ -4489,7 +4489,12 @@ PJ_DEF(pj_status_t) pjsip_inv_send_msg( pjsip_inv_session *inv,
                             return PJ_EINVALIDOP; });
 
         if (inv->options & PJSIP_INV_REQUIRE_100REL) {
+            /* The 100rel transmission list is shared with PRACK processing
+             * and the retransmission timer, which run under the dialog lock.
+             */
+            pjsip_dlg_inc_lock(inv->dlg);
             status = pjsip_100rel_tx_response(inv, tdata);
+            pjsip_dlg_dec_lock(inv->dlg);
         } else 
         {
             status = pjsip_dlg_send_response(inv->dlg, inv->invite_tsx, tdata);
