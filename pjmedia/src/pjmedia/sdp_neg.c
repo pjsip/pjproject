@@ -1082,11 +1082,20 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
 
         /* Remove unmatched answer formats */
         {
-            unsigned del_cnt = 0;
-            for (i=0; i<answer->desc.fmt_count;) {
-                /* The offer is ordered now, also the offer_fmt_prior */
-                if (i >= offer->desc.fmt_count || 
-                    offer_fmt_prior[i]-del_cnt != i)
+            unsigned ai, oi = 0, a_cnt = answer->desc.fmt_count;
+
+            /* The offer is ordered now, also the offer_fmt_prior, which
+             * repeats an answer index matched by a repeated offer format.
+             */
+            for (ai=0, i=0; ai<a_cnt; ++ai) {
+                while (oi < offer->desc.fmt_count &&
+                       offer_fmt_prior[oi] < ai)
+                {
+                    ++oi;
+                }
+
+                if (oi == offer->desc.fmt_count ||
+                    offer_fmt_prior[oi] != ai)
                 {
                     pj_str_t *fmt = &answer->desc.fmt[i];
                     pjmedia_sdp_attr *a;
@@ -1106,8 +1115,6 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                                    sizeof(answer->desc.fmt[0]),
                                    answer->desc.fmt_count, i);
                     --answer->desc.fmt_count;
-
-                    ++del_cnt;
                 } else {
                     ++i;
                 }
