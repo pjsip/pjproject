@@ -768,6 +768,42 @@ static void str_swap(pj_str_t *str1, pj_str_t *str2)
     *str2 = tmp;
 }
 
+/* Remove a format, with its rtpmap and fmtp unless another format still
+ * has its PT.
+ */
+static void remove_fmt(pjmedia_sdp_media *m, unsigned idx)
+{
+    const pj_str_t *fmt = &m->desc.fmt[idx];
+    pj_bool_t pt_in_use = PJ_FALSE;
+    unsigned long pt, pt2;
+    unsigned i;
+
+    if (pj_strtoul3(fmt, &pt, 10) == PJ_SUCCESS) {
+        for (i = 0; i < m->desc.fmt_count && !pt_in_use; ++i) {
+            pt_in_use = (i != idx &&
+                         pj_strtoul3(&m->desc.fmt[i], &pt2, 10) ==
+                             PJ_SUCCESS &&
+                         pt2 == pt);
+        }
+    }
+
+    if (!pt_in_use) {
+        pjmedia_sdp_attr *a;
+
+        a = pjmedia_sdp_media_find_attr2(m, "rtpmap", fmt);
+        if (a)
+            pjmedia_sdp_media_remove_attr(m, a);
+
+        a = pjmedia_sdp_media_find_attr2(m, "fmtp", fmt);
+        if (a)
+            pjmedia_sdp_media_remove_attr(m, a);
+    }
+
+    pj_array_erase(m->desc.fmt, sizeof(m->desc.fmt[0]), m->desc.fmt_count,
+                   idx);
+    --m->desc.fmt_count;
+}
+
 static void remove_all_media_directions(pjmedia_sdp_media *m)
 {
     pjmedia_sdp_media_remove_all_attr(m, "inactive");
@@ -962,26 +998,16 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
             unsigned pt;
             pj_uint32_t j;
             pj_str_t *fmt = &offer->desc.fmt[i];
-            const pjmedia_sdp_attr *o_rtpmap = NULL;
 
 
             /* Find matching answer */
             pt = (unsigned)pj_strtoul(fmt);
-
-            /* Get the rtpmap for a dynamic payload type in the offer. */
-            if (pt >= 96)
-                o_rtpmap = pjmedia_sdp_media_find_attr2(offer, "rtpmap", fmt);
 
             if (pt < 96) {
                 for (j=0; j<answer->desc.fmt_count; ++j) {
                     if (pj_strcmp(fmt, &answer->desc.fmt[j])==0)
                         break;
                 }
-            } else if (!o_rtpmap) {
-                /* An earlier format with the same PT had no match, and its
-                 * rtpmap was removed with it. Neither has this one.
-                 */
-                j = answer->desc.fmt_count;
             } else {
                 /* This is dynamic payload type.
                  * For dynamic payload type, we must look the rtpmap and
@@ -990,7 +1016,13 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                 const pjmedia_sdp_attr *a;
                 pjmedia_sdp_rtpmap or_;
 
-                pjmedia_sdp_attr_get_rtpmap(o_rtpmap, &or_);
+                /* Get the rtpmap for the payload type in the offer. */
+                a = pjmedia_sdp_media_find_attr2(offer, "rtpmap", fmt);
+                if (!a) {
+                    pj_assert(!"Bug! Offer should have been validated");
+                    return PJ_EBUG;
+                }
+                pjmedia_sdp_attr_get_rtpmap(a, &or_);
 
                 /* For audio, channel count is 1 if not specified */
                 if (is_audio && or_.param.slen == 0)
@@ -1034,23 +1066,7 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                 /* This format has no matching answer.
                  * Remove it from our offer.
                  */
-                pjmedia_sdp_attr *a;
-
-                /* Remove rtpmap associated with this format */
-                a = pjmedia_sdp_media_find_attr2(offer, "rtpmap", fmt);
-                if (a)
-                    pjmedia_sdp_media_remove_attr(offer, a);
-
-                /* Remove fmtp associated with this format */
-                a = pjmedia_sdp_media_find_attr2(offer, "fmtp", fmt);
-                if (a)
-                    pjmedia_sdp_media_remove_attr(offer, a);
-
-                /* Remove this format from offer's array */
-                pj_array_erase(offer->desc.fmt, sizeof(offer->desc.fmt[0]),
-                               offer->desc.fmt_count, i);
-                --offer->desc.fmt_count;
-
+                remove_fmt(offer, i);
             } else {
                 offer_fmt_prior[i] = j;
                 ++i;
@@ -1097,24 +1113,7 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                 if (oi == offer->desc.fmt_count ||
                     offer_fmt_prior[oi] != ai)
                 {
-                    pj_str_t *fmt = &answer->desc.fmt[i];
-                    pjmedia_sdp_attr *a;
-
-                    /* Remove rtpmap associated with this format */
-                    a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", fmt);
-                    if (a)
-                        pjmedia_sdp_media_remove_attr(answer, a);
-
-                    /* Remove fmtp associated with this format */
-                    a = pjmedia_sdp_media_find_attr2(answer, "fmtp", fmt);
-                    if (a)
-                        pjmedia_sdp_media_remove_attr(answer, a);
-
-                    /* Remove this format from answer's array */
-                    pj_array_erase(answer->desc.fmt, 
-                                   sizeof(answer->desc.fmt[0]),
-                                   answer->desc.fmt_count, i);
-                    --answer->desc.fmt_count;
+                    remove_fmt(answer, i);
                 } else {
                     ++i;
                 }

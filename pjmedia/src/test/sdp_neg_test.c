@@ -3484,8 +3484,9 @@ static int sdp_neg_dup_rtpmap_test(pj_pool_t *pool)
     return 0;
 }
 
-/* Formats repeated in a local offer and matched by the answer must not
- * make either active SDP lose a later answer format, the telephone-event.
+/* Formats repeated in a local offer and matched by the answer, or
+ * repeated in the answer, must not make either active SDP lose the
+ * telephone-event or its rtpmap.
  */
 static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
 {
@@ -3508,6 +3509,15 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "m=audio 4000 RTP/AVP 0 0 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
         "a=rtpmap:101 telephone-event/8000\r\n",
+
+        "v=0\r\n"
+        "o=- 0 0 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0 101\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n"
+        "a=rtpmap:101 telephone-event/8000\r\n",
     };
     static const char *answers[] = {
         "v=0\r\n"
@@ -3525,6 +3535,15 @@ static int sdp_neg_dup_dyn_pt_te_test(pj_pool_t *pool)
         "c=IN IP4 127.0.0.2\r\n"
         "t=0 0\r\n"
         "m=audio 5000 RTP/AVP 0 101\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n"
+        "a=rtpmap:101 telephone-event/8000\r\n",
+
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.2\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.2\r\n"
+        "t=0 0\r\n"
+        "m=audio 5000 RTP/AVP 0 101 101\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
         "a=rtpmap:101 telephone-event/8000\r\n",
     };
