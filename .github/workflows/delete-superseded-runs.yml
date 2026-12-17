@@ -1,9 +1,11 @@
 name: Delete superseded master runs
-# A push to master cancels the CI still running for the previous push (see
-# the concurrency groups of the CI workflows). GitHub shows a cancelled run
-# as a failure on the commit, so delete it once a newer commit is the head
-# of master. Keep a cancelled run of the current head, and one with a job
-# that failed in any attempt, so as not to lose its logs.
+# A push to master cancels the previous push's CI run if it is pending, or
+# in some workflows still running (see the concurrency groups of the CI
+# workflows). GitHub shows a cancelled run as a failure on the commit, so
+# delete it once a newer commit is the head of master. Keep a cancelled run
+# of the current head, and one with a job that failed in any attempt or was
+# cancelled after running over 90 minutes (likely hung; a queued job that
+# never ran has no steps), so as not to lose its logs.
 on:
   workflow_run:
     workflows: ["CI Ubuntu", "CI MacOS", "CI Windows", "CI Android", "CI Zephyr", "Code style"]
@@ -39,8 +41,11 @@ jobs:
         failed=$(gh api --paginate \
           "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=all&per_page=100" \
           --jq '.jobs[] | select(.conclusion == "failure" or
-                                 .conclusion == "timed_out") | .id' | wc -l) ||
+              .conclusion == "timed_out" or
+              (.conclusion == "cancelled" and (.steps | length) > 0 and
+               (.completed_at | fromdateiso8601) -
+               (.started_at | fromdateiso8601) > 5400)) | .id' | wc -l) ||
           keep "::warning::Could not list its jobs"
-        [ "$failed" -eq 0 ] || keep "It has failed jobs"
+        [ "$failed" -eq 0 ] || keep "It has failed or hung jobs"
         gh run delete "$RUN_ID" -R "$REPO" ||
           echo "::warning::Could not delete run $RUN_ID"
