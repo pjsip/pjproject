@@ -962,16 +962,26 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
             unsigned pt;
             pj_uint32_t j;
             pj_str_t *fmt = &offer->desc.fmt[i];
-            
+            const pjmedia_sdp_attr *o_rtpmap = NULL;
+
 
             /* Find matching answer */
             pt = (unsigned)pj_strtoul(fmt);
+
+            /* Get the rtpmap for a dynamic payload type in the offer. */
+            if (pt >= 96)
+                o_rtpmap = pjmedia_sdp_media_find_attr2(offer, "rtpmap", fmt);
 
             if (pt < 96) {
                 for (j=0; j<answer->desc.fmt_count; ++j) {
                     if (pj_strcmp(fmt, &answer->desc.fmt[j])==0)
                         break;
                 }
+            } else if (!o_rtpmap) {
+                /* An earlier format with the same PT had no match, and its
+                 * rtpmap was removed with it. Neither has this one.
+                 */
+                j = answer->desc.fmt_count;
             } else {
                 /* This is dynamic payload type.
                  * For dynamic payload type, we must look the rtpmap and
@@ -980,13 +990,7 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                 const pjmedia_sdp_attr *a;
                 pjmedia_sdp_rtpmap or_;
 
-                /* Get the rtpmap for the payload type in the offer. */
-                a = pjmedia_sdp_media_find_attr2(offer, "rtpmap", fmt);
-                if (!a) {
-                    pj_assert(!"Bug! Offer should have been validated");
-                    return PJ_EBUG;
-                }
-                pjmedia_sdp_attr_get_rtpmap(a, &or_);
+                pjmedia_sdp_attr_get_rtpmap(o_rtpmap, &or_);
 
                 /* For audio, channel count is 1 if not specified */
                 if (is_audio && or_.param.slen == 0)
