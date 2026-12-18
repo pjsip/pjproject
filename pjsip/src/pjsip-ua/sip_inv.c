@@ -686,9 +686,12 @@ static pj_status_t inv_send_ack(pjsip_inv_session *inv, pjsip_event *e)
     {
         pjsip_tx_data_add_ref(inv->last_ack);
 
-    } else if (mod_inv.cb.on_send_ack) {
+    } else if (mod_inv.cb.on_send_ack &&
+               inv->state != PJSIP_INV_STATE_DISCONNECTED)
+    {
         /* If application handles ACK transmission manually, just notify the
-         * callback
+         * callback. Not once the session is disconnected: it may already
+         * be destroyed, and can't send the ACK of the application.
          */
         PJ_LOG(5,(inv->obj_name, "Received %s, notifying application callback",
                   pjsip_rx_data_get_info(rdata)));
