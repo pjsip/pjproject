@@ -164,20 +164,17 @@ static pjsip_module msg_receiver =
     NULL,                               /* on_tsx_state()       */
 };
 
+static pj_bool_t tsx_user_reg_busy;
+static pj_bool_t msg_receiver_reg_busy;
+
 /* Init uac test */
 static int init_test(unsigned tid)
 {
-    pj_enter_critical_section();
-    if (tsx_user.id == -1) {
-        PJ_TEST_SUCCESS(pjsip_endpt_register_module(endpt, &tsx_user), NULL,
-                        { pj_leave_critical_section(); return -30; });
-    }
-
-    if (msg_receiver.id == -1) {
-        PJ_TEST_SUCCESS(pjsip_endpt_register_module(endpt, &msg_receiver), NULL,
-                        { pj_leave_critical_section(); return -40; });
-    }
-    pj_leave_critical_section();
+    PJ_TEST_SUCCESS(register_module_once(&tsx_user, &tsx_user_reg_busy),
+                    NULL, return -30);
+    PJ_TEST_SUCCESS(register_module_once(&msg_receiver,
+                                         &msg_receiver_reg_busy),
+                    NULL, return -40);
 
     pj_assert(g[tid].loop==NULL);
     

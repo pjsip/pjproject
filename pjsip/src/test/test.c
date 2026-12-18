@@ -340,6 +340,18 @@ pj_status_t init_inv_usage(const pjsip_inv_callback *cb)
     return status;
 }
 
+pj_status_t register_module_once(pjsip_module *mod, pj_bool_t *busy)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    if (begin_module_init(mod, busy)) {
+        status = pjsip_endpt_register_module(endpt, mod);
+        end_module_init(busy);
+    }
+
+    return status;
+}
+
 
 int test_main(int argc, char *argv[])
 {
