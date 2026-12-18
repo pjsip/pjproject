@@ -2199,12 +2199,44 @@ pj_status_t pjsua_wait_stun_server(pj_bool_t (*stop)(void *arg), void *arg,
 #define MED_INIT_WAIT_MAX       10000
 #define MED_INIT_WAIT_STEP      50
 
+/* Unregister the accounts whose REGISTER was pending on destroy, once it
+ * ends.
+ */
+static void unregister_after_busy(pj_bool_t unreg_busy[])
+{
+    unsigned i;
+
+    for (i=0; i<PJ_ARRAY_SIZE(pjsua_var.acc); ++i) {
+        pjsip_regc_info ri;
+
+        if (!unreg_busy[i])
+            continue;
+
+        PJSUA_LOCK();
+        if (!pjsua_var.acc[i].valid || !pjsua_var.acc[i].regc) {
+            PJSUA_UNLOCK();
+            unreg_busy[i] = PJ_FALSE;
+            continue;
+        }
+        pjsip_regc_get_info(pjsua_var.acc[i].regc, &ri);
+        PJSUA_UNLOCK();
+
+        if (!ri.is_busy) {
+            unreg_busy[i] = (pjsua_acc_set_registration(i, PJ_FALSE) ==
+                             PJSIP_EBUSY);
+        }
+    }
+}
+
 /*
  * Destroy pjsua.
  */
 PJ_DEF(pj_status_t) pjsua_destroy2(unsigned flags)
 {
     int i;  /* Must be signed */
+    pj_bool_t unreg_busy[PJ_ARRAY_SIZE(pjsua_var.acc)];
+
+    pj_bzero(unreg_busy, sizeof(unreg_busy));
 
     if (pjsua_var.endpt) {
         PJ_LOG(4,(THIS_FILE, "Shutting down, flags=%d...", flags));
@@ -2324,7 +2356,13 @@ PJ_DEF(pj_status_t) pjsua_destroy2(unsigned flags)
 
             if (pjsua_var.acc[i].regc && (flags & PJSUA_DESTROY_NO_TX_MSG)==0)
             {
-                pjsua_acc_set_registration(i, PJ_FALSE);
+                if (pjsua_acc_set_registration(i, PJ_FALSE) == PJSIP_EBUSY &&
+                    (flags & PJSUA_DESTROY_NO_RX_MSG) == 0)
+                {
+                    unreg_busy[i] = PJ_TRUE;
+                    PJ_LOG(4,(THIS_FILE, "Acc %d: REGISTER pending, "
+                              "unregistering after it ends", i));
+                }
             }
 #if PJ_HAS_SSL_SOCK
             pj_turn_sock_tls_cfg_wipe_keys(
@@ -2350,6 +2388,8 @@ PJ_DEF(pj_status_t) pjsua_destroy2(unsigned flags)
         /* Second stage, wait for unregistrations to complete */
         for (i=0; i<(int)(max_wait/50); ++i) {
             unsigned j;
+
+            unregister_after_busy(unreg_busy);
             for (j=0; j<PJ_ARRAY_SIZE(pjsua_var.acc); ++j) {
                 if (!pjsua_var.acc[j].valid)
                     continue;
@@ -2368,7 +2408,27 @@ PJ_DEF(pj_status_t) pjsua_destroy2(unsigned flags)
          * transports shutdown to complete: 
          */
         if (i < 20 && (flags & PJSUA_DESTROY_NO_RX_MSG) == 0) {
-            busy_sleep(1000 - i*50);
+            pj_time_val end, now, left;
+            unsigned ms;
+
+            pj_gettickcount(&end);
+            end.msec += 1000 - i*50;
+            pj_time_val_normalize(&end);
+
+            /* A REGISTER still pending may end meanwhile */
+            for (;;) {
+                unregister_after_busy(unreg_busy);
+                pj_gettickcount(&now);
+                if (PJ_TIME_VAL_GTE(now, end))
+                    break;
+                left = end;
+                PJ_TIME_VAL_SUB(left, now);
+                ms = (unsigned)PJ_TIME_VAL_MSEC(left);
+                busy_sleep(ms < 50 ? ms : 50);
+            }
+        } else if ((flags & PJSUA_DESTROY_NO_RX_MSG) == 0) {
+            /* A REGISTER may have ended in the last sleep */
+            unregister_after_busy(unreg_busy);
         }
 
         PJ_LOG(4,(THIS_FILE, "Destroying..."));
