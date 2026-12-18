@@ -574,8 +574,13 @@ static const pjmedia_sdp_session *inv_has_pending_answer(pjsip_inv_session *inv,
 
     /* If SDP negotiator is ready, start negotiation. */
 
-    /* Start nego when appropriate. */
-    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+    /* Start nego when appropriate. Not once the session is disconnected,
+     * e.g. when ACKing a late 2xx: the last reference may then be released
+     * without the dialog lock, and with it the pools holding the SDPs of
+     * the negotiator.
+     */
+    neg_state = (inv->neg && inv->state != PJSIP_INV_STATE_DISCONNECTED) ?
+                pjmedia_sdp_neg_get_state(inv->neg) :
                 PJMEDIA_SDP_NEG_STATE_NULL;
 
     if (neg_state == PJMEDIA_SDP_NEG_STATE_DONE) {
@@ -681,9 +686,12 @@ static pj_status_t inv_send_ack(pjsip_inv_session *inv, pjsip_event *e)
     {
         pjsip_tx_data_add_ref(inv->last_ack);
 
-    } else if (mod_inv.cb.on_send_ack) {
+    } else if (mod_inv.cb.on_send_ack &&
+               inv->state != PJSIP_INV_STATE_DISCONNECTED)
+    {
         /* If application handles ACK transmission manually, just notify the
-         * callback
+         * callback. Not once the session is disconnected: it may already
+         * be destroyed, and can't send the ACK of the application.
          */
         PJ_LOG(5,(inv->obj_name, "Received %s, notifying application callback",
                   pjsip_rx_data_get_info(rdata)));
