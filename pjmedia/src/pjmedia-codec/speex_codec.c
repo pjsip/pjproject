@@ -969,7 +969,11 @@ static pj_status_t spx_codec_decode( pjmedia_codec *codec,
     speex_bits_advance(&spx->dec_bits, input->bit_info);
 
     /* Decode the data */
-    speex_decode_int(spx->dec, &spx->dec_bits, (spx_int16_t*)output->buf);
+    if (speex_decode_int(spx->dec, &spx->dec_bits,
+                         (spx_int16_t*)output->buf) != 0)
+    {
+        return PJMEDIA_CODEC_EFAILED;
+    }
 
     output->type = PJMEDIA_FRAME_TYPE_AUDIO;
     output->size = samples_per_frame << 1;

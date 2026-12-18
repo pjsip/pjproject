@@ -809,9 +809,11 @@ static pj_status_t ilbc_codec_decode(pjmedia_codec *codec,
     err = AudioConverterFillComplexBuffer(ilbc_codec->dec, decodeDataProc,
                                           ilbc_codec, &npackets,
                                           &theABL, NULL);
-    if (err == noErr) {
-        output->size = npackets * (ilbc_codec->dec_samples_per_frame << 1);
-    }
+    if (err != noErr)
+        return PJMEDIA_CODEC_EFAILED;
+
+    /* The converter's output packet is one sample */
+    output->size = npackets * sizeof(pj_int16_t);
 #else
     iLBC_decode(ilbc_codec->dec_block, (unsigned char*) input->buf,
                 &ilbc_codec->dec, 1);
@@ -861,27 +863,25 @@ static pj_status_t  ilbc_codec_recover(pjmedia_codec *codec,
 
     /* Decode to temporary buffer */
 #if defined(PJMEDIA_ILBC_CODEC_USE_COREAUDIO)&& PJMEDIA_ILBC_CODEC_USE_COREAUDIO
-    npackets = 1;
+    npackets = ilbc_codec->dec_samples_per_frame;
 
     theABL.mNumberBuffers = 1;
     theABL.mBuffers[0].mNumberChannels = 1;
     theABL.mBuffers[0].mDataByteSize = output_buf_len;
     theABL.mBuffers[0].mData = output->buf;
 
-    ilbc_codec->dec_total_packets = npackets;
+    ilbc_codec->dec_total_packets = 1;
     ilbc_codec->dec_buffer_offset = 0;
     if (ilbc_codec->dec_buffer) {
         err = AudioConverterFillComplexBuffer(ilbc_codec->dec, decodeDataProc,
                                               ilbc_codec, &npackets,
                                               &theABL, NULL);
-        if (err == noErr) {
-            output->size = npackets *
-                           (ilbc_codec->dec_samples_per_frame << 1);
-        }
+        if (err != noErr)
+            return PJMEDIA_CODEC_EFAILED;
     } else {
-        output->size = npackets * (ilbc_codec->dec_samples_per_frame << 1);
-        pj_bzero(output->buf, output->size);
+        pj_bzero(output->buf, npackets * sizeof(pj_int16_t));
     }
+    output->size = npackets * sizeof(pj_int16_t);
 #else
     iLBC_decode(ilbc_codec->dec_block, NULL, &ilbc_codec->dec, 0);
 

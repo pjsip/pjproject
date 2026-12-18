@@ -510,6 +510,7 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
             pjmedia_frame frame_in, frame_out;
             pj_bool_t use_dec_buf = PJ_FALSE;
             unsigned exp_decoded_samples;
+            unsigned out_room;
 
             stream->plc_cnt = 0;
 
@@ -553,6 +554,9 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
                 frame_out.size = stream->dec_buf_size;
             }
 
+            /* The codec may change frame_out.size, also when it fails */
+            out_room = (unsigned)frame_out.size / BYTES_PER_SAMPLE;
+
             status = pjmedia_codec_decode( stream->codec, &frame_in,
                                            (unsigned)frame_out.size,
                                            &frame_out);
@@ -566,14 +570,30 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
                     stream->dec_buf_count = 0;
                 } else {
                     unsigned samples_needed = samples_required - samples_count;
-                    if (samples_needed > frame_out.size / 2)
-                        samples_needed = (unsigned)frame_out.size / 2;
+                    if (samples_needed > out_room)
+                        samples_needed = out_room;
                     pjmedia_zero_samples(p_out_samp + samples_count,
                                          samples_needed);
                 }
             } else if (use_dec_buf) {
                 stream->dec_buf_count = (unsigned)frame_out.size /
                                         sizeof(pj_int16_t);
+            } else {
+                /* Silence what the codec did not fill, e.g. Opus outputs
+                 * nothing for the first packet.
+                 */
+                unsigned decoded = (unsigned)frame_out.size /
+                                   BYTES_PER_SAMPLE;
+                unsigned samples_needed = samples_required - samples_count;
+
+                if (samples_needed > samples_per_frame)
+                    samples_needed = samples_per_frame;
+                if (samples_needed > out_room)
+                    samples_needed = out_room;
+                if (decoded < samples_needed) {
+                    pjmedia_zero_samples(p_out_samp + samples_count + decoded,
+                                         samples_needed - decoded);
+                }
             }
 
             if (c_strm->jb_last_frm != frame_type) {
