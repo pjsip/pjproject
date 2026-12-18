@@ -182,6 +182,9 @@ typedef struct pj_websock_param
      * infrastructure fields (ioqueue, timer_heap, cb, user_data) are
      * overridden internally by the WebSocket layer. When verify_peer is
      * set, the server certificate must also match the URL host.
+     *
+     * The parameters are copied, so the caller may free them once
+     * #pj_websock_create() returns.
      */
     pj_ssl_sock_param   *ssl_param;
 
