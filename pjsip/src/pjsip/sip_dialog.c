@@ -802,20 +802,21 @@ pjsip_dlg_create_uas_and_inc_lock(    pjsip_user_agent *ua,
 PJ_DEF(pj_status_t) pjsip_dlg_set_transport( pjsip_dialog *dlg,
                                              const pjsip_tpselector *sel)
 {
+    pjsip_tpselector old_sel;
+
     /* Validate */
     PJ_ASSERT_RETURN(dlg && sel, PJ_EINVAL);
 
     /* Start locking the dialog. */
     pjsip_dlg_inc_lock(dlg);
 
-    /* Decrement reference counter of previous transport selector */
-    pjsip_tpselector_dec_ref(&dlg->tp_sel);
-
-    /* Copy transport selector structure .*/
-    pj_memcpy(&dlg->tp_sel, sel, sizeof(*sel));
-
-    /* Increment reference counter */
+    /* Reference the new selector before releasing the old one, which may
+     * hold the last reference to what the new one refers to.
+     */
+    old_sel = dlg->tp_sel;
+    pj_memmove(&dlg->tp_sel, sel, sizeof(*sel));
     pjsip_tpselector_add_ref(&dlg->tp_sel);
+    pjsip_tpselector_dec_ref(&old_sel);
 
     /* Unlock dialog. */
     pjsip_dlg_dec_lock(dlg);

@@ -612,11 +612,17 @@ PJ_DEF(pj_status_t) pjsip_regc_set_route_set( pjsip_regc *regc,
 PJ_DEF(pj_status_t) pjsip_regc_set_transport( pjsip_regc *regc,
                                               const pjsip_tpselector *sel)
 {
+    pjsip_tpselector old_sel;
+
     PJ_ASSERT_RETURN(regc && sel, PJ_EINVAL);
 
-    pjsip_tpselector_dec_ref(&regc->tp_sel);
-    pj_memcpy(&regc->tp_sel, sel, sizeof(*sel));
+    /* Reference the new selector before releasing the old one, which may
+     * hold the last reference to what the new one refers to.
+     */
+    old_sel = regc->tp_sel;
+    pj_memmove(&regc->tp_sel, sel, sizeof(*sel));
     pjsip_tpselector_add_ref(&regc->tp_sel);
+    pjsip_tpselector_dec_ref(&old_sel);
 
     return PJ_SUCCESS;
 }

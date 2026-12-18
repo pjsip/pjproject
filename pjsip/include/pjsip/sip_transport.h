@@ -1139,7 +1139,12 @@ struct pjsip_tpfactory
      * released. A transport selector that refers to the factory holds a
      * reference to it (see #pjsip_tpselector_add_ref()), so the factory's
      * memory stays valid until the selector is released, even after the
-     * factory is destroyed.
+     * factory is destroyed. Use it only for this: the factory's sockets
+     * must not wait for it to be closed.
+     *
+     * It must be NULL or valid, so a factory must be zero-initialized. A
+     * factory without one must outlive every transport selector that
+     * refers to it.
      */
     pj_grp_lock_t          *grp_lock;
 

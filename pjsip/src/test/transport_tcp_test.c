@@ -353,7 +353,8 @@ static void lis_sel_send_cb(pjsip_send_state *st, pj_ssize_t sent,
 /*
  * A request whose transport selector refers to a listener keeps the
  * listener's memory after the listener is destroyed, and isn't sent through
- * it. The listener is freed once the request is.
+ * it, even when its selector is set again. The listener is freed once the
+ * request is.
  */
 static int listener_destroy_selector_test(void)
 {
@@ -418,6 +419,18 @@ static int listener_destroy_selector_test(void)
         pjsip_tx_data_dec_ref(tdata);
         ret = -134;
         goto on_return;
+    }
+
+    /* Setting it again, from a copy or from the request's own selector,
+     * must keep it: the request holds its last reference
+     */
+    tp_sel = tdata->tp_sel;
+    pjsip_tx_data_set_transport(tdata, &tp_sel);
+    pjsip_tx_data_set_transport(tdata, &tdata->tp_sel);
+    if (pj_atomic_get(destroyed) != 0) {
+        PJ_LOG(3,(THIS_FILE, "   error: listener freed by its own selector"));
+        /* The request still refers to it */
+        return -137;
     }
 
     /* Both read the listener of the selector */
