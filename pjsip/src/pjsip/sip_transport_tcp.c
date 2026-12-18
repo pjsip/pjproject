@@ -456,6 +456,7 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_start3(
     pj_grp_lock_add_ref(listener->grp_lock);
     pj_grp_lock_add_handler(listener->grp_lock, pool, listener,
                             &lis_on_destroy);
+    listener->factory.grp_lock = listener->grp_lock;
 
     /* Register to transport manager */
     listener->endpt = endpt;

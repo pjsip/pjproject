@@ -285,7 +285,9 @@ typedef struct pjsip_tpselector
 /**
  * Add transport/listener reference in the selector to prevent the specified
  * transport/listener from being destroyed while application still has
- * reference to it.
+ * reference to it. A listener is referenced through its group lock, if it
+ * has one (see #pjsip_tpfactory): the reference keeps its memory valid, but
+ * once destroyed, the listener is no longer used to create transports.
  *
  * @param sel   The transport selector.
  */
@@ -1131,6 +1133,15 @@ struct pjsip_tpfactory
      * Destroy the listener.
      */
     pj_status_t (*destroy)(pjsip_tpfactory *factory);
+
+    /**
+     * Optional group lock that frees the factory when its last reference is
+     * released. A transport selector that refers to the factory holds a
+     * reference to it (see #pjsip_tpselector_add_ref()), so the factory's
+     * memory stays valid until the selector is released, even after the
+     * factory is destroyed.
+     */
+    pj_grp_lock_t          *grp_lock;
 
     /*
      * Application may extend this structure..

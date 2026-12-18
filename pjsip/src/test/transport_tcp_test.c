@@ -338,6 +338,130 @@ static void tp_destroyed(void *arg)
     pj_atomic_inc((pj_atomic_t*)arg);
 }
 
+static pj_bool_t lis_sel_done;
+static pj_ssize_t lis_sel_sent;
+
+static void lis_sel_send_cb(pjsip_send_state *st, pj_ssize_t sent,
+                            pj_bool_t *cont)
+{
+    PJ_UNUSED_ARG(st);
+    lis_sel_sent = sent;
+    lis_sel_done = PJ_TRUE;
+    *cont = PJ_FALSE;
+}
+
+/*
+ * A request whose transport selector refers to a listener keeps the
+ * listener's memory after the listener is destroyed, and isn't sent through
+ * it. The listener is freed once the request is.
+ */
+static int listener_destroy_selector_test(void)
+{
+    pjsip_tpfactory *tpfactory = NULL;
+    pjsip_tx_data *tdata = NULL;
+    pjsip_tpselector tp_sel;
+    pjsip_tpmgr_fla2_param prm;
+    pjsip_host_port a_name;
+    pj_str_t localhost = pj_str("127.0.0.1");
+    pj_str_t target, from;
+    char target_buf[64];
+    pj_pool_t *pool;
+    pj_atomic_t *destroyed = NULL;
+    pj_status_t status;
+    unsigned i;
+    int ret = 0;
+
+    pool = pjsip_endpt_create_pool(endpt, "lissel", 128, 128);
+    if (!pool || pj_atomic_create(pool, 0, &destroyed) != PJ_SUCCESS)
+        return -130;
+
+    pj_bzero(&a_name, sizeof(a_name));
+    a_name.host = localhost;
+    status = pjsip_tcp_transport_start2(endpt, NULL, &a_name, 1, &tpfactory);
+    if (status != PJ_SUCCESS) {
+        app_perror("   Error: unable to start TCP transport", status);
+        ret = -131;
+        goto on_return;
+    }
+    if (!tpfactory->grp_lock ||
+        pj_grp_lock_add_handler(tpfactory->grp_lock, pool, destroyed,
+                                &tp_destroyed) != PJ_SUCCESS)
+    {
+        (*tpfactory->destroy)(tpfactory);
+        ret = -132;
+        goto on_return;
+    }
+
+    pj_ansi_snprintf(target_buf, sizeof(target_buf),
+                     "sip:127.0.0.1:%d;transport=tcp",
+                     tpfactory->addr_name.port);
+    target = pj_str(target_buf);
+    from = pj_str("<sip:tcp-test@127.0.0.1>");
+    status = pjsip_endpt_create_request(endpt, &pjsip_options_method, &target,
+                                        &from, &target, NULL, NULL, -1, NULL,
+                                        &tdata);
+    if (status != PJ_SUCCESS) {
+        (*tpfactory->destroy)(tpfactory);
+        ret = -133;
+        goto on_return;
+    }
+
+    pj_bzero(&tp_sel, sizeof(tp_sel));
+    tp_sel.type = PJSIP_TPSELECTOR_LISTENER;
+    tp_sel.u.listener = tpfactory;
+    pjsip_tx_data_set_transport(tdata, &tp_sel);
+
+    (*tpfactory->destroy)(tpfactory);
+    flush_events(100);
+    if (pj_atomic_get(destroyed) != 0) {
+        PJ_LOG(3,(THIS_FILE, "   error: listener freed while referenced"));
+        pjsip_tx_data_dec_ref(tdata);
+        ret = -134;
+        goto on_return;
+    }
+
+    /* Both read the listener of the selector */
+    pjsip_tpmgr_fla2_param_default(&prm);
+    prm.tp_type = PJSIP_TRANSPORT_TCP;
+    prm.tp_sel = &tdata->tp_sel;
+    pjsip_tpmgr_find_local_addr2(pjsip_endpt_get_tpmgr(endpt), tdata->pool,
+                                 &prm);
+
+    lis_sel_done = PJ_FALSE;
+    lis_sel_sent = 0;
+    status = pjsip_endpt_send_request_stateless(endpt, tdata, NULL,
+                                                &lis_sel_send_cb);
+    if (status != PJ_SUCCESS) {
+        /* Failed at once, the request is still ours */
+        pjsip_tx_data_dec_ref(tdata);
+    } else {
+        for (i = 0; i < 50 && !lis_sel_done; ++i)
+            flush_events(100);
+        if (!lis_sel_done || lis_sel_sent >= 0) {
+            PJ_LOG(3,(THIS_FILE, "   error: request sent through a "
+                                 "destroyed listener (%ld)",
+                      (long)lis_sel_sent));
+            ret = -135;
+        }
+    }
+    tdata = NULL;
+
+    /* The request is gone, so is the listener */
+    for (i = 0; i < 50 && pj_atomic_get(destroyed) == 0; ++i)
+        flush_events(100);
+    if (pj_atomic_get(destroyed) != 1) {
+        PJ_LOG(3,(THIS_FILE, "   error: listener not freed"));
+        /* A late destroy may still use the pool */
+        return ret ? ret : -136;
+    }
+
+on_return:
+    if (destroyed)
+        pj_atomic_destroy(destroyed);
+    pj_pool_release(pool);
+    return ret;
+}
+
 int transport_tcp_test(void)
 {
     enum { SEND_RECV_LOOP = 8 };
@@ -362,6 +486,10 @@ int transport_tcp_test(void)
         return status;
 
     status = listener_destroy_local_name_test();
+    if (status != 0)
+        return status;
+
+    status = listener_destroy_selector_test();
     if (status != 0)
         return status;
 

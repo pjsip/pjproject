@@ -472,8 +472,10 @@ PJ_DEF(void) pjsip_tpselector_add_ref(pjsip_tpselector *sel)
 {
     if (sel->type == PJSIP_TPSELECTOR_TRANSPORT && sel->u.transport != NULL)
         pjsip_transport_add_ref(sel->u.transport);
-    else if (sel->type == PJSIP_TPSELECTOR_LISTENER && sel->u.listener != NULL) {
-        ; /* Hmm.. looks like we don't have reference counter for listener */
+    else if (sel->type == PJSIP_TPSELECTOR_LISTENER &&
+             sel->u.listener != NULL && sel->u.listener->grp_lock != NULL)
+    {
+        pj_grp_lock_add_ref(sel->u.listener->grp_lock);
     }
 }
 
@@ -485,8 +487,10 @@ PJ_DEF(void) pjsip_tpselector_dec_ref(pjsip_tpselector *sel)
 {
     if (sel->type == PJSIP_TPSELECTOR_TRANSPORT && sel->u.transport != NULL)
         pjsip_transport_dec_ref(sel->u.transport);
-    else if (sel->type == PJSIP_TPSELECTOR_LISTENER && sel->u.listener != NULL) {
-        ; /* Hmm.. looks like we don't have reference counter for listener */
+    else if (sel->type == PJSIP_TPSELECTOR_LISTENER &&
+             sel->u.listener != NULL && sel->u.listener->grp_lock != NULL)
+    {
+        pj_grp_lock_dec_ref(sel->u.listener->grp_lock);
     }
 }
 

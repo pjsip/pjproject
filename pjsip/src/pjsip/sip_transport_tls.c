@@ -775,6 +775,7 @@ PJ_DEF(pj_status_t) pjsip_tls_transport_start2( pjsip_endpoint *endpt,
     pj_grp_lock_add_ref(listener->grp_lock);
     pj_grp_lock_add_handler(listener->grp_lock, pool, listener,
                             &lis_on_destroy);
+    listener->factory.grp_lock = listener->grp_lock;
 
     /* Set SSL/TLS credentials */
     status = load_listener_cert(listener);
