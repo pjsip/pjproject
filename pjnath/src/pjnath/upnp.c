@@ -33,9 +33,17 @@
 #define THIS_FILE       "upnp.c"
 
 /* libupnp 1.14.26-1.14.29 and 1.18+ dropped the const from Upnp_FunPtr's
- * event argument.
+ * event argument. A CMake-built 1.14.x reports its SO version 17.2.x in
+ * UPNP_VERSION, where 1.14.26-1.14.29 are 17.2.6-17.2.9.
  */
-#if UPNP_VERSION >= 11800 || (UPNP_VERSION >= 11426 && UPNP_VERSION < 11430)
+#if UPNP_VERSION_MAJOR == 17
+#   define UPNP_NO_CONST_CB (UPNP_VERSION >= 170206 && UPNP_VERSION < 170210)
+#else
+#   define UPNP_NO_CONST_CB (UPNP_VERSION >= 11800 || \
+                             (UPNP_VERSION >= 11426 && UPNP_VERSION < 11430))
+#endif
+
+#if UPNP_NO_CONST_CB
 #   define UPNP_CB_EVENT    void
 #else
 #   define UPNP_CB_EVENT    const void
