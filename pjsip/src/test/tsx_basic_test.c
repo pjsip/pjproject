@@ -586,16 +586,20 @@ static int terminate_async_test(unsigned tid, enum terminate_async_case tc)
                           goto on_return; });
     }
 
-    /* Disconnected, with the event posted to the transaction */
+    /* Disconnected, with the event posted to the transaction. Hold the lock
+     * so that no other thread processes it before the termination request.
+     */
+    pj_grp_lock_acquire(tsx->grp_lock);
     if (tc == TA_DISC_POSTED)
         pjsip_transport_shutdown2(tp, PJ_TRUE);
 
+    status = PJ_SUCCESS;
     if (!before_send) {
         pj_gettickcount(&term_time);
-        PJ_TEST_SUCCESS(pjsip_tsx_terminate_async2(tsx, term_code, NULL,
-                                                   term_delay),
-                        NULL, { rc = -430; goto on_return; });
+        status = pjsip_tsx_terminate_async2(tsx, term_code, NULL, term_delay);
     }
+    pj_grp_lock_release(tsx->grp_lock);
+    PJ_TEST_SUCCESS(status, NULL, { rc = -430; goto on_return; });
 
     /* The next address works */
     if (tc == TA_NEXT_ADDR)
