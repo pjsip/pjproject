@@ -54,6 +54,7 @@
 #define AND_MEDIA_KEY_STRIDE        "stride"
 /* The decoder's actual output layout, from INFO_OUTPUT_FORMAT_CHANGED. */
 #define AND_MEDIA_KEY_SLICE_HEIGHT  "slice-height"
+#define AND_MEDIA_KEY_CROP          "crop"
 #define AND_MEDIA_I420_SEMIPLANAR_FMT          0x15 /* NV12 */
 #define AND_MEDIA_I420_PACKED_SEMIPLANAR_FMT   0x27 /* NV12 too */
 #define AND_MEDIA_KEY_LATENCY       "latency"
@@ -245,8 +246,12 @@ typedef struct and_media_codec_data
     int                          new_stride;
     int                          new_slice_height;
     int                          new_color_fmt;
+    int                          new_crop_left;
+    int                          new_crop_top;
     unsigned                     dec_slice_height;
     int                          dec_color_fmt;
+    unsigned                     dec_crop_left;
+    unsigned                     dec_crop_top;
 
     volatile pj_bool_t           dec_fatal_error;/**< Decoder hit an error
                                                        that leaves it unusable
@@ -353,6 +358,7 @@ static void and_med_on_format_changed(AMediaCodec *codec,
                                       AMediaFormat *format)
 {
     int width = 0, height = 0, stride = 0, slice_height = 0, color_fmt = 0;
+    int crop_left = 0, crop_top = 0, crop_right = -1, crop_bottom = -1;
     and_media_codec_data *and_media_data = (and_media_codec_data *) userdata;
 
     AMediaFormat_getInt32(format, AND_MEDIA_KEY_WIDTH, &width);
@@ -363,19 +369,43 @@ static void and_med_on_format_changed(AMediaCodec *codec,
      */
     AMediaFormat_getInt32(format, AND_MEDIA_KEY_SLICE_HEIGHT, &slice_height);
     AMediaFormat_getInt32(format, AND_MEDIA_KEY_COLOR_FMT, &color_fmt);
+    /* width and height may be the coded size, the visible picture is the
+     * crop rectangle (inclusive), e.g. 640x360 out of 640x368.
+     */
+    if (API_AT_LEAST(28)) {
+        if (!AMediaFormat_getRect(format, AND_MEDIA_KEY_CROP, &crop_left,
+                                  &crop_top, &crop_right, &crop_bottom) ||
+            crop_left < 0 || crop_top < 0 || crop_right < crop_left ||
+            crop_bottom < crop_top || crop_right >= width ||
+            crop_bottom >= height)
+        {
+            crop_left = crop_top = 0;
+            crop_right = crop_bottom = -1;
+        }
+    }
     if(codec==and_media_data->dec){
-        and_media_data->new_size.w = width;
-        and_media_data->new_size.h = height;
-        and_media_data->new_stride = stride;
-        and_media_data->new_slice_height = slice_height;
+        if (crop_right >= 0) {
+            and_media_data->new_size.w = crop_right - crop_left + 1;
+            and_media_data->new_size.h = crop_bottom - crop_top + 1;
+        } else {
+            and_media_data->new_size.w = width;
+            and_media_data->new_size.h = height;
+        }
+        and_media_data->new_crop_left = crop_left;
+        and_media_data->new_crop_top = crop_top;
+        /* Not reported: the planes are the coded size. */
+        and_media_data->new_stride = stride > 0 ? stride : width;
+        and_media_data->new_slice_height = slice_height > 0 ? slice_height :
+                                                              height;
         and_media_data->new_color_fmt = color_fmt;
         and_media_data->format_changed = PJ_TRUE;
     }
     __android_log_print(ANDROID_LOG_INFO, THIS_FILE,
                         "[%s] On format changed w:%d h:%d stride:%d "
-                        "slice-height:%d color:0x%x\r\n",
+                        "slice-height:%d color:0x%x crop:%d,%d-%d,%d\r\n",
                         (codec==and_media_data->enc)?"encoder":"decoder",
-                        width, height, stride, slice_height, color_fmt);
+                        width, height, stride, slice_height, color_fmt,
+                        crop_left, crop_top, crop_right, crop_bottom);
 }
 
 /**
@@ -722,19 +752,13 @@ static void destroy_codec_instance(AMediaCodec * volatile *codec,
     *codec = NULL;
 }
 
-/* Recreate the decoder from scratch after an AMediaCodec error that leaves it
- * in Error state (see and_med_on_error()). A plain flush/restart is not enough
- * per the NDK docs, the codec instance itself has to be deleted and recreated.
+/* Creates, configures and starts a decoder instance named dec_name, after
+ * discarding the state left by the previous instance.
  */
-static pj_status_t do_recreate_decoder(and_media_codec_data *and_media_data)
+static pj_status_t start_new_decoder(and_media_codec_data *and_media_data)
 {
     and_med_buf_info buf_info;
-    pj_str_t *dec_name;
-    pj_status_t status;
-
-    PJ_LOG(3, (THIS_FILE, "Recreating decoder after codec error"));
-
-    destroy_codec_instance(&and_media_data->dec, PJ_FALSE);
+    pj_str_t *dec_name = and_media_data->dec_name;
 
     /* Buffer indices of the deleted instance are meaningless now. */
     and_media_data->dec_input_buf = NULL;
@@ -750,7 +774,14 @@ static pj_status_t do_recreate_decoder(and_media_codec_data *and_media_data)
                                &buf_info) == PJ_SUCCESS)
     {}
 
-    dec_name = and_media_data->dec_name;
+    /* Its output layout too, until the new instance reports its own. */
+    and_media_data->format_changed = PJ_FALSE;
+    and_media_data->dec_stride_len = 0;
+    and_media_data->dec_slice_height = 0;
+    and_media_data->dec_color_fmt = 0;
+    and_media_data->dec_crop_left = 0;
+    and_media_data->dec_crop_top = 0;
+
     and_media_data->dec = AMediaCodec_createCodecByName(dec_name->ptr);
     if (!and_media_data->dec) {
         PJ_LOG(4, (THIS_FILE, "Failed recreating decoder: %s", dec_name->ptr));
@@ -782,7 +813,27 @@ static pj_status_t do_recreate_decoder(and_media_codec_data *and_media_data)
      */
     and_media_data->dec_fatal_error = PJ_FALSE;
 
-    status = configure_decoder(and_media_data);
+    return configure_decoder(and_media_data);
+}
+
+/* Recreate the decoder from scratch after an AMediaCodec error that leaves it
+ * in Error state (see and_med_on_error()). A plain flush/restart is not enough
+ * per the NDK docs, the codec instance itself has to be deleted and recreated.
+ * If that fails, e.g. while another app holds the hardware decoder, retry once
+ * with the fallback decoder.
+ */
+static pj_status_t do_recreate_decoder(and_media_codec_data *and_media_data)
+{
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "Recreating decoder after codec error"));
+
+    destroy_codec_instance(&and_media_data->dec, PJ_FALSE);
+    status = start_new_decoder(and_media_data);
+    if (status != PJ_SUCCESS && use_fallback_decoder(and_media_data)) {
+        destroy_codec_instance(&and_media_data->dec, PJ_FALSE);
+        status = start_new_decoder(and_media_data);
+    }
     if (status != PJ_SUCCESS)
         and_media_data->dec_fatal_error = PJ_TRUE;
 
@@ -1155,9 +1206,11 @@ static pj_status_t and_media_enum_info(pjmedia_vid_codec_factory *factory,
             pj_str_t *preferred = platform_decoder(i,
                                                    and_media_codec[i].mime_type);
 
-            fallback_dec_name[i] = dec_name;
-            if (preferred)
+            fallback_dec_name[i] = NULL;
+            if (preferred && pj_strcmp(preferred, dec_name) != 0) {
+                fallback_dec_name[i] = dec_name;
                 dec_name = preferred;
+            }
         }
 #endif
 
@@ -1614,7 +1667,7 @@ static pj_status_t and_media_codec_encode_more(pjmedia_vid_codec *codec,
 
 /* Copies a decoded picture to buf as I420, from I420 or NV12, with planes
  * possibly padded in width (stride_len) and in height (slice_height), as
- * hardware decoders output.
+ * hardware decoders output. The picture starts at crop_left, crop_top.
  */
 static int write_yuv(pj_uint8_t *buf,
                      pj_int32_t buf_len, // from "and_med_buf_info.size", it is "pj_int32_t"
@@ -1623,6 +1676,8 @@ static int write_yuv(pj_uint8_t *buf,
                      unsigned stride_len,
                      unsigned slice_height,
                      int color_fmt,
+                     unsigned crop_left,
+                     unsigned crop_top,
                      unsigned input_width,
                      unsigned input_height)
 {
@@ -1634,12 +1689,14 @@ static int write_yuv(pj_uint8_t *buf,
     unsigned half_width = input_width / 2;
     unsigned half_height = input_height / 2;
     pj_uint8_t *chroma;
+    unsigned chroma_left = crop_left / 2;
+    unsigned chroma_top = crop_top / 2;
     unsigned i, j;
 
-    if (stride_len < input_width)
-        stride_len = input_width;
-    if (slice_height < input_height)
-        slice_height = input_height;
+    if (stride_len < crop_left + input_width)
+        stride_len = crop_left + input_width;
+    if (slice_height < crop_top + input_height)
+        slice_height = crop_top + input_height;
     half_stride = stride_len / 2;
     chroma = input + (pj_size_t)stride_len * slice_height;
 
@@ -1647,12 +1704,14 @@ static int write_yuv(pj_uint8_t *buf,
         color_fmt == AND_MEDIA_I420_PACKED_SEMIPLANAR_FMT)
     {
         /* One plane of interleaved U and V, full stride wide. */
-        req_input_size = (pj_size_t)stride_len * slice_height +
+        chroma += (pj_size_t)stride_len * chroma_top + 2 * chroma_left;
+        req_input_size = (chroma - input) +
                          (pj_size_t)stride_len * (half_height - 1) +
-                         input_width;
+                         2 * half_width;
     } else {
         /* U then V, half stride wide and half slice height high. */
-        req_input_size = (pj_size_t)stride_len * slice_height +
+        chroma += (pj_size_t)half_stride * chroma_top + chroma_left;
+        req_input_size = (chroma - input) +
                          (pj_size_t)half_stride * (slice_height / 2) +
                          (pj_size_t)half_stride * (half_height - 1) +
                          half_width;
@@ -1660,6 +1719,7 @@ static int write_yuv(pj_uint8_t *buf,
     if (buf_len < (pj_int32_t)req_buf_size || input_len < req_input_size)
         return -1;
 
+    input_ptr += (pj_size_t)stride_len * crop_top + crop_left;
     for (i = 0; i < input_height; i++) {
         pj_memcpy(dst, input_ptr, input_width);
         input_ptr += stride_len;
@@ -1740,11 +1800,17 @@ static pj_status_t and_media_decode(pjmedia_vid_codec *codec,
     pj_uint8_t *output_buf;
     pj_atomic_queue_t *queue;
 
+    /* Don't feed or read a decoder that is to be recreated. */
+    if (and_media_data->dec_fatal_error)
+        return status;
+
     pj_bzero(&buf_info, sizeof(buf_info));
     if (and_media_data->format_changed) {
         unsigned new_width = and_media_data->new_size.w;
         unsigned new_height = and_media_data->new_size.h;
 
+        and_media_data->dec_crop_left = and_media_data->new_crop_left;
+        and_media_data->dec_crop_top = and_media_data->new_crop_top;
         and_media_data->dec_stride_len = and_media_data->new_stride;
         and_media_data->dec_slice_height = and_media_data->new_slice_height;
         and_media_data->dec_color_fmt = and_media_data->new_color_fmt;
@@ -1868,6 +1934,8 @@ static pj_status_t and_media_decode(pjmedia_vid_codec *codec,
                     and_media_data->dec_stride_len,
                     and_media_data->dec_slice_height,
                     and_media_data->dec_color_fmt,
+                    and_media_data->dec_crop_left,
+                    and_media_data->dec_crop_top,
                     and_media_data->prm->dec_fmt.det.vid.size.w,
                     and_media_data->prm->dec_fmt.det.vid.size.h);
 

@@ -853,7 +853,8 @@
  * current devices), instead of the decoder selected from the fixed list of
  * decoder names, which only has OMX ones. That decoder, chosen according to
  * PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC, is kept as fallback if the preferred one
- * can't be created or configured, or outputs a layout that can't be copied.
+ * can't be created or configured, also when recreated after a codec error,
+ * or outputs a layout that can't be copied.
  * Requires API 28; on older devices the fixed list is used.
  *
  * Set to 0 to let PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC choose the decoder.
