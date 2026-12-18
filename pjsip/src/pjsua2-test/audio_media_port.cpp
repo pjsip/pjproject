@@ -44,12 +44,13 @@ class AudioMediaPortTest : public AudioMediaPort
 public:
     AudioMediaPortTest()
     : releaseFuture(release.get_future()), callbackFinished(false),
-      requested(0), received(0)
+      requested(0), received(0), throwMode(0)
     {}
 
     virtual void onFrameRequested(MediaFrame &frame)
     {
         ++requested;
+        throwIfAsked();
         holdCallback();
         frame.type = PJMEDIA_FRAME_TYPE_AUDIO;
         frame.buf.assign(frame.size, 0x5a);
@@ -59,6 +60,7 @@ public:
     virtual void onFrameReceived(MediaFrame &frame)
     {
         ++received;
+        throwIfAsked();
         CHECK(frame.type == PJMEDIA_FRAME_TYPE_AUDIO);
         CHECK(frame.buf.size() == 16);
         holdCallback();
@@ -147,7 +149,48 @@ public:
         CHECK(media.received == (receive ? 1u : 0u));
     }
 
+    /* A throwing callback must not escape into the C caller. */
+    static void runThrow(int mode)
+    {
+        AudioMediaPortTest media;
+        media.throwMode = mode;
+
+        MediaFormatAudio fmt;
+        fmt.init(PJMEDIA_FORMAT_L16, 8000, 1, 20000, 16);
+        media.createPort("callback-throw", fmt);
+        pjmedia_port *port = media.port;
+
+        unsigned char buffer[16];
+        pjmedia_frame frame;
+        pj_bzero(&frame, sizeof(frame));
+        pj_memset(buffer, 0xa5, sizeof(buffer));
+        frame.buf = buffer;
+        frame.type = PJMEDIA_FRAME_TYPE_AUDIO;
+        frame.size = sizeof(buffer);
+
+        CHECK(pjmedia_port_get_frame(port, &frame) == PJ_SUCCESS);
+        CHECK(frame.type == PJMEDIA_FRAME_TYPE_NONE);
+        CHECK(frame.size == 0);
+
+        frame.type = PJMEDIA_FRAME_TYPE_AUDIO;
+        frame.size = sizeof(buffer);
+        CHECK(pjmedia_port_put_frame(port, &frame) == PJ_SUCCESS);
+
+        CHECK(pj_grp_lock_tryacquire(port->grp_lock) == PJ_SUCCESS);
+        pj_grp_lock_release(port->grp_lock);
+        CHECK(media.requested == 1 && media.received == 1);
+        media.detachCallbacks();
+    }
+
 private:
+    void throwIfAsked()
+    {
+        if (throwMode == 1)
+            throw Error(PJ_EINVAL, "callback", "test", __FILE__, __LINE__);
+        if (throwMode == 2)
+            throw 1;
+    }
+
     void holdCallback()
     {
         CHECK(requested + received == 1);
@@ -160,6 +203,7 @@ private:
     std::future<void> releaseFuture;
     std::atomic<bool> callbackFinished;
     unsigned requested, received;
+    int throwMode;
 };
 
 } // namespace pj
@@ -176,6 +220,8 @@ void audioMediaPortTest()
     ep.audDevManager().setNoDev();
     pj::AudioMediaPortTest::run(ep, false);
     pj::AudioMediaPortTest::run(ep, true);
+    pj::AudioMediaPortTest::runThrow(1);
+    pj::AudioMediaPortTest::runThrow(2);
     ep.libDestroy();
     std::cout << "AudioMediaPort callback fence tests passed" << std::endl;
 }
