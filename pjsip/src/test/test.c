@@ -344,6 +344,18 @@ pj_status_t init_inv_usage(const pjsip_inv_callback *cb)
     return status;
 }
 
+pj_status_t register_module_once(pjsip_module *mod, pj_bool_t *busy)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    if (begin_module_init(mod, busy)) {
+        status = pjsip_endpt_register_module(endpt, mod);
+        end_module_init(busy);
+    }
+
+    return status;
+}
+
 held_query_t held_query;
 
 static void hold_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
