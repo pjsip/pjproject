@@ -254,6 +254,12 @@ static void reset_call(pjsua_call_id id)
         call->incoming_data = NULL;
     }
 
+    /* The media init that was to process a call replace won't run */
+    if (call->async_call.replaced_dlg) {
+        pj_grp_lock_dec_ref(pjsip_dlg_get_lock(call->async_call.replaced_dlg));
+        call->async_call.replaced_dlg = NULL;
+    }
+
     /* A deleted owner may be releasing the call at the same time */
     pj_mutex_lock(pjsua_var.call_owner_mutex);
     /* A media init still running owns the slot. A deferred hangup is
@@ -1632,13 +1638,17 @@ static pj_status_t process_incoming_call_replace(pjsua_call *call,
     /* Get the replaced call instance */
     replaced_call = (pjsua_call*) replaced_dlg->mod_data[pjsua_var.mod.id];
 
-    /* The replaced call may have been hung up after the request was
-     * checked, e.g. while the media transport was being created.
+    /* The replaced call may have been hung up or ended after the request
+     * was checked, e.g. while the media transport was being created. Once
+     * it has ended, its call slot may hold another call.
      */
-    if (replaced_call->hanging_up) {
-        PJ_LOG(3,(THIS_FILE, "Declining replacement call %d, call %d is "
-                             "being hung up", call->index,
-                             replaced_call->index));
+    if (!replaced_inv || !replaced_call || replaced_call->inv != replaced_inv ||
+        replaced_inv->state >= PJSIP_INV_STATE_DISCONNECTED ||
+        replaced_call->hanging_up)
+    {
+        PJ_LOG(3,(THIS_FILE, "Declining replacement call %d, the replaced "
+                             "call has ended or is being hung up",
+                             call->index));
 
         status = pjsip_inv_answer(call->inv, PJSIP_SC_DECLINE, NULL, NULL,
                                   &tdata);
@@ -2080,11 +2090,16 @@ on_incoming_call_med_tp_complete2(pjsua_call_id call_id,
 {
     pjsua_call *call = &pjsua_var.calls[call_id];
     pjsip_dialog *dlg = call->async_call.dlg;    
+    pjsip_dialog *replaced_dlg;
     pj_status_t status = (info? info->status: PJ_SUCCESS);
     int err_code = (info? info->sip_err_code: 0);
     pjsip_tx_data *response = NULL;
 
     PJSUA_LOCK();
+
+    /* Take over the reference to the dialog of a pending call replace */
+    replaced_dlg = call->async_call.replaced_dlg;
+    call->async_call.replaced_dlg = NULL;
 
     /* Increment the dialog's lock to prevent it to be destroyed prematurely,
      * such as in case of transport error.
@@ -2103,6 +2118,8 @@ on_incoming_call_med_tp_complete2(pjsua_call_id call_id,
     if (call->async_call.med_ch_deinit) {
         pjsua_media_channel_deinit(call->index);
         call->med_ch_cb = NULL;
+        if (replaced_dlg)
+            pj_grp_lock_dec_ref(pjsip_dlg_get_lock(replaced_dlg));
         pjsip_dlg_dec_lock(dlg);
         PJSUA_UNLOCK();
         return PJ_SUCCESS;
@@ -2150,17 +2167,18 @@ on_return:
 
     /* Finish any pending process */
     if (status == PJ_SUCCESS) {
-        if (call->async_call.call_var.inc_call.replaced_dlg) {
+        if (replaced_dlg) {
             /* Process pending call replace */
-            pjsip_dialog *replaced_dlg =
-                        call->async_call.call_var.inc_call.replaced_dlg;
             process_incoming_call_replace(call, replaced_dlg);
         } else {
             /* Process pending call answers */
             process_pending_call_answer(call);
         }
     }
-    
+
+    if (replaced_dlg)
+        pj_grp_lock_dec_ref(pjsip_dlg_get_lock(replaced_dlg));
+
     pjsip_dlg_dec_lock(dlg);
 
     if (tdata)
@@ -2255,7 +2273,7 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
     /* Check INVITE request for Replaces header. If Replaces header is
      * present, the function will make sure that we can handle the request.
      */
-    status = pjsip_replaces_verify_request(rdata, &replaced_dlg, PJ_FALSE,
+    status = pjsip_replaces_verify_request(rdata, &replaced_dlg, PJ_TRUE,
                                            &response);
     if (status != PJ_SUCCESS) {
         /*
@@ -2282,6 +2300,15 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
     if (replaced_dlg) {
         const pjsua_call *replaced_call = (const pjsua_call*)
                         replaced_dlg->mod_data[pjsua_var.mod.id];
+
+        /* Events may be handled before this request is done, e.g. while
+         * the media waits for the STUN server, so the replaced call may end
+         * and its dialog be destroyed: keep the dialog's memory until the
+         * replacement is processed. The reference is released at on_return,
+         * or by the call that takes it over in async_call.replaced_dlg.
+         */
+        pj_grp_lock_add_ref(pjsip_dlg_get_lock(replaced_dlg));
+        pjsip_dlg_dec_lock(replaced_dlg);
 
         /* Decline Replaces for a call that is being hung up, as for a
          * terminated dialog (RFC 3891 Section 3).
@@ -2969,7 +2996,9 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
         if (call->med_ch_cb == NULL) {
             process_incoming_call_replace(call, replaced_dlg);
         } else {
-            call->async_call.call_var.inc_call.replaced_dlg = replaced_dlg;
+            /* The call takes over the dialog reference */
+            call->async_call.replaced_dlg = replaced_dlg;
+            replaced_dlg = NULL;
         }
     } else {
         /* Notify application if on_incoming_call() is overriden,
@@ -3040,6 +3069,9 @@ on_return:
 
         pjsip_dlg_dec_lock(dlg);
     }
+
+    if (replaced_dlg)
+        pj_grp_lock_dec_ref(pjsip_dlg_get_lock(replaced_dlg));
 
     if (call && call->incoming_data) {
         pjsip_rx_data_free_cloned(call->incoming_data);
@@ -4742,6 +4774,7 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
     pjsua_call *call;
     pj_bool_t hangup;
     pj_bool_t released = PJ_FALSE;
+    unsigned i;
 
     PJ_ASSERT_RETURN(owner, PJ_EINVAL);
     PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
@@ -4763,6 +4796,21 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
         call->user_data = NULL;
         call->owner_released = hangup;
         released = hangup;
+    }
+
+    /* The owner is going away: another call may still refer to it, e.g. one
+     * that replaces this call takes its user data until the application
+     * gives it its own. Such a call is left without owner, not hung up.
+     */
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        pjsua_call *other = &pjsua_var.calls[i];
+
+        if ((int)i == call_id)
+            continue;
+        if (other->user_data == owner)
+            other->user_data = NULL;
+        if (other->hangup_owner == owner)
+            other->hangup_owner = NULL;
     }
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 

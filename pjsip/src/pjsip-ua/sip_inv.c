@@ -363,7 +363,21 @@ static pj_status_t inv_async_auth_send_impl(
                                 pjsip_tx_data *tdata)
 {
     pjsip_inv_session *inv = (pjsip_inv_session *)user_data;
+    pjsip_dialog *dlg = inv->dlg;
+    pj_status_t status;
+
     PJ_UNUSED_ARG(auth_sess);
+
+    /* The session may have ended, and been destroyed, while the challenge
+     * was pending: the token only keeps the dialog, and inv, readable.
+     */
+    pjsip_dlg_inc_lock(dlg);
+    if (inv->state == PJSIP_INV_STATE_DISCONNECTED) {
+        pjsip_dlg_dec_lock(dlg);
+        pjsip_tx_data_dec_ref(tdata);
+        return PJSIP_ESESSIONTERMINATED;
+    }
+
     /* For initial INVITE auth retry the session must be restarted
      * so that pjsip_inv_send_msg() can accept the new INVITE.
      * In-dialog re-INVITE only needs invite_tsx cleared, which
@@ -374,7 +388,10 @@ static pj_status_t inv_async_auth_send_impl(
     {
         pjsip_inv_uac_restart(inv, PJ_FALSE);
     }
-    return pjsip_inv_send_msg(inv, tdata);
+    status = pjsip_inv_send_msg(inv, tdata);
+    pjsip_dlg_dec_lock(dlg);
+
+    return status;
 }
 
 /* Abandon callback for BYE 401/407: disconnect the session. */
@@ -382,12 +399,17 @@ static void inv_bye_auth_abandon_impl(pjsip_auth_clt_sess *auth_sess,
                                       void *user_data)
 {
     pjsip_inv_session *inv = (pjsip_inv_session *)user_data;
+    pjsip_dialog *dlg = inv->dlg;
     pjsip_event usr_event;
 
     PJ_UNUSED_ARG(auth_sess);
-    PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
-    inv_set_cause(inv, PJSIP_SC_OK, NULL);
-    inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    pjsip_dlg_inc_lock(dlg);
+    if (inv->state != PJSIP_INV_STATE_DISCONNECTED) {
+        PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
+        inv_set_cause(inv, PJSIP_SC_OK, NULL);
+        inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    }
+    pjsip_dlg_dec_lock(dlg);
 }
 
 /* Abandon callback for initial INVITE 401/407: terminate the session. */
@@ -396,12 +418,17 @@ static void inv_initial_invite_auth_abandon_impl(
                                       void *user_data)
 {
     pjsip_inv_session *inv = (pjsip_inv_session *)user_data;
+    pjsip_dialog *dlg = inv->dlg;
     pjsip_event usr_event;
 
     PJ_UNUSED_ARG(auth_sess);
-    PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
-    inv_set_cause(inv, PJSIP_SC_UNAUTHORIZED, NULL);
-    inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    pjsip_dlg_inc_lock(dlg);
+    if (inv->state != PJSIP_INV_STATE_DISCONNECTED) {
+        PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
+        inv_set_cause(inv, PJSIP_SC_UNAUTHORIZED, NULL);
+        inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    }
+    pjsip_dlg_dec_lock(dlg);
 }
 
 /*
@@ -5521,6 +5548,12 @@ static pj_bool_t handle_uac_tsx_response(pjsip_inv_session *inv,
 
     pj_assert(tsx->role == PJSIP_UAC_ROLE);
 
+    /* The session has ended and may already be destroyed, while the dialog
+     * stays for the pending transaction: don't resend its request.
+     */
+    if (inv->state == PJSIP_INV_STATE_DISCONNECTED)
+        return PJ_FALSE;
+
     /* Note that 481 response to CANCEL does not terminate dialog usage,
      * but only the transaction.
      *
@@ -5528,8 +5561,7 @@ static pj_bool_t handle_uac_tsx_response(pjsip_inv_session *inv,
      * (e.g. Timer D), which can happen long after the response/timeout
      * was already processed.
      */
-    if (inv->state != PJSIP_INV_STATE_DISCONNECTED &&
-        e->body.tsx_state.prev_state != PJSIP_TSX_STATE_COMPLETED &&
+    if (e->body.tsx_state.prev_state != PJSIP_TSX_STATE_COMPLETED &&
         ((tsx->status_code == PJSIP_SC_CALL_TSX_DOES_NOT_EXIST &&
             tsx->method.id != PJSIP_CANCEL_METHOD) ||
          (tsx->status_code == PJSIP_SC_REQUEST_TIMEOUT &&
@@ -7068,11 +7100,5 @@ static void inv_on_state_disconnected( pjsip_inv_session *inv, pjsip_event *e)
             status = pjsip_dlg_send_response(dlg, tsx, tdata);
             if (status != PJ_SUCCESS) return;
         }
-
-    } else if (tsx->role == PJSIP_ROLE_UAC) {
-        /*
-         * Handle 401/407/408/481/422 response
-         */
-        handle_uac_tsx_response(inv, e);
     }
 }
