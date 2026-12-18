@@ -199,6 +199,47 @@ static int rtcp_rr_loss_period_test(void)
 
 
 /*
+ * The receive side derives the loss period from a sequence gap, which can
+ * be up to 3000 packets. At 48 kHz with 1920 sample packets, a gap of 2499
+ * lost packets is 99.96 seconds and must not wrap in 32 bit.
+ */
+static int rtcp_rx_loss_period_test(void)
+{
+    pjmedia_rtcp_session ses;
+    pjmedia_rtcp_session_setting cfg;
+    const int expected = 99960000;
+
+    PJ_LOG(3, (THIS_FILE, "  RTCP RX loss period test"));
+
+    pjmedia_rtcp_session_setting_default(&cfg);
+    cfg.name = (char*)"rtcp-rx";
+    cfg.clock_rate = 48000;
+    cfg.samples_per_frame = 1920;
+    cfg.ssrc = 0x55667788;
+    pjmedia_rtcp_init2(&ses, &cfg);
+
+    /* Two packets of probation, one good packet, then a gap */
+    pjmedia_rtcp_rx_rtp(&ses, 100, 0, 160);
+    pjmedia_rtcp_rx_rtp(&ses, 101, 1920, 160);
+    pjmedia_rtcp_rx_rtp(&ses, 102, 3840, 160);
+    pjmedia_rtcp_rx_rtp(&ses, 102 + 2500, 3840 + 2500 * 1920, 160);
+
+    if (ses.stat.rx.loss != 2499 ||
+        ses.stat.rx.loss_period.last != expected)
+    {
+        PJ_LOG(3, (THIS_FILE, "    error: loss of %u reported as %d usec,"
+                   " expecting %d", ses.stat.rx.loss,
+                   ses.stat.rx.loss_period.last, expected));
+        pjmedia_rtcp_fini(&ses);
+        return -250;
+    }
+
+    pjmedia_rtcp_fini(&ses);
+    return 0;
+}
+
+
+/*
  * A packet shorter than the RTP header must be rejected before any of it
  * is read. Each packet is placed at the end of the array, so a read past
  * it is out of bounds, and its bytes don't carry a valid RTP version.
@@ -249,5 +290,9 @@ int rtp_test(void)
     if (rc != 0)
         return rc;
 
-    return rtcp_rr_loss_period_test();
+    rc = rtcp_rr_loss_period_test();
+    if (rc != 0)
+        return rc;
+
+    return rtcp_rx_loss_period_test();
 }
