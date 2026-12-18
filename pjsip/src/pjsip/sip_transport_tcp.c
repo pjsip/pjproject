@@ -157,6 +157,9 @@ static pj_status_t lis_destroy(pjsip_tpfactory *factory);
 /* Clean up listener resources (group lock handler) */
 static void lis_on_destroy(void *arg);
 
+/* Free the listener (handler of the factory's group lock) */
+static void lis_on_free(void *arg);
+
 /* This callback is called by transport manager to create transport */
 static pj_status_t lis_create_transport(pjsip_tpfactory *factory,
                                         pjsip_tpmgr *mgr,
@@ -448,6 +451,18 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_start3(
     if (status != PJ_SUCCESS)
         goto on_error;    
 
+    /* The factory's group lock only keeps the listener's memory for the
+     * transport selectors that refer to it. The socket has its own group
+     * lock: selectors must not delay its closing.
+     */
+    status = pj_grp_lock_create(pool, NULL, &listener->factory.grp_lock);
+    if (status != PJ_SUCCESS)
+        goto on_error;
+
+    pj_grp_lock_add_ref(listener->factory.grp_lock);
+    pj_grp_lock_add_handler(listener->factory.grp_lock, NULL, listener,
+                            &lis_on_free);
+
     /* Create group lock */
     status = pj_grp_lock_create(pool, NULL, &listener->grp_lock);
     if (status != PJ_SUCCESS)
@@ -542,8 +557,20 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_start( pjsip_endpoint *endpt,
 }
 
 
-/* Clean up listener resources */
+/* Clean up listener resources, once its socket is gone */
 static void lis_on_destroy(void *arg)
+{
+    struct tcp_listener *listener = (struct tcp_listener *)arg;
+
+    if (listener->factory.grp_lock) {
+        /* Freed with the last selector reference */
+        pj_grp_lock_dec_ref(listener->factory.grp_lock);
+    } else {
+        lis_on_free(listener);
+    }
+}
+
+static void lis_on_free(void *arg)
 {
     struct tcp_listener *listener = (struct tcp_listener *)arg;
 

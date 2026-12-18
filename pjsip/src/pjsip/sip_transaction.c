@@ -2024,20 +2024,21 @@ PJ_DEF(pj_status_t) pjsip_tsx_create_uas2(pjsip_module *tsx_user,
 PJ_DEF(pj_status_t) pjsip_tsx_set_transport(pjsip_transaction *tsx,
                                             const pjsip_tpselector *sel)
 {
+    pjsip_tpselector old_sel;
+
     /* Must be UAC transaction */
     PJ_ASSERT_RETURN(tsx && sel, PJ_EINVAL);
 
     /* Start locking the transaction. */
     pj_grp_lock_acquire(tsx->grp_lock);
 
-    /* Decrement reference counter of previous transport selector */
-    pjsip_tpselector_dec_ref(&tsx->tp_sel);
-
-    /* Copy transport selector structure .*/
-    pj_memcpy(&tsx->tp_sel, sel, sizeof(*sel));
-
-    /* Increment reference counter */
+    /* Reference the new selector before releasing the old one, which may
+     * hold the last reference to what the new one refers to.
+     */
+    old_sel = tsx->tp_sel;
+    pj_memmove(&tsx->tp_sel, sel, sizeof(*sel));
     pjsip_tpselector_add_ref(&tsx->tp_sel);
+    pjsip_tpselector_dec_ref(&old_sel);
 
     /* Unlock transaction. */
     pj_grp_lock_release(tsx->grp_lock);

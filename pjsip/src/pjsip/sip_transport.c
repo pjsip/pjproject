@@ -472,8 +472,10 @@ PJ_DEF(void) pjsip_tpselector_add_ref(pjsip_tpselector *sel)
 {
     if (sel->type == PJSIP_TPSELECTOR_TRANSPORT && sel->u.transport != NULL)
         pjsip_transport_add_ref(sel->u.transport);
-    else if (sel->type == PJSIP_TPSELECTOR_LISTENER && sel->u.listener != NULL) {
-        ; /* Hmm.. looks like we don't have reference counter for listener */
+    else if (sel->type == PJSIP_TPSELECTOR_LISTENER &&
+             sel->u.listener != NULL && sel->u.listener->grp_lock != NULL)
+    {
+        pj_grp_lock_add_ref(sel->u.listener->grp_lock);
     }
 }
 
@@ -485,8 +487,10 @@ PJ_DEF(void) pjsip_tpselector_dec_ref(pjsip_tpselector *sel)
 {
     if (sel->type == PJSIP_TPSELECTOR_TRANSPORT && sel->u.transport != NULL)
         pjsip_transport_dec_ref(sel->u.transport);
-    else if (sel->type == PJSIP_TPSELECTOR_LISTENER && sel->u.listener != NULL) {
-        ; /* Hmm.. looks like we don't have reference counter for listener */
+    else if (sel->type == PJSIP_TPSELECTOR_LISTENER &&
+             sel->u.listener != NULL && sel->u.listener->grp_lock != NULL)
+    {
+        pj_grp_lock_dec_ref(sel->u.listener->grp_lock);
     }
 }
 
@@ -776,14 +780,19 @@ PJ_DEF(char*) pjsip_tx_data_get_info( pjsip_tx_data *tdata )
 PJ_DEF(pj_status_t) pjsip_tx_data_set_transport(pjsip_tx_data *tdata,
                                                 const pjsip_tpselector *sel)
 {
+    pjsip_tpselector old_sel;
+
     PJ_ASSERT_RETURN(tdata && sel, PJ_EINVAL);
 
     pj_lock_acquire(tdata->lock);
 
-    pjsip_tpselector_dec_ref(&tdata->tp_sel);
-
-    pj_memcpy(&tdata->tp_sel, sel, sizeof(*sel));
+    /* Reference the new selector before releasing the old one, which may
+     * hold the last reference to what the new one refers to.
+     */
+    old_sel = tdata->tp_sel;
+    pj_memmove(&tdata->tp_sel, sel, sizeof(*sel));
     pjsip_tpselector_add_ref(&tdata->tp_sel);
+    pjsip_tpselector_dec_ref(&old_sel);
 
     pj_lock_release(tdata->lock);
 
