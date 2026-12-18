@@ -547,8 +547,12 @@ static const pjmedia_sdp_session *inv_has_pending_answer(pjsip_inv_session *inv,
 
     /* If SDP negotiator is ready, start negotiation. */
 
-    /* Start nego when appropriate. */
-    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+    /* Start nego when appropriate. Not once the session is destroyed, e.g.
+     * when ACKing a late 2xx: its pools, which hold the SDPs of the
+     * negotiator, are released then.
+     */
+    neg_state = (inv->neg && inv->pool_prov) ?
+                pjmedia_sdp_neg_get_state(inv->neg) :
                 PJMEDIA_SDP_NEG_STATE_NULL;
 
     if (neg_state == PJMEDIA_SDP_NEG_STATE_DONE) {

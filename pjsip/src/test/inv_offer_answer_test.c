@@ -605,6 +605,41 @@ static pj_bool_t target_hdr_on_rx_invite(pjsip_rx_data *rdata)
     return PJ_TRUE;
 }
 
+/* State of inv_late_2xx_test(), counted from the messages received */
+static struct late_2xx_test_t
+{
+    unsigned            ok_cnt;             /* 200s to INVITE           */
+    unsigned            ack_cnt;
+} late_2xx;
+
+/* Callee of inv_late_2xx_test(): offer in an unreliable 183 */
+static pj_bool_t late_2xx_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata,
+                                         create_sdp(rdata->tp_info.pool,
+                                                    oa_sdp[0].offer),
+                                         0, &inv_test.uas),
+                    NULL, {pjsip_dlg_dec_lock(dlg); return PJ_TRUE;});
+
+    /* Keep the session readable after it disconnects */
+    pjsip_inv_add_ref(inv_test.uas);
+    pjsip_dlg_dec_lock(dlg);
+
+    PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas, rdata, 183, NULL,
+                                             NULL, &tdata),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    return PJ_TRUE);
+    return PJ_TRUE;
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     if (rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
@@ -617,6 +652,9 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_ack_fail_test"))
             return ack_fail_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_late_2xx_test"))
+            return late_2xx_on_rx_invite(rdata);
 
         if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test"))
             return no_neg_on_rx_invite(rdata);
@@ -998,6 +1036,20 @@ static pj_bool_t log_on_rx_msg(pjsip_rx_data *rdata)
     if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test")) {
         if (msg->type == PJSIP_RESPONSE_MSG)
             no_neg_on_rx_response(rdata);
+        return PJ_FALSE;
+    }
+
+    if (is_user_equal(rdata->msg_info.from, "inv_late_2xx_test")) {
+        if (msg->type == PJSIP_RESPONSE_MSG &&
+            rdata->msg_info.cseq->method.id == PJSIP_INVITE_METHOD &&
+            msg->line.status.code == 200)
+        {
+            late_2xx.ok_cnt++;
+        } else if (msg->type == PJSIP_REQUEST_MSG &&
+                   msg->line.req.method.id == PJSIP_ACK_METHOD)
+        {
+            late_2xx.ack_cnt++;
+        }
         return PJ_FALSE;
     }
 
@@ -1753,6 +1805,113 @@ on_error:
     return rc;
 }
 
+/*
+ * The caller answers the offer of an unreliable 183, but rejects the 200
+ * that follows, as it lacks the session timer the caller requires. It ends
+ * the call with BYE, without ACKing the 200 and so without sending its
+ * answer. The callee keeps retransmitting the 200, which the caller must
+ * still ACK once its session is destroyed, without negotiating the answer.
+ */
+static int inv_late_2xx_test(void)
+{
+    pj_str_t local = pj_str("sip:inv_late_2xx_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    pj_bool_t uac_ref = PJ_FALSE;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  late 2xx after the caller's session is "
+                         "destroyed"));
+
+    pj_bzero(&inv_test, sizeof(inv_test));
+    pj_bzero(&late_2xx, sizeof(late_2xx));
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
+                                         &target, &target, &dlg),
+                    NULL, return -800);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg, NULL,
+                                         PJSIP_INV_SUPPORT_TIMER |
+                                         PJSIP_INV_REQUIRE_TIMER,
+                                         &inv_test.uac),
+                    NULL, return -801);
+    pjsip_inv_add_ref(inv_test.uac);
+    uac_ref = PJ_TRUE;
+
+    PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), NULL,
+                    { rc = -810; goto on_error; });
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                    { rc = -811; goto on_error; });
+
+    WAIT_UNTIL(inv_test.uas &&
+               inv_test.uac->state == PJSIP_INV_STATE_EARLY, MAX_WAIT_TIME);
+    PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_EARLY,
+               "caller got no 183", { rc = -820; goto on_error; });
+    PJ_TEST_NOT_NULL(inv_test.uas, NULL, { rc = -821; goto on_error; });
+    PJ_TEST_NOT_NULL(inv_test.uac->neg, "caller got no offer",
+                     { rc = -822; goto on_error; });
+    PJ_TEST_EQ(pjmedia_sdp_neg_get_state(inv_test.uac->neg),
+               PJMEDIA_SDP_NEG_STATE_WAIT_NEGO, "caller has no answer",
+               { rc = -823; goto on_error; });
+
+    PJ_TEST_SUCCESS(pjsip_inv_answer(inv_test.uas, 200, NULL, NULL, &tdata),
+                    NULL, { rc = -830; goto on_error; });
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    { rc = -831; goto on_error; });
+
+    WAIT_UNTIL(inv_test.uac->state == PJSIP_INV_STATE_DISCONNECTED,
+               MAX_WAIT_TIME);
+    PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_DISCONNECTED,
+               "caller didn't end the call", { rc = -840; goto on_error; });
+    PJ_TEST_EQ(late_2xx.ack_cnt, 0, "caller ACKed the 200",
+               { rc = -841; goto on_error; });
+
+    /* Destroy the caller's session. Its dialog stays, for the BYE
+     * transaction, and receives the retransmissions of the 200.
+     */
+    uac_ref = PJ_FALSE;
+    PJ_TEST_EQ(pjsip_inv_dec_ref(inv_test.uac), PJ_EGONE,
+               "caller's session was not destroyed",
+               { rc = -850; goto on_error; });
+
+    WAIT_UNTIL(late_2xx.ack_cnt > 0, MAX_WAIT_TIME);
+    PJ_TEST_GTE(late_2xx.ok_cnt, 2, "200 was not retransmitted",
+                { rc = -860; goto on_error; });
+    PJ_TEST_GT(late_2xx.ack_cnt, 0, "late 200 was not ACKed",
+               { rc = -861; goto on_error; });
+    PJ_TEST_EQ(inv_test.uac_update_cnt, 0,
+               "media update of the destroyed session",
+               { rc = -862; goto on_error; });
+
+on_error:
+    if (uac_ref) {
+        if (inv_test.uac->state == PJSIP_INV_STATE_NULL) {
+            pjsip_inv_terminate(inv_test.uac, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        } else if (inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED &&
+                   pjsip_inv_end_session(inv_test.uac,
+                                         PJSIP_SC_REQUEST_TERMINATED,
+                                         NULL, &tdata) == PJ_SUCCESS &&
+                   tdata)
+        {
+            pjsip_inv_send_msg(inv_test.uac, tdata);
+        }
+        flush_events(100);
+        pjsip_inv_dec_ref(inv_test.uac);
+    }
+    if (inv_test.uas) {
+        if (inv_test.uas->state != PJSIP_INV_STATE_DISCONNECTED) {
+            pjsip_inv_terminate(inv_test.uas, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        }
+        pjsip_inv_dec_ref(inv_test.uas);
+        inv_test.uas = NULL;
+    }
+    flush_events(100);
+
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -1836,6 +1995,9 @@ int inv_offer_answer_test(void)
     if (rc != 0)
         goto on_return;
 
+    rc = inv_late_2xx_test();
+    if (rc != 0)
+        goto on_return;
 
 on_return:
     /* On failure a call may still be up and call back later */
