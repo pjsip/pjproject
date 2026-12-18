@@ -35,6 +35,16 @@ extern pjsip_endpoint *endpt;
  */
 pj_status_t init_ua_layer(const pjsip_ua_init_param *prm);
 pj_status_t init_inv_usage(const pjsip_inv_callback *cb);
+
+/*
+ * Register a module of a test that may run in several threads at once,
+ * likewise: the first caller registers it and the others wait for it. Each
+ * module needs its own busy flag, initially PJ_FALSE. Don't register a
+ * module while in the critical section: registration waits for the threads
+ * that are calling modules, which may be waiting for the critical section.
+ */
+pj_status_t register_module_once(pjsip_module *mod, pj_bool_t *busy);
+
 extern pj_caching_pool caching_pool;
 
 /* Check if we are using ASan */
