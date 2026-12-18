@@ -10468,6 +10468,18 @@ static void th_hangup_caller_cb(void *user_data)
     pjsua_call_hangup(g_th.caller, 0, NULL, NULL);
 }
 
+/* Make call releases the PJSUA lock to report the CALLING state. The worker
+ * may take it then for the INVITE, which keeps it while it waits for STUN:
+ * make call returns only after the wait, so make it on an app thread.
+ */
+static int th_make_replacing_call_thread(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+    g_th.cb_call_status = th_make_replacing_call(PJ_TRUE);
+    g_th.cb_call_done = PJ_TRUE;
+    return 0;
+}
+
 /* As th_test_replaces_during_ice_init(), with the media of the replacing
  * call waiting for a STUN resolution in the worker, which handles the
  * events meanwhile, such as the replaced call's hangup. The replacing call
@@ -10477,6 +10489,8 @@ static void th_hangup_caller_cb(void *user_data)
 static int th_test_replaces_during_stun_wait(int err_base)
 {
     unsigned t4 = pjsip_cfg()->tsx.t4;
+    pj_pool_t *pool = NULL;
+    pj_thread_t *thread = NULL;
     int rc;
 
     PJ_LOG(3, (THIS_FILE, "  INVITE with Replaces waiting for STUN while the "
@@ -10504,13 +10518,24 @@ static int th_test_replaces_during_stun_wait(int err_base)
     /* Over TCP: the worker handles it on the TCP transport, so it can still
      * receive the replaced call's BYE on the UDP transport while it waits
      */
-    if (th_make_replacing_call(PJ_TRUE) != PJ_SUCCESS) {
+    g_th.cb_call_status = PJ_EUNKNOWN;
+    g_th.cb_call_done = PJ_FALSE;
+    pool = pj_pool_create(&caching_pool.factory, "threp", 1000, 1000, NULL);
+    if (!pool ||
+        pj_thread_create(pool, "threp", &th_make_replacing_call_thread, NULL,
+                         0, 0, &thread) != PJ_SUCCESS)
+    {
         rc = err_base - 11;
         goto on_return;
     }
     if (!th_wait(&th_replacing_call_waiting, TEST_TIMEOUT_MSEC)) {
-        PJ_LOG(1, (THIS_FILE, "    the replacing call didn't wait for STUN"));
-        rc = err_base - 12;
+        if (g_th.cb_call_done && g_th.cb_call_status != PJ_SUCCESS) {
+            rc = err_base - 11;
+        } else {
+            PJ_LOG(1, (THIS_FILE, "    the replacing call didn't wait for "
+                       "STUN"));
+            rc = err_base - 12;
+        }
         goto on_return;
     }
 
@@ -10551,6 +10576,15 @@ on_return:
     pjsua_var.ua_cfg.cb.on_call_replace_request2 = NULL;
     g_th.rep_owner_armed = PJ_FALSE;
     pjsip_tsx_set_timers(0, 0, t4, 0);
+    if (thread) {
+        /* Returns once the wait has ended, at most at its deadline */
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+        if (g_th.cb_call_status != PJ_SUCCESS && rc == 0)
+            rc = err_base - 11;
+    }
+    if (pool)
+        pj_pool_release(pool);
     g_th.rep_call = PJSUA_INVALID_ID;
     g_th.rep_uas = PJSUA_INVALID_ID;
     if (!th_stun_stop() && rc == 0)
