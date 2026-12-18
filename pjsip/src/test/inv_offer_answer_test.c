@@ -428,6 +428,142 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
 
 /**************** MODULE TO RECEIVE INITIAL INVITE ******************/
 
+/* State of inv_late_auth_test() */
+static struct late_auth_test_t
+{
+    const pjsip_method  *method;            /* Of the request to hold     */
+    pj_bool_t            hold;              /* Keep it unanswered         */
+    pjsip_rx_data       *rdata;             /* The request held           */
+    unsigned             resp_cnt;          /* Responses to the request   */
+    unsigned             auth_cnt;          /* Requests with credentials  */
+
+    /* Challenge deferred by the application */
+    pjsip_auth_clt_sess *sess;
+    void                *token;
+    pjsip_tx_data       *tdata;
+} late_auth;
+
+/* Callee of inv_late_auth_test(): answer 200 */
+static pj_bool_t late_auth_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata,
+                                         create_sdp(rdata->tp_info.pool,
+                                                    oa_sdp[0].answer),
+                                         0, &inv_test.uas),
+                    NULL, {pjsip_dlg_dec_lock(dlg); return PJ_TRUE;});
+
+    /* Keep the session readable after it disconnects */
+    pjsip_inv_add_ref(inv_test.uas);
+    pjsip_dlg_dec_lock(dlg);
+
+    PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas, rdata, 200, NULL,
+                                             NULL, &tdata),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    return PJ_TRUE);
+    return PJ_TRUE;
+}
+
+/* A request of the caller in inv_late_auth_test() is kept from the callee,
+ * for the test to answer it later.
+ */
+static pj_bool_t late_auth_on_rx_msg(pjsip_rx_data *rdata)
+{
+    pjsip_msg *msg = rdata->msg_info.msg;
+
+    if (!late_auth.method ||
+        pjsip_method_cmp(&rdata->msg_info.cseq->method,
+                         late_auth.method) != 0)
+    {
+        return PJ_FALSE;
+    }
+
+    if (msg->type == PJSIP_RESPONSE_MSG) {
+        late_auth.resp_cnt++;
+        return PJ_FALSE;
+    }
+
+    if (pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL))
+        late_auth.auth_cnt++;
+
+    if (late_auth.hold && !late_auth.rdata)
+        pjsip_rx_data_clone(rdata, 0, &late_auth.rdata);
+
+    return PJ_TRUE;
+}
+
+/* The application defers the challenge, as an async authenticator would */
+static pj_bool_t late_auth_on_challenge(
+                            pjsip_auth_clt_sess *sess, void *token,
+                            const pjsip_auth_clt_async_on_chal_param *param)
+{
+    pjsip_tx_data *tdata;
+
+    if (pjsip_auth_clt_reinit_req(sess, param->rdata, param->tdata,
+                                  &tdata) != PJ_SUCCESS)
+    {
+        return PJ_FALSE;
+    }
+    late_auth.sess = sess;
+    late_auth.tdata = tdata;
+    late_auth.token = token;
+    return PJ_TRUE;
+}
+
+/* Challenge the request held */
+static int late_auth_challenge(void)
+{
+    pjsip_www_authenticate_hdr *www_auth;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_endpt_create_response(endpt, late_auth.rdata,
+                                                PJSIP_SC_UNAUTHORIZED, NULL,
+                                                &tdata),
+                    NULL, return -960);
+    www_auth = pjsip_www_authenticate_hdr_create(tdata->pool);
+    www_auth->scheme = pj_str("Digest");
+    www_auth->challenge.digest.realm = pj_str("test");
+    www_auth->challenge.digest.nonce = pj_str("0123456789abcdef");
+    www_auth->challenge.digest.algorithm = pj_str("MD5");
+    pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)www_auth);
+    PJ_TEST_SUCCESS(pjsip_endpt_send_response2(endpt, late_auth.rdata, tdata,
+                                               NULL, NULL),
+                    NULL, { pjsip_tx_data_dec_ref(tdata); return -961; });
+    return 0;
+}
+
+/* The callee ends the call, which destroys the caller's session */
+static int late_auth_callee_bye(pjsip_dialog *dlg)
+{
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_inv_end_session(inv_test.uas, PJSIP_SC_OK, NULL,
+                                          &tdata),
+                    NULL, return -940);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    return -941);
+
+    /* The stack drops its reference after setting the state: wait for the
+     * thread processing the BYE to release the dialog.
+     */
+    WAIT_UNTIL(inv_test.uac->state == PJSIP_INV_STATE_DISCONNECTED,
+               MAX_WAIT_TIME);
+    pjsip_dlg_inc_lock(dlg);
+    pjsip_dlg_dec_lock(dlg);
+    PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_DISCONNECTED,
+               "caller got no BYE", return -950);
+    PJ_TEST_TRUE(inv_test.uac->ref_cnt == NULL,
+                 "caller's session was not destroyed", return -951);
+    return 0;
+}
+
 /* Callee of inv_ack_send_fail_test(): answer 200 with a Contact that the
  * caller can't route its ACK to.
  */
@@ -617,6 +753,9 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_ack_fail_test"))
             return ack_fail_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_late_auth_test"))
+            return late_auth_on_rx_invite(rdata);
 
         if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test"))
             return no_neg_on_rx_invite(rdata);
@@ -994,6 +1133,9 @@ static pj_bool_t log_on_rx_msg(pjsip_rx_data *rdata)
 {
     pjsip_msg *msg = rdata->msg_info.msg;
     char info[80];
+
+    if (is_user_equal(rdata->msg_info.from, "inv_late_auth_test"))
+        return late_auth_on_rx_msg(rdata);
 
     if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test")) {
         if (msg->type == PJSIP_RESPONSE_MSG)
@@ -1753,6 +1895,212 @@ on_error:
     return rc;
 }
 
+/*
+ * A request of the caller is challenged around the time the callee ends the
+ * call, which destroys the caller's session, as nothing else references it.
+ * The dialog stays for the transaction of the request, and the caller has a
+ * credential for the challenge. The request must not be resent through the
+ * session that is gone, nor the session disconnected again:
+ *  - the challenge comes after the session is destroyed, or
+ *  - it comes before, the application defers it, and answers or abandons it
+ *    after the session is destroyed.
+ */
+static int inv_late_auth_test(void)
+{
+    enum { LATE_CHALLENGE, LATE_SEND, LATE_ABANDON };
+    static const pjsip_method update_method =
+    {
+        PJSIP_OTHER_METHOD, { "UPDATE", 6 }
+    };
+    struct test_vec
+    {
+        const char     *title;
+        int             type;
+    } test_vec[] =
+    {
+        { "challenge to a request after the session is destroyed",
+          LATE_CHALLENGE },
+        { "deferred challenge answered after the session is destroyed",
+          LATE_SEND },
+        { "deferred BYE challenge abandoned after the session is destroyed",
+          LATE_ABANDON },
+    };
+    pj_str_t local = pj_str("sip:inv_late_auth_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    char local_contact_buf[80];
+    pj_str_t contact;
+    unsigned i;
+    int rc = 0;
+
+    /* The callee sends its BYE to the caller's Contact */
+    pj_ansi_snprintf(local_contact_buf, sizeof(local_contact_buf),
+                     "sip:inv_late_auth_test@%s",
+                     pj_ansi_strchr(contact_buf, '@') + 1);
+    contact = pj_str(local_contact_buf);
+
+    for (i = 0; i < PJ_ARRAY_SIZE(test_vec) && rc == 0; ++i) {
+        const struct test_vec *t = &test_vec[i];
+        pjsip_dialog *dlg;
+        pjsip_cred_info cred;
+        pjsip_tx_data *tdata;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", t->title));
+
+        pj_bzero(&inv_test, sizeof(inv_test));
+        pj_bzero(&late_auth, sizeof(late_auth));
+        late_auth.method = (t->type == LATE_ABANDON) ?
+                           pjsip_get_bye_method() : &update_method;
+        late_auth.hold = PJ_TRUE;
+
+        PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                             &contact, &target, &target,
+                                             &dlg),
+                        NULL, return -900);
+
+        /* Keep the dialog, and with it the memory of its session, for the
+         * test to check them after the session is destroyed.
+         */
+        pjsip_dlg_inc_session(dlg, &mod_inv_oa_test);
+
+        pj_bzero(&cred, sizeof(cred));
+        cred.realm = pj_str("*");
+        cred.scheme = pj_str("digest");
+        cred.username = pj_str("user");
+        cred.data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
+        cred.data = pj_str("secret");
+        PJ_TEST_SUCCESS(pjsip_auth_clt_set_credentials(&dlg->auth_sess, 1,
+                                                       &cred),
+                        NULL, { rc = -901; goto on_error; });
+        if (t->type != LATE_CHALLENGE) {
+            pjsip_auth_clt_async_setting async_opt;
+
+            pj_bzero(&async_opt, sizeof(async_opt));
+            async_opt.cb = &late_auth_on_challenge;
+            PJ_TEST_SUCCESS(pjsip_auth_clt_async_configure(&dlg->auth_sess,
+                                                           &async_opt),
+                            NULL, { rc = -902; goto on_error; });
+        }
+
+        PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg,
+                                             create_sdp(dlg->pool,
+                                                        oa_sdp[0].offer),
+                                             0, &inv_test.uac),
+                        NULL, { rc = -903; goto on_error; });
+        PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), NULL,
+                        { rc = -910; goto on_error; });
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -911; goto on_error; });
+
+        WAIT_UNTIL(inv_test.uas &&
+                   inv_test.uas->state == PJSIP_INV_STATE_CONFIRMED &&
+                   inv_test.uac->state == PJSIP_INV_STATE_CONFIRMED,
+                   MAX_WAIT_TIME);
+        PJ_TEST_NOT_NULL(inv_test.uas, NULL, { rc = -920; goto on_error; });
+        PJ_TEST_EQ(inv_test.uas->state, PJSIP_INV_STATE_CONFIRMED, NULL,
+                   { rc = -921; goto on_error; });
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_CONFIRMED, NULL,
+                   { rc = -922; goto on_error; });
+
+        /* The caller's request, which the callee leaves unanswered */
+        if (t->type == LATE_ABANDON) {
+            PJ_TEST_SUCCESS(pjsip_inv_end_session(inv_test.uac, PJSIP_SC_OK,
+                                                  NULL, &tdata),
+                            NULL, { rc = -930; goto on_error; });
+        } else {
+            PJ_TEST_SUCCESS(pjsip_inv_update(inv_test.uac, NULL, NULL,
+                                             &tdata),
+                            NULL, { rc = -930; goto on_error; });
+        }
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -931; goto on_error; });
+        WAIT_UNTIL(late_auth.rdata, MAX_WAIT_TIME);
+        PJ_TEST_NOT_NULL(late_auth.rdata, "callee got no request",
+                         { rc = -932; goto on_error; });
+
+        if (t->type == LATE_CHALLENGE) {
+            rc = late_auth_callee_bye(dlg);
+            if (rc != 0)
+                goto on_error;
+        }
+
+        rc = late_auth_challenge();
+        if (rc != 0)
+            goto on_error;
+
+        if (t->type == LATE_CHALLENGE) {
+            /* Likewise, wait for the challenge to be processed */
+            WAIT_UNTIL(late_auth.resp_cnt > 0, MAX_WAIT_TIME);
+            PJ_TEST_GT(late_auth.resp_cnt, 0, "caller got no challenge",
+                       { rc = -970; goto on_error; });
+            flush_events(500);
+            pjsip_dlg_inc_lock(dlg);
+            pjsip_dlg_dec_lock(dlg);
+        } else {
+            pj_status_t status;
+
+            WAIT_UNTIL(late_auth.token, MAX_WAIT_TIME);
+            PJ_TEST_NOT_NULL(late_auth.token, "challenge was not deferred",
+                             { rc = -971; goto on_error; });
+            PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_CONFIRMED, NULL,
+                       { rc = -972; goto on_error; });
+
+            rc = late_auth_callee_bye(dlg);
+            if (rc != 0)
+                goto on_error;
+
+            if (t->type == LATE_SEND) {
+                status = pjsip_auth_clt_async_send_req(late_auth.sess,
+                                                       late_auth.token,
+                                                       late_auth.tdata);
+                late_auth.token = NULL;
+                PJ_TEST_EQ(status, PJSIP_ESESSIONTERMINATED,
+                           "deferred challenge answered",
+                           { rc = -973; goto on_error; });
+            } else {
+                pjsip_tx_data_dec_ref(late_auth.tdata);
+                status = pjsip_auth_clt_async_abandon(late_auth.sess,
+                                                      late_auth.token);
+                late_auth.token = NULL;
+                PJ_TEST_SUCCESS(status, NULL, { rc = -974; goto on_error; });
+            }
+            flush_events(100);
+        }
+        PJ_TEST_EQ(late_auth.auth_cnt, 0,
+                   "request resent by the destroyed session",
+                   { rc = -980; goto on_error; });
+
+on_error:
+        late_auth.hold = PJ_FALSE;
+        if (late_auth.token) {
+            pjsip_tx_data_dec_ref(late_auth.tdata);
+            pjsip_auth_clt_async_abandon(late_auth.sess, late_auth.token);
+            late_auth.token = NULL;
+        }
+        if (late_auth.rdata) {
+            pjsip_rx_data_free_cloned(late_auth.rdata);
+            late_auth.rdata = NULL;
+        }
+        if (inv_test.uac &&
+            inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED)
+        {
+            pjsip_inv_terminate(inv_test.uac, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        }
+        if (inv_test.uas) {
+            if (inv_test.uas->state != PJSIP_INV_STATE_DISCONNECTED) {
+                pjsip_inv_terminate(inv_test.uas,
+                                    PJSIP_SC_REQUEST_TERMINATED, PJ_FALSE);
+            }
+            pjsip_inv_dec_ref(inv_test.uas);
+            inv_test.uas = NULL;
+        }
+        flush_events(100);
+        pjsip_dlg_dec_session(dlg, &mod_inv_oa_test);
+    }
+
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -1825,6 +2173,10 @@ int inv_offer_answer_test(void)
         goto on_return;
 
     rc = inv_ack_send_fail_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_late_auth_test();
     if (rc != 0)
         goto on_return;
 
