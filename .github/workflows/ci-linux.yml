@@ -138,7 +138,8 @@ jobs:
         git clone --depth 1 https://github.com/pjsip/cirunner.git
         cirunner/installlinux.sh
     - name: install dependencies
-      run: sudo apt-get update && sudo apt-get install -y swig sip-tester libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev
+      # libupnp-dev: configure then builds pjnath's UPnP support (upnp.c).
+      run: sudo apt-get update && sudo apt-get install -y swig sip-tester libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libupnp-dev
     - name: config site
       # Enable RTCP XR so scripts-call/415_call_rtcp_xr.py runs instead of
       # skipping (it skips unless PJMEDIA_HAS_RTCP_XR is compiled in; the
