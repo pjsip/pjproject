@@ -186,6 +186,75 @@ typedef struct job_t
 
 static job_t jobs[128];
 
+/* Poll until the condition is met, or the time is up. Don't count polls:
+ * they return early when there are events of other tests.
+ */
+#define WAIT_UNTIL(cond, max_msec) \
+    do { \
+        pj_time_val end_, now_; \
+        pj_gettickcount(&end_); \
+        end_.msec += (max_msec); \
+        pj_time_val_normalize(&end_); \
+        for (;;) { \
+            if (cond) \
+                break; \
+            pj_gettickcount(&now_); \
+            if (PJ_TIME_VAL_GTE(now_, end_)) \
+                break; \
+            flush_events(10); \
+        } \
+    } while (0)
+
+#define MAX_WAIT_TIME           10000
+
+
+/* Guards the jobs and the state in inv_test, which the callbacks change from
+ * different worker threads. Not the critical section: the callbacks run with
+ * the endpoint's module lock held, which another test may be waiting for
+ * while in the critical section.
+ */
+static pj_pool_t *oa_pool;
+static pj_mutex_t *oa_mutex;
+
+/* Jobs are added by the callbacks, which may run in other threads */
+static void add_job(job_type type, pjsip_role_e who)
+{
+    pj_mutex_lock(oa_mutex);
+    pj_assert(job_cnt < PJ_ARRAY_SIZE(jobs));
+    jobs[job_cnt].type = type;
+    jobs[job_cnt].who = who;
+    job_cnt++;
+    pj_mutex_unlock(oa_mutex);
+}
+
+static pj_bool_t is_complete(void)
+{
+    pj_bool_t complete;
+
+    pj_mutex_lock(oa_mutex);
+    complete = inv_test.complete;
+    pj_mutex_unlock(oa_mutex);
+
+    return complete;
+}
+
+static pj_bool_t get_job(job_t *job)
+{
+    pj_bool_t found = PJ_FALSE;
+
+    pj_mutex_lock(oa_mutex);
+    if (job_cnt) {
+        *job = jobs[0];
+        pj_array_erase(jobs, sizeof(jobs[0]), job_cnt, 0);
+        --job_cnt;
+        found = PJ_TRUE;
+    }
+    pj_mutex_unlock(oa_mutex);
+
+    return found;
+}
+
+
 
 /**************** UTILS ******************/
 static pjmedia_sdp_session *create_sdp(pj_pool_t *pool, const char *body)
@@ -216,9 +285,7 @@ static void on_rx_offer(pjsip_inv_session *inv,
     if (inv_test.oa_index == inv_test.param.count-1 &&
         inv_test.param.need_established) 
     {
-        jobs[job_cnt].type = ESTABLISH_CALL;
-        jobs[job_cnt].who = PJSIP_ROLE_UAS;
-        job_cnt++;
+        add_job(ESTABLISH_CALL, PJSIP_ROLE_UAS);
     }
 }
 
@@ -267,7 +334,12 @@ static pj_status_t on_rx_reinvite(pjsip_inv_session *inv,
 static void on_media_update(pjsip_inv_session *inv_ses, 
                             pj_status_t status)
 {
+    pj_bool_t round_done;
+
     PJ_UNUSED_ARG(status);
+
+    /* Caller and callee may be updated by different threads */
+    pj_mutex_lock(oa_mutex);
 
     if (inv_ses == inv_test.uas) {
         inv_test.uas_update_cnt++;
@@ -282,20 +354,20 @@ static void on_media_update(pjsip_inv_session *inv_ses,
         pj_assert(!"Unknown session!");
     }
 
-    if (inv_test.uac_update_cnt == inv_test.uas_update_cnt) {
+    round_done = (inv_test.uac_update_cnt == inv_test.uas_update_cnt);
+    if (round_done)
         inv_test.oa_index++;
+    pj_mutex_unlock(oa_mutex);
+
+    if (round_done) {
 
         if (inv_test.oa_index < inv_test.param.count) {
             switch (inv_test.param.oa[inv_test.oa_index]) {
             case OFFERER_UAC:
-                jobs[job_cnt].type = SEND_OFFER;
-                jobs[job_cnt].who = PJSIP_ROLE_UAC;
-                job_cnt++;
+                add_job(SEND_OFFER, PJSIP_ROLE_UAC);
                 break;
             case OFFERER_UAS:
-                jobs[job_cnt].type = SEND_OFFER;
-                jobs[job_cnt].who = PJSIP_ROLE_UAS;
-                job_cnt++;
+                add_job(SEND_OFFER, PJSIP_ROLE_UAS);
                 break;
             default:
                 pj_assert(!"Invalid oa");
@@ -307,13 +379,9 @@ static void on_media_update(pjsip_inv_session *inv_ses,
             inv_test.param.oa[0] == OFFERER_UAC &&
             inv_test.param.need_established)
         {
-            jobs[job_cnt].type = ESTABLISH_CALL;
-            jobs[job_cnt].who = PJSIP_ROLE_UAS;
-            job_cnt++;
+            add_job(ESTABLISH_CALL, PJSIP_ROLE_UAS);
             TRACE_((THIS_FILE, "      C+++"));
         }
-
-        pj_assert(job_cnt <= PJ_ARRAY_SIZE(jobs));
     }
 }
 
@@ -333,6 +401,7 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
     if (inv->state != PJSIP_INV_STATE_CONFIRMED)
         return;
 
+    pj_mutex_lock(oa_mutex);
     if (inv == inv_test.uas) {
         inv_test.uas_complete = PJ_TRUE;
         who = "Callee";
@@ -346,6 +415,7 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
 
     if (inv_test.uac_complete && inv_test.uas_complete)
         inv_test.complete = PJ_TRUE;
+    pj_mutex_unlock(oa_mutex);
 }
 
 
@@ -837,6 +907,9 @@ static void run_job(job_t *j)
     else
         inv = inv_test.uas;
 
+    /* Its pool may be in use by a thread processing a message */
+    pjsip_dlg_inc_lock(inv->dlg);
+
     switch (j->type) {
     case SEND_OFFER:
         sdp = create_sdp(inv->dlg->pool, oa_sdp[inv_test.oa_index].offer);
@@ -857,6 +930,7 @@ static void run_job(job_t *j)
         pj_assert(status == PJ_SUCCESS);
         break;
     }
+    pjsip_dlg_dec_lock(inv->dlg);
     PJ_UNUSED_ARG(status);
 }
 
@@ -867,6 +941,7 @@ static int perform_test(inv_test_param_t *param)
     pjsip_dialog *dlg;
     pjmedia_sdp_session *sdp;
     pjsip_tx_data *tdata;
+    pj_time_val end_time;
     pj_status_t status;
     int rc = 0;
 
@@ -917,19 +992,34 @@ static int perform_test(inv_test_param_t *param)
     /*
      * Wait until test completes
      */
-    while (!inv_test.complete) {
-        pj_time_val delay = {0, 20};
+    pj_gettickcount(&end_time);
+    end_time.sec += 40;
+    while (!is_complete()) {
+        pj_time_val delay = {0, 20}, now;
+        job_t j;
 
         pjsip_endpt_handle_events(endpt, &delay);
 
-        while (job_cnt) {
-            job_t j;
-
-            j = jobs[0];
-            pj_array_erase(jobs, sizeof(jobs[0]), job_cnt, 0);
-            --job_cnt;
-
+        while (get_job(&j))
             run_job(&j);
+
+        pj_gettickcount(&now);
+        if (PJ_TIME_VAL_GTE(now, end_time)) {
+            unsigned rounds;
+            pj_bool_t uac_done, uas_done;
+
+            /* The sessions may be gone, if the call has failed */
+            pj_mutex_lock(oa_mutex);
+            rounds = inv_test.oa_index;
+            uac_done = inv_test.uac_complete;
+            uas_done = inv_test.uas_complete;
+            pj_mutex_unlock(oa_mutex);
+
+            PJ_LOG(1,(THIS_FILE, "    timeout: %s, %u of %u rounds, caller %s,"
+                      " callee %s", param->title, rounds, param->count,
+                      uac_done ? "confirmed" : "not confirmed",
+                      uas_done ? "confirmed" : "not confirmed"));
+            return -55;
         }
     }
 
@@ -942,7 +1032,6 @@ static int perform_test(inv_test_param_t *param)
         const pj_bool_t has_unknown_body =
             param->test_non_sdp_body_reinvite;
         unsigned active_media_count;
-        unsigned i;
 
         status = pjmedia_sdp_neg_get_active_local(inv_test.uas->neg,
                                                    &active_sdp);
@@ -981,8 +1070,10 @@ static int perform_test(inv_test_param_t *param)
                       pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CALL_ID, NULL);
                 cseq = (pjsip_cseq_hdr*)
                        pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CSEQ, NULL);
+                pjsip_dlg_inc_lock(inv_test.uac->dlg);
                 pj_strdup(inv_test.uac->dlg->pool, &null_offer_call_id,
                           &cid->id);
+                pjsip_dlg_dec_lock(inv_test.uac->dlg);
                 null_offer_cseq = cseq->cseq;
                 expect_null_offer_response = PJ_TRUE;
                 status = pjsip_inv_send_msg(inv_test.uac, tdata);
@@ -993,10 +1084,12 @@ static int perform_test(inv_test_param_t *param)
                            status));
                 rc = -61;
             } else {
-                for (i = 0; i < 100 && null_offer_response_code == 0; ++i) {
-                    pj_time_val delay = {0, 20};
-                    pjsip_endpt_handle_events(endpt, &delay);
-                }
+                /* The callee's status is set after its 200 is sent */
+                WAIT_UNTIL(null_offer_response_code != 0 &&
+                           (!answer_reinvite_manually ||
+                            null_offer_reinvite_answer_status !=
+                                PJ_EUNKNOWN),
+                           MAX_WAIT_TIME);
 
                 if (null_offer_response_code != 200 ||
                     !null_offer_response_has_sdp ||
@@ -2174,6 +2267,14 @@ int inv_offer_answer_test(void)
         contact_uri = pj_str(contact_buf);
     }
 
+    if (!oa_mutex) {
+        oa_pool = pjsip_endpt_create_pool(endpt, "invoatest", 256, 256);
+        PJ_TEST_NOT_NULL(oa_pool, NULL, return -6);
+        PJ_TEST_SUCCESS(pj_mutex_create_simple(oa_pool, "invoatest",
+                                               &oa_mutex),
+                        NULL, return -7);
+    }
+
     /* Do tests */
     for (i=0; i<PJ_ARRAY_SIZE(test_params); ++i) {
         rc = perform_test(&test_params[i]);
@@ -2203,5 +2304,12 @@ int inv_offer_answer_test(void)
         goto on_return;
 
 on_return:
+    /* On failure a call may still be up and call back later */
+    if (rc == 0) {
+        pj_mutex_destroy(oa_mutex);
+        oa_mutex = NULL;
+        pjsip_endpt_release_pool(endpt, oa_pool);
+        oa_pool = NULL;
+    }
     return rc;
 }
