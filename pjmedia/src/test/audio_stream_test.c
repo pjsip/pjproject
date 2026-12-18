@@ -378,6 +378,106 @@ on_return:
 }
 #endif  /* PJMEDIA_HAS_G722_CODEC */
 
+/* Opus first frame test.
+ *
+ * Opus outputs no samples for the first packet. The stream must then
+ * return silence instead of what was left in the frame buffer.
+ */
+#if PJMEDIA_HAS_OPUS_CODEC
+static int opus_first_frame_test(pjmedia_endpt *endpt)
+{
+    static const char sdp_str[] =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 111\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n";
+    const char *title = "Opus first frame";
+    char sdp[sizeof(sdp_str)];
+    pj_pool_t *pool;
+    pjmedia_sdp_session *lsdp, *rsdp;
+    pjmedia_stream_info si;
+    pjmedia_loop_tp_setting tp_opt;
+    pjmedia_transport *tp = NULL;
+    pjmedia_stream *stream = NULL;
+    pjmedia_port *port;
+    pjmedia_frame frame;
+    pj_int16_t *samples;
+    unsigned i, cnt;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  %s", title));
+
+    pool = pj_pool_create(mem, "opusfirst", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, title, return -400);
+
+    pj_memcpy(sdp, sdp_str, sizeof(sdp));
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, sdp, pj_ansi_strlen(sdp), &lsdp),
+                    title, {rc = -410; goto on_return;});
+    pj_memcpy(sdp, sdp_str, sizeof(sdp));
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, sdp, pj_ansi_strlen(sdp), &rsdp),
+                    title, {rc = -420; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt,
+                                                 lsdp, rsdp, 0),
+                    title, {rc = -430; goto on_return;});
+    si.param->setting.vad = 0;
+
+    pjmedia_loop_tp_setting_default(&tp_opt);
+    PJ_TEST_SUCCESS(pjmedia_transport_loop_create2(endpt, &tp_opt, &tp),
+                    title, {rc = -440; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_create(endpt, pool, &si, tp, NULL,
+                                          &stream),
+                    title, {rc = -450; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_start(stream), title,
+                    {rc = -460; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_get_port(stream, &port), title,
+                    {rc = -470; goto on_return;});
+
+    pj_bzero(&frame, sizeof(frame));
+    frame.size = PJMEDIA_PIA_AVG_FSZ(&port->info);
+    frame.buf = pj_pool_zalloc(pool, frame.size);
+    samples = (pj_int16_t*)frame.buf;
+
+    /* Pass the soft start, which resets the jitter buffer */
+    for (i = 0; i < PJMEDIA_STREAM_SOFT_START; ++i) {
+        frame.size = PJMEDIA_PIA_AVG_FSZ(&port->info);
+        PJ_TEST_SUCCESS(pjmedia_port_get_frame(port, &frame), title,
+                        {rc = -480; goto on_return;});
+    }
+
+    /* The loop transport gives the encoded silence back to the stream */
+    for (i = 0; i < 3; ++i) {
+        frame.type = PJMEDIA_FRAME_TYPE_AUDIO;
+        frame.size = PJMEDIA_PIA_AVG_FSZ(&port->info);
+        pj_bzero(frame.buf, frame.size);
+        PJ_TEST_SUCCESS(pjmedia_port_put_frame(port, &frame), title,
+                        {rc = -490; goto on_return;});
+    }
+
+    frame.size = PJMEDIA_PIA_AVG_FSZ(&port->info);
+    pj_memset(frame.buf, 0x5A, frame.size);
+    PJ_TEST_SUCCESS(pjmedia_port_get_frame(port, &frame), title,
+                    {rc = -500; goto on_return;});
+    PJ_TEST_EQ(frame.type, PJMEDIA_FRAME_TYPE_AUDIO, title,
+               {rc = -510; goto on_return;});
+
+    cnt = (unsigned)frame.size / sizeof(pj_int16_t);
+    for (i = 0; i < cnt && samples[i] == 0; ++i)
+        ;
+    PJ_TEST_EQ(i, cnt, "first frame not silent", rc = -520);
+
+on_return:
+    if (stream)
+        pjmedia_stream_destroy(stream);
+    if (tp)
+        pjmedia_transport_close(tp);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif  /* PJMEDIA_HAS_OPUS_CODEC */
+
 int audio_stream_test(void)
 {
     static const struct {
@@ -431,6 +531,16 @@ int audio_stream_test(void)
     status = g722_source_change_test(endpt);
     if (status != 0 && rc == 0)
         rc = status;
+#endif
+#if PJMEDIA_HAS_OPUS_CODEC
+    status = pjmedia_codec_opus_init(endpt);
+    PJ_TEST_SUCCESS(status, NULL, if (rc == 0) rc = -4);
+    if (status == PJ_SUCCESS) {
+        status = opus_first_frame_test(endpt);
+        if (status != 0 && rc == 0)
+            rc = status;
+        pjmedia_codec_opus_deinit();
+    }
 #endif
 
 on_return:

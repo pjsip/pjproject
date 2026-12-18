@@ -574,6 +574,20 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
             } else if (use_dec_buf) {
                 stream->dec_buf_count = (unsigned)frame_out.size /
                                         sizeof(pj_int16_t);
+            } else {
+                /* Silence what the codec did not fill, e.g. Opus outputs
+                 * nothing for the first packet.
+                 */
+                unsigned decoded = (unsigned)frame_out.size /
+                                   BYTES_PER_SAMPLE;
+                unsigned samples_needed = samples_required - samples_count;
+
+                if (samples_needed > samples_per_frame)
+                    samples_needed = samples_per_frame;
+                if (decoded < samples_needed) {
+                    pjmedia_zero_samples(p_out_samp + samples_count + decoded,
+                                         samples_needed - decoded);
+                }
             }
 
             if (c_strm->jb_last_frm != frame_type) {
