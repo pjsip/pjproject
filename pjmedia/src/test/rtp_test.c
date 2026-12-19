@@ -240,6 +240,85 @@ static int rtcp_rx_loss_period_test(void)
 
 
 /*
+ * The jitter is converted from samples to usec. The peer fills the 32-bit
+ * jitter field of a receiver report, and the RTP timestamps the receive
+ * side jitter is computed from, so neither product may wrap.
+ */
+static int rtcp_jitter_test(void)
+{
+    pj_uint8_t rr[32] = { 0x81, 0xC9, 0x00, 0x07,
+                          0x11, 0x22, 0x33, 0x44,
+                          0x55, 0x66, 0x77, 0x88,
+                          0x00, 0x00, 0x00, 0x00,
+                          0x00, 0x00, 0x00, 0x00,
+                          0x00, 0x00, 0x00, 0x00,
+                          0x00, 0x00, 0x00, 0x00,
+                          0x00, 0x00, 0x00, 0x00 };
+    struct jitter_test {
+        pj_uint32_t jitter;
+        int         usec;
+    } test[] = {
+        { 4000,              500000 },  /* 0.5 sec                      */
+        { 5000000,        625000000 },  /* 625 sec, wrapped to 88 sec   */
+        { 0xFFFFFFFF,   PJ_MAXINT32 }   /* saturated                    */
+    };
+    pjmedia_rtcp_session ses;
+    pjmedia_rtcp_session_setting cfg;
+    unsigned i, ts;
+
+    PJ_LOG(3, (THIS_FILE, "  RTCP jitter test"));
+
+    pjmedia_rtcp_session_setting_default(&cfg);
+    cfg.name = (char*)"rtcp-jitter";
+    cfg.clock_rate = 8000;
+    cfg.samples_per_frame = 160;
+    cfg.ssrc = 0x55667788;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(test); ++i) {
+        pjmedia_rtcp_init2(&ses, &cfg);
+
+        rr[20] = (pj_uint8_t)(test[i].jitter >> 24);
+        rr[21] = (pj_uint8_t)(test[i].jitter >> 16);
+        rr[22] = (pj_uint8_t)(test[i].jitter >> 8);
+        rr[23] = (pj_uint8_t)(test[i].jitter);
+
+        pjmedia_rtcp_rx_rtcp(&ses, rr, sizeof(rr));
+
+        if (ses.stat.tx.jitter.last != test[i].usec) {
+            PJ_LOG(3, (THIS_FILE, "    error: RR jitter of %u reported as"
+                       " %d usec, expecting %d", test[i].jitter,
+                       ses.stat.tx.jitter.last, test[i].usec));
+            pjmedia_rtcp_fini(&ses);
+            return -260;
+        }
+        pjmedia_rtcp_fini(&ses);
+    }
+
+    /* Receive side: past the ignored packets, a timestamp jump of 10^9
+     * samples puts the jitter estimate at about 62.5 million samples
+     * (7812 sec), which saturates.
+     */
+    pjmedia_rtcp_init2(&ses, &cfg);
+    for (i = 0, ts = 0; i <= PJMEDIA_RTCP_IGNORE_FIRST_PACKETS + 2;
+         ++i, ts += 160)
+    {
+        pjmedia_rtcp_rx_rtp(&ses, 100 + i, ts, 160);
+    }
+    pjmedia_rtcp_rx_rtp(&ses, 100 + i, ts + 1000000000, 160);
+
+    if (ses.stat.rx.jitter.last != PJ_MAXINT32) {
+        PJ_LOG(3, (THIS_FILE, "    error: rx jitter reported as %d usec,"
+                   " expecting %d", ses.stat.rx.jitter.last, PJ_MAXINT32));
+        pjmedia_rtcp_fini(&ses);
+        return -270;
+    }
+    pjmedia_rtcp_fini(&ses);
+
+    return 0;
+}
+
+
+/*
  * A packet shorter than the RTP header must be rejected before any of it
  * is read. Each packet is placed at the end of the array, so a read past
  * it is out of bounds, and its bytes don't carry a valid RTP version.
@@ -294,5 +373,9 @@ int rtp_test(void)
     if (rc != 0)
         return rc;
 
-    return rtcp_rx_loss_period_test();
+    rc = rtcp_rx_loss_period_test();
+    if (rc != 0)
+        return rc;
+
+    return rtcp_jitter_test();
 }

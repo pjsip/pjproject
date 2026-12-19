@@ -517,7 +517,8 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
                 pj_int32_t ipdv_samp;
                 pj_int64_t ipdv;
 
-                ipdv_samp = transit - sess->transit;
+                ipdv_samp = (pj_int32_t)((pj_uint32_t)transit -
+                                         (pj_uint32_t)sess->transit);
                 /* Convert IPDV unit from samples to usec */
                 if (ipdv_samp > -2147 && ipdv_samp < 2147)
                     ipdv = (pj_int64_t)ipdv_samp * 1000000 / sess->clock_rate;
