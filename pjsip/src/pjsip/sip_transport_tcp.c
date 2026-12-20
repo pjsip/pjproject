@@ -69,6 +69,11 @@ struct tcp_listener
     pj_qos_type              qos_type;
     pj_qos_params            qos_params;
     pj_sockopt_params        sockopt_params;
+    pj_status_t            (*sock_create)(void *user_data, int af,
+                                          const pj_sockaddr *local_addr,
+                                          const pj_sockaddr *rem_addr,
+                                          pj_sock_t *sock);
+    void                    *sock_create_user_data;
     pj_bool_t                reuse_addr;        
     unsigned                 async_cnt;    
     unsigned                 initial_timeout;
@@ -439,6 +444,8 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_start3(
               sizeof(cfg->qos_params));
     pj_sockopt_params_clone(pool, &listener->sockopt_params,
                             &cfg->sockopt_params);
+    listener->sock_create = cfg->sock_create;
+    listener->sock_create_user_data = cfg->sock_create_user_data;
 
     pj_ansi_strxcpy(listener->factory.obj_name, "tcptp", 
                     sizeof(listener->factory.obj_name));
@@ -1067,10 +1074,20 @@ static pj_status_t lis_create_transport(pjsip_tpfactory *factory,
 
     listener = (struct tcp_listener*)factory;
 
+    /* Listener's address and any port */
+    pj_bzero(&local_addr, sizeof(local_addr));
+    pj_sockaddr_cp(&local_addr, &listener->bound_addr);
+    pj_sockaddr_set_port(&local_addr, 0);
+
     /* Create socket */
-    status = pj_sock_socket(rem_addr->addr.sa_family,
-                            pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
-                            0, &sock);
+    if (listener->sock_create)
+        status = (*listener->sock_create)(listener->sock_create_user_data,
+                                          rem_addr->addr.sa_family,
+                                          &local_addr, rem_addr, &sock);
+    else
+        status = pj_sock_socket(rem_addr->addr.sa_family,
+                                pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
+                                0, &sock);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -1089,16 +1106,14 @@ static pj_status_t lis_create_transport(pjsip_tpfactory *factory,
         }
     }
 
-    /* Bind to listener's address and any port */
-    pj_bzero(&local_addr, sizeof(local_addr));
-    pj_sockaddr_cp(&local_addr, &listener->bound_addr);
-    pj_sockaddr_set_port(&local_addr, 0);
-
-    status = pj_sock_bind(sock, &local_addr,
-                          pj_sockaddr_get_len(&local_addr));
-    if (status != PJ_SUCCESS) {
-        pj_sock_close(sock);
-        return status;
+    /* Bind (a socket from sock_create is bound already) */
+    if (!listener->sock_create) {
+        status = pj_sock_bind(sock, &local_addr,
+                              pj_sockaddr_get_len(&local_addr));
+        if (status != PJ_SUCCESS) {
+            pj_sock_close(sock);
+            return status;
+        }
     }
 
     /* Get the local port */
@@ -1822,7 +1837,15 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
     af = pjsip_transport_type_get_af(listener->factory.type);
 
     /* Create socket */
-    status = pj_sock_socket(af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(), 0, &sock);
+    if (listener->sock_create) {
+        status = (*listener->sock_create)(listener->sock_create_user_data,
+                                          af, listener_addr, NULL, &sock);
+        if (status != PJ_SUCCESS)
+            sock = PJ_INVALID_SOCKET;
+    } else {
+        status = pj_sock_socket(af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
+                                0, &sock);
+    }
     if (status != PJ_SUCCESS)
         goto on_error;
 
@@ -1833,7 +1856,7 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
                                 "SIP TCP listener socket");
 
     /* Apply SO_REUSEADDR */
-    if (listener->reuse_addr) {
+    if (listener->reuse_addr && !listener->sock_create) {
         int enabled = 1;
         status = pj_sock_setsockopt(sock, pj_SOL_SOCKET(), pj_SO_REUSEADDR(),
                                     &enabled, sizeof(enabled));
@@ -1852,9 +1875,11 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
         }
     }
 
-    status = pj_sock_bind(sock, listener_addr, addr_len);
-    if (status != PJ_SUCCESS)
-        goto on_error;
+    if (!listener->sock_create) {
+        status = pj_sock_bind(sock, listener_addr, addr_len);
+        if (status != PJ_SUCCESS)
+            goto on_error;
+    }
 
     /* Retrieve the bound address */
     status = pj_sock_getsockname(sock, &listener->factory.local_addr, 
