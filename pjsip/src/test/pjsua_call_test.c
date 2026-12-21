@@ -10476,8 +10476,20 @@ static int th_make_replacing_call_thread(void *arg)
 {
     PJ_UNUSED_ARG(arg);
     g_th.cb_call_status = th_make_replacing_call(PJ_TRUE);
-    g_th.cb_call_done = PJ_TRUE;
     return 0;
+}
+
+/* The replacing call couldn't be made */
+static pj_bool_t th_replacing_call_failed(void)
+{
+    pj_status_t status = g_th.cb_call_status;
+
+    return status != PJ_EPENDING && status != PJ_SUCCESS;
+}
+
+static pj_bool_t th_replacing_call_waiting_or_failed(void)
+{
+    return th_replacing_call_failed() || th_replacing_call_waiting();
 }
 
 /* As th_test_replaces_during_ice_init(), with the media of the replacing
@@ -10518,8 +10530,7 @@ static int th_test_replaces_during_stun_wait(int err_base)
     /* Over TCP: the worker handles it on the TCP transport, so it can still
      * receive the replaced call's BYE on the UDP transport while it waits
      */
-    g_th.cb_call_status = PJ_EUNKNOWN;
-    g_th.cb_call_done = PJ_FALSE;
+    g_th.cb_call_status = PJ_EPENDING;
     pool = pj_pool_create(&caching_pool.factory, "threp", 1000, 1000, NULL);
     if (!pool ||
         pj_thread_create(pool, "threp", &th_make_replacing_call_thread, NULL,
@@ -10528,8 +10539,10 @@ static int th_test_replaces_during_stun_wait(int err_base)
         rc = err_base - 11;
         goto on_return;
     }
-    if (!th_wait(&th_replacing_call_waiting, TEST_TIMEOUT_MSEC)) {
-        if (g_th.cb_call_done && g_th.cb_call_status != PJ_SUCCESS) {
+    if (!th_wait(&th_replacing_call_waiting_or_failed, TEST_TIMEOUT_MSEC) ||
+        th_replacing_call_failed())
+    {
+        if (th_replacing_call_failed()) {
             rc = err_base - 11;
         } else {
             PJ_LOG(1, (THIS_FILE, "    the replacing call didn't wait for "
