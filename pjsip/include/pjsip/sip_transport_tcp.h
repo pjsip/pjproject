@@ -135,6 +135,12 @@ typedef struct pjsip_tcp_transport_cfg
      * getsockname(). On failure *sock is ignored, and the listener is not
      * started, or the connection fails, with the status returned.
      *
+     * On success pjsip owns the socket and closes it, also when a later
+     * step such as getsockname() or listen() fails. QoS and sockopt_params
+     * are applied after the callback returns, i.e. after bind(): options
+     * that must be set before bind() (e.g. SO_REUSEADDR for a fixed local
+     * port shared by several connections) have to be set by the callback.
+     *
      * For outgoing connections the callback is called with the transport
      * manager's lock held: it must not block for long, and must not call
      * transport functions.

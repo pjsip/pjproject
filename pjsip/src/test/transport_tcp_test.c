@@ -485,6 +485,9 @@ static unsigned sc_listener_calls, sc_conn_calls;
 static pj_uint16_t sc_conn_port;
 static void *sc_user_data;
 static pj_bool_t sc_local_ok;
+static pj_sockaddr sc_local;            /* local_addr expected */
+static pj_status_t sc_fail;             /* status to fail with */
+static pj_sock_t sc_fail_sock;          /* left in *sock on failure */
 
 static pj_status_t sc_bound(int af, pj_sock_t *sock, pj_uint16_t *port)
 {
@@ -514,13 +517,15 @@ static pj_status_t sc_create(void *user_data, int af,
                              const pj_sockaddr *local_addr,
                              const pj_sockaddr *rem_addr, pj_sock_t *sock)
 {
-    pj_str_t localhost = pj_str("127.0.0.1");
-    pj_sockaddr lo;
-
     sc_user_data = user_data;
-    pj_sockaddr_init(af, &lo, &localhost, 0);
-    if (!local_addr || pj_sockaddr_cmp(local_addr, &lo) != 0)
+    if (!local_addr || pj_sockaddr_cmp(local_addr, &sc_local) != 0)
         sc_local_ok = PJ_FALSE;
+    if (sc_fail != PJ_SUCCESS) {
+        /* *sock must be ignored on failure: leave a live socket there */
+        if (sc_bound(af, sock, NULL) == PJ_SUCCESS)
+            sc_fail_sock = *sock;
+        return sc_fail;
+    }
     if (!rem_addr) {
         ++sc_listener_calls;
         return sc_bound(af, sock, NULL);
@@ -550,6 +555,9 @@ static int sock_create_test(void)
     sc_conn_port = 0;
     sc_user_data = NULL;
     sc_local_ok = PJ_TRUE;
+    pj_sockaddr_init(pj_AF_INET(), &sc_local, &localhost, 0);
+    sc_fail = PJ_SUCCESS;
+    sc_fail_sock = PJ_INVALID_SOCKET;
 
     pjsip_tcp_transport_cfg_default(&cfg, pj_AF_INET());
     pj_sockaddr_init(pj_AF_INET(), &cfg.bind_addr, &localhost, 0);
@@ -635,9 +643,54 @@ static int sock_create_test(void)
                              "sock_create bound %d",
                   pj_sockaddr_get_port(&peer_addr), sc_conn_port));
         ret = -147;
+        goto on_return;
+    }
+
+    /* A restart gives sock_create the new bind address */
+    pj_sockaddr_init(pj_AF_INET(), &sc_local, NULL, 0);
+    status = pjsip_tcp_transport_restart(tpfactory, NULL, NULL);
+    if (status != PJ_SUCCESS || sc_listener_calls != 2 || !sc_local_ok) {
+        app_perror("   Error: restart with sock_create", status);
+        ret = -149;
+        goto on_return;
+    }
+
+    /* A failing sock_create fails the listener and a new connection with
+     * its status, and pjsip leaves *sock alone.
+     */
+    sc_fail = PJ_ENOTSUP;
+    status = pjsip_tcp_transport_restart(tpfactory, NULL, NULL);
+    addr_len = sizeof(peer_addr);
+    if (status != PJ_ENOTSUP || sc_fail_sock == PJ_INVALID_SOCKET ||
+        pj_sock_getsockname(sc_fail_sock, &peer_addr, &addr_len) !=
+            PJ_SUCCESS)
+    {
+        app_perror("   Error: failing sock_create on restart", status);
+        ret = -150;
+        goto on_return;
+    }
+    pj_sock_close(sc_fail_sock);
+    sc_fail_sock = PJ_INVALID_SOCKET;
+
+    pjsip_transport_shutdown(tp);
+    pjsip_transport_dec_ref(tp);
+    tp = NULL;
+    status = pjsip_endpt_acquire_transport2(endpt, PJSIP_TRANSPORT_TCP,
+                                            &rem_addr,
+                                            pj_sockaddr_get_len(&rem_addr),
+                                            &tp_sel, NULL, &tp);
+    addr_len = sizeof(peer_addr);
+    if (status != PJ_ENOTSUP || sc_fail_sock == PJ_INVALID_SOCKET ||
+        pj_sock_getsockname(sc_fail_sock, &peer_addr, &addr_len) !=
+            PJ_SUCCESS)
+    {
+        app_perror("   Error: failing sock_create on connect", status);
+        ret = -151;
     }
 
 on_return:
+    if (sc_fail_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sc_fail_sock);
     if (tp) {
         pjsip_transport_shutdown(tp);
         pjsip_transport_dec_ref(tp);
