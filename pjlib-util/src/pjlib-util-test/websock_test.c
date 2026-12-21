@@ -385,7 +385,11 @@ static pj_status_t start_echo_server(void)
 
     /* Get assigned port */
     addr_len = sizeof(addr);
-    pj_sock_getsockname(g_server.sock, &addr, &addr_len);
+    status = pj_sock_getsockname(g_server.sock, &addr, &addr_len);
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(g_server.sock);
+        return status;
+    }
     g_server.port = pj_sockaddr_in_get_port(&addr);
 
     status = pj_sock_listen(g_server.sock, 1);
@@ -564,10 +568,13 @@ static void on_close(pj_websock *ws, pj_uint16_t status_code,
 
     if (st->reconnect_url) {
         const pj_str_t *url = st->reconnect_url;
+        pj_status_t status;
 
         st->reconnect_url = NULL;
         st->connected = PJ_FALSE;
-        pj_websock_connect(ws, url, NULL);
+        status = pj_websock_connect(ws, url, NULL);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING)
+            PJ_PERROR(1, (THIS_FILE, status, "Reconnect in on_close failed"));
     }
 }
 

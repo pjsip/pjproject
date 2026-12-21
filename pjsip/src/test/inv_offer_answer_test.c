@@ -493,8 +493,12 @@ static pj_bool_t late_auth_on_rx_msg(pjsip_rx_data *rdata)
     if (pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL))
         late_auth.auth_cnt++;
 
-    if (late_auth.hold && !late_auth.rdata)
-        pjsip_rx_data_clone(rdata, 0, &late_auth.rdata);
+    if (late_auth.hold && !late_auth.rdata &&
+        pjsip_rx_data_clone(rdata, 0, &late_auth.rdata) != PJ_SUCCESS)
+    {
+        PJ_LOG(1,(THIS_FILE, "    unable to clone the request"));
+        late_auth.rdata = NULL;
+    }
 
     return PJ_TRUE;
 }
@@ -1002,6 +1006,13 @@ static int perform_test(inv_test_param_t *param)
     }
 
     flush_events(100);
+
+    if (param->test_null_offer_reinvite ||
+        param->test_non_sdp_body_reinvite ||
+        param->test_reinvite_after_disconnect)
+    {
+        PJ_TEST_NOT_NULL(inv_test.uas, "callee session", return -56);
+    }
 
     if (param->test_null_offer_reinvite ||
         param->test_non_sdp_body_reinvite)

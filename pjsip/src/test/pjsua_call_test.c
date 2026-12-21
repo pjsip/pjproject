@@ -2061,7 +2061,8 @@ on_return:
      * including when testing a broken build that closed the clock early.
      */
     pjsua_var.media_cfg.snd_auto_close_time = -1;
-    pjsua_set_null_snd_dev();
+    if (pjsua_set_null_snd_dev() != PJ_SUCCESS)
+        PJ_LOG(2, (THIS_FILE, "    no null sound device for the cleanup"));
     if (slot != PJSUA_INVALID_ID)
         pjsua_conf_remove_port(slot);
     pump_events(MEDIA_SETTLE_MSEC);
@@ -8118,10 +8119,15 @@ static pj_bool_t stun_wait_reoffer_done(pjsua_call_id call_id)
 
 static void stun_wait_reoffer_bye_cb(void *user_data)
 {
+    pj_bool_t med_wait;
+
     PJ_UNUSED_ARG(user_data);
 
     /* The callee handles the re-offer and waits for STUN meanwhile */
-    if (!pjsua_var.calls[g_stun_wait.callee].med_wait) {
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    med_wait = pjsua_var.calls[g_stun_wait.callee].med_wait;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    if (!med_wait) {
         pjsua_schedule_timer2(&stun_wait_reoffer_bye_cb, NULL,
                               TEST_POLL_MSEC);
         return;
@@ -8367,12 +8373,17 @@ static void incoming_wait_cb(void *user_data)
 
     for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
         pjsua_call *call = &pjsua_var.calls[i];
+        unsigned med_init_cnt;
+        pj_bool_t med_wait;
 
-        if (call->med_init_cnt == 0)
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        med_init_cnt = call->med_init_cnt;
+        med_wait = call->med_wait;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+        if (med_init_cnt == 0)
             continue;
-        if (g_incoming_wait.phase == 0 && call->inv == NULL &&
-            call->med_wait)
-        {
+        if (g_incoming_wait.phase == 0 && call->inv == NULL && med_wait) {
             pjsua_cancel_stun_resolution(NULL, PJ_TRUE);
             g_incoming_wait.phase = 1;
             break;
@@ -9606,7 +9617,8 @@ static int th_establish_call(int err_base)
 static void th_end_calls(void)
 {
     pjsua_call_hangup_all();
-    th_wait(&th_no_calls, TEST_TIMEOUT_MSEC);
+    if (!th_wait(&th_no_calls, TEST_TIMEOUT_MSEC))
+        PJ_LOG(2, (THIS_FILE, "    calls still active after hangup"));
 }
 
 /* The re-INVITE as the IP change sends it, through the API that takes the
@@ -9811,7 +9823,8 @@ static int th_test_hangup_during_wait(enum th_wait_point point, int err_base)
     }
 
 on_return:
-    th_wait(&th_reinvite_done, TEST_TIMEOUT_MSEC);
+    if (!th_wait(&th_reinvite_done, TEST_TIMEOUT_MSEC))
+        PJ_LOG(2, (THIS_FILE, "    re-INVITE not done at cleanup"));
     if (thread) {
         pj_thread_join(thread);
         pj_thread_destroy(thread);
@@ -10844,7 +10857,9 @@ static void th_lock_probe_cb(void *user_data)
         return;
 
     PJSUA_LOCK();
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
     locked_in_op = (pjsua_var.med_init_cnt > 0);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
     PJSUA_UNLOCK();
     if (!locked_in_op) {
         if (pjsua_schedule_timer2(&th_lock_probe_cb, NULL, 10) != PJ_SUCCESS)
@@ -11106,7 +11121,8 @@ static int th_test_make_call_in_callback(pj_bool_t from_hangup, int err_base)
 on_return:
     if (scheduled && !g_th.cb_call_done) {
         g_th.stun_answers = 100;
-        th_wait(&th_cb_call_done, 3 * TEST_TIMEOUT_MSEC);
+        if (!th_wait(&th_cb_call_done, 3 * TEST_TIMEOUT_MSEC))
+            PJ_LOG(2, (THIS_FILE, "    make call callback not done"));
     }
     g_th.redial_armed = PJ_FALSE;
     if (thread) {
