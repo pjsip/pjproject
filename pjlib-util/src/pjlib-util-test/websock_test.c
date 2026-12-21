@@ -683,6 +683,7 @@ static int test_ssl_param_copied(void)
     pj_str_t url;
     char url_buf[64];
     pj_status_t status;
+    unsigned i;
     int rc = 0;
 
     PJ_LOG(3, (THIS_FILE, "  test_ssl_param_copied"));
@@ -745,7 +746,8 @@ static int test_ssl_param_copied(void)
     PJ_TEST_SUCCESS(status, NULL, { rc = -790; goto on_return; });
 
     /* Generous margin over the 200ms timeout for a slow CI runner */
-    poll_events(&st, 5000);
+    for (i = 0; i < 50 && st.connect_err_cnt == 0; ++i)
+        poll_events(&st, 100);
 
     PJ_TEST_TRUE(st.connect_err_cnt > 0,
                  "SSL negotiation timeout did not fire, the WebSocket "
