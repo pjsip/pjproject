@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -121,6 +121,56 @@ typedef struct pjsip_tcp_transport_cfg
      * Default: PJSIP_TCP_INITIAL_TIMEOUT
      */
     unsigned            initial_timeout;
+
+    /**
+     * Optional callback to create the transport's sockets, used instead of
+     * pj_sock_socket() for the listener and for every outgoing connection.
+     * It lets the application supply sockets that pjsip cannot create
+     * itself, e.g. ones bound to a fixed local port for each connection,
+     * or created in another network namespace.
+     *
+     * The socket returned must be a stream socket of the given address
+     * family and already bound: pjsip does not bind it nor set
+     * SO_REUSEADDR on it, and reads its local address back with
+     * getsockname(). On failure *sock is ignored, and the listener is not
+     * started, or the connection fails, with the status returned.
+     *
+     * On success pjsip owns the socket and closes it, also when a later
+     * step such as getsockname() or listen() fails. QoS and sockopt_params
+     * are applied after the callback returns, i.e. after bind(): options
+     * that must be set before bind() (e.g. SO_REUSEADDR for a fixed local
+     * port shared by several connections) have to be set by the callback.
+     *
+     * For outgoing connections the callback is called with the transport
+     * manager's lock held: it must not block for long, and must not call
+     * transport functions.
+     *
+     * @param user_data     The value of sock_create_user_data.
+     * @param af            Address family, pj_AF_INET() or pj_AF_INET6().
+     * @param local_addr    The address pjsip would bind the socket to: the
+     *                      listener's bind address (also after
+     *                      pjsip_tcp_transport_restart() with a new one),
+     *                      or for an outgoing connection the listener's
+     *                      address with port 0.
+     * @param rem_addr      The remote address for an outgoing connection,
+     *                      NULL for the listener.
+     * @param sock          The socket created.
+     *
+     * @return              PJ_SUCCESS, or the error.
+     *
+     * Default: NULL (pjsip creates and binds the sockets itself).
+     */
+    pj_status_t       (*sock_create)(void *user_data, int af,
+                                     const pj_sockaddr *local_addr,
+                                     const pj_sockaddr *rem_addr,
+                                     pj_sock_t *sock);
+
+    /**
+     * User data passed to sock_create.
+     *
+     * Default: NULL
+     */
+    void               *sock_create_user_data;
 
 } pjsip_tcp_transport_cfg;
 
