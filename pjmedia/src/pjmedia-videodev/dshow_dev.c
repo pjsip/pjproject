@@ -503,8 +503,14 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                     hr = IMoniker_GetDisplayName(moniker, NULL, NULL,
                                                  &wszDisplayName);
                     if (hr == S_OK && wszDisplayName) {
+                        /* Bound the copy to the fixed buffer (ddi is already
+                         * zeroed, so the result stays NUL-terminated).
+                         */
+                        size_t name_len = wcslen(wszDisplayName);
+                        if (name_len >= PJ_ARRAY_SIZE(ddi->display_name))
+                            name_len = PJ_ARRAY_SIZE(ddi->display_name) - 1;
                         pj_memcpy(ddi->display_name, wszDisplayName,
-                                  (wcslen(wszDisplayName)+1) * sizeof(WCHAR));
+                                  name_len * sizeof(WCHAR));
                         CoTaskMemFree(wszDisplayName);
                     }
 
