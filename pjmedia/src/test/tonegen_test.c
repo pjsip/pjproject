@@ -73,8 +73,11 @@ int tonegen_test(void)
     PJ_TEST_SUCCESS(status, "get short", {rc = -61; goto cleanup;});
     PJ_TEST_EQ(frames[0].type, PJMEDIA_FRAME_TYPE_AUDIO, "short frame",
                {rc = -62; goto cleanup;});
-    PJ_TEST_TRUE(mono[79] >= -1 && mono[79] <= 1, "fade out",
+#if PJMEDIA_TONEGEN_FADE_OUT_TIME > 0
+    /* Rounding leaves a gain below 80/65536 on the last of 80 samples. */
+    PJ_TEST_TRUE(mono[79] >= -40 && mono[79] <= 40, "fade out",
                  {rc = -63; goto cleanup;});
+#endif
 
 cleanup:
     for (i = 0; i < 2; ++i) {
