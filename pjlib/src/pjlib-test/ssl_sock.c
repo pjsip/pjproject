@@ -4151,7 +4151,7 @@ static int close_in_handshake_test(void)
 {
     /* The first rounds measure the time that a handshake takes */
     enum { MEASURE = 5, ROUNDS = 105, MAX_HANDLES = 64 };
-    pj_pool_t *pool;
+    pj_pool_t *pool, *serv_pool;
     close_test_side side[2];
     pj_ssl_sock_t *serv = NULL;
     pj_ssl_sock_param param;
@@ -4166,6 +4166,10 @@ static int close_in_handshake_test(void)
     pj_bzero(side, sizeof(side));
     pool = pj_pool_create(mem, "sslclose", 4000, 4000, NULL);
     PJ_TEST_NOT_NULL(pool, NULL, return -800);
+    /* For the server callbacks, which run in another thread */
+    serv_pool = pj_pool_create(mem, "sslclosesrv", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(serv_pool, NULL,
+                     { pj_pool_release(pool); return -801; });
 
     for (i = 0; i < 2; ++i) {
         PJ_TEST_SUCCESS(pj_ioqueue_create(pool, MAX_HANDLES,
@@ -4182,8 +4186,8 @@ static int close_in_handshake_test(void)
     param.cb.on_data_read = &close_test_on_read;
     param.ioqueue = side[0].ioqueue;
     param.timer_heap = side[0].timer;
-    param.user_data = pool;
-    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+    param.user_data = serv_pool;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(serv_pool, &param, &serv), NULL,
                     { rc = -820; goto on_return; });
 
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
@@ -4205,7 +4209,7 @@ static int close_in_handshake_test(void)
     }
 #endif
 
-    status = pj_ssl_sock_start_accept(serv, pool, &addr,
+    status = pj_ssl_sock_start_accept(serv, serv_pool, &addr,
                                       pj_sockaddr_get_len(&addr));
     PJ_TEST_SUCCESS(status, NULL, { rc = -840; goto on_return; });
     pj_ssl_sock_get_info(serv, &info);
@@ -4290,6 +4294,7 @@ on_return:
         if (side[i].timer)
             pj_timer_heap_destroy(side[i].timer);
     }
+    pj_pool_release(serv_pool);
     pj_pool_release(pool);
     return rc;
 }
