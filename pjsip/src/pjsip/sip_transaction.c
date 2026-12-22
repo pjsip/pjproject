@@ -1095,13 +1095,19 @@ static pj_bool_t mod_tsx_layer_on_rx_request(pjsip_rx_data *rdata)
         pjsip_endpoint* endpt = mod_tsx_layer.endpt;
         pj_mutex_unlock( mod_tsx_layer.mutex);
         if (endpt) {
-            pj_str_t hdr_name = pj_str("Warning");
             pjsip_hdr hdr;
-            pjsip_generic_string_hdr warn_hdr;
+            pjsip_warning_hdr *warn_hdr;
 
-            pjsip_generic_string_hdr_init2(&warn_hdr, &hdr_name, &warn_text);
+            /* RFC 3261 20.43: a Warning header needs a warn-code and
+             * warn-agent, so use pjsip_warning_hdr instead of a free-form
+             * generic string header.
+             */
+            warn_hdr = pjsip_warning_hdr_create(rdata->tp_info.pool, 399,
+                                                pjsip_endpt_name(endpt),
+                                                &warn_text);
             pj_list_init(&hdr);
-            pj_list_push_back(&hdr, &warn_hdr);
+            if (warn_hdr)
+                pj_list_push_back(&hdr, warn_hdr);
             pjsip_endpt_respond_stateless(endpt, rdata, PJSIP_SC_BAD_REQUEST,
                                           NULL, &hdr, NULL);
         }
