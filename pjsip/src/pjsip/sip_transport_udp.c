@@ -382,14 +382,18 @@ static pj_status_t udp_send_msg( pjsip_transport *transport,
                                  pjsip_transport_callback callback)
 {
     struct udp_transport *tp = (struct udp_transport*)transport;
+    pj_ioqueue_key_t *key;
     pj_ssize_t size;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(transport && tdata, PJ_EINVAL);
     PJ_ASSERT_RETURN(tdata->op_key.tdata == NULL, PJSIP_EPENDINGTX);
     
-    /* Return error if transport is paused */
-    if (tp->is_paused)
+    /* Return error if transport is paused. The key is read only once, as
+     * a restart in another thread may set it to NULL at any time.
+     */
+    key = tp->key;
+    if (tp->is_paused || !key)
         return PJSIP_ETPNOTAVAIL;
 
     /* Init op key. */
@@ -399,7 +403,7 @@ static pj_status_t udp_send_msg( pjsip_transport *transport,
 
     /* Send to ioqueue! */
     size = tdata->buf.cur - tdata->buf.start;
-    status = pj_ioqueue_sendto(tp->key, (pj_ioqueue_op_key_t*)&tdata->op_key,
+    status = pj_ioqueue_sendto(key, (pj_ioqueue_op_key_t*)&tdata->op_key,
                                tdata->buf.start, &size, 0,
                                rem_addr, addr_len);
 
