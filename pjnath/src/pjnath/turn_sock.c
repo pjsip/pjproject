@@ -949,17 +949,20 @@ static unsigned has_packet(pj_turn_sock *turn_sock, const void *buf, pj_size_t b
         pj_size_t msg_len = GETVAL16H((const pj_uint8_t*)buf, 2);
         return (unsigned)((msg_len+20 <= bufsize) ? msg_len+20 : 0);
     } else {
-        /* This must be ChannelData. */
+        /* This must be ChannelData. Over a stream transport it is padded to
+         * a multiple of four bytes and the padding is not counted in the
+         * length field, so the whole padded message has to be here before
+         * it can be processed (RFC 5766 section 11.5).
+         */
         pj_turn_channel_data cd;
+        pj_size_t total_len;
 
         /* Decode ChannelData packet */
         pj_memcpy(&cd, buf, sizeof(pj_turn_channel_data));
         cd.length = pj_ntohs(cd.length);
 
-        if (bufsize >= cd.length+sizeof(cd)) 
-            return (cd.length+sizeof(cd)+3) & (~3);
-        else
-            return 0;
+        total_len = (cd.length + sizeof(cd) + 3) & (~3);
+        return (unsigned)((bufsize >= total_len) ? total_len : 0);
     }
 }
 
@@ -984,6 +987,12 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
 
         //PJ_LOG(5,(turn_sock->pool->obj_name, 
         //        "Incoming data, %lu bytes total buffer", size));
+
+        /* Ask for the whole buffer back by default. A stream read need not
+         * hold a complete packet, and the leftover is discarded rather than
+         * kept for the next read unless we say how much of it to keep.
+         */
+        *remainder = size;
 
         /* The session must be re-validated on every iteration, as processing
          * a packet can destroy it on this same thread: an error or

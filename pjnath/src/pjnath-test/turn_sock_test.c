@@ -842,6 +842,241 @@ static int dealloc_multi_pkt_test(pj_stun_config *stun_cfg,
 
 /////////////////////////////////////////////////////////////////////
 
+static pj_status_t chdata_on_send_pkt(pj_turn_session *sess,
+                                      const pj_uint8_t *pkt,
+                                      unsigned pkt_len,
+                                      const pj_sockaddr_t *dst_addr,
+                                      unsigned addr_len)
+{
+    PJ_UNUSED_ARG(sess);
+    PJ_UNUSED_ARG(pkt);
+    PJ_UNUSED_ARG(pkt_len);
+    PJ_UNUSED_ARG(dst_addr);
+    PJ_UNUSED_ARG(addr_len);
+    return PJ_SUCCESS;
+}
+
+/* A ChannelData message is padded to a multiple of four bytes and the padding
+ * is not counted in its length field, so a stream read that stops inside the
+ * padding does not hold a complete message yet. Verify that the session then
+ * asks for the rest instead of reporting more bytes consumed than it was
+ * given, which would drop the padding and leave the parser out of step with
+ * the sender for the rest of the connection.
+ */
+static int chdata_padding_test(pj_stun_config *stun_cfg,
+                               pj_turn_tp_type tp_type)
+{
+    pj_turn_session_cb cb;
+    pj_turn_session *sess = NULL;
+    pj_turn_session_on_rx_pkt_param prm;
+    pj_uint8_t pkt[12];
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3,("", "  ChannelData padding test (%s)",
+              (tp_type==PJ_TURN_TP_UDP)?"UDP":
+                (tp_type==PJ_TURN_TP_TCP)?"TCP":"TLS"));
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_send_pkt = &chdata_on_send_pkt;
+
+    status = pj_turn_session_create(stun_cfg, "chdata", pj_AF_INET(),
+                                    tp_type, NULL, &cb, 0, NULL, &sess);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to create TURN session", status);
+        return -400;
+    }
+
+    /* Channel 0x4000 with a five byte payload, so the padded message is
+     * twelve bytes long. Feed the first nine of them, i.e. everything but
+     * the three padding bytes.
+     */
+    pj_bzero(pkt, sizeof(pkt));
+    pkt[0] = 0x40;
+    pkt[1] = 0x00;
+    pkt[2] = 0x00;
+    pkt[3] = 0x05;
+
+    pj_bzero(&prm, sizeof(prm));
+    prm.pkt = pkt;
+    prm.pkt_len = 9;
+    prm.parsed_len = prm.pkt_len;
+    pj_turn_session_on_rx_pkt2(sess, &prm);
+
+    if (tp_type == PJ_TURN_TP_UDP) {
+        /* The padding is optional over a datagram, so the message is whole
+         * and no more than the datagram itself may be consumed.
+         */
+        if (prm.parsed_len != 9) {
+            PJ_LOG(3,("", "    error: %u of 9 bytes reported as parsed",
+                      (unsigned)prm.parsed_len));
+            rc = -410;
+            goto on_return;
+        }
+    } else if (prm.parsed_len != 0) {
+        PJ_LOG(3,("", "    error: incomplete ChannelData reported as %u of "
+                      "9 bytes parsed", (unsigned)prm.parsed_len));
+        rc = -420;
+        goto on_return;
+    }
+
+    /* With the padding there too the whole message is consumed at once. */
+    prm.pkt_len = sizeof(pkt);
+    prm.parsed_len = prm.pkt_len;
+    pj_turn_session_on_rx_pkt2(sess, &prm);
+
+    if (prm.parsed_len != sizeof(pkt)) {
+        PJ_LOG(3,("", "    error: %u of %u bytes reported as parsed",
+                  (unsigned)prm.parsed_len, (unsigned)sizeof(pkt)));
+        rc = -430;
+    }
+
+on_return:
+    pj_turn_session_destroy(sess, PJ_SUCCESS);
+    poll_events(stun_cfg, 100, PJ_FALSE);
+    return rc;
+}
+
+
+/////////////////////////////////////////////////////////////////////
+
+/* A ChannelData that arrives split inside its four byte padding is not a
+ * complete message yet, so a stream client has to hold on to it and wait for
+ * the rest. The server sends the first nine of the twelve bytes, and then the
+ * padding followed by another complete ChannelData, each piece after a
+ * ChannelData of our own so that it lands in a read of its own. Both messages
+ * must reach the application.
+ */
+static int chdata_split_pad_test(pj_stun_config *stun_cfg,
+                                 pj_bool_t use_ipv6,
+                                 pj_turn_tp_type tp_type)
+{
+    struct test_session_cfg test_cfg =
+    {
+        {   /* Client cfg */
+            PJ_FALSE,       /* DNS SRV */
+            0xFFFF          /* Destroy on state */
+        },
+        {   /* Server cfg */
+            0xFFFFFFFF,     /* flags */
+            PJ_TRUE,        /* respond to allocate  */
+            PJ_TRUE         /* respond to refresh   */
+        }
+    };
+    enum { TIMEOUT = 60 };
+    pjlib_state pjlib_state;
+    pj_turn_session_info info;
+    struct test_session *sess;
+    struct test_result result;
+    pj_sockaddr peer_addr;
+    pj_time_val tstart;
+    int rc;
+
+    PJ_LOG(3,("", "  ChannelData split padding test (%s) (%s)",
+              use_ipv6?"IPv6":"IPv4",
+              (tp_type==PJ_TURN_TP_TCP)?"TCP":"TLS"));
+
+    set_server_flag(&test_cfg, use_ipv6, tp_type);
+    capture_pjlib_state(stun_cfg, &pjlib_state);
+
+    rc = create_test_session(stun_cfg, &test_cfg, &sess);
+    if (rc != 0)
+        return rc;
+
+    /* Wait until state is READY */
+    pj_bzero(&info, sizeof(info));
+    pj_gettimeofday(&tstart);
+    while (sess->turn_sock) {
+        pj_time_val now;
+
+        poll_events(stun_cfg, 10, PJ_FALSE);
+        if (sess->turn_sock == NULL)
+            break;
+
+        if (pj_turn_sock_get_info(sess->turn_sock, &info) != PJ_SUCCESS)
+            break;
+
+        if (info.state >= PJ_TURN_STATE_READY)
+            break;
+
+        pj_gettimeofday(&now);
+        if (now.sec - tstart.sec > TIMEOUT)
+            break;
+    }
+
+    if (info.state != PJ_TURN_STATE_READY) {
+        PJ_LOG(3,("", "    error: state is not READY"));
+        destroy_session(sess);
+        return -500;
+    }
+
+    pj_sockaddr_init(GET_AF(use_ipv6), &peer_addr, NULL, 1234);
+    if (use_ipv6)
+        peer_addr.ipv6.sin6_addr.s6_addr[15] = 1;
+    else
+        peer_addr.ipv4.sin_addr.s_addr = pj_htonl(0x7f000001);
+
+    /* Install the permission up front, so that the data sent below goes out
+     * as a lone ChannelData with no CreatePermission exchange in between.
+     */
+    rc = pj_turn_sock_set_perm(sess->turn_sock, 1, &peer_addr, 0);
+    if (rc != PJ_SUCCESS) {
+        PJ_LOG(3,("", "    error: unable to set permission"));
+        destroy_session(sess);
+        return -505;
+    }
+    poll_events(stun_cfg, 1000, PJ_FALSE);
+
+    rc = pj_turn_sock_bind_channel(sess->turn_sock, &peer_addr,
+                                   pj_sockaddr_get_len(&peer_addr));
+    if (rc != PJ_SUCCESS) {
+        PJ_LOG(3,("", "    error: unable to bind channel"));
+        destroy_session(sess);
+        return -510;
+    }
+    poll_events(stun_cfg, 1000, PJ_FALSE);
+
+    /* Each ChannelData we relay is the server's cue to send the next piece
+     * of the split one back.
+     */
+    sess->test_srv->turn_split_pad_on_data = PJ_TRUE;
+
+    pj_turn_sock_sendto(sess->turn_sock, (const pj_uint8_t*)"ping", 4,
+                        &peer_addr, pj_sockaddr_get_len(&peer_addr));
+    poll_events(stun_cfg, 1000, PJ_FALSE);
+
+    pj_turn_sock_sendto(sess->turn_sock, (const pj_uint8_t*)"pong", 4,
+                        &peer_addr, pj_sockaddr_get_len(&peer_addr));
+    poll_events(stun_cfg, 1000, PJ_FALSE);
+
+    /* Let the deallocation run its course before the session goes away, or
+     * the state callback lands on a released pool.
+     */
+    pj_turn_sock_destroy(sess->turn_sock);
+    poll_events(stun_cfg, 2000, PJ_FALSE);
+    sess->turn_sock = NULL;
+    pj_memcpy(&result, &sess->result, sizeof(result));
+    destroy_session(sess);
+
+    if (result.rx_data_cnt != 2) {
+        PJ_LOG(3,("", "    error: %u of 2 ChannelData packets received",
+                  result.rx_data_cnt));
+        return -520;
+    }
+
+    poll_events(stun_cfg, 500, PJ_FALSE);
+    rc = check_pjlib_state(stun_cfg, &pjlib_state);
+    if (rc != 0) {
+        PJ_LOG(3,("", "    error: memory/timer-heap leak detected"));
+        return rc;
+    }
+
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////
+
 /* Verify that destroying the socket from on_rx_data() stops any further data
  * from being reported to the application. Destroying an allocated session is
  * graceful, so turn_sock->sess stays set and packets keep being parsed until
@@ -1255,6 +1490,10 @@ int turn_sock_test(void *p)
         return -2;
     }
 
+    rc = chdata_padding_test(&app_sess.stun_cfg, tp_type);
+    if (rc != 0)
+        goto on_return;
+
     rc = state_progression_test(&app_sess.stun_cfg, USE_IPV6, tp_type);
     if (rc != 0) 
         goto on_return;
@@ -1287,6 +1526,10 @@ int turn_sock_test(void *p)
     /* Only stream transports can deliver more than one packet in a read */
     if (tp_type != PJ_TURN_TP_UDP) {
         rc = dealloc_multi_pkt_test(&app_sess.stun_cfg, USE_IPV6, tp_type);
+        if (rc != 0)
+            goto on_return;
+
+        rc = chdata_split_pad_test(&app_sess.stun_cfg, USE_IPV6, tp_type);
         if (rc != 0)
             goto on_return;
 

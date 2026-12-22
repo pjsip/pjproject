@@ -1368,6 +1368,7 @@ PJ_DEF(pj_status_t) pj_turn_session_on_rx_pkt2(
         /* This must be ChannelData. */
         pj_turn_channel_data cd;
         struct ch_t *ch;
+        pj_size_t total_len;
 
         if (prm->pkt_len < 4) {
             prm->parsed_len = 0;
@@ -1380,8 +1381,14 @@ PJ_DEF(pj_status_t) pj_turn_session_on_rx_pkt2(
         cd.ch_number = pj_ntohs(cd.ch_number);
         cd.length = pj_ntohs(cd.length);
 
-        /* Check that size is sane */
-        if (prm->pkt_len < cd.length+sizeof(cd)) {
+        /* Check that size is sane. The padding that aligns the message to a
+         * multiple of four bytes is not counted in the length field, and it
+         * is mandatory over a stream transport, so there the padded message
+         * has to be complete before any of it is consumed. Over a datagram
+         * the padding is optional (RFC 5766 section 11.5).
+         */
+        total_len = (cd.length + sizeof(cd) + 3) & (~3);
+        if (prm->pkt_len < (is_datagram? cd.length+sizeof(cd): total_len)) {
             if (is_datagram) {
                 /* Discard the datagram */
                 prm->parsed_len = prm->pkt_len;
@@ -1392,8 +1399,9 @@ PJ_DEF(pj_status_t) pj_turn_session_on_rx_pkt2(
             status = PJ_ETOOSMALL;
             goto on_return;
         } else {
-            /* Apply padding too */
-            prm->parsed_len = ((cd.length + 3) & (~3)) + sizeof(cd);
+            /* Apply padding too, but never claim more than we were given */
+            prm->parsed_len = (total_len < prm->pkt_len)? total_len:
+                              prm->pkt_len;
         }
 
         /* Lookup channel */
