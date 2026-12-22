@@ -74,6 +74,29 @@ static void configPersistenceTest()
         }
     }
 
+    /* Unsigned values above PJ_MAXINT32. The largest one is rounded up when
+     * saved, and pj_strtof() can only parse that with a 64 bit long.
+     */
+    {
+        EpConfig out, in;
+        JsonDocument wdoc, rdoc;
+        const unsigned max = sizeof(long) > 4 ? 0xFFFFFFFFU : 3000000000U;
+
+        out.medConfig.ecOptions = 3000000000U;
+        out.medConfig.ecTailLen = max;
+        wdoc.writeObject(out);
+        rdoc.loadString(wdoc.saveString());
+        rdoc.readObject(in);
+        if (in.medConfig.ecOptions != 3000000000U ||
+            in.medConfig.ecTailLen != max)
+        {
+            std::cout << "Unsigned values reloaded as "
+                      << in.medConfig.ecOptions << " and "
+                      << in.medConfig.ecTailLen << std::endl;
+            PJSUA2_RAISE_ERROR(PJ_EBUG);
+        }
+    }
+
     ep.libDestroy();
 }
 
