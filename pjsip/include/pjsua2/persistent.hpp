@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -686,7 +686,7 @@ struct container_node_op
  */
 #define NODE_READ_BOOL(node,item)       item = node.readBool(#item)
 #define NODE_READ_UNSIGNED(node,item)   item = (unsigned)node.readNumber(#item)
-#define NODE_READ_INT(node,item)        item = (int) node.readNumber(#item)
+#define NODE_READ_INT(node,item)        item = node.readInt(#item)
 #define NODE_READ_FLOAT(node,item)      item = node.readNumber(#item)
 #define NODE_READ_NUM_T(node,T,item)    item = (T)(int)node.readNumber(#item)
 #define NODE_READ_STRING(node,item)     item = node.readString(#item)
@@ -721,7 +721,7 @@ struct container_node_op
              (item)=(unsigned)(node).readNumber(#item); } while(0)
 #define NODE_READ_INT_OPT(node,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
-             (item)=(int)(node).readNumber(#item); } while(0)
+             (item)=(node).readInt(#item); } while(0)
 #define NODE_READ_FLOAT_OPT(node,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
              (item)=(node).readNumber(#item); } while(0)
