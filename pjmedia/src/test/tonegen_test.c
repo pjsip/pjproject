@@ -26,6 +26,8 @@ int tonegen_test(void)
 {
     /* A DTMF 1 followed by silence, in three 20 ms frames. */
     const pjmedia_tone_desc tone = {697, 1209, 40, 20, 12000, 0};
+    /* The whole tone is in the first half of a frame. */
+    const pjmedia_tone_desc short_tone = {770, 1209, 10, 10, 12000, 0};
     pj_int16_t mono[160], stereo[320];
     pjmedia_port *ports[2] = {NULL, NULL};
     pjmedia_frame frames[2] = {{0}, {0}};
@@ -62,6 +64,17 @@ int tonegen_test(void)
             }
         }
     }
+
+    /* The short tone must be faded out too. */
+    status = pjmedia_tonegen_play(ports[0], 1, &short_tone, 0);
+    PJ_TEST_SUCCESS(status, "play short", {rc = -60; goto cleanup;});
+    frames[0].size = sizeof(mono);
+    status = pjmedia_port_get_frame(ports[0], &frames[0]);
+    PJ_TEST_SUCCESS(status, "get short", {rc = -61; goto cleanup;});
+    PJ_TEST_EQ(frames[0].type, PJMEDIA_FRAME_TYPE_AUDIO, "short frame",
+               {rc = -62; goto cleanup;});
+    PJ_TEST_TRUE(mono[79] >= -1 && mono[79] <= 1, "fade out",
+                 {rc = -63; goto cleanup;});
 
 cleanup:
     for (i = 0; i < 2; ++i) {

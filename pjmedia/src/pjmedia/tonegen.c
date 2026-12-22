@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -431,6 +431,9 @@ PJ_DEF(pj_status_t) pjmedia_tonegen_create2(pj_pool_t *pool_,
     /* Only support mono and stereo */
     PJ_ASSERT_RETURN(channel_count==1 || channel_count==2, PJ_EINVAL);
 
+    /* The frame must hold whole sample instants */
+    PJ_ASSERT_RETURN(samples_per_frame % channel_count == 0, PJ_EINVAL);
+
     if (name == NULL || name->slen == 0)
         name = &STR_TONE_GEN;
 
@@ -721,12 +724,15 @@ static pj_status_t tonegen_get_frame(pjmedia_port *port,
             required -= cnt;
 
             if (dig->flags & PJMEDIA_TONE_ENABLE_FADE) {
-                unsigned length = cnt / channels;
+                unsigned length;
+
+                /* A short tone may start and end in the same chunk */
                 if (tonegen->dig_samples == cnt) {
-                    length = PJ_MIN(length, tonegen->fade_in_len);
+                    length = PJ_MIN(cnt / channels, tonegen->fade_in_len);
                     fade_tone(dst - cnt, length, channels, PJ_TRUE);
-                } else if (tonegen->dig_samples == on_samp) {
-                    length = PJ_MIN(length, tonegen->fade_out_len);
+                }
+                if (tonegen->dig_samples == on_samp) {
+                    length = PJ_MIN(cnt / channels, tonegen->fade_out_len);
                     fade_tone(dst - length * channels, length, channels,
                               PJ_FALSE);
                 }
