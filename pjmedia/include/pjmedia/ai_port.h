@@ -182,9 +182,8 @@ typedef struct pjmedia_ai_port_param
      * Specify the SSL/TLS parameters for wss:// connections. Set to NULL
      * to use defaults. Ignored for ws:// connections.
      *
-     * The AI port makes an internal copy of this structure, so the
-     * caller's pointer does not need to remain valid after
-     * pjmedia_ai_port_create() returns.
+     * The parameters are copied, so the caller's pointer does not need
+     * to remain valid after pjmedia_ai_port_create() returns.
      */
     pj_ssl_sock_param       *ssl_param;
 
