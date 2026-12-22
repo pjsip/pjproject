@@ -1708,6 +1708,22 @@ static int inv_no_neg_test(void)
                                                   goto on_error; });
         }
 
+        if (!t->offer_in_invite) {
+            /* The callee can't offer in an UPDATE before any offer/answer */
+            pjsip_inv_session *uas = inv_test.uas;
+            pjsip_tx_data *upd = NULL;
+            pj_status_t status;
+
+            pjsip_dlg_inc_lock(uas->dlg);
+            status = pjsip_inv_update(uas, NULL,
+                                      create_sdp(uas->dlg->pool,
+                                                 oa_sdp[0].offer), &upd);
+            pjsip_dlg_dec_lock(uas->dlg);
+            PJ_TEST_EQ(status, PJ_EINVALIDOP, "UPDATE without negotiator",
+                       { if (upd) pjsip_tx_data_dec_ref(upd);
+                         rc = -625; goto on_error; });
+        }
+
         /* UPDATE or PRACK in the early dialog */
         PJ_TEST_SUCCESS(pjsip_dlg_create_request(dlg,
                                                  (t->prack ?
