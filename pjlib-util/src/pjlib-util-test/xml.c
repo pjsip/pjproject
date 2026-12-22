@@ -212,7 +212,7 @@ static int xml_print_overflow_test(void)
 
     /* Every non-empty buffer shorter than the full output must give a
      * negative result (not a positive one), and must not be written past.
-     * A zero-length buffer is a documented no-op that returns 0.
+     * A zero-length buffer is not tested, it returns 0.
      */
     for (i = 1; i < full_len; ++i) {
         char *buf = (char*)malloc(i);
