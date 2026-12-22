@@ -75,21 +75,21 @@ static void configPersistenceTest()
     }
 
     /* Unsigned values above PJ_MAXINT32. The largest one is rounded up when
-     * saved, and pj_strtof() can only parse that with a 64 bit long.
+     * saved. With a 32 bit long, pj_strtof() can't parse above 0x80000000.
      */
     {
         EpConfig out, in;
         JsonDocument wdoc, rdoc;
-        const unsigned max = sizeof(long) > 4 ? 0xFFFFFFFFU : 3000000000U;
+        const bool long64 = sizeof(long) > 4;
+        const unsigned big = long64 ? 3000000000U : 0x80000000U;
+        const unsigned max = long64 ? 0xFFFFFFFFU : 0x80000000U;
 
-        out.medConfig.ecOptions = 3000000000U;
+        out.medConfig.ecOptions = big;
         out.medConfig.ecTailLen = max;
         wdoc.writeObject(out);
         rdoc.loadString(wdoc.saveString());
         rdoc.readObject(in);
-        if (in.medConfig.ecOptions != 3000000000U ||
-            in.medConfig.ecTailLen != max)
-        {
+        if (in.medConfig.ecOptions != big || in.medConfig.ecTailLen != max) {
             std::cout << "Unsigned values reloaded as "
                       << in.medConfig.ecOptions << " and "
                       << in.medConfig.ecTailLen << std::endl;
