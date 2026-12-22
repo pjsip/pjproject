@@ -580,8 +580,6 @@ on_return:
     return ret;
 }
 
-#endif  /* PJ_HAS_TCP */
-
 /* Operations on a closed active socket must fail gracefully, as it may be
  * closed by another thread while it is still used in a callback.
  */
@@ -636,6 +634,8 @@ on_return:
     pj_pool_release(pool);
     return rc;
 }
+
+#endif  /* PJ_HAS_TCP */
 
 int activesock_test(void)
 {

@@ -18,6 +18,8 @@
  */
 #include "ssl_sock_test.h"
 
+#define THIS_FILE                   "ssl_sock.c"
+
 /* Test direct certificate loading.
  * For OpenSSL backend only and TEST_LOAD_FROM_FILES must be 1.
  */
@@ -4064,6 +4066,235 @@ on_return:
 #endif  /* PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL */
 
 
+#if PJ_HAS_THREADS
+/* State of close_in_handshake_test(). Each side has its own ioqueue, polled
+ * by one thread.
+ */
+typedef struct close_test_side
+{
+    pj_ioqueue_t       *ioqueue;
+    pj_timer_heap_t    *timer;
+    pj_thread_t        *thread;
+    volatile pj_bool_t  quit;
+} close_test_side;
+
+typedef struct close_test_client
+{
+    volatile pj_bool_t  done;
+    pj_status_t         status;
+    pj_timestamp        end;
+} close_test_client;
+
+static int close_test_thread(void *arg)
+{
+    close_test_side *side = (close_test_side*)arg;
+
+    while (!side->quit) {
+        pj_time_val delay = {0, 10};
+
+        pj_ioqueue_poll(side->ioqueue, &delay);
+        pj_timer_heap_poll(side->timer, NULL);
+    }
+    return 0;
+}
+
+static pj_bool_t close_test_on_accept(pj_ssl_sock_t *ssock,
+                                      pj_ssl_sock_t *newsock,
+                                      const pj_sockaddr_t *src_addr,
+                                      int src_addr_len,
+                                      pj_status_t accept_status)
+{
+    pj_pool_t *pool = (pj_pool_t*)pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    if (accept_status != PJ_SUCCESS)
+        return PJ_FALSE;
+
+    if (pj_ssl_sock_start_read(newsock, pool, 256, 0) != PJ_SUCCESS) {
+        pj_ssl_sock_close(newsock);
+        return PJ_FALSE;
+    }
+    return PJ_TRUE;
+}
+
+static pj_bool_t close_test_on_read(pj_ssl_sock_t *ssock, void *data,
+                                    pj_size_t size, pj_status_t status,
+                                    pj_size_t *remainder)
+{
+    PJ_UNUSED_ARG(data);
+    PJ_UNUSED_ARG(size);
+
+    *remainder = 0;
+    if (status != PJ_SUCCESS) {
+        pj_ssl_sock_close(ssock);
+        return PJ_FALSE;
+    }
+    return PJ_TRUE;
+}
+
+static pj_bool_t close_test_on_connect(pj_ssl_sock_t *ssock,
+                                       pj_status_t status)
+{
+    close_test_client *cli = (close_test_client*)
+                             pj_ssl_sock_get_user_data(ssock);
+
+    pj_get_timestamp(&cli->end);
+    cli->status = status;
+    cli->done = PJ_TRUE;
+    return (status == PJ_SUCCESS);
+}
+
+/* Close a client socket while another thread completes its handshake */
+static int close_in_handshake_test(void)
+{
+    /* The first rounds measure the time that a handshake takes */
+    enum { MEASURE = 5, ROUNDS = 105, MAX_HANDLES = 64 };
+    pj_pool_t *pool;
+    close_test_side side[2];
+    pj_ssl_sock_t *serv = NULL;
+    pj_ssl_sock_param param;
+    pj_sockaddr addr, listen_addr;
+    pj_ssl_sock_info info;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_uint32_t handshake_usec = 0;
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(side, sizeof(side));
+    pool = pj_pool_create(mem, "sslclose", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -800);
+
+    for (i = 0; i < 2; ++i) {
+        PJ_TEST_SUCCESS(pj_ioqueue_create(pool, MAX_HANDLES,
+                                          &side[i].ioqueue),
+                        NULL, { rc = -810; goto on_return; });
+        PJ_TEST_SUCCESS(pj_timer_heap_create(pool, MAX_HANDLES,
+                                             &side[i].timer),
+                        NULL, { rc = -811; goto on_return; });
+    }
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &close_test_on_accept;
+    param.cb.on_data_read = &close_test_on_read;
+    param.ioqueue = side[0].ioqueue;
+    param.timer_heap = side[0].timer;
+    param.user_data = pool;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -820; goto on_return; });
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
+    /* Without a certificate, Schannel uses a self-signed one */
+    {
+        pj_str_t ca_file = pj_str(CERT_CA_FILE);
+        pj_str_t cert_file = pj_str(CERT_FILE);
+        pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+        pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+        pj_ssl_cert_t *cert = NULL;
+
+        PJ_TEST_SUCCESS(pj_ssl_cert_load_from_files(pool, &ca_file,
+                                                    &cert_file,
+                                                    &privkey_file,
+                                                    &privkey_pass, &cert),
+                        NULL, { rc = -830; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ssl_sock_set_certificate(serv, pool, cert), NULL,
+                        { rc = -831; goto on_return; });
+    }
+#endif
+
+    status = pj_ssl_sock_start_accept(serv, pool, &addr,
+                                      pj_sockaddr_get_len(&addr));
+    PJ_TEST_SUCCESS(status, NULL, { rc = -840; goto on_return; });
+    pj_ssl_sock_get_info(serv, &info);
+    pj_sockaddr_cp(&listen_addr, &info.local_addr);
+
+    for (i = 0; i < 2; ++i) {
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "sslclose",
+                                         &close_test_thread, &side[i], 0, 0,
+                                         &side[i].thread),
+                        NULL, { rc = -850; goto on_return; });
+    }
+
+    param.cb.on_accept_complete2 = NULL;
+    param.cb.on_connect_complete = &close_test_on_connect;
+    param.ioqueue = side[1].ioqueue;
+    param.timer_heap = side[1].timer;
+
+    for (i = 0; i < ROUNDS; ++i) {
+        close_test_client *cli = PJ_POOL_ZALLOC_T(pool, close_test_client);
+        pj_ssl_sock_t *ssock;
+        pj_timestamp start, now;
+        unsigned j;
+
+        param.user_data = cli;
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &param.grp_lock),
+                        NULL, { rc = -860; goto on_return; });
+        pj_grp_lock_add_ref(param.grp_lock);
+        PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &ssock), NULL,
+                        { pj_grp_lock_dec_ref(param.grp_lock);
+                          rc = -861; goto on_return; });
+
+        pj_get_timestamp(&start);
+        status = pj_ssl_sock_start_connect(ssock, pool, &addr, &listen_addr,
+                                           pj_sockaddr_get_len(&addr));
+        if (status == PJ_SUCCESS || status == PJ_EPENDING) {
+            status = PJ_SUCCESS;
+            if (i < MEASURE) {
+                for (j = 0; j < 500 && !cli->done; ++j)
+                    pj_thread_sleep(10);
+                status = cli->done ? cli->status : PJ_ETIMEDOUT;
+                if (status == PJ_SUCCESS) {
+                    handshake_usec += pj_elapsed_usec(&start, &cli->end) /
+                                      MEASURE;
+                }
+            } else {
+                /* From 50% to 150% of the time of a handshake */
+                pj_uint32_t delay = handshake_usec / 2 +
+                                    handshake_usec / (ROUNDS - MEASURE) *
+                                    (i - MEASURE);
+                do {
+                    pj_get_timestamp(&now);
+                } while (pj_elapsed_usec(&start, &now) < delay);
+            }
+        }
+
+        pj_grp_lock_acquire(param.grp_lock);
+        pj_ssl_sock_close(ssock);
+        pj_grp_lock_release(param.grp_lock);
+        pj_grp_lock_dec_ref(param.grp_lock);
+        PJ_TEST_SUCCESS(status, "connect", { rc = -870; goto on_return; });
+
+        /* The ioqueue reuses a closed key only after a while */
+        pj_thread_sleep(20);
+    }
+
+    /* Let the server see the last disconnections */
+    pj_thread_sleep(500);
+
+on_return:
+    for (i = 0; i < 2; ++i) {
+        side[i].quit = PJ_TRUE;
+        if (side[i].thread) {
+            pj_thread_join(side[i].thread);
+            pj_thread_destroy(side[i].thread);
+        }
+    }
+    if (serv)
+        pj_ssl_sock_close(serv);
+    for (i = 0; i < 2; ++i) {
+        if (side[i].ioqueue)
+            pj_ioqueue_destroy(side[i].ioqueue);
+        if (side[i].timer)
+            pj_timer_heap_destroy(side[i].timer);
+    }
+    pj_pool_release(pool);
+    return rc;
+}
+#endif  /* PJ_HAS_THREADS */
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -4311,6 +4542,13 @@ int ssl_sock_test(void)
     ret = large_msg_test();
     if (ret != 0)
         return ret;
+
+#if PJ_HAS_THREADS
+    PJ_LOG(3,("", "..close during handshake test"));
+    ret = close_in_handshake_test();
+    if (ret != 0)
+        return ret;
+#endif
 
 #if WITH_BENCHMARK
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_MBEDTLS)
