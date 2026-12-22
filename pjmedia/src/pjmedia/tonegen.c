@@ -256,9 +256,11 @@ static void generate_single_tone(struct gen_state *state,
 
     } else if (channel_count == 2) {
 
+        /* The number of samples may be odd, as the frame time is rounded */
         while (buf < end) {
             GEN_SAMP(*buf, state->tone1);
-            *(buf+1) = *buf;
+            if (buf+1 < end)
+                *(buf+1) = *buf;
             buf += 2;
         }
     }
@@ -300,7 +302,8 @@ static void generate_dual_tone(struct gen_state *state,
             val = (val + val2) >> 1;
 
             *buf++ = (short)val;
-            *buf++ = (short)val;
+            if (buf < end)
+                *buf++ = (short)val;
         }
     }
 }
@@ -430,9 +433,6 @@ PJ_DEF(pj_status_t) pjmedia_tonegen_create2(pj_pool_t *pool_,
 
     /* Only support mono and stereo */
     PJ_ASSERT_RETURN(channel_count==1 || channel_count==2, PJ_EINVAL);
-
-    /* The frame must hold whole sample instants */
-    PJ_ASSERT_RETURN(samples_per_frame % channel_count == 0, PJ_EINVAL);
 
     if (name == NULL || name->slen == 0)
         name = &STR_TONE_GEN;
