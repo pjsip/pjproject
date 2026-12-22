@@ -259,9 +259,11 @@ static void generate_single_tone(struct gen_state *state,
         /* The number of samples may be odd, as the frame time is rounded */
         while (buf < end) {
             GEN_SAMP(*buf, state->tone1);
-            if (buf+1 < end)
-                *(buf+1) = *buf;
-            buf += 2;
+            ++buf;
+            if (buf < end) {
+                *buf = *(buf-1);
+                ++buf;
+            }
         }
     }
 }
