@@ -832,6 +832,12 @@ static pj_status_t transport_attach( pjsip_endpoint *endpt,
     /* Save pool. */
     tp->base.pool = pool;
 
+    /* The socket is not ours yet. Set it to an invalid handle (zalloc left it
+     * zero, i.e. a valid fd) so that an error before udp_set_socket() does not
+     * make udp_destroy() close fd 0.
+     */
+    tp->sock = PJ_INVALID_SOCKET;
+
     pj_memcpy(tp->base.obj_name, pool->obj_name, PJ_MAX_OBJ_NAME);
 
     /* Init reference counter. */
