@@ -5568,10 +5568,11 @@ static void auto_rereg_timer_cb(pj_timer_heap_t *th, pj_timer_entry *te)
 
     /* Check if the reregistration timer is still valid, e.g: while waiting
      * timeout timer application might have deleted the account or disabled
-     * the auto-reregistration.
+     * the auto-reregistration, or the library is being destroyed.
      */
     if (!acc->valid || !acc->auto_rereg.active || 
-        acc->cfg.reg_retry_interval == 0 || acc->app_unreg)
+        acc->cfg.reg_retry_interval == 0 || acc->app_unreg ||
+        pjsua_var.state >= PJSUA_STATE_CLOSING)
     {
         goto on_return;
     }
