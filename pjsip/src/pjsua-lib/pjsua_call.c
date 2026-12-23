@@ -552,8 +552,14 @@ PJ_DEF(pj_status_t) pjsua_enum_calls( pjsua_call_id ids[],
 /* A media init still running keeps the slot reserved */
 static pj_bool_t call_slot_is_free(const pjsua_call *call)
 {
+    unsigned med_init_cnt;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    med_init_cnt = call->med_init_cnt;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
     return call->inv == NULL && call->async_call.dlg == NULL &&
-           call->med_init_cnt == 0;
+           med_init_cnt == 0;
 }
 
 /* Allocate one call id */

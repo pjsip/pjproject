@@ -552,6 +552,9 @@ static pj_status_t send_raw_ctl(pj_websock *ws, pj_websock_opcode opcode,
     pj_ssize_t len;
     pj_status_t status;
 
+    PJ_ASSERT_RETURN(payload_len <= sizeof(ws->ctl_buf) - MAX_FRAME_HDR_LEN,
+                     PJ_ETOOBIG);
+
     if (ws->ctl_send_pending) {
         PJ_LOG(4, (THIS_FILE, "Control send still pending, returning EBUSY"));
         return PJ_EBUSY;
