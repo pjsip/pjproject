@@ -1154,7 +1154,9 @@ static pj_status_t udp_pause(pjsip_transport *transport, unsigned option)
      * called by pj_ioqueue_post_completion() it will not try to
      * re-register the rdata.
      */
+    pj_grp_lock_acquire(tp->base.grp_lock);
     tp->is_paused = PJ_TRUE;
+    pj_grp_lock_release(tp->base.grp_lock);
 
     /* Cancel the ioqueue operation. */
     for (i=0; i<(unsigned)tp->rdata_cnt; ++i) {
@@ -1339,7 +1341,9 @@ static pj_status_t udp_restart(pjsip_transport *transport,
     /* Restart async read operation. */
     status = start_async_read(tp);
     if (status != PJ_SUCCESS) {
+        pj_grp_lock_acquire(grp_lock);
         tp->is_paused = PJ_TRUE;
+        pj_grp_lock_release(grp_lock);
         return status;
     }
 
