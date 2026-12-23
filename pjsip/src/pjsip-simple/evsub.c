@@ -126,6 +126,9 @@ static pj_str_t evsub_state_names[] =
  */
 #define TIME_UAC_WAIT_NOTIFY    PJSIP_EVSUB_TIME_UAC_WAIT_NOTIFY
 
+/* Maximum number of consecutive 423 responses retried automatically */
+#define MAX_423_RETRY           3
+
 
 /*
  * Timer id
@@ -244,6 +247,7 @@ struct pjsip_evsub
     int                   pending_tsx;  /**< Number of pending transactions.*/
     pjsip_transaction    *pending_sub;  /**< Pending UAC SUBSCRIBE tsx.     */
     pj_timer_entry       *pending_sub_timer; /**< Stop pending sub timer.   */
+    unsigned              retry_423_cnt;/**< Consecutive 423 resends.       */
     pjsip_tx_data        *pending_notify;/**< Pending NOTIFY to be sent.    */
     pj_bool_t             calling_on_rx_refresh;/**< Inside on_rx_refresh()?*/
     pj_bool_t             deferred_state_notify;/**< Deferred TERMINATED notify */
@@ -1472,6 +1476,9 @@ PJ_DEF(pj_status_t) pjsip_evsub_send_request( pjsip_evsub *sub,
         goto on_return;
     }
 
+    /* A request from the application gets the full 423 retry budget */
+    sub->retry_423_cnt = 0;
+
     /* Send the request. */
     status = pjsip_dlg_send_request(sub->dlg, tdata, -1, NULL);
     if (status != PJ_SUCCESS)
@@ -1939,6 +1946,78 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
             return;
         }
 
+        /* Handle 423 (Interval Too Brief): resend the request with the
+         * Min-Expires value, as long as it is a subscription (not an
+         * unsubscription), the application has not unsubscribed since,
+         * and Min-Expires is higher than the Expires just sent and not
+         * above PJ_MAXINT32. As in sip_reg.c, at most MAX_423_RETRY
+         * consecutive 423 responses are retried.
+         */
+        if (tsx->status_code == PJSIP_SC_INTERVAL_TOO_BRIEF &&
+            tsx->state == PJSIP_TSX_STATE_TERMINATED)
+        {
+            /* Handled when the transaction completed; the subscription
+             * may already be running on the resent request.
+             */
+            return;
+        }
+
+        if (tsx->status_code == PJSIP_SC_INTERVAL_TOO_BRIEF &&
+            tsx->state == PJSIP_TSX_STATE_COMPLETED &&
+            sub->state != PJSIP_EVSUB_STATE_TERMINATED &&
+            sub->expires->ivalue != 0)
+        {
+            pjsip_expires_hdr *sent_exp;
+            pjsip_min_expires_hdr *min_exp;
+            pjsip_tx_data *tdata = tsx->last_tx;
+            pjsip_msg *rmsg = event->body.tsx_state.src.rdata->msg_info.msg;
+
+            sent_exp = (pjsip_expires_hdr*)
+                       pjsip_msg_find_hdr(tdata->msg, PJSIP_H_EXPIRES, NULL);
+            min_exp = (pjsip_min_expires_hdr*)
+                      pjsip_msg_find_hdr(rmsg, PJSIP_H_MIN_EXPIRES, NULL);
+
+            if (sub->retry_423_cnt >= MAX_423_RETRY) {
+                PJ_LOG(4,(sub->obj_name, "Too many 423 responses"));
+            } else if (sent_exp && sent_exp->ivalue > 0 && min_exp &&
+                       min_exp->ivalue > sent_exp->ivalue &&
+                       min_exp->ivalue <= PJ_MAXINT32)
+            {
+                pj_status_t status;
+                pjsip_via_hdr *via;
+
+                sent_exp->ivalue = min_exp->ivalue;
+                sub->expires->ivalue = min_exp->ivalue;
+
+                via = (pjsip_via_hdr*)
+                      pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+                via->branch_param.slen = 0;
+                pjsip_restore_strict_route_set(tdata);
+
+                /* Resending the old credentials would repeat nonce and nc */
+                while (pjsip_msg_find_remove_hdr(tdata->msg,
+                                                 PJSIP_H_AUTHORIZATION, NULL))
+                    ;
+                while (pjsip_msg_find_remove_hdr(tdata->msg,
+                                                 PJSIP_H_PROXY_AUTHORIZATION,
+                                                 NULL))
+                    ;
+                status = pjsip_auth_clt_init_req(&sub->dlg->auth_sess, tdata);
+
+                if (status == PJ_SUCCESS) {
+                    pjsip_tx_data_invalidate_msg(tdata);
+                    pjsip_tx_data_add_ref(tdata);
+
+                    status = pjsip_dlg_send_request(sub->dlg, tdata, -1,
+                                                    NULL);
+                    if (status == PJ_SUCCESS) {
+                        ++sub->retry_423_cnt;
+                        return;
+                    }
+                }
+            }
+        }
+
         if (tsx->status_code/100 == 2) {
 
             /* Successfull SUBSCRIBE request! 
@@ -1952,6 +2031,8 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
                 /* Ignore; this transaction has been processed before */
                 return;
             }
+
+            sub->retry_423_cnt = 0;
 
             /* Update UAC refresh time, if response contains Expires header,
              * only when we're not unsubscribing. 
