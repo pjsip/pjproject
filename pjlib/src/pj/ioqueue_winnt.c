@@ -348,9 +348,12 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
             {
                 WSANETWORKEVENTS net_events;
 
-                /* Got completed connect(). */
+                /* Got completed connect(). Keep the key until its callback
+                 * is called, an earlier callback may unregister it.
+                 */
                 unsigned pos = result - WAIT_OBJECT_0;
                 events[count].key = ioqueue->connecting_keys[pos];
+                increment_counter(events[count].key);
 
                 /* See whether connect has succeeded. */
                 WSAEnumNetworkEvents((pj_sock_t)events[count].key->hnd, 
@@ -370,10 +373,13 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
 
         /* Call callbacks. */
         for (i=0; i<count; ++i) {
-            if (events[i].key->cb.on_connect_complete) {
-                events[i].key->cb.on_connect_complete(events[i].key, 
-                                                      events[i].status);
-            }
+            pj_ioqueue_key_t *key = events[i].key;
+            void (*on_connect_complete)(pj_ioqueue_key_t*, pj_status_t);
+
+            on_connect_complete = key->cb.on_connect_complete;
+            if (!key->closing && on_connect_complete)
+                on_connect_complete(key, events[i].status);
+            decrement_counter(key);
         }
 
         return count;
@@ -1453,13 +1459,15 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
         return PJ_SUCCESS;
 
 #if PJ_HAS_TCP
-    if (key->connecting) {
+    {
         unsigned pos;
         pj_ioqueue_t *ioqueue;
 
         ioqueue = key->ioqueue;
 
-        /* Erase from connecting_handles */
+        /* Erase from connecting_handles, pj_ioqueue_clear_key() may have
+         * cleared the connecting flag only.
+         */
         pj_lock_acquire(ioqueue->lock);
         for (pos=0; pos < ioqueue->connecting_count; ++pos) {
             if (ioqueue->connecting_keys[pos] == key) {

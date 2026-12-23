@@ -709,7 +709,7 @@ static int shared_grp_lock_test(const pj_ioqueue_cfg *cfg)
     pj_ioqueue_t *ioqueue = NULL;
     pj_grp_lock_t *grp_lock = NULL;
     pj_ioqueue_key_t *key = NULL;
-    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sock_t sock = PJ_INVALID_SOCKET, send_sock = PJ_INVALID_SOCKET;
     pj_ioqueue_callback cb;
     pj_timestamp start, now;
     int i, rc = 0;
@@ -725,6 +725,10 @@ static int shared_grp_lock_test(const pj_ioqueue_cfg *cfg)
     /* Spare references, to report surplus releases instead of crashing */
     for (i = 0; i < REF_CNT; ++i)
         pj_grp_lock_add_ref(grp_lock);
+    /* Zephyr drops packets that a socket sends to itself */
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &send_sock),
+                    NULL, { rc = -425; goto on_return; });
 
     pj_bzero(&cb, sizeof(cb));
     cb.on_read_complete = &shared_lock_on_read;
@@ -784,7 +788,7 @@ static int shared_grp_lock_test(const pj_ioqueue_cfg *cfg)
                                    PJ_IOQUEUE_ALWAYS_ASYNC),
                    PJ_EPENDING, NULL, { rc = -450; goto on_return; });
         len = 5;
-        PJ_TEST_SUCCESS(pj_sock_sendto(sock, "hello", &len, 0, &addr,
+        PJ_TEST_SUCCESS(pj_sock_sendto(send_sock, "hello", &len, 0, &addr,
                                        sizeof(addr)),
                         NULL, { rc = -451; goto on_return; });
         pj_get_timestamp(&start);
@@ -833,6 +837,8 @@ on_return:
         pj_ioqueue_unregister(key);
     else if (sock != PJ_INVALID_SOCKET)
         pj_sock_close(sock);
+    if (send_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(send_sock);
     /* The group lock may outlive the ioqueue */
     if (ioqueue)
         pj_ioqueue_destroy(ioqueue);
