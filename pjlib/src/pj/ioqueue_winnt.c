@@ -343,11 +343,16 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
                 events[count].key = ioqueue->connecting_keys[pos];
 
                 /* See whether connect has succeeded. */
-                WSAEnumNetworkEvents((pj_sock_t)events[count].key->hnd, 
-                                     ioqueue->connecting_handles[pos], 
-                                     &net_events);
-                events[count].status = 
-                    PJ_STATUS_FROM_OS(net_events.iErrorCode[FD_CONNECT_BIT]);
+                if (WSAEnumNetworkEvents((pj_sock_t)events[count].key->hnd,
+                                         ioqueue->connecting_handles[pos],
+                                         &net_events) == 0)
+                {
+                    events[count].status =
+                        PJ_STATUS_FROM_OS(net_events.iErrorCode[FD_CONNECT_BIT]);
+                } else {
+                    events[count].status =
+                        PJ_RETURN_OS_ERROR(WSAGetLastError());
+                }
 
                 /* Erase socket from pending connect. */
                 erase_connecting_socket(ioqueue, pos);
@@ -1935,6 +1940,11 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (ioqueue->event_count) {
         hEvent = ioqueue->event_pool[ioqueue->event_count - 1];
         --ioqueue->event_count;
+
+        /* The event is still set if its previous socket was unregistered
+         * after the connect had completed, but before it was polled.
+         */
+        WSAResetEvent(hEvent);
     } else {
         hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
         if (hEvent == NULL) {
