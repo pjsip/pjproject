@@ -4,15 +4,66 @@
 
 ## Summary
 
-The API reference on https://docs.pjsip.org is generated from the Doxygen comments in
-these headers. This fixes errors that hide or misplace parts of the API, documents
-undocumented public API, fixes spelling, and removes Doxygen pages that the site never
-shows; their content moves to the site's hand-written pages. Part of
-pjsip/pjproject_docs#82.
+This is the pjproject part of an overhaul of https://docs.pjsip.org
+(pjsip/pjproject_docs#82). It reworks the whole site: 293 files changed, about 21,700
+lines added and 5,700 removed.
 
-Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA, PJSIP, PJSUA-LIB, PJSUA2.
+Why:
 
-## Changes
+- **More complete:** the PJSUA-LIB and PJSIP APIs had no guide, and much of the API was
+  missing from the reference.
+- **Better organized:** pages grouped by what the reader is doing, with every moved page
+  redirected.
+- **Friendlier to search engines and LLMs:** descriptive, unique titles and URLs,
+  self-contained pages, and symbols that link to the API reference.
+- **Semi-automatic updates later:** the docs drift from the code. Right after 2.18, pages
+  still called 2.18 features unreleased. The site now builds and checks itself on any
+  OS, and fails on any broken API reference. That prepares the next step: updating the
+  docs from merged pull requests and releases with an agent.
+
+The main changes on the site:
+
+1. **Get Started is split in two.** Building PJSIP is organized by target platform
+   (Android, iOS, Linux/macOS/Unix, Windows, Zephyr), with one reference page per build
+   system (GNU, CMake, Visual Studio). Developing with PJSIP is organized by language
+   (C, C++, Python, Java/Kotlin, C#), each with a first program. This follows the order
+   people work in: build for the target, then write the application in their language.
+2. **A new PJSUA-LIB Guide.** PJSUA-LIB is PJSIP's flagship API. Its chapters are
+   concepts, initialization and transports, accounts, calls, media, presence and
+   messaging, network and security, and logging.
+3. **The PJSUA2 Guide is revamped.** It covers programming only; building moved to Get
+   Started. There is a new features page, and new concept pages: object lifetime,
+   thread registration, and the mapping to PJSUA-LIB. Calls, media, and network and
+   security are split into focused pages: call control, call quality, audio devices,
+   codecs, NAT traversal, network changes, TLS and SRTP, and logging. Every page is
+   checked against the source; the programs were built and run, and the snippets
+   compile.
+4. **A new PJSIP Guide**, brief for now: an introduction, and a Getting Started page that
+   walks through `embedded_ua.c`.
+5. **The API reference.** Each library gets an overview, features, usage with a tested
+   example, and API groups. This pull request's Doxygen fixes put the missing API into
+   the reference, and bring Doxygen's warnings from 718 to 130; nearly all that remain
+   are in PJLIB's test sources.
+6. **"Guides" replaces "Specific Guides".** The pages are regrouped into topic sections
+   with descriptive URLs. A Porting section is new, and Troubleshooting is now its own
+   section. Errors found along the way were fixed, but the pages have not yet been
+   reviewed one by one.
+7. **Checked against the source and against each other.** The PJSUA-LIB, PJSUA2 and
+   PJSIP Guides, the Get Started pages, the API reference pages and the features
+   datasheet were checked against pjproject at the pinned commit. The datasheet now
+   lists the features it missed, such as SHA-256 digest authentication, SIPREC,
+   real-time text and the AI media port, and cites the right RFCs. The example programs
+   were built and run, and the Linux and Android builds were tested as the pages
+   describe them. Where pages covered the same thing differently, they were made
+   consistent, or the shared part moved to one page that the others link to. The iOS and
+   Windows build pages are still to be run on those systems.
+
+## Changes in this pull request
+
+The API reference is generated from the Doxygen comments in these headers. This fixes
+errors that hide or misplace parts of the API, documents undocumented public API, fixes
+spelling, and removes Doxygen pages that the site never shows; their content moves to
+the site's hand-written pages. Library by library, from the bottom up.
 
 ### PJLIB
 
