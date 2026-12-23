@@ -40,7 +40,8 @@
 #define HAS_SDP_ATTR_TEST       1
 /* Zephyr: the test app mounts no file system, which the jitter buffer
  * test's data and the codec vectors come from, and configures no buffers
- * for real sockets
+ * for real sockets. The UDP transport test also polls without a pause, which
+ * never ends on native_sim (see PJTEST_TIME_PASSES_WHEN_BUSY).
  */
 #if defined(__ZEPHYR__)
 #   define HAS_JBUF_TEST        0
