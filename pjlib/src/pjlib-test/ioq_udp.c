@@ -675,6 +675,177 @@ static int many_handles_test(const pj_ioqueue_cfg *cfg)
     return 0;
 }
 
+/*
+ * Register and unregister more sockets than the ioqueue has handles, all with
+ * the same long-lived group lock. The keys must be reusable while the group
+ * lock is still alive.
+ */
+typedef struct shared_lock_data
+{
+    pj_ioqueue_op_key_t read_op;
+    char                buf[16];
+    unsigned            recv_cnt;
+} shared_lock_data;
+
+static void shared_lock_on_read(pj_ioqueue_key_t *key,
+                                pj_ioqueue_op_key_t *op_key,
+                                pj_ssize_t bytes_read)
+{
+    shared_lock_data *data = (shared_lock_data*)pj_ioqueue_get_user_data(key);
+
+    PJ_UNUSED_ARG(op_key);
+    if (bytes_read > 0)
+        ++data->recv_cnt;
+}
+
+static int shared_grp_lock_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { MAX_HANDLES = 2, LOOP_CNT = 3 * MAX_HANDLES,
+           REF_CNT = 1 + LOOP_CNT,
+           TIMEOUT_MSEC = PJ_IOQUEUE_KEY_FREE_DELAY + 10000 };
+    const pj_time_val poll_delay = { 0, 10 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_grp_lock_t *grp_lock = NULL;
+    pj_ioqueue_key_t *key = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_ioqueue_callback cb;
+    pj_timestamp start, now;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing keys sharing a group lock"));
+
+    pool = pj_pool_create(mem, "sharedlock", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -400);
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, MAX_HANDLES, cfg, &ioqueue),
+                    NULL, { rc = -410; goto on_return; });
+    PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &grp_lock),
+                    NULL, { rc = -420; goto on_return; });
+    /* Spare references, to report surplus releases instead of crashing */
+    for (i = 0; i < REF_CNT; ++i)
+        pj_grp_lock_add_ref(grp_lock);
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_read_complete = &shared_lock_on_read;
+
+    for (i = 0; i < LOOP_CNT; ++i) {
+        shared_lock_data *data = PJ_POOL_ZALLOC_T(pool, shared_lock_data);
+        pj_sockaddr_in addr;
+        int addr_len = sizeof(addr);
+        pj_ssize_t len;
+        pj_status_t status;
+
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                       &sock),
+                        NULL, { rc = -430; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sockaddr_in_init(&addr, &loopback, 0),
+                        NULL, { rc = -431; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)),
+                        NULL, { rc = -432; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &addr_len),
+                        NULL, { rc = -433; goto on_return; });
+
+        /* All keys are waiting for PJ_IOQUEUE_KEY_FREE_DELAY, and some
+         * backends assert when there is no free key.
+         */
+        if (i && i % MAX_HANDLES == 0) {
+            pj_get_timestamp(&start);
+            do {
+                pj_ioqueue_poll(ioqueue, &poll_delay);
+                pj_get_timestamp(&now);
+            } while (pj_elapsed_msec(&start, &now) <
+                     PJ_IOQUEUE_KEY_FREE_DELAY + 100);
+        }
+
+        /* The delay may start late, when a cancelled read is polled */
+        pj_get_timestamp(&start);
+        for (;;) {
+            status = pj_ioqueue_register_sock2(pool, ioqueue, sock, grp_lock,
+                                               data, &cb, &key);
+            pj_get_timestamp(&now);
+            if (status != PJ_ETOOMANY ||
+                pj_elapsed_msec(&start, &now) > TIMEOUT_MSEC)
+            {
+                break;
+            }
+            pj_ioqueue_poll(ioqueue, &poll_delay);
+        }
+        if (status != PJ_SUCCESS) {
+            key = NULL;
+            PJ_PERROR(1,(THIS_FILE, status, "....registration %d failed", i));
+            rc = -440;
+            goto on_return;
+        }
+
+        /* The key must work */
+        len = sizeof(data->buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &data->read_op, data->buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -450; goto on_return; });
+        len = 5;
+        PJ_TEST_SUCCESS(pj_sock_sendto(sock, "hello", &len, 0, &addr,
+                                       sizeof(addr)),
+                        NULL, { rc = -451; goto on_return; });
+        pj_get_timestamp(&start);
+        do {
+            pj_ioqueue_poll(ioqueue, &poll_delay);
+            pj_get_timestamp(&now);
+        } while (!data->recv_cnt &&
+                 pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+        PJ_TEST_EQ(data->recv_cnt, 1, NULL, { rc = -452; goto on_return; });
+
+        /* Unregister with a pending read */
+        len = sizeof(data->buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &data->read_op, data->buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -460; goto on_return; });
+        if (i % 2) {
+            PJ_TEST_SUCCESS(pj_ioqueue_post_completion(key, &data->read_op,
+                                                       1),
+                            NULL, { rc = -461; goto on_return; });
+            pj_get_timestamp(&start);
+            do {
+                pj_ioqueue_poll(ioqueue, &poll_delay);
+                pj_get_timestamp(&now);
+            } while (data->recv_cnt < 2 &&
+                     pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+            PJ_TEST_EQ(data->recv_cnt, 2, NULL,
+                       { rc = -463; goto on_return; });
+        }
+        PJ_TEST_SUCCESS(pj_ioqueue_unregister(key), NULL,
+                        { rc = -462; goto on_return; });
+        key = NULL;
+        sock = PJ_INVALID_SOCKET;
+    }
+
+    /* The keys must not hold the group lock */
+    pj_get_timestamp(&start);
+    do {
+        pj_ioqueue_poll(ioqueue, &poll_delay);
+        pj_get_timestamp(&now);
+    } while (pj_grp_lock_get_ref(grp_lock) != REF_CNT &&
+             pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+    PJ_TEST_EQ(pj_grp_lock_get_ref(grp_lock), REF_CNT, NULL, rc = -470);
+
+on_return:
+    if (key)
+        pj_ioqueue_unregister(key);
+    else if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    /* The group lock may outlive the ioqueue */
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    if (grp_lock) {
+        for (i = 0; i < REF_CNT; ++i) {
+            if (pj_grp_lock_dec_ref(grp_lock) == PJ_EGONE)
+                break;
+        }
+    }
+    pj_pool_release(pool);
+    return rc;
+}
+
 /* parallel_recv_test() needs a stream socket pair, so it is only
  * available when TCP is enabled.
  */
@@ -1455,6 +1626,10 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
 #endif
 
     if ((status=many_handles_test(cfg)) != 0) {
+        return status;
+    }
+
+    if ((status=shared_grp_lock_test(cfg)) != 0) {
         return status;
     }
     
