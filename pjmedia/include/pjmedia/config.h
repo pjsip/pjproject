@@ -1631,7 +1631,7 @@
 #endif
 
 /**
- * Specify if FFMPEG libavformat is available.
+ * Specify if FFMPEG libavcodec is available.
  *
  * Default: PJMEDIA_HAS_FFMPEG (or detected by configure)
  */

@@ -6647,9 +6647,9 @@ PJ_DECL(void)
 pjsua_call_send_dtmf_param_default(pjsua_call_send_dtmf_param *param);
 
 /**
- * Initialize send DTMF param with default values.
+ * Initialize send text param with default values.
  *
- * @param param         The send DTMF param to be initialized.
+ * @param param         The send text param to be initialized.
  */
 PJ_DECL(void) 
 pjsua_call_send_text_param_default(pjsua_call_send_text_param *param);

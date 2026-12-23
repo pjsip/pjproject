@@ -246,6 +246,11 @@ reads PJSIP, PJSUA-LIB and PJSUA2, gives no warnings.
   (#3754), not 2.16.
 - **`pjsua_logging_config::cb`:** it receives the lines up to `console_level`, instead
   of the console, not the lines up to the input verbosity level.
+- **`pjsua_call_send_text_param_default()`:** it initializes the send text param, not
+  the send DTMF param.
+- **`PJMEDIA_HAS_LIBAVCODEC`:** it is about libavcodec, not libavformat.
+- **`PJMEDIA_HAS_FFMPEG_CODEC_H263P`:** the default is `PJMEDIA_HAS_FFMPEG_VID_CODEC`,
+  not 1.
 
 ## Remaining
 
