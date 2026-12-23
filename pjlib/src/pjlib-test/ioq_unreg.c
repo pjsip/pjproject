@@ -25,6 +25,7 @@
 
 #include <pj/errno.h>
 #include <pj/ioqueue.h>
+#include <pj/lock.h>
 #include <pj/log.h>
 #include <pj/os.h>
 #include <pj/pool.h>
@@ -417,9 +418,180 @@ static int udp_ioqueue_unreg_test_imp(pj_bool_t allow_concur)
     return 0;
 }
 
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS
+/*
+ * With concurrency disabled, a key is unregistered in its read callback while
+ * another thread has got the completion of a second read, and waits for the
+ * group lock. The second read must not keep a reference to the key.
+ */
+struct queued_read
+{
+    pj_ioqueue_t        *ioqueue;
+    pj_grp_lock_t       *grp_lock;
+    pj_ioqueue_key_t    *key;
+    pj_ioqueue_op_key_t  op_key[2];
+    char                 buf[2][16];
+    pj_sock_t            sender;
+    pj_sockaddr_in       addr;
+    pj_atomic_t         *cb_cnt;
+    pj_bool_t            quit;
+};
+
+static pj_status_t queued_read_send(struct queued_read *qr)
+{
+    pj_ssize_t len = 4;
+    return pj_sock_sendto(qr->sender, "data", &len, 0, &qr->addr,
+                          sizeof(qr->addr));
+}
+
+static void queued_read_cb(pj_ioqueue_key_t *key, pj_ioqueue_op_key_t *op_key,
+                           pj_ssize_t bytes_read)
+{
+    struct queued_read *qr;
+
+    PJ_UNUSED_ARG(op_key);
+    PJ_UNUSED_ARG(bytes_read);
+
+    qr = (struct queued_read*)pj_ioqueue_get_user_data(key);
+    if (pj_atomic_inc_and_get(qr->cb_cnt) != 1)
+        return;
+
+    pj_grp_lock_acquire(qr->grp_lock);
+    /* Let the other thread get the second packet and wait for the lock */
+    queued_read_send(qr);
+    pj_thread_sleep(20);
+    pj_ioqueue_unregister(key);
+    pj_grp_lock_release(qr->grp_lock);
+    /* Let it continue before this callback returns */
+    pj_thread_sleep(20);
+}
+
+static int queued_read_thread(void *arg)
+{
+    struct queued_read *qr = (struct queued_read*)arg;
+
+    while (!qr->quit) {
+        pj_time_val timeout = { 0, 10 };
+        pj_ioqueue_poll(qr->ioqueue, &timeout);
+    }
+    return 0;
+}
+
+static int queued_read_unreg_test(void)
+{
+    enum { LOOP = 10, TIMEOUT_MSEC = 5000 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    struct queued_read *qr;
+    pj_ioqueue_callback cb;
+    pj_thread_t *thread[2] = { NULL, NULL };
+    int i, j, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "..testing unregister with a queued read"));
+
+    pool = pj_pool_create(mem, "queuedread", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -300);
+    qr = PJ_POOL_ZALLOC_T(pool, struct queued_read);
+    qr->sender = PJ_INVALID_SOCKET;
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_read_complete = &queued_read_cb;
+
+    /* Unregistered keys may only be reused after a delay */
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, LOOP, &qr->ioqueue), NULL,
+                    { rc = -310; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ioqueue_set_default_concurrency(qr->ioqueue, PJ_FALSE),
+                    NULL, { rc = -312; goto on_return; });
+    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &qr->cb_cnt), NULL,
+                    { rc = -314; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &qr->sender),
+                    NULL, { rc = -316; goto on_return; });
+    for (i = 0; i < 2; ++i) {
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "queuedread",
+                                         &queued_read_thread, qr, 0, 0,
+                                         &thread[i]),
+                        NULL, { rc = -318; goto on_return; });
+    }
+
+    for (i = 0; i < LOOP && rc == 0; ++i) {
+        pj_sock_t sock;
+        int addr_len = sizeof(qr->addr);
+        pj_status_t status;
+
+        pj_atomic_set(qr->cb_cnt, 0);
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &qr->grp_lock), NULL,
+                        { rc = -320; goto on_return; });
+        pj_grp_lock_add_ref(qr->grp_lock);
+
+        pj_sockaddr_in_init(&qr->addr, &loopback, 0);
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                       &sock),
+                        NULL, { rc = -322; goto on_return; });
+        status = pj_sock_bind(sock, &qr->addr, sizeof(qr->addr));
+        if (status == PJ_SUCCESS)
+            status = pj_sock_getsockname(sock, &qr->addr, &addr_len);
+        if (status == PJ_SUCCESS) {
+            status = pj_ioqueue_register_sock2(pool, qr->ioqueue, sock,
+                                               qr->grp_lock, qr, &cb,
+                                               &qr->key);
+        }
+        if (status != PJ_SUCCESS)
+            pj_sock_close(sock);
+        PJ_TEST_SUCCESS(status, NULL, { rc = -324; goto on_return; });
+
+        for (j = 0; j < 2; ++j) {
+            pj_ssize_t len = sizeof(qr->buf[j]);
+            PJ_TEST_EQ(pj_ioqueue_recv(qr->key, &qr->op_key[j], qr->buf[j],
+                                       &len, PJ_IOQUEUE_ALWAYS_ASYNC),
+                       PJ_EPENDING, NULL, { rc = -326; goto on_return; });
+        }
+        PJ_TEST_SUCCESS(queued_read_send(qr), NULL,
+                        { rc = -328; goto on_return; });
+
+        /* Only the reference of this test must be left */
+        for (j = 0; j < TIMEOUT_MSEC / 10 &&
+                    pj_grp_lock_get_ref(qr->grp_lock) != 1; ++j)
+        {
+            pj_thread_sleep(10);
+        }
+        PJ_TEST_EQ(pj_atomic_get(qr->cb_cnt), 1, "wrong number of callbacks",
+                   rc = -330);
+        PJ_TEST_EQ(pj_grp_lock_get_ref(qr->grp_lock), 1, "key has leaked",
+                   rc = -332);
+        pj_grp_lock_dec_ref(qr->grp_lock);
+        qr->grp_lock = NULL;
+    }
+
+on_return:
+    qr->quit = PJ_TRUE;
+    for (i = 0; i < 2; ++i) {
+        if (thread[i]) {
+            pj_thread_join(thread[i]);
+            pj_thread_destroy(thread[i]);
+        }
+    }
+    if (qr->grp_lock)
+        pj_grp_lock_dec_ref(qr->grp_lock);
+    if (qr->ioqueue)
+        pj_ioqueue_destroy(qr->ioqueue);
+    if (qr->sender != PJ_INVALID_SOCKET)
+        pj_sock_close(qr->sender);
+    if (qr->cb_cnt)
+        pj_atomic_destroy(qr->cb_cnt);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
 int udp_ioqueue_unreg_test(void)
 {
     int rc;
+
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS
+    rc = queued_read_unreg_test();
+    if (rc != 0)
+        return rc;
+#endif
 
     rc = udp_ioqueue_unreg_test_imp(PJ_TRUE);
     if (rc != 0)
