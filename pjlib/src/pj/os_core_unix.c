@@ -196,8 +196,13 @@ struct pj_event_t
 };
 #endif  /* PJ_HAS_EVENT_OBJ */
 
+#if defined(_POSIX_BARRIERS) && _POSIX_BARRIERS >= 200112L && \
+    !defined(__UCLIBC_HAS_LINUXTHREADS__)
+#  define PJ_USE_PTHREAD_BARRIER 1
+#endif
+
 struct pj_barrier_t {
-#if defined(_POSIX_BARRIERS) && _POSIX_BARRIERS >= 200112L
+#ifdef PJ_USE_PTHREAD_BARRIER
     /* pthread_barrier is supported. */
     pthread_barrier_t barrier;
 #else
@@ -2662,7 +2667,7 @@ PJ_DEF(pj_status_t) pj_event_destroy(pj_event_t *event)
 
 ///////////////////////////////////////////////////////////////////////////////
 
-#if defined(_POSIX_BARRIERS) && _POSIX_BARRIERS >= 200112L && PJ_HAS_THREADS
+#if defined(PJ_USE_PTHREAD_BARRIER) && PJ_HAS_THREADS
     /* pthread_barrier is supported. */
 
 /**
@@ -2710,7 +2715,7 @@ PJ_DEF(pj_status_t) pj_barrier_destroy(pj_barrier_t *barrier)
     return PJ_STATUS_FROM_OS(status);
 }
 
-#elif PJ_HAS_THREADS   /* #if _POSIX_BARRIERS */
+#elif PJ_HAS_THREADS   /* PJ_USE_PTHREAD_BARRIER */
     /* pthread_barrier is not supported; emulate it. */
 
 /**
@@ -2783,7 +2788,7 @@ PJ_DEF(pj_status_t) pj_barrier_destroy(pj_barrier_t *barrier)
     return pj_mutex_destroy(&barrier->mutex);
 }
 
-#else   /* #if _POSIX_BARRIERS */
+#else   /* PJ_USE_PTHREAD_BARRIER */
     /* No threads, so there is nobody to synchronise with. */
 
 /* Handle handed out when there is nobody to synchronise with. */
@@ -2819,7 +2824,7 @@ PJ_DEF(pj_status_t) pj_barrier_destroy(pj_barrier_t *barrier)
     return PJ_SUCCESS;
 }
 
-#endif  /* _POSIX_BARRIERS */
+#endif  /* PJ_USE_PTHREAD_BARRIER */
 
 
 
