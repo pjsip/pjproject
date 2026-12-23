@@ -242,6 +242,8 @@ reads PJSIP, PJSUA-LIB and PJSUA2, gives no warnings.
 - **`pjsua_player_create()` and `AudioMediaPlayer::createPlayer()`:** A-law and U-law
   WAV files are accepted besides 16-bit PCM, and the bridge's channel count besides
   mono.
+- **`PJSUA_HAS_DLG_EVENT_PKG`:** the dialog event package was introduced in 2.15
+  (#3754), not 2.16.
 - **`pjsua_logging_config::cb`:** it receives the lines up to `console_level`, instead
   of the console, not the lines up to the input verbosity level.
 

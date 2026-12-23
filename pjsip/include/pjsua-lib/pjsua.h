@@ -388,7 +388,7 @@ typedef struct pj_stun_resolve_result pj_stun_resolve_result;
 
 /**
  * Enable support for RFC 4235 dialog event package. This was introduced in
- * PJSIP version 2.16 and provides client-side dialog event subscription
+ * PJSIP version 2.15 and provides client-side dialog event subscription
  * support. Set this to 0 to disable the dialog event package, which can be
  * useful if you have your own implementation of the dialog event server.
  *
