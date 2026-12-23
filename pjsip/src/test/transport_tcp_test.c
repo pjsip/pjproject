@@ -705,6 +705,220 @@ on_return:
     return ret;
 }
 
+#if PJ_HAS_THREADS && PJ_HAS_SEMAPHORE && PJSIP_TCP_KEEP_ALIVE_RESPONSE
+/*
+ * Connections that arrive while the listener is being started. sock_create
+ * hands out a socket that is listening already, with a thread connecting to
+ * it until the start returns. Each of these connections must be either served
+ * or closed, and the listener must keep accepting.
+ *
+ * All of the connections fit in the listen backlog, so that connecting does
+ * not block when the listener stops accepting.
+ */
+enum { EARLY_LOOP = 8, EARLY_CONN = 5, EARLY_TIMEOUT_MSEC = 5000 };
+
+static struct early_accept_test
+{
+    pj_pool_t       *pool;
+    pj_atomic_t     *quit;
+    pj_atomic_t     *started;
+    pj_thread_t     *conn_th;
+    pj_sem_t        *connected;
+    pj_uint16_t      port;
+    pj_sock_t        conn[EARLY_CONN + 1];
+    unsigned         conn_cnt;
+    pj_status_t      first_status;
+} ea;
+
+static pj_status_t early_connect(void)
+{
+    pj_str_t localhost = pj_str("127.0.0.1");
+    pj_sockaddr_in addr;
+    pj_sock_t sock;
+    pj_status_t status;
+
+    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &sock);
+    if (status != PJ_SUCCESS)
+        return status;
+    pj_sockaddr_in_init(&addr, &localhost, ea.port);
+    status = pj_sock_connect(sock, &addr, sizeof(addr));
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(sock);
+        return status;
+    }
+    ea.conn[ea.conn_cnt++] = sock;
+    return PJ_SUCCESS;
+}
+
+static int early_conn_thread(void *arg)
+{
+    unsigned i;
+
+    PJ_UNUSED_ARG(arg);
+    for (i = 0; i < EARLY_CONN && !pj_atomic_get(ea.started); ++i) {
+        pj_status_t status = early_connect();
+        if (i == 0) {
+            ea.first_status = status;
+            pj_sem_post(ea.connected);
+        }
+    }
+    return 0;
+}
+
+static int early_poll_thread(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+    while (!pj_atomic_get(ea.quit)) {
+        pj_time_val timeout = { 0, 10 };
+        pjsip_endpt_handle_events(endpt, &timeout);
+    }
+    return 0;
+}
+
+static pj_status_t early_sock_create(void *user_data, int af,
+                                     const pj_sockaddr *local_addr,
+                                     const pj_sockaddr *rem_addr,
+                                     pj_sock_t *sock)
+{
+    pj_status_t status;
+
+    PJ_UNUSED_ARG(user_data);
+    PJ_UNUSED_ARG(local_addr);
+    PJ_UNUSED_ARG(rem_addr);
+
+    status = sc_bound(af, sock, &ea.port);
+    if (status != PJ_SUCCESS)
+        return status;
+    status = pj_sock_listen(*sock, PJSIP_TCP_TRANSPORT_BACKLOG);
+    if (status == PJ_SUCCESS) {
+        status = pj_thread_create(ea.pool, "earlyconn", &early_conn_thread,
+                                  NULL, 0, 0, &ea.conn_th);
+    }
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(*sock);
+        return status;
+    }
+    return pj_sem_wait(ea.connected);
+}
+
+/* A served connection answers the ping, a closed one is readable too. */
+static unsigned early_unhandled_conn(void)
+{
+    unsigned i, unhandled = 0, timeout_msec = EARLY_TIMEOUT_MSEC;
+
+    for (i = 0; i < ea.conn_cnt; ++i) {
+        pj_ssize_t len = 4;
+        pj_sock_send(ea.conn[i], "\r\n\r\n", &len, 0);
+    }
+    for (i = 0; i < ea.conn_cnt; ++i) {
+        pj_fd_set_t rset;
+        pj_time_val timeout = { 0, 0 };
+
+        timeout.msec = timeout_msec;
+        pj_time_val_normalize(&timeout);
+        PJ_FD_ZERO(&rset);
+        PJ_FD_SET(ea.conn[i], &rset);
+        if (pj_sock_select((int)ea.conn[i] + 1, &rset, NULL, NULL,
+                           &timeout) <= 0)
+        {
+            ++unhandled;
+            /* The others had their time as well */
+            timeout_msec = 0;
+        }
+    }
+    return unhandled;
+}
+
+static int early_accept_start(unsigned async_cnt)
+{
+    pjsip_tcp_transport_cfg cfg;
+    pjsip_tpfactory *tpfactory = NULL;
+    unsigned i, unhandled;
+    pj_status_t status;
+    int rc = 0;
+
+    ea.conn_cnt = 0;
+    ea.conn_th = NULL;
+    pj_atomic_set(ea.started, 0);
+
+    pjsip_tcp_transport_cfg_default(&cfg, pj_AF_INET());
+    cfg.async_cnt = async_cnt;
+    cfg.sock_create = &early_sock_create;
+    status = pjsip_tcp_transport_start3(endpt, &cfg, &tpfactory);
+    pj_atomic_set(ea.started, 1);
+    if (ea.conn_th) {
+        pj_thread_join(ea.conn_th);
+        pj_thread_destroy(ea.conn_th);
+    }
+    PJ_TEST_SUCCESS(status, NULL, {rc = -164; goto on_return;});
+    PJ_TEST_SUCCESS(ea.first_status, "no connection before the first accept",
+                    {rc = -167; goto on_return;});
+
+    /* And one after the start */
+    status = early_connect();
+
+    unhandled = early_unhandled_conn();
+    if (unhandled) {
+        PJ_LOG(3,(THIS_FILE, "   error: async_cnt=%d: %d of %d connections "
+                             "neither served nor closed",
+                  async_cnt, unhandled, ea.conn_cnt));
+        rc = -166;
+    }
+    if (rc == 0)
+        PJ_TEST_SUCCESS(status, NULL, rc = -165);
+
+on_return:
+    for (i = 0; i < ea.conn_cnt; ++i)
+        pj_sock_close(ea.conn[i]);
+    if (tpfactory)
+        (*tpfactory->destroy)(tpfactory);
+    /* Closed sockets keep their ioqueue key for this long */
+    flush_events(PJ_IOQUEUE_KEY_FREE_DELAY + 100);
+    return rc;
+}
+
+static int early_accept_test(void)
+{
+    pj_thread_t *poll_th = NULL;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  connections during listener start test"));
+
+    pj_bzero(&ea, sizeof(ea));
+    ea.pool = pjsip_endpt_create_pool(endpt, "earlyaccept", 1000, 1000);
+    PJ_TEST_NOT_NULL(ea.pool, NULL, return -160);
+    PJ_TEST_SUCCESS(pj_atomic_create(ea.pool, 0, &ea.quit), NULL,
+                    {rc = -161; goto on_return;});
+    PJ_TEST_SUCCESS(pj_atomic_create(ea.pool, 0, &ea.started), NULL,
+                    {rc = -161; goto on_return;});
+    PJ_TEST_SUCCESS(pj_sem_create(ea.pool, "earlyaccept", 0, 1,
+                                  &ea.connected),
+                    NULL, {rc = -162; goto on_return;});
+    PJ_TEST_SUCCESS(pj_thread_create(ea.pool, "earlypoll", &early_poll_thread,
+                                     NULL, 0, 0, &poll_th),
+                    NULL, {rc = -163; goto on_return;});
+
+    /* A single accept shows a deaf listener, several ones widen the window */
+    for (i = 0; i < EARLY_LOOP && rc == 0; ++i)
+        rc = early_accept_start(i % 2 ? 16 : 1);
+
+on_return:
+    if (poll_th) {
+        pj_atomic_set(ea.quit, 1);
+        pj_thread_join(poll_th);
+        pj_thread_destroy(poll_th);
+    }
+    if (ea.connected)
+        pj_sem_destroy(ea.connected);
+    if (ea.started)
+        pj_atomic_destroy(ea.started);
+    if (ea.quit)
+        pj_atomic_destroy(ea.quit);
+    pj_pool_release(ea.pool);
+    return rc;
+}
+#endif  /* PJ_HAS_THREADS && PJ_HAS_SEMAPHORE && ... */
+
 int transport_tcp_test(void)
 {
     enum { SEND_RECV_LOOP = 8 };
@@ -731,6 +945,12 @@ int transport_tcp_test(void)
     status = sock_create_test();
     if (status != 0)
         return status;
+
+#if PJ_HAS_THREADS && PJ_HAS_SEMAPHORE && PJSIP_TCP_KEEP_ALIVE_RESPONSE
+    status = early_accept_test();
+    if (status != 0)
+        return status;
+#endif
 
     status = listener_destroy_local_name_test();
     if (status != 0)
