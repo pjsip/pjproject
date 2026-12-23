@@ -406,6 +406,22 @@ static void publish_addr_after_failure(struct tcp_listener *listener,
     update_transport_info(listener);
 }
 
+static pj_status_t lis_register(struct tcp_listener *listener)
+{
+    pj_status_t status;
+
+    if (listener->is_registered)
+        return PJ_SUCCESS;
+
+    listener->is_registered = PJ_TRUE;
+    status = pjsip_tpmgr_register_tpfactory(listener->tpmgr,
+                                            &listener->factory);
+    if (status != PJ_SUCCESS)
+        listener->is_registered = PJ_FALSE;
+
+    return status;
+}
+
 /*
  * This is the public API to create, initialize, register, and start the
  * TCP listener.
@@ -501,15 +517,11 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_start3(
 
     /* Set transport info. */
     update_transport_info(listener);
-#endif
 
-    listener->is_registered = PJ_TRUE;
-    status = pjsip_tpmgr_register_tpfactory(listener->tpmgr,
-                                            &listener->factory);
-    if (status != PJ_SUCCESS) {
-        listener->is_registered = PJ_FALSE;
+    status = lis_register(listener);
+    if (status != PJ_SUCCESS)
         goto on_error;
-    }
+#endif
 
     /* Return the pointer to user */
     if (p_factory) *p_factory = &listener->factory;
@@ -1220,8 +1232,11 @@ static pj_bool_t on_accept_complete(pj_activesock_t *asock,
 
     PJ_ASSERT_RETURN(sock != PJ_INVALID_SOCKET, PJ_TRUE);
 
-    if (!listener->is_registered)
+    /* The listener is being destroyed */
+    if (!listener->is_registered) {
+        pj_sock_close(sock);
         return PJ_FALSE;
+    }
 
     PJ_LOG(4,(listener->factory.obj_name, 
               "TCP listener %s: got incoming TCP connection "
@@ -1916,13 +1931,20 @@ PJ_DEF(pj_status_t) pjsip_tcp_transport_lis_start(pjsip_tpfactory *factory,
     if (status != PJ_SUCCESS)
         goto on_error;
 
+    update_transport_info(listener);
+
+    /* Register before the first accept: a connection may complete it at
+     * once, and on_accept_complete() stops accepting when not registered.
+     */
+    status = lis_register(listener);
+    if (status != PJ_SUCCESS)
+        goto on_error;
+
     /* Start pending accept() operations */
     status = pj_activesock_start_accept(listener->asock,
                                         listener->factory.pool);
     if (status != PJ_SUCCESS)
         goto on_error;
-
-    update_transport_info(listener);
 
     return PJ_SUCCESS;
 
