@@ -538,7 +538,8 @@ int transport_udp_rx_overflow_test(void)
 #endif
 
 /* Each restart takes a new ioqueue key, freed only after
- * PJ_IOQUEUE_KEY_FREE_DELAY: more loops can run out of keys.
+ * PJ_IOQUEUE_KEY_FREE_DELAY: more loops, here or in EARLY_LOOP, can run out
+ * of keys.
  */
 enum { RESTART_THREADS = 2, RESTART_LOOP = 12, RESTART_RETRY = 50 };
 
@@ -548,6 +549,7 @@ static struct restart_test
     pj_sockaddr      bind_addr;
     pj_sock_t        flood_sock;
     pj_atomic_t     *quit;
+    pj_atomic_t     *early_rx_cnt;
     pj_status_t      status[RESTART_THREADS];
 } rt;
 
@@ -614,9 +616,91 @@ static int restart_thread(void *arg)
     return 0;
 }
 
+/* With several reads, the first ones complete while the restart is still
+ * starting the others.
+ */
+enum { EARLY_LOOP = 2, EARLY_PACKETS = 16, EARLY_TIMEOUT_MSEC = 5000 };
+
+static void early_on_rx_newlines(pjsip_tp_dropped_data *data)
+{
+    PJ_UNUSED_ARG(data);
+    pj_atomic_inc(rt.early_rx_cnt);
+}
+
+/* Restart the transport with a socket that already has packets queued, and
+ * check that all of them are received: a read that completes without being
+ * processed is not started again either.
+ */
+static int restart_with_early_packets(pjsip_transport *tp)
+{
+    char pkt[64];
+    pj_sock_t sock;
+    pj_sockaddr_in addr;
+    pj_str_t s;
+    int i, addr_len = sizeof(addr);
+    pj_time_val now, deadline;
+
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
+                    NULL, return -80);
+    (void)pj_sockaddr_in_init(&addr, pj_cstr(&s, "127.0.0.1"), 0);
+    PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)), NULL,
+                    {pj_sock_close(sock); return -81;});
+    PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &addr_len), NULL,
+                    {pj_sock_close(sock); return -82;});
+
+    pj_atomic_set(rt.early_rx_cnt, 0);
+    pj_memset(pkt, '\n', sizeof(pkt));
+    for (i = 0; i < EARLY_PACKETS; ++i) {
+        pj_ssize_t len = sizeof(pkt);
+        PJ_TEST_SUCCESS(pj_sock_sendto(rt.flood_sock, pkt, &len, 0, &addr,
+                                       sizeof(addr)),
+                        NULL, {pj_sock_close(sock); return -83;});
+    }
+
+    /* This takes over the socket */
+    PJ_TEST_SUCCESS(pjsip_udp_transport_restart2(tp,
+                                        PJSIP_UDP_TRANSPORT_DESTROY_SOCKET,
+                                        sock, NULL, NULL),
+                    NULL, return -84);
+
+    pj_gettickcount(&deadline);
+    deadline.msec += EARLY_TIMEOUT_MSEC;
+    pj_time_val_normalize(&deadline);
+    do {
+        if (pj_atomic_get(rt.early_rx_cnt) == EARLY_PACKETS)
+            return 0;
+        pj_thread_sleep(1);
+        pj_gettickcount(&now);
+    } while (PJ_TIME_VAL_LT(now, deadline));
+
+    PJ_LOG(3,(THIS_FILE, "   error: received %d of %d early packets",
+              (int)pj_atomic_get(rt.early_rx_cnt), EARLY_PACKETS));
+    return -85;
+}
+
+static int restart_early_packet_test(void)
+{
+    pjsip_tpmgr *tpmgr = pjsip_endpt_get_tpmgr(endpt);
+    pjsip_transport *tp;
+    int i, rc = 0;
+
+    PJ_TEST_SUCCESS(pjsip_udp_transport_start(endpt, NULL, NULL,
+                                              EARLY_PACKETS, &tp),
+                    NULL, return -75);
+    pjsip_tpmgr_set_drop_data_cb(tpmgr, &early_on_rx_newlines);
+
+    for (i = 0; i < EARLY_LOOP && rc == 0; ++i)
+        rc = restart_with_early_packets(tp);
+
+    pjsip_tpmgr_set_drop_data_cb(tpmgr, NULL);
+    pjsip_transport_dec_ref(tp);
+    pjsip_transport_destroy(tp);
+    return rc;
+}
+
 /*
  * Restarting a UDP transport from several threads at once while it
- * receives packets.
+ * receives packets, and with packets queued before the restart.
  */
 int transport_udp_restart_test(void)
 {
@@ -635,6 +719,8 @@ int transport_udp_restart_test(void)
 
     PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &rt.quit), NULL,
                     {rc = -15; goto on_return;});
+    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &rt.early_rx_cnt), NULL,
+                    {rc = -16; goto on_return;});
     PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
                                    &rt.flood_sock),
                     NULL, {rc = -17; goto on_return;});
@@ -673,6 +759,9 @@ on_return:
         PJ_TEST_SUCCESS(restart_tp(), NULL, rc = -60);
     }
 
+    if (rc == 0)
+        rc = restart_early_packet_test();
+
     if (rt.quit)
         pj_atomic_set(rt.quit, 1);
     if (flood_th) {
@@ -704,6 +793,8 @@ on_return:
     flush_events(500);
     if (rt.quit)
         pj_atomic_destroy(rt.quit);
+    if (rt.early_rx_cnt)
+        pj_atomic_destroy(rt.early_rx_cnt);
     pj_pool_release(pool);
     return rc;
 }
