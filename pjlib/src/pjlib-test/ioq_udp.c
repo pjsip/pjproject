@@ -852,6 +852,153 @@ on_return:
     return rc;
 }
 
+/*
+ * A posted completion replaces the pending operation: its callback is called
+ * once with the posted status, and the operation must not take the next
+ * packet or write to its buffer.
+ */
+typedef struct post_completion_data
+{
+    unsigned    cnt;
+    pj_ssize_t  bytes_read;
+} post_completion_data;
+
+static void post_completion_on_read(pj_ioqueue_key_t *key,
+                                    pj_ioqueue_op_key_t *op_key,
+                                    pj_ssize_t bytes_read)
+{
+    post_completion_data *data =
+                        (post_completion_data*)pj_ioqueue_get_user_data(key);
+
+    PJ_UNUSED_ARG(op_key);
+    ++data->cnt;
+    data->bytes_read = bytes_read;
+}
+
+/* Poll until the callback has been called cnt times, and a bit longer to see
+ * whether it is called too often.
+ */
+static void post_completion_poll(pj_ioqueue_t *ioqueue,
+                                 const post_completion_data *data,
+                                 unsigned cnt)
+{
+    enum { TIMEOUT_MSEC = 5000, LINGER_MSEC = 100 };
+    const pj_time_val delay = { 0, 10 };
+    pj_timestamp start, now;
+
+    pj_get_timestamp(&start);
+    do {
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_get_timestamp(&now);
+    } while (data->cnt < cnt &&
+             pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+
+    start = now;
+    do {
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_get_timestamp(&now);
+    } while (pj_elapsed_msec(&start, &now) < LINGER_MSEC);
+}
+
+static int post_completion_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { LOOP_CNT = 3 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ioqueue_key_t *key = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET, send_sock = PJ_INVALID_SOCKET;
+    pj_ioqueue_callback cb;
+    pj_ioqueue_op_key_t op_key;
+    post_completion_data data;
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    char old_buf[16], new_buf[16];
+    pj_ssize_t len;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing posted completion"));
+
+    pool = pj_pool_create(mem, "postcomp", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -500);
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, 2, cfg, &ioqueue),
+                    NULL, { rc = -510; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
+                    NULL, { rc = -520; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sockaddr_in_init(&addr, &loopback, 0),
+                    NULL, { rc = -521; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)),
+                    NULL, { rc = -522; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &addr_len),
+                    NULL, { rc = -523; goto on_return; });
+    /* Zephyr drops packets that a socket sends to itself */
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &send_sock),
+                    NULL, { rc = -524; goto on_return; });
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_read_complete = &post_completion_on_read;
+    PJ_TEST_SUCCESS(pj_ioqueue_register_sock(pool, ioqueue, sock, &data, &cb,
+                                             &key),
+                    NULL, { rc = -530; goto on_return; });
+    pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+
+    for (i = 0; i < LOOP_CNT; ++i) {
+        pj_bzero(&data, sizeof(data));
+        pj_bzero(old_buf, sizeof(old_buf));
+        pj_bzero(new_buf, sizeof(new_buf));
+
+        len = sizeof(old_buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key, old_buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -550; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ioqueue_post_completion(key, &op_key,
+                                                   -PJ_ECANCELLED),
+                        NULL, { rc = -551; goto on_return; });
+
+        /* The op key can be used again at once */
+        len = sizeof(new_buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key, new_buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -560; goto on_return; });
+
+        post_completion_poll(ioqueue, &data, 1);
+        PJ_TEST_EQ(data.cnt, 1, NULL,
+                   { rc = -570; goto on_return; });
+        PJ_TEST_EQ(data.bytes_read, -PJ_ECANCELLED, NULL,
+                   { rc = -571; goto on_return; });
+
+        len = 5;
+        PJ_TEST_SUCCESS(pj_sock_sendto(send_sock, "hello", &len, 0, &addr,
+                                       sizeof(addr)),
+                        NULL, { rc = -580; goto on_return; });
+        post_completion_poll(ioqueue, &data, 2);
+        PJ_TEST_EQ(data.cnt, 2, NULL,
+                   { rc = -581; goto on_return; });
+        PJ_TEST_EQ(data.bytes_read, 5, NULL,
+                   { rc = -582; goto on_return; });
+        PJ_TEST_EQ(old_buf[0], 0, NULL, { rc = -583; goto on_return; });
+        PJ_TEST_EQ(pj_memcmp(new_buf, "hello", 5), 0, NULL,
+                   { rc = -584; goto on_return; });
+
+        /* The completed op is not pending any more */
+        PJ_TEST_EQ(pj_ioqueue_post_completion(key, &op_key, -PJ_ECANCELLED),
+                   PJ_EINVALIDOP, NULL, { rc = -590; goto on_return; });
+    }
+
+on_return:
+    if (key)
+        pj_ioqueue_unregister(key);
+    else if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (send_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(send_sock);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 /* parallel_recv_test() needs a stream socket pair, so it is only
  * available when TCP is enabled.
  */
@@ -1636,6 +1783,10 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
     }
 
     if ((status=shared_grp_lock_test(cfg)) != 0) {
+        return status;
+    }
+
+    if ((status=post_completion_test(cfg)) != 0) {
         return status;
     }
     
