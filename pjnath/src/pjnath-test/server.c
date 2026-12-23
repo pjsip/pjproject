@@ -771,6 +771,45 @@ static pj_bool_t turn_on_data_read(test_server *test_srv,
                              &alloc->perm[j],
                              pj_sockaddr_get_len(&alloc->perm[j]));
 
+        /* Feed one piece of the split ChannelData per relayed packet, so
+         * that each piece arrives in a read of its own.
+         */
+        if (test_srv->turn_split_pad_on_data) {
+            pj_turn_tp_type tp_type = get_turn_tp_type(test_srv->flags);
+            pj_uint8_t *buf = test_srv->pad_buf;
+            pj_ssize_t buf_len;
+
+            if (++test_srv->turn_split_pad_step == 1) {
+                /* Channel 0x4000 with five bytes of payload, so the padded
+                 * message is twelve bytes: send all but its padding.
+                 */
+                buf[0] = 0x40; buf[1] = 0x00;
+                buf[2] = 0x00; buf[3] = 0x05;
+                buf[4] = 'h';  buf[5] = 'e';  buf[6] = 'l';
+                buf[7] = 'l';  buf[8] = 'o';
+                buf_len = 9;
+            } else {
+                /* The padding, with a complete ChannelData behind it. */
+                pj_bzero(buf, 3);
+                buf[3] = 0x40; buf[4] = 0x00;
+                buf[5] = 0x00; buf[6] = 0x04;
+                buf[7] = 't';  buf[8] = 'e';  buf[9] = 's';  buf[10] = 't';
+                buf_len = 11;
+                test_srv->turn_split_pad_on_data = PJ_FALSE;
+            }
+
+            if (tp_type == PJ_TURN_TP_TCP) {
+                pj_activesock_send(test_srv->cl_turn_sock,
+                                   &test_srv->send_key2, buf, &buf_len, 0);
+            }
+#if USE_TLS
+            else if (tp_type == PJ_TURN_TP_TLS) {
+                pj_ssl_sock_send(test_srv->ssl_cl_sock,
+                                 &test_srv->send_key2, buf, &buf_len, 0);
+            }
+#endif
+        }
+
         /* Done */
         goto on_return;
     }

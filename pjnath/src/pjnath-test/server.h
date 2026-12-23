@@ -118,6 +118,17 @@ struct test_server
     pj_ioqueue_op_key_t  send_key2;
     pj_uint8_t           extra_data[8];
 
+    /* Deliver a ChannelData split inside its four byte padding: on the first
+     * ChannelData relayed from the client send the first nine of its twelve
+     * bytes, and on the second send that padding followed by another complete
+     * ChannelData. Each piece therefore lands in a read of its own, and a
+     * stream client only sees either message if it carries the incomplete one
+     * over to the next read. See turn_sock_test.c chdata_split_pad_test().
+     */
+    pj_bool_t            turn_split_pad_on_data;
+    unsigned             turn_split_pad_step;
+    pj_uint8_t           pad_buf[11];
+
     /* RFC 6062 Connect/ConnectionBind, see conn_bind_test() */
     pj_bool_t            turn_respond_connect;
     pj_bool_t            turn_accept_conn_bind;
