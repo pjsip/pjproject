@@ -179,15 +179,75 @@ static int xml_bounded_input_test(void)
     return 0;
 }
 
+/* pj_xml_print() must report an overflow as a negative value, not a bogus
+ * positive one made up of the prolog length. The buffers are malloc'd, so
+ * ASan catches any write past the end.
+ */
+static int xml_print_overflow_test(void)
+{
+    const char *doc = "<?xml version=\"1.0\"?><a x='1'><b/>text</a>";
+    pj_pool_t *pool;
+    pj_xml_node *root;
+    pj_str_t msg;
+    pj_size_t full_len, i;
+
+    pool = pj_pool_create(mem, "xmlp", 4096, 1024, NULL);
+    pj_strdup2(pool, &msg, doc);        /* pj_xml_parse() modifies the buffer */
+    root = pj_xml_parse(pool, msg.ptr, msg.slen);
+    if (!root) {
+        pj_pool_release(pool);
+        return -40;
+    }
+
+    /* Find the exact printed length first (with a generous buffer). */
+    {
+        char big[512];
+        int n = pj_xml_print(root, big, sizeof(big), PJ_TRUE);
+        if (n < 1) {
+            pj_pool_release(pool);
+            return -41;
+        }
+        full_len = (pj_size_t)n;
+    }
+
+    /* Every non-empty buffer shorter than the full output must give a
+     * negative result (not a positive one), and must not be written past.
+     * A zero-length buffer is not tested, it returns 0.
+     */
+    for (i = 1; i < full_len; ++i) {
+        char *buf = (char*)malloc(i);
+        int n;
+
+        if (!buf) {
+            pj_pool_release(pool);
+            return -42;
+        }
+        n = pj_xml_print(root, buf, i, PJ_TRUE);
+        free(buf);
+        if (n >= 0) {
+            PJ_LOG(1, (THIS_FILE, "  Error: pj_xml_print() returned %d for a "
+                       "%u-byte buffer (full output is %u bytes)",
+                       n, (unsigned)i, (unsigned)full_len));
+            pj_pool_release(pool);
+            return -43;
+        }
+    }
+
+    pj_pool_release(pool);
+    return 0;
+}
+
 int xml_test()
 {
     unsigned i;
+    int status;
     for (i=0; i<PJ_ARRAY_SIZE(xml_doc); ++i) {
-        int status;
         if ((status=xml_parse_print_test(xml_doc[i])) != 0)
             return status;
     }
-    return xml_bounded_input_test();
+    if ((status=xml_bounded_input_test()) != 0)
+        return status;
+    return xml_print_overflow_test();
 }
 
 #else

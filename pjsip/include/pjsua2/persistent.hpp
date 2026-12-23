@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -681,14 +681,29 @@ struct container_node_op
                                          PJSUA2_THROW(Error);
 };
 
+#ifndef SWIG
+/* Numbers are stored as float, where the largest unsigned is rounded up to a
+ * value that does not fit. A negative number wraps around.
+ */
+inline unsigned floatToUnsigned(float num)
+{
+    if (num >= 4294967296.0f)
+        return 0xFFFFFFFFU;
+    if (num >= 0)
+        return (unsigned)num;
+    return num > -2147483648.0f ? (unsigned)(int)num : 0x80000000U;
+}
+#endif
+
 /*
  * Convenient macros.
  */
 #define NODE_READ_BOOL(node,item)       item = node.readBool(#item)
-#define NODE_READ_UNSIGNED(node,item)   item = (unsigned)node.readNumber(#item)
-#define NODE_READ_INT(node,item)        item = (int) node.readNumber(#item)
+#define NODE_READ_UNSIGNED(node,item)   \
+            item = pj::floatToUnsigned(node.readNumber(#item))
+#define NODE_READ_INT(node,item)        item = node.readInt(#item)
 #define NODE_READ_FLOAT(node,item)      item = node.readNumber(#item)
-#define NODE_READ_NUM_T(node,T,item)    item = (T)(int)node.readNumber(#item)
+#define NODE_READ_NUM_T(node,T,item)    item = (T)node.readInt(#item)
 #define NODE_READ_STRING(node,item)     item = node.readString(#item)
 #define NODE_READ_STRINGV(node,item)    item = node.readStringVector(#item)
 #define NODE_READ_OBJ(node,item)        node.readObject(item)
@@ -718,16 +733,16 @@ struct container_node_op
              (item)=(node).readBool(#item); } while(0)
 #define NODE_READ_UNSIGNED_OPT(node,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
-             (item)=(unsigned)(node).readNumber(#item); } while(0)
+             (item)=pj::floatToUnsigned((node).readNumber(#item)); } while(0)
 #define NODE_READ_INT_OPT(node,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
-             (item)=(int)(node).readNumber(#item); } while(0)
+             (item)=(node).readInt(#item); } while(0)
 #define NODE_READ_FLOAT_OPT(node,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
              (item)=(node).readNumber(#item); } while(0)
 #define NODE_READ_NUM_T_OPT(node,T,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
-             (item)=(T)(int)(node).readNumber(#item); } while(0)
+             (item)=(T)(node).readInt(#item); } while(0)
 #define NODE_READ_STRING_OPT(node,item) \
     do { if ((node).hasUnread() && (node).unreadName()==#item) \
              (item)=(node).readString(#item); } while(0)
