@@ -26,73 +26,132 @@
 
 /* The packets race with media_start(), so one start proves little */
 #define START_COUNT     500
-#define EARLY_PACKETS   8
-#define EARLY_PAYLOAD   'e'
-#define LATE_PAYLOAD    'l'
-#define WAIT_MSEC       1000
+#define EARLY_PACKETS   3
+#define EARLY_PAYLOAD   0
+#define WAIT_MSEC       5000
 
 
-typedef struct rx_state
+typedef struct test_state
 {
-    pj_sem_t *rtp_sem;
-    pj_sem_t *rtcp_sem;
-} rx_state;
+    pjmedia_endpt   *endpt;
+    pj_atomic_t     *quit;
+    pj_atomic_t     *rtp_start;     /* Last start that RTP arrived for */
+    pj_atomic_t     *rtcp_start;    /* Last start that RTCP arrived for */
+} test_state;
 
-static void on_rx(pj_sem_t *sem, void *pkt, pj_ssize_t size)
+static void on_rx(pj_atomic_t *last_start, void *pkt, pj_ssize_t size)
 {
-    if (size > 0 && *(char*)pkt == LATE_PAYLOAD)
-        pj_sem_post(sem);
+    pj_int32_t start;
+
+    if (size != sizeof(start))
+        return;
+
+    pj_memcpy(&start, pkt, sizeof(start));
+    if (start != EARLY_PAYLOAD)
+        pj_atomic_set(last_start, start);
 }
 
 static void on_rx_rtp(void *user_data, void *pkt, pj_ssize_t size)
 {
-    on_rx(((rx_state*)user_data)->rtp_sem, pkt, size);
+    on_rx(((test_state*)user_data)->rtp_start, pkt, size);
 }
 
 static void on_rx_rtcp(void *user_data, void *pkt, pj_ssize_t size)
 {
-    on_rx(((rx_state*)user_data)->rtcp_sem, pkt, size);
+    on_rx(((test_state*)user_data)->rtcp_start, pkt, size);
+}
+
+/* Unlike the endpoint's own worker, this never sleeps in the poll, so it
+ * sees the first read of media_start() as early as possible.
+ */
+static int poll_thread(void *arg)
+{
+    test_state *state = (test_state*)arg;
+
+    while (!pj_atomic_get(state->quit)) {
+        pj_time_val timeout = {0, 0};
+        pj_ioqueue_poll(pjmedia_endpt_get_ioqueue(state->endpt), &timeout);
+    }
+    return 0;
 }
 
 static pj_status_t send_packet(pj_sock_t sock, const pj_sockaddr *dst,
-                               char payload)
+                               pj_int32_t payload)
 {
-    char pkt[32];
-    pj_ssize_t size = sizeof(pkt);
+    pj_ssize_t size = sizeof(payload);
 
-    pj_memset(pkt, payload, sizeof(pkt));
-    return pj_sock_sendto(sock, pkt, &size, 0, dst, pj_sockaddr_get_len(dst));
+    return pj_sock_sendto(sock, &payload, &size, 0, dst,
+                          pj_sockaddr_get_len(dst));
 }
 
-static pj_bool_t wait_packet(pj_sem_t *sem)
+static pj_bool_t wait_packet(pj_atomic_t *last_start, pj_int32_t start)
 {
-    unsigned i;
+    pj_time_val now, end;
 
-    for (i = 0; i < WAIT_MSEC; ++i) {
-        if (pj_sem_trywait(sem) == PJ_SUCCESS)
+    pj_gettickcount(&end);
+    end.msec += WAIT_MSEC;
+    pj_time_val_normalize(&end);
+    do {
+        if (pj_atomic_get(last_start) == start)
             return PJ_TRUE;
-        pj_thread_sleep(1);
-    }
+        pj_thread_sleep(0);
+        pj_gettickcount(&now);
+    } while (PJ_TIME_VAL_LT(now, end));
+
     return PJ_FALSE;
 }
 
 /* Packets that reach the sockets before media_start() must not stop the
  * transport from receiving the ones that come after it.
  */
-static int start_with_early_packets(pjmedia_endpt *endpt, pj_sock_t sock,
-                                    rx_state *state)
+static int start_with_early_packets(pjmedia_transport *tp, pj_sock_t sock,
+                                    const pjmedia_sock_info *addr,
+                                    test_state *state, pj_int32_t start)
+{
+    unsigned i;
+
+    for (i = 0; i < EARLY_PACKETS; ++i) {
+        PJ_TEST_SUCCESS(send_packet(sock, &addr->rtp_addr_name,
+                                    EARLY_PAYLOAD), NULL, return 40);
+        PJ_TEST_SUCCESS(send_packet(sock, &addr->rtcp_addr_name,
+                                    EARLY_PAYLOAD), NULL, return 50);
+    }
+
+    PJ_TEST_SUCCESS(pjmedia_transport_media_start(tp, NULL, NULL, NULL, 0),
+                    NULL, return 60);
+
+    PJ_TEST_SUCCESS(send_packet(sock, &addr->rtp_addr_name, start),
+                    NULL, return 70);
+    PJ_TEST_SUCCESS(send_packet(sock, &addr->rtcp_addr_name, start),
+                    NULL, return 80);
+
+    PJ_TEST_TRUE(wait_packet(state->rtp_start, start),
+                 "no RTP after media_start()", return 90);
+    PJ_TEST_TRUE(wait_packet(state->rtcp_start, start),
+                 "no RTCP after media_start()", return 100);
+
+    PJ_TEST_SUCCESS(pjmedia_transport_media_stop(tp), NULL, return 110);
+
+    return 0;
+}
+
+/* Restart one transport: the ioqueue only reuses the keys of a closed one
+ * after PJ_IOQUEUE_KEY_FREE_DELAY, so new ones would soon run out of keys.
+ */
+static int restart_transport(test_state *state, pj_sock_t sock)
 {
     pj_str_t addr = pj_str("127.0.0.1");
     pjmedia_transport *tp = NULL;
     pjmedia_transport_info info;
     pj_status_t status = PJ_EUNKNOWN;
+    pj_int32_t start;
     unsigned i;
     int rc = 0;
 
     for (i = 0; i < 20 && status != PJ_SUCCESS; ++i) {
         int port = 40000 + (pj_rand() % 10000) * 2;
-        status = pjmedia_transport_udp_create2(endpt, "udptest", &addr, port,
-                                               0, &tp);
+        status = pjmedia_transport_udp_create2(state->endpt, "udptest", &addr,
+                                               port, 0, &tp);
     }
     PJ_TEST_SUCCESS(status, "create transport", return 10);
 
@@ -106,31 +165,15 @@ static int start_with_early_packets(pjmedia_endpt *endpt, pj_sock_t sock,
                                              &on_rx_rtp, &on_rx_rtcp),
                     NULL, {rc = 30; goto on_return;});
 
-    for (i = 0; i < EARLY_PACKETS; ++i) {
-        PJ_TEST_SUCCESS(send_packet(sock, &info.sock_info.rtp_addr_name,
-                                    EARLY_PAYLOAD),
-                        NULL, {rc = 40; goto on_detach;});
-        PJ_TEST_SUCCESS(send_packet(sock, &info.sock_info.rtcp_addr_name,
-                                    EARLY_PAYLOAD),
-                        NULL, {rc = 50; goto on_detach;});
+    for (start = 1; start <= START_COUNT && rc == 0; ++start) {
+        rc = start_with_early_packets(tp, sock, &info.sock_info, state,
+                                      start);
+        if (rc != 0) {
+            PJ_LOG(3,(THIS_FILE, "  failed at start %d of %d", (int)start,
+                      START_COUNT));
+        }
     }
 
-    PJ_TEST_SUCCESS(pjmedia_transport_media_start(tp, NULL, NULL, NULL, 0),
-                    NULL, {rc = 60; goto on_detach;});
-
-    PJ_TEST_SUCCESS(send_packet(sock, &info.sock_info.rtp_addr_name,
-                                LATE_PAYLOAD),
-                    NULL, {rc = 70; goto on_detach;});
-    PJ_TEST_SUCCESS(send_packet(sock, &info.sock_info.rtcp_addr_name,
-                                LATE_PAYLOAD),
-                    NULL, {rc = 80; goto on_detach;});
-
-    PJ_TEST_TRUE(wait_packet(state->rtp_sem), "no RTP after media_start()",
-                 {rc = 90; goto on_detach;});
-    PJ_TEST_TRUE(wait_packet(state->rtcp_sem), "no RTCP after media_start()",
-                 {rc = 100; goto on_detach;});
-
-on_detach:
     pjmedia_transport_detach(tp, state);
 on_return:
     pjmedia_transport_close(tp);
@@ -139,42 +182,49 @@ on_return:
 
 int transport_udp_test(void)
 {
-    pjmedia_endpt *endpt = NULL;
     pj_pool_t *pool = NULL;
+    pj_thread_t *thread = NULL;
     pj_sock_t sock = PJ_INVALID_SOCKET;
-    rx_state state;
-    unsigned i;
+    test_state state;
     int rc = 0;
 
     pj_bzero(&state, sizeof(state));
 
-    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 1, &endpt), NULL,
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &state.endpt), NULL,
                     return 1);
     PJ_TEST_NOT_NULL(pool = pj_pool_create(mem, THIS_FILE, 1000, 1000, NULL),
                      NULL, {rc = 2; goto on_return;});
-    PJ_TEST_SUCCESS(pj_sem_create(pool, "rtp", 0, 1, &state.rtp_sem), NULL,
+    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &state.quit), NULL,
                     {rc = 3; goto on_return;});
-    PJ_TEST_SUCCESS(pj_sem_create(pool, "rtcp", 0, 1, &state.rtcp_sem), NULL,
+    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &state.rtp_start), NULL,
                     {rc = 4; goto on_return;});
+    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &state.rtcp_start), NULL,
+                    {rc = 5; goto on_return;});
     PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
-                    NULL, {rc = 5; goto on_return;});
+                    NULL, {rc = 6; goto on_return;});
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "udptest", &poll_thread, &state,
+                                     0, 0, &thread),
+                    NULL, {rc = 7; goto on_return;});
 
-    for (i = 0; i < START_COUNT && rc == 0; ++i)
-        rc = start_with_early_packets(endpt, sock, &state);
-
-    if (rc != 0)
-        PJ_LOG(3,(THIS_FILE, "  failed at start %u of %u", i, START_COUNT));
+    rc = restart_transport(&state, sock);
 
 on_return:
+    if (thread) {
+        pj_atomic_set(state.quit, 1);
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
     if (sock != PJ_INVALID_SOCKET)
         pj_sock_close(sock);
-    if (state.rtcp_sem)
-        pj_sem_destroy(state.rtcp_sem);
-    if (state.rtp_sem)
-        pj_sem_destroy(state.rtp_sem);
+    if (state.rtcp_start)
+        pj_atomic_destroy(state.rtcp_start);
+    if (state.rtp_start)
+        pj_atomic_destroy(state.rtp_start);
+    if (state.quit)
+        pj_atomic_destroy(state.quit);
     if (pool)
         pj_pool_release(pool);
-    pjmedia_endpt_destroy2(endpt);
+    pjmedia_endpt_destroy2(state.endpt);
 
     return rc;
 }

@@ -1463,7 +1463,7 @@ static pj_status_t transport_media_start(pjmedia_transport *tp,
     pj_ioqueue_op_key_init(&udp->rtcp_write_op, sizeof(udp->rtcp_write_op));
 
     /* Set this before the first read: a packet that is already queued completes
-     * the read at once, and on_rx_rtp() only reads on while started is set.
+     * the read at once, and the callbacks only read on while started is set.
      */
     udp->started = PJ_TRUE;
 

@@ -39,14 +39,18 @@
 #define HAS_SDP_NEG_TEST        1
 #define HAS_SDP_ATTR_TEST       1
 /* Zephyr: the test app mounts no file system, which the jitter buffer
- * test's data and the codec vectors come from
+ * test's data and the codec vectors come from, and configures no buffers
+ * for real sockets
  */
 #if defined(__ZEPHYR__)
 #   define HAS_JBUF_TEST        0
 #   define HAS_CODEC_VECTOR_TEST 0
+#   define HAS_TRANSPORT_UDP_TEST 0
 #else
 #   define HAS_JBUF_TEST        1
 #   define HAS_CODEC_VECTOR_TEST 1
+/* A thread polls the sockets while the test starts the transport */
+#   define HAS_TRANSPORT_UDP_TEST PJ_HAS_THREADS
 #endif
 #define HAS_MIPS_TEST           WITH_BENCHMARK
 #define HAS_G711_PARSE_TEST     PJMEDIA_HAS_G711_CODEC
@@ -59,8 +63,6 @@
 #define HAS_AI_PORT_TEST        (PJ_HAS_THREADS && PJ_HAS_TCP)
 #define HAS_TRANSPORT_SRTP_TEST (PJMEDIA_HAS_SRTP && \
                                  PJMEDIA_SRTP_CHECK_ROC_ON_RESTART)
-/* The media endpoint polls the sockets with a worker thread */
-#define HAS_TRANSPORT_UDP_TEST  PJ_HAS_THREADS
 
 int session_test(void);
 int rtp_test(void);
