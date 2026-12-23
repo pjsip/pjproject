@@ -251,6 +251,7 @@ reads PJSIP, PJSUA-LIB and PJSUA2, gives no warnings.
 - **`PJMEDIA_HAS_LIBAVCODEC`:** it is about libavcodec, not libavformat.
 - **`PJMEDIA_HAS_FFMPEG_CODEC_H263P`:** the default is `PJMEDIA_HAS_FFMPEG_VID_CODEC`,
   not 1.
+- **`PJ_ICE_MAX_TURN`:** the default is 3, not 2.
 
 ## Remaining
 

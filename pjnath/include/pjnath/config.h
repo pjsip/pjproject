@@ -276,7 +276,7 @@
  * Maximum number of TURN transports for each ICE stream transport component.
  * Valid values are 1 - 64.
  *
- * Default: 2
+ * Default: 3
  */
 #ifndef PJ_ICE_MAX_TURN
 #   define PJ_ICE_MAX_TURN                          3
