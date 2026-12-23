@@ -4,66 +4,23 @@
 
 ## Summary
 
-This is the pjproject part of an overhaul of https://docs.pjsip.org
-(pjsip/pjproject_docs#82). It reworks the whole site: 293 files changed, about 21,700
-lines added and 5,700 removed.
+The API reference on https://docs.pjsip.org is generated from the Doxygen comments in
+these headers. This fixes errors that hide or misplace parts of the API, documents
+undocumented public API, fixes spelling, and removes Doxygen pages that the site never
+shows; their content moves to the site's hand-written pages. It also fixes header
+comments that were found wrong while the guides were written. Builds are unchanged: the
+preprocessor changes only add `defined(DOXYGEN)` tests, and the removed Doxygen pages
+also leave the CMake and Visual Studio projects. Doxygen warnings: 718 before, 130
+after.
 
-Why:
+Part of the docs overhaul of docs.pjsip.org (pjsip/pjproject_docs#82). The site's
+submodule pins this branch, so its preview shows these fixes; once this is merged, it
+pins `master`.
 
-- **More complete:** the PJSUA-LIB and PJSIP APIs had no guide, and much of the API was
-  missing from the reference.
-- **Better organized:** pages grouped by what the reader is doing, with every moved page
-  redirected.
-- **Friendlier to search engines and LLMs:** descriptive, unique titles and URLs,
-  self-contained pages, and symbols that link to the API reference.
-- **Semi-automatic updates later:** the docs drift from the code. Right after 2.18, pages
-  still called 2.18 features unreleased. The site now builds and checks itself on any
-  OS, and fails on any broken API reference. That prepares the next step: updating the
-  docs from merged pull requests and releases with an agent.
+## Changes
 
-The main changes on the site:
-
-1. **Get Started is split in two.** Building PJSIP is organized by target platform
-   (Android, iOS, Linux/macOS/Unix, Windows, Zephyr), with one reference page per build
-   system (GNU, CMake, Visual Studio). Developing with PJSIP is organized by language
-   (C, C++, Python, Java/Kotlin, C#), each with a first program. This follows the order
-   people work in: build for the target, then write the application in their language.
-2. **A new PJSUA-LIB Guide.** PJSUA-LIB is PJSIP's flagship API. Its chapters are
-   concepts, initialization and transports, accounts, calls, media, presence and
-   messaging, network and security, and logging.
-3. **The PJSUA2 Guide is revamped.** It covers programming only; building moved to Get
-   Started. There is a new features page, and new concept pages: object lifetime,
-   thread registration, and the mapping to PJSUA-LIB. Calls, media, and network and
-   security are split into focused pages: call control, call quality, audio devices,
-   codecs, NAT traversal, network changes, TLS and SRTP, and logging. Every page is
-   checked against the source; the programs were built and run, and the snippets
-   compile.
-4. **A new PJSIP Guide**, brief for now: an introduction, and a Getting Started page that
-   walks through `embedded_ua.c`.
-5. **The API reference.** Each library gets an overview, features, usage with a tested
-   example, and API groups. This pull request's Doxygen fixes put the missing API into
-   the reference, and bring Doxygen's warnings from 718 to 130; nearly all that remain
-   are in PJLIB's test sources.
-6. **"Guides" replaces "Specific Guides".** The pages are regrouped into topic sections
-   with descriptive URLs. A Porting section is new, and Troubleshooting is now its own
-   section. Errors found along the way were fixed, but the pages have not yet been
-   reviewed one by one.
-7. **Checked against the source and against each other.** The PJSUA-LIB, PJSUA2 and
-   PJSIP Guides, the Get Started pages, the API reference pages and the features
-   datasheet were checked against pjproject at the pinned commit. The datasheet now
-   lists the features it missed, such as SHA-256 digest authentication, SIPREC,
-   real-time text and the AI media port, and cites the right RFCs. The example programs
-   were built and run, and the Linux and Android builds were tested as the pages
-   describe them. Where pages covered the same thing differently, they were made
-   consistent, or the shared part moved to one page that the others link to. The iOS and
-   Windows build pages are still to be run on those systems.
-
-## Changes in this pull request
-
-The API reference is generated from the Doxygen comments in these headers. This fixes
-errors that hide or misplace parts of the API, documents undocumented public API, fixes
-spelling, and removes Doxygen pages that the site never shows; their content moves to
-the site's hand-written pages. Library by library, from the bottom up.
+Library by library, from the bottom up, then the comment fixes found while writing the
+guides.
 
 ### PJLIB
 
@@ -269,6 +226,24 @@ Doxygen warnings for PJSUA-LIB: 4 before, 0 after.
 
 Doxygen warnings for PJSUA2: 92 before, 0 after. With this, PJSIP's `doxygen.cfg`, which
 reads PJSIP, PJSUA-LIB and PJSUA2, gives no warnings.
+
+### Comment fixes found while writing the guides
+
+- **`PJ_LOG_MAX_LEVEL`:** the default is 5, not 4.
+- **`UaConfig::maxCalls`:** `PJSUA_MAX_CALLS` defaults to 4, not 32, and `maxCalls` may
+  be equal to it, as `pjsua_config::max_calls` says.
+- **`AccountRegConfig::retryIntervalSec` and `pjsua_acc_config::reg_retry_interval`:**
+  the first retry since the last successful registration waits `firstRetryIntervalSec`
+  (`reg_first_retry_interval`) after any failure, not only after a transport failure.
+- **`Endpoint::codecSetParam()`:** "Set to NULL to reset" removed, as the parameter is
+  passed by value.
+- **`VideoWindow::setWindow()`:** the SDL renderer supports it too, not only Android.
+- **`OnDtmfEventParam::duration`:** a stray line removed.
+- **`pjsua_player_create()` and `AudioMediaPlayer::createPlayer()`:** A-law and U-law
+  WAV files are accepted besides 16-bit PCM, and the bridge's channel count besides
+  mono.
+- **`pjsua_logging_config::cb`:** it receives the lines up to `console_level`, instead
+  of the console, not the lines up to the input verbosity level.
 
 ## Remaining
 
