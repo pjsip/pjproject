@@ -1363,14 +1363,34 @@ static int unreg_connect_test(void)
         PJ_TEST_SUCCESS(status, NULL, { rc = -2070; goto on_return; });
 
         status = pj_ioqueue_connect(key, &addr, sizeof(addr));
-        if (status != PJ_EPENDING)
-            result[i] = status;
+        /* Only a pending connect uses an event */
+        PJ_TEST_EQ(status, PJ_EPENDING, "connect is not pending",
+                   { rc = -2072; goto on_return; });
 
+        pj_get_timestamp(&start);
         if (i == 0) {
-            /* Let it complete, but do not poll */
-            pj_thread_sleep(100);
+            WSANETWORKEVENTS events;
+
+            /* Wait until the event is set, but do not poll the ioqueue. A
+             * writable socket would not be enough, the event can follow a
+             * little later. Without an event object, this call does not
+             * reset the event.
+             */
+            for (;;) {
+                pj_bzero(&events, sizeof(events));
+                PJ_TEST_EQ(WSAEnumNetworkEvents(sock, NULL, &events), 0, NULL,
+                           { rc = -2074; goto on_return; });
+                if (events.lNetworkEvents & FD_CONNECT)
+                    break;
+                pj_get_timestamp(&now);
+                PJ_TEST_LT(pj_elapsed_msec(&start, &now), TIMEOUT_MSEC,
+                           "first connect does not complete",
+                           { rc = -2076; goto on_return; });
+                pj_thread_sleep(1);
+            }
+            PJ_TEST_EQ(result[0], PJ_EPENDING, "unexpected callback",
+                       { rc = -2078; goto on_return; });
         } else {
-            pj_get_timestamp(&start);
             do {
                 pj_time_val delay = { 0, 10 };
                 pj_ioqueue_poll(ioqueue, &delay);
