@@ -59,6 +59,8 @@
 #define HAS_AI_PORT_TEST        (PJ_HAS_THREADS && PJ_HAS_TCP)
 #define HAS_TRANSPORT_SRTP_TEST (PJMEDIA_HAS_SRTP && \
                                  PJMEDIA_SRTP_CHECK_ROC_ON_RESTART)
+/* The media endpoint polls the sockets with a worker thread */
+#define HAS_TRANSPORT_UDP_TEST  PJ_HAS_THREADS
 
 int session_test(void);
 int rtp_test(void);
@@ -82,6 +84,7 @@ int txt_stream_test(void);
 int audio_stream_test(void);
 int ai_port_test(void);
 int transport_srtp_test(void);
+int transport_udp_test(void);
 
 extern pj_pool_factory *mem;
 void app_perror(pj_status_t status, const char *title);

@@ -1462,6 +1462,11 @@ static pj_status_t transport_media_start(pjmedia_transport *tp,
     pj_ioqueue_op_key_init(&udp->rtcp_read_op, sizeof(udp->rtcp_read_op));
     pj_ioqueue_op_key_init(&udp->rtcp_write_op, sizeof(udp->rtcp_write_op));
 
+    /* Set this before the first read: a packet that is already queued completes
+     * the read at once, and on_rx_rtp() only reads on while started is set.
+     */
+    udp->started = PJ_TRUE;
+
     TRACE_((udp->base.name, "media_start(): before recvfrom RTP"));
 
     /* Kick off pending RTP read from the ioqueue */
@@ -1473,6 +1478,7 @@ static pj_status_t transport_media_start(pjmedia_transport *tp,
     if (status != PJ_EPENDING) {
         PJ_PERROR(3, (udp->base.name, status,
                       "media_start(): recvfrom RTP failed"));
+        udp->started = PJ_FALSE;
         return status;
     }
 
@@ -1488,11 +1494,10 @@ static pj_status_t transport_media_start(pjmedia_transport *tp,
     if (status != PJ_EPENDING) {
         PJ_PERROR(3, (udp->base.name, status,
                       "media_start(): recvfrom RTCP failed"));
+        udp->started = PJ_FALSE;
         pj_ioqueue_clear_key(udp->rtp_key);
         return status;
     }
-
-    udp->started = PJ_TRUE;
 
     PJ_LOG(4,(udp->base.name, "UDP media transport started"));
 
