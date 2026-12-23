@@ -705,7 +705,7 @@ on_return:
     return ret;
 }
 
-#if PJ_HAS_THREADS && PJSIP_TCP_KEEP_ALIVE_RESPONSE
+#if PJ_HAS_THREADS && PJ_HAS_SEMAPHORE && PJSIP_TCP_KEEP_ALIVE_RESPONSE
 /*
  * Connections that arrive while the listener is being started. sock_create
  * hands out a socket that is listening already, with a thread connecting to
@@ -727,6 +727,7 @@ static struct early_accept_test
     pj_uint16_t      port;
     pj_sock_t        conn[EARLY_CONN + 1];
     unsigned         conn_cnt;
+    pj_status_t      first_status;
 } ea;
 
 static pj_status_t early_connect(void)
@@ -755,9 +756,11 @@ static int early_conn_thread(void *arg)
 
     PJ_UNUSED_ARG(arg);
     for (i = 0; i < EARLY_CONN && !pj_atomic_get(ea.started); ++i) {
-        early_connect();
-        if (i == 0)
+        pj_status_t status = early_connect();
+        if (i == 0) {
+            ea.first_status = status;
             pj_sem_post(ea.connected);
+        }
     }
     return 0;
 }
@@ -848,6 +851,8 @@ static int early_accept_start(unsigned async_cnt)
         pj_thread_destroy(ea.conn_th);
     }
     PJ_TEST_SUCCESS(status, NULL, {rc = -164; goto on_return;});
+    PJ_TEST_SUCCESS(ea.first_status, "no connection before the first accept",
+                    {rc = -167; goto on_return;});
 
     /* And one after the start */
     status = early_connect();
@@ -912,7 +917,7 @@ on_return:
     pj_pool_release(ea.pool);
     return rc;
 }
-#endif  /* PJ_HAS_THREADS && PJSIP_TCP_KEEP_ALIVE_RESPONSE */
+#endif  /* PJ_HAS_THREADS && PJ_HAS_SEMAPHORE && ... */
 
 int transport_tcp_test(void)
 {
@@ -941,7 +946,7 @@ int transport_tcp_test(void)
     if (status != 0)
         return status;
 
-#if PJ_HAS_THREADS && PJSIP_TCP_KEEP_ALIVE_RESPONSE
+#if PJ_HAS_THREADS && PJ_HAS_SEMAPHORE && PJSIP_TCP_KEEP_ALIVE_RESPONSE
     status = early_accept_test();
     if (status != 0)
         return status;
