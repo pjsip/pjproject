@@ -1304,13 +1304,17 @@ static pj_status_t udp_restart(pjsip_transport *transport,
                                sizeof(pj_ioqueue_op_key_t));
     }
 
+    /* Resume before the first read: a packet that is already queued may
+     * complete it at once, and the callback stops reading while paused.
+     */
+    tp->is_paused = PJ_FALSE;
+
     /* Restart async read operation. */
     status = start_async_read(tp);
-    if (status != PJ_SUCCESS)
+    if (status != PJ_SUCCESS) {
+        tp->is_paused = PJ_TRUE;
         return status;
-
-    /* Everything has been set up */
-    tp->is_paused = PJ_FALSE;
+    }
 
     PJ_LOG(4, (tp->base.obj_name,
                "SIP UDP transport restarted, published address is %s",
