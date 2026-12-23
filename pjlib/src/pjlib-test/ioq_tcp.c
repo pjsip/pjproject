@@ -1298,6 +1298,104 @@ static int tcp_ioqueue_test_impl(const pj_ioqueue_cfg *cfg)
     return 0;
 }
 
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP
+/*
+ * A socket is unregistered after its connect() has completed, but before the
+ * completion has been polled. The next connect() must still report its own
+ * result.
+ */
+static void unreg_connect_cb(pj_ioqueue_key_t *key, pj_status_t status)
+{
+    *(pj_status_t*)pj_ioqueue_get_user_data(key) = status;
+}
+
+static int unreg_connect_test(void)
+{
+    enum { TIMEOUT_MSEC = 10000, CONNREFUSED = 10061 /* WSAECONNREFUSED */ };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ioqueue_callback cb;
+    /* One port accepts connections. The other one is bound only, so it
+     * refuses them.
+     */
+    pj_sock_t server[2] = { PJ_INVALID_SOCKET, PJ_INVALID_SOCKET };
+    pj_status_t result[2] = { PJ_EPENDING, PJ_EPENDING };
+    pj_timestamp start, now;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "..testing connect after unregistering a socket"));
+
+    pool = pj_pool_create(mem, "unregconn", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -2000);
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_connect_complete = &unreg_connect_cb;
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 2, &ioqueue), NULL,
+                    { rc = -2010; goto on_return; });
+
+    for (i = 0; i < 2; ++i) {
+        pj_sockaddr_in addr;
+        int addr_len = sizeof(addr);
+        pj_ioqueue_key_t *key;
+        pj_sock_t sock;
+        pj_status_t status;
+
+        pj_sockaddr_in_init(&addr, &loopback, 0);
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                       &server[i]),
+                        NULL, { rc = -2020; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_bind(server[i], &addr, sizeof(addr)),
+                        NULL, { rc = -2030; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_getsockname(server[i], &addr, &addr_len),
+                        NULL, { rc = -2040; goto on_return; });
+        if (i == 0) {
+            PJ_TEST_SUCCESS(pj_sock_listen(server[i], 5), NULL,
+                            { rc = -2050; goto on_return; });
+        }
+
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                       &sock),
+                        NULL, { rc = -2060; goto on_return; });
+        status = pj_ioqueue_register_sock(pool, ioqueue, sock, &result[i],
+                                          &cb, &key);
+        if (status != PJ_SUCCESS)
+            pj_sock_close(sock);
+        PJ_TEST_SUCCESS(status, NULL, { rc = -2070; goto on_return; });
+
+        status = pj_ioqueue_connect(key, &addr, sizeof(addr));
+        if (status != PJ_EPENDING)
+            result[i] = status;
+
+        if (i == 0) {
+            /* Let it complete, but do not poll */
+            pj_thread_sleep(100);
+        } else {
+            pj_get_timestamp(&start);
+            do {
+                pj_time_val delay = { 0, 10 };
+                pj_ioqueue_poll(ioqueue, &delay);
+                pj_get_timestamp(&now);
+            } while (result[i] == PJ_EPENDING &&
+                     pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+        }
+        pj_ioqueue_unregister(key);
+    }
+
+    PJ_TEST_EQ(result[1], PJ_STATUS_FROM_OS(CONNREFUSED),
+               "wrong connect status", rc = -2080);
+
+on_return:
+    for (i = 0; i < 2; ++i) {
+        if (server[i] != PJ_INVALID_SOCKET)
+            pj_sock_close(server[i]);
+    }
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
 int tcp_ioqueue_test()
 {
     pj_ioqueue_epoll_flag epoll_flags[] = {
@@ -1310,6 +1408,11 @@ int tcp_ioqueue_test()
     };
     pj_bool_t concurs[] = { PJ_TRUE, PJ_FALSE };
     int i, rc;
+
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP
+    if ((rc=unreg_connect_test()) != 0)
+        return rc;
+#endif
 
 #if TEST_SELECT_CONNECT_ORDER
     rc = select_connect_order_test(PJ_TRUE);
