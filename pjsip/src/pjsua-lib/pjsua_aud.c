@@ -1108,9 +1108,13 @@ PJ_DEF(pj_status_t) pjsua_conf_connect2( pjsua_conf_port_id source,
         status = pjmedia_conf_get_port_info(pjsua_var.mconf, peer_id,
                                             &peer_info);
         pj_assert(status == PJ_SUCCESS);
+        if (status != PJ_SUCCESS)
+            goto on_return;
 
         status = pjmedia_conf_get_port_info(pjsua_var.mconf, 0, &port0_info);
         pj_assert(status == PJ_SUCCESS);
+        if (status != PJ_SUCCESS)
+            goto on_return;
 
         /* Check if sound device is instantiated. */
         need_reopen = (pjsua_var.snd_port==NULL && pjsua_var.null_snd==NULL &&
