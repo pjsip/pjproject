@@ -17,7 +17,8 @@ Library by library, from the bottom up. Done: PJLIB, PJLIB-UTIL, PJNATH, PJMEDIA
 ### PJLIB
 
 - **API that was missing from the reference:** the atomic queue, `pj_term_get_color()`
-  and `pj_term_set_color()`, the stack check functions, and the public logging API were
+  and `pj_term_set_color()`, the stack check functions, `pj_timer_heap_dump()`, and the
+  public logging API were
   inside `#if` blocks that Doxygen saw as false. `doxygen.cfg` now predefines `DOXYGEN`,
   and these blocks use `|| defined(DOXYGEN)`, the convention pjlib already used
   elsewhere. Predefining the feature macros instead would hide their own documentation.

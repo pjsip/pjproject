@@ -368,7 +368,7 @@ PJ_DECL(pj_status_t) pj_timer_heap_earliest_time( pj_timer_heap_t *ht,
 PJ_DECL(unsigned) pj_timer_heap_poll( pj_timer_heap_t *ht, 
                                       pj_time_val *next_delay);
 
-#if PJ_TIMER_DEBUG
+#if PJ_TIMER_DEBUG || defined(DOXYGEN)
 /**
  * Dump timer heap entries.
  *
