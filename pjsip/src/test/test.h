@@ -170,6 +170,7 @@ int transport_udp_restart_test(void);
 int transport_udp_rx_overflow_test(void);
 int transport_loop_test(void);
 int transport_loop_multi_test(void);
+int transport_count_test(void);
 int transport_loop_resolve_error_test(void);
 int transport_tcp_test(void);
 int transport_tcp_keep_alive_test(void);
