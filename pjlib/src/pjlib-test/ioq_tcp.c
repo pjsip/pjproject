@@ -1266,6 +1266,163 @@ cleanup:
 #endif
 
 
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS
+/*
+ * Unregister a key while another thread is in pj_ioqueue_connect(). Both
+ * threads are held at the lock of the ioqueue. The key must not be left in
+ * the ioqueue if it is unregistered first.
+ */
+struct connect_unreg
+{
+    pj_ioqueue_key_t    *key;
+    pj_grp_lock_t       *grp_lock;
+    pj_sockaddr_in       addr;
+    pj_status_t          status;
+};
+
+static void connect_unreg_on_connect(pj_ioqueue_key_t *key, pj_status_t status)
+{
+    PJ_UNUSED_ARG(key);
+    PJ_UNUSED_ARG(status);
+}
+
+static int connect_unreg_unregister(void *arg)
+{
+    struct connect_unreg *cu = (struct connect_unreg*)arg;
+    pj_ioqueue_unregister(cu->key);
+    return 0;
+}
+
+static int connect_unreg_connect(void *arg)
+{
+    struct connect_unreg *cu = (struct connect_unreg*)arg;
+
+    /* The socket is not closed before this lock is released */
+    pj_grp_lock_acquire(cu->grp_lock);
+    cu->status = pj_ioqueue_connect(cu->key, &cu->addr, sizeof(cu->addr));
+    pj_grp_lock_release(cu->grp_lock);
+    return 0;
+}
+
+static int connect_unreg_test(void)
+{
+    enum { MAX_LOOP = 20 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_lock_t *lock = NULL;
+    pj_bool_t locked = PJ_FALSE;
+    pj_sock_t server = PJ_INVALID_SOCKET;
+    pj_thread_t *thread[2] = { NULL, NULL };
+    struct connect_unreg cu;
+    pj_ioqueue_callback cb;
+    int addr_len = sizeof(cu.addr);
+    int i, j, rc = 0;
+
+    pool = pj_pool_create(mem, "connectunreg", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -500);
+    pj_bzero(&cu, sizeof(cu));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_connect_complete = &connect_unreg_on_connect;
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, MAX_LOOP, &ioqueue), NULL,
+                    { rc = -510; goto on_return; });
+    PJ_TEST_SUCCESS(pj_lock_create_recursive_mutex(pool, NULL, &lock), NULL,
+                    { rc = -511; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ioqueue_set_lock(ioqueue, lock, PJ_FALSE), NULL,
+                    { rc = -512; goto on_return; });
+    PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &cu.grp_lock), NULL,
+                    { rc = -513; goto on_return; });
+    pj_grp_lock_add_ref(cu.grp_lock);
+
+    pj_sockaddr_in_init(&cu.addr, &loopback, 0);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                   &server),
+                    NULL, { rc = -514; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(server, &cu.addr, sizeof(cu.addr)), NULL,
+                    { rc = -515; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(server, &cu.addr, &addr_len), NULL,
+                    { rc = -516; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_listen(server, 5), NULL,
+                    { rc = -517; goto on_return; });
+
+    /* The unregistration normally gets the lock first. Try again if not. */
+    cu.status = PJ_EPENDING;
+    for (i = 0; i < MAX_LOOP && cu.status == PJ_EPENDING; ++i) {
+        pj_time_val timeout = { 5, 0 };
+        pj_sock_t client = PJ_INVALID_SOCKET, accepted;
+        pj_fd_set_t rset;
+        pj_status_t status;
+
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                       &client),
+                        NULL, { rc = -520; goto on_return; });
+        status = pj_ioqueue_register_sock2(pool, ioqueue, client, cu.grp_lock,
+                                           NULL, &cb, &cu.key);
+        if (status != PJ_SUCCESS)
+            pj_sock_close(client);
+        PJ_TEST_SUCCESS(status, NULL, { rc = -521; goto on_return; });
+
+        pj_lock_acquire(lock);
+        locked = PJ_TRUE;
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "unreg",
+                                         &connect_unreg_unregister, &cu,
+                                         0, 0, &thread[0]),
+                        NULL, { rc = -522; goto on_return; });
+        pj_thread_sleep(20);
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "connect",
+                                         &connect_unreg_connect, &cu,
+                                         0, 0, &thread[1]),
+                        NULL, { rc = -523; goto on_return; });
+
+        /* The other thread has found the key open if it has connected */
+        PJ_FD_ZERO(&rset);
+        PJ_FD_SET(server, &rset);
+        PJ_TEST_EQ(pj_sock_select((int)server+1, &rset, NULL, NULL, &timeout),
+                   1, "not connected", { rc = -524; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_accept(server, &accepted, NULL, NULL), NULL,
+                        { rc = -525; goto on_return; });
+        pj_lock_release(lock);
+        locked = PJ_FALSE;
+
+        for (j = 0; j < 2; ++j) {
+            pj_thread_join(thread[j]);
+            pj_thread_destroy(thread[j]);
+            thread[j] = NULL;
+        }
+        pj_sock_close(accepted);
+
+        /* No event must be left for the key */
+        timeout.sec = 0;
+        PJ_TEST_EQ(pj_ioqueue_poll(ioqueue, &timeout), 0,
+                   "key is still connecting", { rc = -530; goto on_return; });
+    }
+    PJ_TEST_EQ(cu.status, PJ_ECANCELLED, "connect has not been cancelled",
+               rc = -532);
+
+on_return:
+    if (locked)
+        pj_lock_release(lock);
+    for (j = 0; j < 2; ++j) {
+        if (thread[j]) {
+            pj_thread_join(thread[j]);
+            pj_thread_destroy(thread[j]);
+        }
+    }
+    if (server != PJ_INVALID_SOCKET)
+        pj_sock_close(server);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    if (lock)
+        pj_lock_destroy(lock);
+    if (cu.grp_lock)
+        pj_grp_lock_dec_ref(cu.grp_lock);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
+
 static int tcp_ioqueue_test_impl(const pj_ioqueue_cfg *cfg)
 {
     int status;
@@ -1316,6 +1473,13 @@ int tcp_ioqueue_test()
     if (rc != 0)
         return rc;
     rc = select_connect_order_test(PJ_FALSE);
+    if (rc != 0)
+        return rc;
+#endif
+
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS
+    PJ_LOG(3, (THIS_FILE, "..testing unregister while connecting"));
+    rc = connect_unreg_test();
     if (rc != 0)
         return rc;
 #endif

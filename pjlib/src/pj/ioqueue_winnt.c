@@ -1458,6 +1458,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
     if (!key->grp_lock || key->closing)
         return PJ_SUCCESS;
 
+    pj_lock_acquire(key->ioqueue->lock);
 #if PJ_HAS_TCP
     {
         unsigned pos;
@@ -1468,7 +1469,6 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
         /* Erase from connecting_handles, pj_ioqueue_clear_key() may have
          * cleared the connecting flag only.
          */
-        pj_lock_acquire(ioqueue->lock);
         for (pos=0; pos < ioqueue->connecting_count; ++pos) {
             if (ioqueue->connecting_keys[pos] == key) {
                 erase_connecting_socket(ioqueue, pos);
@@ -1476,12 +1476,15 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
             }
         }
         key->connecting = 0;
-        pj_lock_release(ioqueue->lock);
     }
 #endif
 
-    /* Mark key as closing before closing handle. */
+    /* Mark key as closing before closing handle. Do this with the ioqueue
+     * lock held, so that pj_ioqueue_connect() can not add the key to
+     * connecting_handles again.
+     */
     key->closing = 1;
+    pj_lock_release(key->ioqueue->lock);
 
     /* If concurrency is disabled, wait until the key has finished
      * processing the callback
@@ -2026,6 +2029,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
 
     /* Add to the array of connecting socket to be polled */
     pj_lock_acquire(ioqueue->lock);
+
+    /* The key may have been unregistered in the meantime */
+    if (key->closing) {
+        pj_lock_release(ioqueue->lock);
+        return PJ_ECANCELLED;
+    }
 
     if (ioqueue->connecting_count >= MAXIMUM_WAIT_OBJECTS) {
         pj_lock_release(ioqueue->lock);
