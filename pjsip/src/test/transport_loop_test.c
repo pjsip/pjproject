@@ -175,6 +175,72 @@ on_return:
 #undef ERR
 }
 
+/* Test that the transport count includes every transport, also the first one
+ * registered for a key.
+ */
+int transport_count_test(void)
+{
+    enum { N = 2 };
+    pjsip_tpmgr *tpmgr = pjsip_endpt_get_tpmgr(endpt);
+    pjsip_transport *loops[N];
+    unsigned all_cnt, loop_cnt, sctp_cnt;
+    int i, rc = 0;
+
+    pj_bzero(loops, sizeof(loops));
+
+    all_cnt = pjsip_tpmgr_get_transport_count(tpmgr);
+    loop_cnt = pjsip_tpmgr_get_transport_count_by_type(
+                                        tpmgr, PJSIP_TRANSPORT_LOOP_DGRAM);
+    PJ_TEST_EQ(loop_cnt, 0, NULL, return -290);
+    /* No test creates an SCTP transport */
+    sctp_cnt = pjsip_tpmgr_get_transport_count_by_type(tpmgr,
+                                                       PJSIP_TRANSPORT_SCTP);
+    PJ_TEST_EQ(sctp_cnt, 0, NULL, return -300);
+
+    /* All loop transports share one key */
+    for (i=0; i<N; ++i) {
+        PJ_TEST_SUCCESS(pjsip_loop_start(endpt, &loops[i]), NULL,
+                        { rc = -310; goto on_return; });
+        pjsip_transport_add_ref(loops[i]);
+
+        PJ_TEST_EQ(pjsip_tpmgr_get_transport_count(tpmgr), all_cnt+i+1, NULL,
+                   { rc = -320; goto on_return; });
+        PJ_TEST_EQ(pjsip_tpmgr_get_transport_count_by_type(
+                                        tpmgr, PJSIP_TRANSPORT_LOOP_DGRAM),
+                   i+1, NULL,
+                   { rc = -330; goto on_return; });
+        PJ_TEST_EQ(pjsip_tpmgr_get_transport_count_by_type(
+                                        tpmgr, PJSIP_TRANSPORT_SCTP),
+                   0, NULL,
+                   { rc = -340; goto on_return; });
+    }
+
+    /* Remove the first transport, the next one becomes the table entry */
+    pjsip_transport_shutdown(loops[0]);
+    pjsip_transport_dec_ref(loops[0]);
+    loops[0] = NULL;
+    flush_events(500);
+
+    PJ_TEST_EQ(pjsip_tpmgr_get_transport_count(tpmgr), all_cnt+N-1, NULL,
+               { rc = -350; goto on_return; });
+    PJ_TEST_EQ(pjsip_tpmgr_get_transport_count_by_type(
+                                    tpmgr, PJSIP_TRANSPORT_LOOP_DGRAM),
+               N-1, NULL,
+               { rc = -360; goto on_return; });
+
+on_return:
+    for (i=0; i<N; ++i) {
+        if (loops[i]) {
+            /* Order must be shutdown then dec_ref so it gets destroyed */
+            pjsip_transport_shutdown(loops[i]);
+            pjsip_transport_dec_ref(loops[i]);
+        }
+    }
+    /* let transport destroy run its course */
+    flush_events(500);
+    return rc;
+}
+
 static void send_cb(pjsip_send_state *st, pj_ssize_t sent, pj_bool_t *cont)
 {
     int *loop_resolve_status = (int*)st->token;
