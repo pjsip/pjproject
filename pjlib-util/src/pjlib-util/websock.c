@@ -1298,10 +1298,12 @@ PJ_DEF(void) pj_websock_connect_param_default(
     pj_bzero(cparam, sizeof(*cparam));
 }
 
-PJ_DEF(pj_status_t) pj_websock_connect(
-                                pj_websock *ws,
-                                const pj_str_t *url,
-                                const pj_websock_connect_param *cparam)
+/* Caller MUST hold ws->grp_lock and a reference to it. The lock is released
+ * while resolving the host name.
+ */
+static pj_status_t start_connect(pj_websock *ws,
+                                 const pj_str_t *url,
+                                 const pj_websock_connect_param *cparam)
 {
     pj_status_t status;
     pj_sockaddr rem_addr;
@@ -1309,13 +1311,13 @@ PJ_DEF(pj_status_t) pj_websock_connect(
     pj_addrinfo ai[1];
     unsigned ai_cnt = 1;
 
-    PJ_ASSERT_RETURN(ws && url, PJ_EINVAL);
+    if (ws->destroying)
+        return PJ_ECANCELLED;
+
     PJ_ASSERT_RETURN(ws->state == PJ_WEBSOCK_STATE_CLOSED, PJ_EINVALIDOP);
 
     /* Close the socket of the previous connection, if any */
-    pj_grp_lock_acquire(ws->grp_lock);
     close_transport(ws);
-    pj_grp_lock_release(ws->grp_lock);
 
     ws->state = PJ_WEBSOCK_STATE_CONNECTING;
     ws->rx_partial = PJ_FALSE;
@@ -1370,7 +1372,11 @@ PJ_DEF(pj_status_t) pj_websock_connect(
     }
 
     /* Resolve hostname */
+    pj_grp_lock_release(ws->grp_lock);
     status = pj_getaddrinfo(pj_AF_UNSPEC(), &ws->host, &ai_cnt, ai);
+    pj_grp_lock_acquire(ws->grp_lock);
+    if (ws->destroying)
+        return PJ_ECANCELLED;
     if (status != PJ_SUCCESS || ai_cnt == 0) {
         PJ_PERROR(2, (THIS_FILE, status, "Failed to resolve %.*s",
                       (int)ws->host.slen, ws->host.ptr));
@@ -1491,6 +1497,27 @@ PJ_DEF(pj_status_t) pj_websock_connect(
                ws->is_ssl ? "wss" : "ws"));
 
     return PJ_SUCCESS;
+}
+
+PJ_DEF(pj_status_t) pj_websock_connect(
+                                pj_websock *ws,
+                                const pj_str_t *url,
+                                const pj_websock_connect_param *cparam)
+{
+    pj_grp_lock_t *grp_lock;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(ws && url, PJ_EINVAL);
+
+    /* Another thread may destroy the WebSocket while we are connecting */
+    grp_lock = ws->grp_lock;
+    pj_grp_lock_add_ref(grp_lock);
+    pj_grp_lock_acquire(grp_lock);
+    status = start_connect(ws, url, cparam);
+    pj_grp_lock_release(grp_lock);
+    pj_grp_lock_dec_ref(grp_lock);
+
+    return status;
 }
 
 PJ_DEF(pj_status_t) pj_websock_send(pj_websock *ws,
