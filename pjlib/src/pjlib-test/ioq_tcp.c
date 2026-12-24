@@ -1485,12 +1485,33 @@ static pj_bool_t connect_again_wait_failed(pj_sock_t sock)
 
     PJ_FD_ZERO(&xset);
     PJ_FD_SET(sock, &xset);
-    if (pj_sock_select((int)sock+1, NULL, NULL, &xset, &timeout) != 1)
-        return PJ_FALSE;
+    return pj_sock_select((int)sock+1, NULL, NULL, &xset, &timeout) == 1;
+}
 
-    /* The event of the ioqueue can follow a little later */
-    pj_thread_sleep(20);
-    return PJ_TRUE;
+/* Wait until the event of the ioqueue is set, but do not poll the ioqueue.
+ * Without an event object, WSAEnumNetworkEvents() does not reset the event.
+ * But it takes the connect status, the ioqueue can not report it any more.
+ */
+static pj_bool_t connect_again_wait_event(pj_sock_t sock)
+{
+    enum { TIMEOUT_MSEC = 10000 };
+    pj_timestamp start, now;
+
+    pj_get_timestamp(&start);
+    do {
+        WSANETWORKEVENTS events;
+
+        /* Check once more after a long stall */
+        pj_get_timestamp(&now);
+        pj_bzero(&events, sizeof(events));
+        if (WSAEnumNetworkEvents(sock, NULL, &events) != 0)
+            return PJ_FALSE;
+        if (events.lNetworkEvents & FD_CONNECT)
+            return events.iErrorCode[FD_CONNECT_BIT] != 0;
+        pj_thread_sleep(1);
+    } while (pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+
+    return PJ_FALSE;
 }
 
 static int connect_again_test(void)
@@ -1545,7 +1566,7 @@ static int connect_again_test(void)
      * clears the other key, which must not get a callback then.
      */
     for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
-        PJ_TEST_TRUE(connect_again_wait_failed(ca[i].sock),
+        PJ_TEST_TRUE(connect_again_wait_event(ca[i].sock),
                      "connect does not fail", { rc = -630; goto on_return; });
         ca[i].clear_key = ca[1-i].key;
     }
@@ -1583,7 +1604,7 @@ static int connect_again_test(void)
                    PJ_EPENDING, NULL, { rc = -650; goto on_return; });
     }
     for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
-        PJ_TEST_TRUE(connect_again_wait_failed(ca[i].sock),
+        PJ_TEST_TRUE(connect_again_wait_event(ca[i].sock),
                      "connect does not fail", { rc = -651; goto on_return; });
         PJ_TEST_SUCCESS(pj_ioqueue_clear_key(ca[i].key), NULL,
                         { rc = -652; goto on_return; });
@@ -1603,7 +1624,7 @@ static int connect_again_test(void)
     }
 
     /* Nothing must be left for an unregistered key */
-    PJ_TEST_TRUE(ca[0].cnt || connect_again_wait_failed(ca[0].sock),
+    PJ_TEST_TRUE(ca[0].cnt || connect_again_wait_event(ca[0].sock),
                  "connect does not fail", { rc = -660; goto on_return; });
     ca[0].cnt = 0;
     pj_ioqueue_unregister(ca[0].key);
