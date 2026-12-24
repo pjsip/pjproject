@@ -17,6 +17,7 @@
  */
 #include "util.h"
 #include <pjmedia-videodev/videodev_imp.h>
+#include <pjmedia/event.h>
 #include <pj/assert.h>
 #include <pj/log.h>
 #include <pj/os.h>
@@ -108,6 +109,8 @@ struct darwin_factory
 {
 @public
     struct darwin_stream *stream;
+    /* Stream for the notification handlers, guarded by @synchronized */
+    struct darwin_stream *notif_stream;
 }
 @end
 
@@ -146,6 +149,8 @@ struct darwin_stream
     dispatch_queue_t             queue;
     
     pj_bool_t            is_running;
+    pj_bool_t            err_reported;
+    pj_bool_t            is_interrupted;
 #if TARGET_OS_IPHONE
     pj_bool_t            is_rendering;
     void                *render_buf;
@@ -523,6 +528,56 @@ static pj_status_t darwin_factory_default_param(pj_pool_t *pool,
     return PJ_SUCCESS;
 }
 
+/* Capture session notifications are posted on threads we don't own. */
+static void register_notif_thread(void)
+{
+    if (!pj_thread_is_registered()) {
+        pj_thread_t *thread;
+        /* pjlib keeps a pointer to the descriptor, so one per thread */
+        static PJ_THREAD_LOCAL pj_thread_desc thread_desc;
+        pj_bzero(thread_desc, sizeof(pj_thread_desc));
+        pj_thread_register("NSNotificationCenter", thread_desc, &thread);
+    }
+}
+
+/* Call under @synchronized(strm->vout_delegate). Returns PJ_FALSE if an
+ * error has already been reported since the stream started.
+ */
+static pj_bool_t init_capture_error(struct darwin_stream *strm,
+                                    pj_status_t status,
+                                    pjmedia_event *e)
+{
+    pjmedia_vid_dev_index id;
+
+    if (strm->err_reported)
+        return PJ_FALSE;
+    strm->err_reported = PJ_TRUE;
+
+    if (pjmedia_vid_dev_get_global_index(&strm->factory->base,
+                                         strm->param.cap_id,
+                                         &id) != PJ_SUCCESS)
+    {
+        id = PJMEDIA_VID_INVALID_DEV;
+    }
+
+    pjmedia_event_init(e, PJMEDIA_EVENT_VID_DEV_ERROR, NULL, &strm->base);
+    e->data.vid_dev_err.dir = PJMEDIA_DIR_CAPTURE;
+    e->data.vid_dev_err.id = id;
+    e->data.vid_dev_err.status = status;
+    return PJ_TRUE;
+}
+
+/* Call outside the lock: without an event manager thread the event is
+ * delivered inline, and a subscriber stopping the stream would wait for
+ * a handler blocked on the lock. Otherwise the event is posted, since
+ * darwin_stream_stop() waits on the main thread.
+ */
+static void publish_capture_error(pjmedia_event *e)
+{
+    pjmedia_event_publish(NULL, (void *)e->epub, e,
+                          PJMEDIA_EVENT_PUBLISH_POST_EVENT);
+}
+
 @implementation VOutDelegate
 #if TARGET_OS_IPHONE
 - (void)update_image
@@ -563,19 +618,81 @@ static pj_status_t darwin_factory_default_param(pj_pool_t *pool,
 
 - (void)session_runtime_error:(NSNotification *)notification
 {
-    // This function is called from NSNotificationCenter.
-    // Make sure the thread is registered.
-    if (!pj_thread_is_registered()) {
-        pj_thread_t *thread;
-        static pj_thread_desc thread_desc;
-        pj_bzero(thread_desc, sizeof(pj_thread_desc));
-        pj_thread_register("NSNotificationCenter", thread_desc, &thread);
-    }
-
     NSError *error = notification.userInfo[AVCaptureSessionErrorKey];
-    PJ_LOG(3, (THIS_FILE, "Capture session runtime error: %s, %s",
+    pjmedia_event e;
+    pj_bool_t report = PJ_FALSE;
+
+    register_notif_thread();
+    PJ_LOG(2, (THIS_FILE, "Capture session runtime error: %s, %s",
                [error.localizedDescription UTF8String],
                [error.localizedFailureReason UTF8String]));
+    @synchronized(self) {
+        if (notif_stream)
+            report = init_capture_error(notif_stream, PJMEDIA_EVID_SYSERR,
+                                        &e);
+    }
+    if (report)
+        publish_capture_error(&e);
+}
+
+- (void)session_did_stop:(NSNotification *)notification
+{
+    pjmedia_event e;
+    pj_bool_t report = PJ_FALSE;
+
+    register_notif_thread();
+
+    @synchronized(self) {
+        /* Ignore our own stopRunning (even if notified after a restart),
+         * and interruptions: the session resumes by itself when an
+         * interruption ends.
+         */
+        if (notif_stream && notif_stream->is_running &&
+            !notif_stream->is_interrupted &&
+            ![notif_stream->cap_session isRunning]
+#if TARGET_OS_IPHONE
+            && !notif_stream->cap_session.interrupted
+#endif
+            )
+        {
+            report = init_capture_error(notif_stream, PJMEDIA_EVID_SYSERR,
+                                        &e);
+        }
+    }
+    if (report) {
+        PJ_LOG(2, (THIS_FILE, "Capture session stopped unexpectedly"));
+        publish_capture_error(&e);
+    }
+}
+
+- (void)session_interrupted:(NSNotification *)notification
+{
+#if TARGET_OS_IPHONE
+    NSNumber *reason;
+#endif
+
+    register_notif_thread();
+    @synchronized(self) {
+        if (notif_stream)
+            notif_stream->is_interrupted = PJ_TRUE;
+    }
+#if TARGET_OS_IPHONE
+    reason = notification.userInfo[AVCaptureSessionInterruptionReasonKey];
+    PJ_LOG(3, (THIS_FILE, "Capture session interrupted, reason=%d",
+               reason ? [reason intValue] : -1));
+#else
+    PJ_LOG(3, (THIS_FILE, "Capture session interrupted"));
+#endif
+}
+
+- (void)session_interruption_ended:(NSNotification *)notification
+{
+    register_notif_thread();
+    @synchronized(self) {
+        if (notif_stream)
+            notif_stream->is_interrupted = PJ_FALSE;
+    }
+    PJ_LOG(3, (THIS_FILE, "Capture session interruption ended"));
 }
 
 - (void)captureOutput:(AVCaptureOutput *)captureOutput 
@@ -999,14 +1116,27 @@ static pj_status_t darwin_factory_create_stream(
         [strm->video_output setSampleBufferDelegate:strm->vout_delegate
                             queue:strm->queue];
 
-        /* Add observer to catch notification when the capture session
-         * fails to start running or encounters an error during runtime.
+        /* Observe the capture session failing, stopping, or being
+         * interrupted.
          */
+        strm->vout_delegate->notif_stream = strm;
         [[NSNotificationCenter defaultCenter] addObserver:strm->vout_delegate
             selector:@selector(session_runtime_error:)
             name:AVCaptureSessionRuntimeErrorNotification
             object:strm->cap_session];
-        
+        [[NSNotificationCenter defaultCenter] addObserver:strm->vout_delegate
+            selector:@selector(session_did_stop:)
+            name:AVCaptureSessionDidStopRunningNotification
+            object:strm->cap_session];
+        [[NSNotificationCenter defaultCenter] addObserver:strm->vout_delegate
+            selector:@selector(session_interrupted:)
+            name:AVCaptureSessionWasInterruptedNotification
+            object:strm->cap_session];
+        [[NSNotificationCenter defaultCenter] addObserver:strm->vout_delegate
+            selector:@selector(session_interruption_ended:)
+            name:AVCaptureSessionInterruptionEndedNotification
+            object:strm->cap_session];
+
         if ([strm->cap_session canAddOutput:strm->video_output]) {
             [strm->cap_session addOutput:strm->video_output];
         } else {
@@ -1551,13 +1681,22 @@ static pj_status_t darwin_stream_start(pjmedia_vid_dev_stream *strm)
 
     PJ_LOG(4, (THIS_FILE, "Starting Darwin video stream"));
 
-    stream->is_running = PJ_TRUE;
+    /* Serialized with the notification handlers (no-op if nil). Errors
+     * are not reported until the session runs: a late DidStopRunning of
+     * an earlier stop would look like a failure, and a failure to start
+     * is returned below.
+     */
+    @synchronized(stream->vout_delegate) {
+        stream->is_running = PJ_TRUE;
+        stream->err_reported = PJ_TRUE;
+        stream->is_interrupted = PJ_FALSE;
+    }
 
     if (stream->cap_session) {
         [stream->cap_session
             performSelectorOnMainThread:@selector(startRunning)
             withObject:nil waitUntilDone:YES];
-    
+
         if (![stream->cap_session isRunning]) {
             /* More info about the error should be reported in
              * VOutDelegate::session_runtime_error()
@@ -1567,7 +1706,11 @@ static pj_status_t darwin_stream_start(pjmedia_vid_dev_stream *strm)
             return PJ_EUNKNOWN;
         }
     }
-    
+
+    @synchronized(stream->vout_delegate) {
+        stream->err_reported = PJ_FALSE;
+    }
+
     return PJ_SUCCESS;
 }
 
@@ -1616,12 +1759,15 @@ static pj_status_t darwin_stream_stop(pjmedia_vid_dev_stream *strm)
 
     PJ_LOG(4, (THIS_FILE, "Stopping Darwin video stream"));
 
+    /* Clear is_running first so session_did_stop ignores this stop */
+    @synchronized(stream->vout_delegate) {
+        stream->is_running = PJ_FALSE;
+    }
     if (stream->cap_session && [stream->cap_session isRunning]) {
         [stream->cap_session performSelectorOnMainThread:@selector(stopRunning)
                              withObject:nil waitUntilDone:YES];
     }
     stream->has_image = PJ_FALSE;
-    stream->is_running = PJ_FALSE;
 
 #if TARGET_OS_IPHONE
     /* Wait until the rendering finishes */
@@ -1642,6 +1788,15 @@ static pj_status_t darwin_stream_destroy(pjmedia_vid_dev_stream *strm)
     struct darwin_stream *stream = (struct darwin_stream*)strm;
 
     PJ_ASSERT_RETURN(stream != NULL, PJ_EINVAL);
+
+    if (stream->vout_delegate) {
+        [[NSNotificationCenter defaultCenter]
+            removeObserver:stream->vout_delegate];
+        /* Wait for a handler already running on another thread */
+        @synchronized(stream->vout_delegate) {
+            stream->vout_delegate->notif_stream = NULL;
+        }
+    }
 
     darwin_stream_stop(strm);
 

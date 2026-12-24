@@ -2413,6 +2413,22 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             return PJNATH_ESTUNINATTRLEN;
         }
 
+        /* MESSAGE-INTEGRITY is calculated over the message up to and
+         * including itself, so whatever follows it is not authenticated.
+         * RFC 5389 section 15.4 requires ignoring those attributes, with
+         * FINGERPRINT excepted. A duplicate MESSAGE-INTEGRITY and anything
+         * after FINGERPRINT are still rejected below.
+         */
+        if (has_msg_int && !has_fingerprint &&
+            attr_type != PJ_STUN_ATTR_FINGERPRINT &&
+            attr_type != PJ_STUN_ATTR_MESSAGE_INTEGRITY)
+        {
+            PJ_LOG(4,(THIS_FILE, "Ignoring unauthenticated attribute %s "
+                                 "after MESSAGE-INTEGRITY",
+                                 pj_stun_get_attr_name(attr_type)));
+            goto next_attr;
+        }
+
         /* Get the attribute descriptor */
         adesc = find_attr_desc(attr_type);
 
@@ -2535,8 +2551,7 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             } else {
                 if (has_fingerprint) {
                     /* Another attribute is found which is not FINGERPRINT
-                     * after FINGERPRINT. Note that non-FINGERPRINT is
-                     * allowed to appear after M-I
+                     * after FINGERPRINT.
                      */
                     if (p_response) {
                         pj_stun_msg_create_response(pool, msg,
@@ -2561,6 +2576,7 @@ PJ_DEF(pj_status_t) pj_stun_msg_decode(pj_pool_t *pool,
             msg->attr[msg->attr_count++] = (pj_stun_attr_hdr*)attr;
         }
 
+next_attr:
         /* Next attribute */
         if (attr_val_len + 4 >= pdu_len) {
             pdu += pdu_len;

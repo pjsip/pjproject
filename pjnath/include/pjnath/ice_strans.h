@@ -132,8 +132,10 @@ typedef enum pj_ice_strans_op
     /** Negotiation */
     PJ_ICE_STRANS_OP_NEGOTIATION,
 
-    /** This operation is used to report failure in keep-alive operation.
-     *  Currently it is only used to report TURN Refresh failure.
+    /** This operation is used to report failure in keep-alive operation,
+     *  i.e: TURN Refresh failure, or STUN keep-alive failure after
+     *  initialization has completed (unless
+     *  pj_ice_strans_stun_cfg.ignore_stun_error is set).
      */
     PJ_ICE_STRANS_OP_KEEP_ALIVE,
 

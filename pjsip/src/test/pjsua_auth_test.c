@@ -37,6 +37,9 @@
  *   6. An offer staged by the application is kept when a request without
  *      SDP is challenged, or when an UPDATE has been answered, also when
  *      an earlier UPDATE rejected with 422 ends.
+ *   7. Session-Expires and Min-SE values above PJ_MAXINT32 fail to parse
+ *      instead of being truncated. The parsers are registered by
+ *      the Session Timers module, which pjsua initializes.
  */
 
 #include "test.h"
@@ -1688,6 +1691,76 @@ on_return:
 }
 
 
+/* Scenario 7: Session-Expires and Min-SE value range. */
+static int sess_timer_hdr_test(void)
+{
+    static const struct {
+        const char *hname;
+        const char *hvalue;
+        pj_bool_t   ok;
+    } cases[] = {
+        { "Session-Expires", "2147483647", PJ_TRUE },
+        { "Session-Expires", "2147483648", PJ_FALSE },
+        { "Session-Expires", "4294967346", PJ_FALSE },
+        { "x",               "2147483647", PJ_TRUE },
+        { "x",               "2147483648", PJ_FALSE },
+        { "Min-SE",          "2147483647", PJ_TRUE },
+        { "Min-SE",          "2147483648", PJ_FALSE },
+        { "Min-SE",          "4294967346", PJ_FALSE },
+    };
+    pj_pool_t *pool;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  Session-Expires/Min-SE value range"));
+
+    pool = pjsua_pool_create("sesstimer", 512, 512);
+    if (!pool)
+        return -1900;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
+        char buf[32];
+        pj_str_t hname = pj_str((char*)cases[i].hname);
+        pj_size_t len = pj_ansi_strlen(cases[i].hvalue);
+        pjsip_hdr *hdr;
+        int parsed_len;
+        unsigned value;
+
+        pj_ansi_strxcpy(buf, cases[i].hvalue, sizeof(buf));
+        hdr = (pjsip_hdr*)pjsip_parse_hdr(pool, &hname, buf, len,
+                                          &parsed_len);
+        if (!cases[i].ok) {
+            if (hdr) {
+                PJ_LOG(1, (THIS_FILE, "    %s: %s should not parse",
+                           cases[i].hname, cases[i].hvalue));
+                rc = -1901;
+            }
+            continue;
+        }
+
+        if (!hdr) {
+            PJ_LOG(1, (THIS_FILE, "    %s: %s failed to parse",
+                       cases[i].hname, cases[i].hvalue));
+            rc = -1902;
+            continue;
+        }
+
+        if (pj_stricmp2(&hdr->name, "Min-SE") == 0)
+            value = ((pjsip_min_se_hdr*)hdr)->min_se;
+        else
+            value = ((pjsip_sess_expires_hdr*)hdr)->sess_expires;
+
+        if (value != PJ_MAXINT32) {
+            PJ_LOG(1, (THIS_FILE, "    %s: %s parsed as %u",
+                       cases[i].hname, cases[i].hvalue, value));
+            rc = -1903;
+        }
+    }
+
+    pj_pool_release(pool);
+    return rc;
+}
+
 /*****************************************************************************
  * Main entry point
  *****************************************************************************/
@@ -1795,6 +1868,9 @@ int pjsua_auth_test(void)
     }
 
     /* ---- Run sub-tests ---- */
+
+    rc = sess_timer_hdr_test();
+    if (rc != 0) goto on_return;
 
     rc = deferred_respond_test(tp_id, (int)port);
     if (rc != 0) goto on_return;

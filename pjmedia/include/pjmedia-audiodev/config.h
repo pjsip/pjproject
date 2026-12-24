@@ -242,6 +242,32 @@ PJ_BEGIN_DECL
 
 
  /**
+  * This setting controls whether the Windows desktop WASAPI backend should
+  * set the Communications stream category on its capture and playback
+  * streams. It lets Windows apply the communications processing of the
+  * endpoint, e.g: echo cancellation and noise suppression. Which processing
+  * runs, if any, is decided by Windows and the effects package of the
+  * endpoint. Depending on the communications setting of Windows, other
+  * applications may be ducked while such a stream is open. Note that it
+  * requires Windows 8.1 or later, and that the stream opens without the
+  * category when the endpoint refuses it.
+  *
+  * It does not change which endpoint a stream opens: "Wave mapper" stays on
+  * the default console endpoint, not the default communications device.
+  *
+  * The backend does not advertise PJMEDIA_AUD_DEV_CAP_EC, so the
+  * application still manages its software echo canceller itself. It
+  * cannot be combined with PJMEDIA_WASAPI_DEV_USE_RAW_MODE, which bypasses
+  * that processing.
+  *
+  * Default: 0 (disabled)
+  */
+#ifndef PJMEDIA_WASAPI_DEV_USE_COMMUNICATIONS_CATEGORY
+#  define PJMEDIA_WASAPI_DEV_USE_COMMUNICATIONS_CATEGORY    0
+#endif
+
+
+ /**
  * This setting controls whether BDIMAD support should be included.
  */
 #ifndef PJMEDIA_AUDIO_DEV_HAS_BDIMAD

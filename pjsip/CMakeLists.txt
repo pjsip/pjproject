@@ -356,6 +356,7 @@ target_sources(pjsip-test-sources INTERFACE
   src/test/uri_test.c
   src/test/inv_offer_answer_test.c
   src/test/auth_async_test.c
+  src/test/auth_srv_test.c
   src/test/srv_failover_test.c
 )
 # pjsua is not part of the Zephyr port: its tests stay out of that build

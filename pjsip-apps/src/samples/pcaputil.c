@@ -21,6 +21,9 @@
 #include <pjmedia.h>
 #include <pjmedia-codec.h>
 
+/* Last static payload type, above it the codec must be given by ID */
+#define LAST_STATIC_PT PJMEDIA_RTP_PT_H263
+
 /* Do not fill a gap >30s when the RTP stream restarts across it, or
  * when its RTP timestamps do not show it (capture clock step)
  */
@@ -43,12 +46,15 @@ static const char *USAGE =
 "  Convert captured RTP packets in PCAP file to WAV/AVI file or play it\n"
 "  to audio device.\n"
 "\n"
-"  INPUT  is the PCAP file name/path.\n"
+"  INPUT  is the PCAP file name/path, or \"-\" for stdin. Reading from a\n"
+"         pipe, such as /dev/stdin, is supported on POSIX only.\n"
 "  OUTPUT is the WAV/AVI file name/path to store the output, or set to \"-\",\n"
 "         to play the output to audio device. The program will decode\n"
 "         the RTP contents using codec that is available in PJMEDIA,\n"
 "         and optionally decrypt the content using the SRTP crypto and\n"
 "         keys below.\n"
+"         On POSIX, a WAV can also be written to a pipe such as\n"
+"         /dev/stdout.\n"
 "\n"
 "Options to filter packets from PCAP file:\n"
 "(you can always select the relevant packets from Wireshark of course!)\n"
@@ -63,8 +69,9 @@ static const char *USAGE =
 "  --video                Video mode\n"
 #endif
 "  --codec=codec_id       The codec ID formatted \"name/clock-rate/channel-count\"\n"
-"                         must be specified for codec with dynamic PT,\n"
-"                         e.g: \"Speex/8000\"\n"
+"                         must be specified for payload type 35 and up,\n"
+"                         e.g: \"Speex/8000\". Payload types 72-76 are\n"
+"                         RTCP (RFC 5761) and always skipped.\n"
 "  --srtp-crypto=TAG, -c  Set crypto to be used to decrypt SRTP packets. Valid\n"
 "                         tags are: \n"
 "                           AES_CM_128_HMAC_SHA1_80 \n"
@@ -152,7 +159,7 @@ static void cleanup()
         if (pos >= 0) {
             unsigned msec;
             msec = (unsigned)pos / 2 * 1000 / PJMEDIA_PIA_SRATE(&app.wav->info);
-            printf("Written: %dm:%02ds.%03d\n",
+            fprintf(stderr, "Written: %dm:%02ds.%03d\n",
                     msec / 1000 / 60,
                     (msec / 1000) % 60,
                     msec % 1000);
@@ -203,14 +210,21 @@ static void cleanup()
     pj_shutdown();
 }
 
+/* Keep stdout for the output */
+static void log_stderr(int level, const char *data, int len)
+{
+    PJ_UNUSED_ARG(level);
+    fwrite(data, 1, len, stderr);
+}
+
 static void err_exit(const char *title, pj_status_t status)
 {
     if (status != PJ_SUCCESS) {
         char errmsg[PJ_ERR_MSG_SIZE];
         pj_strerror(status, errmsg, sizeof(errmsg));
-        printf("Error: %s: %s\n", title, errmsg);
+        fprintf(stderr, "Error: %s: %s\n", title, errmsg);
     } else {
-        printf("Error: %s\n", title);
+        fprintf(stderr, "Error: %s\n", title);
     }
     cleanup();
     exit(1);
@@ -268,7 +282,13 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
         if (status != PJ_SUCCESS) {
             char errmsg[PJ_ERR_MSG_SIZE];
             pj_strerror(status, errmsg, sizeof(errmsg));
-            printf("Not RTP packet, skipping packet: %s\n", errmsg);
+            fprintf(stderr, "Not RTP packet, skipping packet: %s\n", errmsg);
+            continue;
+        }
+
+        /* RTCP SR/RR/SDES/BYE/APP parse as RTP PT 72-76 (RFC 5761) */
+        if (r->pt >= 72 && r->pt <= 76) {
+            fprintf(stderr, "Skipping RTCP packet\n");
             continue;
         }
 
@@ -281,8 +301,8 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
             if (status != PJ_SUCCESS) {
                 char errmsg[PJ_ERR_MSG_SIZE];
                 pj_strerror(status, errmsg, sizeof(errmsg));
-                printf("SRTP packet decryption failed, skipping packet: %s\n",
-                        errmsg);
+                fprintf(stderr, "SRTP packet decryption failed, "
+                        "skipping packet: %s\n", errmsg);
                 continue;
             }
             sz = len;
@@ -293,7 +313,7 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
             if (status != PJ_SUCCESS) {
                 char errmsg[PJ_ERR_MSG_SIZE];
                 pj_strerror(status, errmsg, sizeof(errmsg));
-                printf("Not RTP packet, skipping packet: %s\n", errmsg);
+                fprintf(stderr, "Not RTP packet, skipping packet: %s\n", errmsg);
                 continue;
             }
         }
@@ -304,7 +324,7 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
             r->ssrc != app.ssrc && pkt->packet_ts.u64 <
             app.ssrc_switch_ts + JB_DELAY_MS * 1000000ull)
         {
-            printf("Skipping late packet of previous SSRC\n");
+            fprintf(stderr, "Skipping late packet of previous SSRC\n");
             continue;
         }
 
@@ -313,19 +333,19 @@ static int read_rtp(struct rtp_packet *pkt, pj_bool_t check_pt)
 
         /* Skip out-of-order packet, unless the jitter buffer reorders */
         if (!app.jb && seq_st.diff == 0) {
-            printf("Skipping out of order packet\n");
+            fprintf(stderr, "Skipping out of order packet\n");
             continue;
         }
 
         /* Skip if payload type is different */
         if (check_pt && r->pt != app.pt) {
-            printf("Skipping RTP packet with bad payload type\n");
+            fprintf(stderr, "Skipping RTP packet with bad payload type\n");
             continue;
         }
 
         /* Skip bad packet */
         if (seq_st.status.flag.bad) {
-            printf("Skipping bad RTP\n");
+            fprintf(stderr, "Skipping bad RTP\n");
             continue;
         }
 
@@ -637,7 +657,7 @@ static void pcap2wav(const struct args *args)
 
     /* Get codec info and param for the specified payload type */
     app.pt = pkt.rtp->pt;
-    if (app.pt < 96) {
+    if (app.pt <= LAST_STATIC_PT) {
         T( pjmedia_codec_mgr_get_codec_info(cmgr, pkt.rtp->pt, &ci) );
     } else {
         unsigned cnt = 2;
@@ -682,8 +702,10 @@ static void pcap2wav(const struct args *args)
         T( pjmedia_aud_stream_create(&aud_param, NULL, &play_cb,
                                      NULL, &app.aud_strm) );
         T( pjmedia_aud_stream_start(app.aud_strm) );
-    } else if (pj_stristr(&args->wav_filename, &WAV)) {
-        /* Open WAV file */
+    } else if (pj_stristr(&args->wav_filename, &WAV) ||
+               pj_strncmp2(&args->wav_filename, "/dev/", 5) == 0)
+    {
+        /* Open WAV file, or a device such as /dev/stdout */
         T( pjmedia_wav_writer_port_create(app.pool, args->wav_filename.ptr,
                                           param.info.clock_rate, param.info.channel_cnt,
                                           samples_per_frame,
@@ -816,7 +838,7 @@ static void pcap2avi(const struct args *args)
 
     /* Get codec info and param for the specified payload type */
     app.pt = pkt0.rtp->pt;
-    if (app.pt < 96) {
+    if (app.pt <= LAST_STATIC_PT) {
         T( pjmedia_vid_codec_mgr_get_codec_info(NULL, pkt0.rtp->pt, &ci) );
     } else {
         unsigned cnt = 2;
@@ -944,6 +966,8 @@ int main(int argc, char *argv[])
     int option_index;
     char key_bin[32];
 
+    pj_log_set_log_func(&log_stderr);
+
     pj_bzero(&args, sizeof(args));
     args.dev_id = PJMEDIA_AUD_DEFAULT_PLAYBACK_DEV;
 #if PJMEDIA_HAS_OPUS_CODEC
@@ -967,7 +991,7 @@ int main(int argc, char *argv[])
                 int key_len = sizeof(key_bin);
                 args.srtp_key = pj_str(pj_optarg);
                 if (pj_base64_decode(&args.srtp_key, (pj_uint8_t*)key_bin, &key_len)) {
-                    puts("Error: invalid key");
+                    fputs("Error: invalid key\n", stderr);
                     return 1;
                 }
                 args.srtp_key.ptr = key_bin;
@@ -1017,23 +1041,24 @@ int main(int argc, char *argv[])
             break;
 #endif
         default:
-            puts("Error: invalid option");
+            fputs("Error: invalid option\n", stderr);
             return 1;
         }
     }
 
     if (pj_optind != argc - 2) {
-        puts(USAGE);
+        fputs(USAGE, stderr);
         return 1;
     }
 
     if (!(args.srtp_crypto.slen) != !(args.srtp_key.slen)) {
-        puts("Error: both SRTP crypto and key must be specified");
-        puts(USAGE);
+        fputs("Error: both SRTP crypto and key must be specified\n", stderr);
+        fputs(USAGE, stderr);
         return 1;
     }
 
-    input = pj_str(argv[pj_optind]);
+    input = pj_str(pj_ansi_strcmp(argv[pj_optind], "-") ? argv[pj_optind] :
+                   "/dev/stdin");
     args.wav_filename = pj_str(argv[pj_optind+1]);
 
     T( pj_init() );

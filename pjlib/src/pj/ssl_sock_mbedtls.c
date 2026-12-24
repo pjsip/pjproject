@@ -512,6 +512,9 @@ static int cert_verify_cb(void *data, mbedtls_x509_crt *crt,
         PJ_LOG(5, (THIS_FILE, "Certificate info:\n%s", buf));
     }
 
+    /* The server name is verified by the common code, if requested */
+    *flags &= ~MBEDTLS_X509_BADCERT_CN_MISMATCH;
+
     /* Errors of an issuer, e.g: an untrusted root sent by the peer, are
      * flagged on the issuer, so map the flags at every depth.
      */
@@ -530,11 +533,6 @@ static int cert_verify_cb(void *data, mbedtls_x509_crt *crt,
         PJ_LOG(3, (THIS_FILE, "Certificate at depth %d has been revoked",
                    depth));
         ssock->verify_status |= PJ_SSL_CERT_EREVOKED;
-    }
-
-    if (((*flags) & MBEDTLS_X509_BADCERT_CN_MISMATCH) != 0) {
-        PJ_LOG(3, (THIS_FILE, "Certificate at depth %d CN mismatch", depth));
-        ssock->verify_status |= PJ_SSL_CERT_EIDENTITY_NOT_MATCH;
     }
 
     if (((*flags) & MBEDTLS_X509_BADCERT_NOT_TRUSTED) != 0) {
@@ -558,7 +556,6 @@ static int cert_verify_cb(void *data, mbedtls_x509_crt *crt,
     if (((*flags) & ~(MBEDTLS_X509_BADCERT_EXPIRED |
                       MBEDTLS_X509_BADCERT_FUTURE |
                       MBEDTLS_X509_BADCERT_REVOKED |
-                      MBEDTLS_X509_BADCERT_CN_MISMATCH |
                       MBEDTLS_X509_BADCERT_NOT_TRUSTED |
                       MBEDTLS_X509_BADCRL_NOT_TRUSTED |
                       MBEDTLS_X509_BADCRL_EXPIRED)) != 0)

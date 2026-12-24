@@ -21,6 +21,7 @@
 #include <pjsip/print_util.h>
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_errno.h>
+#include <pjsip/sip_module.h>
 #include <pjsip/sip_parser.h>
 #include <pjsip/sip_transport.h>
 #include <pjsip/sip_ua_layer.h>
@@ -53,6 +54,26 @@ static pjsip_hdr_vptr replaces_hdr_vptr =
 /* Globals */
 static pjsip_endpoint *the_endpt;
 static pj_bool_t is_initialized;
+
+static pj_bool_t mod_replaces_on_rx_request(pjsip_rx_data *rdata);
+
+/* Rejects non-INVITE requests carrying Replaces, see RFC 3891 section 3 */
+static pjsip_module mod_replaces =
+{
+    NULL, NULL,                             /* prev, next.          */
+    { "mod-replaces", 12 },                 /* Name.                */
+    -1,                                     /* Id                   */
+    PJSIP_MOD_PRIORITY_UA_PROXY_LAYER - 1,  /* Priority             */
+    NULL,                                   /* load()               */
+    NULL,                                   /* start()              */
+    NULL,                                   /* stop()               */
+    NULL,                                   /* unload()             */
+    &mod_replaces_on_rx_request,            /* on_rx_request()      */
+    NULL,                                   /* on_rx_response()     */
+    NULL,                                   /* on_tx_request.       */
+    NULL,                                   /* on_tx_response()     */
+    NULL,                                   /* on_tsx_state()       */
+};
 
 PJ_DEF(pjsip_replaces_hdr*) pjsip_replaces_hdr_create(pj_pool_t *pool)
 {
@@ -160,6 +181,39 @@ static pjsip_hdr *parse_hdr_replaces(pjsip_parse_ctx *ctx)
 }
 
 
+/* Reject a request other than INVITE that carries a Replaces header */
+static pj_bool_t mod_replaces_on_rx_request(pjsip_rx_data *rdata)
+{
+    const pj_str_t STR_REPLACES = { "Replaces", 8 };
+    pjsip_method_e method_id = rdata->msg_info.msg->line.req.method.id;
+    pjsip_hdr hdr_list;
+    pjsip_warning_hdr *warn_hdr;
+    pj_str_t warn_text;
+
+    /* ACK cannot be answered */
+    if (method_id == PJSIP_INVITE_METHOD || method_id == PJSIP_ACK_METHOD)
+        return PJ_FALSE;
+
+    if (!pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &STR_REPLACES, NULL))
+        return PJ_FALSE;
+
+    PJ_LOG(4,(THIS_FILE, "Rejecting %s: Replaces header in a non-INVITE "
+              "request", pjsip_rx_data_get_info(rdata)));
+
+    pj_list_init(&hdr_list);
+    warn_text = pj_str("Replaces header is only allowed in INVITE");
+    warn_hdr = pjsip_warning_hdr_create(rdata->tp_info.pool, 399,
+                                        pjsip_endpt_name(the_endpt),
+                                        &warn_text);
+    if (warn_hdr)
+        pj_list_push_back(&hdr_list, warn_hdr);
+
+    pjsip_endpt_respond_stateless(the_endpt, rdata, PJSIP_SC_BAD_REQUEST,
+                                  NULL, &hdr_list, NULL);
+    return PJ_TRUE;
+}
+
+
 /* Deinitialize Replaces */
 static void pjsip_replaces_deinit_module(pjsip_endpoint *endpt)
 {
@@ -190,6 +244,13 @@ PJ_DEF(pj_status_t) pjsip_replaces_init_module(pjsip_endpoint *endpt)
     /* Register "replaces" capability */
     status = pjsip_endpt_add_capability(endpt, NULL, PJSIP_H_SUPPORTED, NULL,
                                         1, &STR_REPLACES);
+
+    /* Register module to reject non-INVITE requests carrying Replaces */
+    if (mod_replaces.id == -1) {
+        status = pjsip_endpt_register_module(endpt, &mod_replaces);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
 
     /* Register deinit module to be executed when PJLIB shutdown */
     if (pjsip_endpt_atexit(endpt, &pjsip_replaces_deinit_module) != PJ_SUCCESS)

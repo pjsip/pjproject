@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -24,6 +24,8 @@
 #include <pj/os.h>
 #include <windows.h>
 #include <time.h>
+
+#include "file_path_win32.h"
 
 #if defined(PJ_WIN32_WINCE) && PJ_WIN32_WINCE!=0
     /* WinCE lacks READ_CONTROL so we must use GENERIC_READ */
@@ -89,13 +91,17 @@ static HANDLE WINAPI create_file(LPCTSTR filename, DWORD desired_access,
  */
 PJ_DEF(pj_bool_t) pj_file_exists(const char *filename)
 {
-    PJ_DECL_UNICODE_TEMP_BUF(wfilename,256)
+    PJ_DECL_UNICODE_TEMP_BUF(wfilename, MAX_PATH)
     HANDLE hFile;
 
     PJ_ASSERT_RETURN(filename != NULL, 0);
 
+    if (PATH_TOO_LONG(filename, wfilename))
+        return 0;
+
     hFile = create_file(PJ_STRING_TO_NATIVE(filename,
-                                            wfilename, sizeof(wfilename)),
+                                            wfilename,
+                                            PJ_ARRAY_SIZE(wfilename)),
                         CONTROL_ACCESS, 
                         FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -112,14 +118,18 @@ PJ_DEF(pj_bool_t) pj_file_exists(const char *filename)
  */
 PJ_DEF(pj_off_t) pj_file_size(const char *filename)
 {
-    PJ_DECL_UNICODE_TEMP_BUF(wfilename,256)
+    PJ_DECL_UNICODE_TEMP_BUF(wfilename, MAX_PATH)
     HANDLE hFile;    
     pj_off_t size;
 
     PJ_ASSERT_RETURN(filename != NULL, -1);
 
+    if (PATH_TOO_LONG(filename, wfilename))
+        return -1;
+
     hFile = create_file(PJ_STRING_TO_NATIVE(filename, 
-                                            wfilename, sizeof(wfilename)),
+                                            wfilename,
+                                            PJ_ARRAY_SIZE(wfilename)),
                         CONTROL_ACCESS, 
                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -138,11 +148,15 @@ PJ_DEF(pj_off_t) pj_file_size(const char *filename)
  */
 PJ_DEF(pj_status_t) pj_file_delete(const char *filename)
 {
-    PJ_DECL_UNICODE_TEMP_BUF(wfilename,256)
+    PJ_DECL_UNICODE_TEMP_BUF(wfilename, MAX_PATH)
 
     PJ_ASSERT_RETURN(filename != NULL, PJ_EINVAL);
 
-    if (DeleteFile(PJ_STRING_TO_NATIVE(filename,wfilename,sizeof(wfilename))) == FALSE)
+    if (PATH_TOO_LONG(filename, wfilename))
+        return PJ_ENAMETOOLONG;
+
+    if (DeleteFile(PJ_STRING_TO_NATIVE(filename, wfilename,
+                                       PJ_ARRAY_SIZE(wfilename))) == FALSE)
         return PJ_RETURN_OS_ERROR(GetLastError());
 
     return PJ_SUCCESS;
@@ -154,19 +168,26 @@ PJ_DEF(pj_status_t) pj_file_delete(const char *filename)
  */
 PJ_DEF(pj_status_t) pj_file_move( const char *oldname, const char *newname)
 {
-    PJ_DECL_UNICODE_TEMP_BUF(woldname,256)
-    PJ_DECL_UNICODE_TEMP_BUF(wnewname,256)
+    PJ_DECL_UNICODE_TEMP_BUF(woldname, MAX_PATH)
+    PJ_DECL_UNICODE_TEMP_BUF(wnewname, MAX_PATH)
     BOOL rc;
 
     PJ_ASSERT_RETURN(oldname!=NULL && newname!=NULL, PJ_EINVAL);
 
+    if (PATH_TOO_LONG(oldname, woldname) || PATH_TOO_LONG(newname, wnewname))
+        return PJ_ENAMETOOLONG;
+
 #if PJ_WIN32_WINNT >= 0x0400
-    rc = MoveFileEx(PJ_STRING_TO_NATIVE(oldname,woldname,sizeof(woldname)), 
-                    PJ_STRING_TO_NATIVE(newname,wnewname,sizeof(wnewname)), 
+    rc = MoveFileEx(PJ_STRING_TO_NATIVE(oldname, woldname,
+                                        PJ_ARRAY_SIZE(woldname)),
+                    PJ_STRING_TO_NATIVE(newname, wnewname,
+                                        PJ_ARRAY_SIZE(wnewname)),
                     MOVEFILE_COPY_ALLOWED|MOVEFILE_REPLACE_EXISTING);
 #else
-    rc = MoveFile(PJ_STRING_TO_NATIVE(oldname,woldname,sizeof(woldname)), 
-                  PJ_STRING_TO_NATIVE(newname,wnewname,sizeof(wnewname)));
+    rc = MoveFile(PJ_STRING_TO_NATIVE(oldname, woldname,
+                                      PJ_ARRAY_SIZE(woldname)),
+                  PJ_STRING_TO_NATIVE(newname, wnewname,
+                                      PJ_ARRAY_SIZE(wnewname)));
 #endif
 
     if (!rc)
@@ -216,7 +237,7 @@ static pj_status_t file_time_to_time_val(const FILETIME *file_time,
  */
 PJ_DEF(pj_status_t) pj_file_getstat(const char *filename, pj_file_stat *stat)
 {
-    PJ_DECL_UNICODE_TEMP_BUF(wfilename,256)
+    PJ_DECL_UNICODE_TEMP_BUF(wfilename, MAX_PATH)
     HANDLE hFile;
     FILETIME creationTime, accessTime, writeTime;
 #if defined(PJ_WIN32_WINPHONE8) && PJ_WIN32_WINPHONE8
@@ -225,8 +246,12 @@ PJ_DEF(pj_status_t) pj_file_getstat(const char *filename, pj_file_stat *stat)
 
     PJ_ASSERT_RETURN(filename!=NULL && stat!=NULL, PJ_EINVAL);
 
+    if (PATH_TOO_LONG(filename, wfilename))
+        return PJ_ENAMETOOLONG;
+
     hFile = create_file(PJ_STRING_TO_NATIVE(filename,
-                                            wfilename, sizeof(wfilename)), 
+                                            wfilename,
+                                            PJ_ARRAY_SIZE(wfilename)),
                         CONTROL_ACCESS, 
                         FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);

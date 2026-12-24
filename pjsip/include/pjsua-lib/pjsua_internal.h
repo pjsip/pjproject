@@ -292,6 +292,7 @@ struct pjsua_call
     pj_str_t             hangup_reason; /**< Hangup reason.                 */
     pjsua_msg_data      *hangup_msg_data;/**< Hangup message data.          */
     pj_bool_t            owner_released;/**< Owner is gone, hang up.        */
+    const void          *hangup_owner; /**< Owner before DISCONNECTED.    */
     pj_str_t             siprec_metadata;/** siprec metadata in body        */
     unsigned             siprec_metadata_cap;
                                     /**< Allocated size of siprec_metadata */
@@ -654,6 +655,7 @@ typedef struct pjsua_event_list
     pjmedia_event       event;
     pjsua_call_id       call_id;
     unsigned            med_idx;
+    pj_time_val         call_start; /**< To tell a reused call slot.        */
 } pjsua_event_list;
 
 
@@ -797,7 +799,7 @@ struct pjsua_data
     pjsua_event_list     event_list;
     pj_mutex_t          *timer_mutex;
 
-    /* Guards the calls' owner_released and the changes of their user_data,
+    /* Guards the calls' owner_released, hangup_owner and user_data changes,
      * no other lock is taken while holding it.
      */
     pj_mutex_t          *call_owner_mutex;
@@ -1211,12 +1213,33 @@ pj_status_t acquire_call_dlg(const char *title,
                              pjsua_call **p_call,
                              pjsip_dialog **p_dlg);
 
+/* Give the next owner-aware C entry point for this call ID an owner.
+ * The entry point consumes it before calling application code.
+ */
+typedef struct pjsua_call_owner_scope
+{
+    pjsua_call_id                   call_id;
+    const void                     *owner;
+    struct pjsua_call_owner_scope  *previous;
+} pjsua_call_owner_scope;
+
+pj_status_t pjsua_call_owner_scope_begin(pjsua_call_owner_scope *scope,
+                                        pjsua_call_id call_id,
+                                        const void *owner);
+void pjsua_call_owner_scope_end(pjsua_call_owner_scope *scope);
+
 /* If the call's user data is still owner, clear it and hang up the call,
  * unless the library is being destroyed. Used by pjsua2 when a Call is
  * deleted. Returns PJ_ETIMEDOUT if the call or the library is busy, the
  * hangup is then retried later, until the library is being destroyed.
  */
 pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner);
+
+/* Detach a PJSUA2 owner before notifying it of DISCONNECTED, so its
+ * hangup remains a no-op until the SIP dialog is gone.
+ */
+void pjsua_call_detach_disconnected_owner(pjsua_call_id call_id,
+                                          const void *owner);
 
 const char *good_number(char *buf, unsigned buf_size, pj_int32_t val);
 void print_call(const char *title,

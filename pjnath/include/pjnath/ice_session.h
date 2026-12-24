@@ -429,6 +429,12 @@ struct pj_ice_sess_check
      * STUN transaction.
      */
     pj_status_t          err_code;
+
+    /**
+     * Flag to indicate that, in regular nomination, this check has been
+     * selected to be sent with USE-CANDIDATE by the periodic check.
+     */
+    pj_bool_t            nominating;
 };
 
 

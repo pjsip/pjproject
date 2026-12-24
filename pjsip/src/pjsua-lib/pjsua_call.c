@@ -48,6 +48,58 @@ static long ack_callback_inv_tls = -1;
 
 /* Set while this thread handles pjsua's events or transport callback */
 static long in_events_tls = -1;
+static long call_owner_tls = -1;
+
+pj_status_t pjsua_call_owner_scope_begin(pjsua_call_owner_scope *scope,
+                                        pjsua_call_id call_id,
+                                        const void *owner)
+{
+    if (call_owner_tls == -1)
+        return PJ_EINVALIDOP;
+
+    scope->call_id = call_id;
+    scope->owner = owner;
+    scope->previous = pj_thread_local_get(call_owner_tls);
+    return pj_thread_local_set(call_owner_tls, scope);
+}
+
+void pjsua_call_owner_scope_end(pjsua_call_owner_scope *scope)
+{
+    if (call_owner_tls != -1 &&
+        pj_thread_local_get(call_owner_tls) == scope)
+    {
+        pj_thread_local_set(call_owner_tls, scope->previous);
+    }
+}
+
+/* Consume the scope before logging or any callback can reenter a C API. */
+PJ_INLINE(const void *) take_call_owner(pjsua_call_id call_id)
+{
+    pjsua_call_owner_scope *scope;
+    const void *owner;
+
+    if (call_owner_tls == -1)
+        return NULL;
+    scope = pj_thread_local_get(call_owner_tls);
+    if (!scope || scope->call_id != call_id)
+        return NULL;
+
+    owner = scope->owner;
+    scope->owner = NULL;
+    return owner;
+}
+
+/* Caller holds call_owner_mutex. */
+PJ_INLINE(pj_status_t) check_call_owner(const pjsua_call *call,
+                                        const void *owner,
+                                        pj_bool_t for_hangup)
+{
+    if (!owner || call->user_data == owner)
+        return PJ_SUCCESS;
+    if (for_hangup && !call->user_data && call->hangup_owner == owner)
+        return PJ_EIGNORED;
+    return PJSIP_ESESSIONTERMINATED;
+}
 
 /*
  * The INFO method.
@@ -345,6 +397,9 @@ pj_status_t pjsua_call_subsys_init(const pjsua_config *cfg)
     status = pj_thread_local_alloc(&in_events_tls);
     if (status != PJ_SUCCESS)
         return status;
+    status = pj_thread_local_alloc(&call_owner_tls);
+    if (status != PJ_SUCCESS)
+        return status;
 
     /* Verify settings */
     if (pjsua_var.ua_cfg.max_calls > PJSUA_MAX_CALLS) 
@@ -428,6 +483,10 @@ pj_status_t pjsua_call_subsys_start(void)
 /* Destroy call subsystem resources. */
 void pjsua_call_subsys_destroy(void)
 {
+    if (call_owner_tls != -1) {
+        pj_thread_local_free(call_owner_tls);
+        call_owner_tls = -1;
+    }
     if (in_events_tls != -1) {
         pj_thread_local_free(in_events_tls);
         in_events_tls = -1;
@@ -1988,6 +2047,8 @@ static void rejected_incoming_call_cb(pjsua_call_id call_id,
                                                 uri,
                                                 param.buf_.local_info,
                                                 sizeof(param.buf_.local_info));
+        if (param.local_info.slen < 0)
+            param.local_info.slen = 0;
     }
     if (from_hdr) {
         param.remote_info.ptr = param.buf_.remote_info;
@@ -1996,6 +2057,8 @@ static void rejected_incoming_call_cb(pjsua_call_id call_id,
                                                uri,
                                                param.buf_.remote_info,
                                                sizeof(param.buf_.remote_info));
+        if (param.remote_info.slen < 0)
+            param.remote_info.slen = 0;
     }
 
     if (st_text && st_text->slen) {
@@ -3011,29 +3074,78 @@ PJ_DEF(pj_bool_t) pjsua_call_is_active(pjsua_call_id call_id)
 }
 
 
-/* Acquire lock to the specified call_id. Unless no_inv_ok, refuse a call that
- * has no INVITE session yet: make call may still be creating it.
+/* Try to pin the dialog. Owner validation is part of successful acquisition.
+ * The owner mutex is a leaf and must be released before returning here.
  */
+static pj_status_t try_acquire_call_lock(pjsua_call_id call_id,
+                                         pj_bool_t no_inv_ok,
+                                         const void *owner,
+                                         pj_bool_t for_hangup,
+                                         pjsua_call **p_call,
+                                         pjsip_dialog **p_dlg,
+                                         pj_bool_t *has_pjsua_lock)
+{
+    pjsua_call *call;
+    pjsip_dialog *dlg;
+    pj_status_t status = PJ_SUCCESS;
+
+    if (has_pjsua_lock)
+        *has_pjsua_lock = PJ_FALSE;
+    if (PJSUA_TRY_LOCK() != PJ_SUCCESS)
+        return PJ_ETIMEDOUT;
+    if (has_pjsua_lock)
+        *has_pjsua_lock = PJ_TRUE;
+
+    call = &pjsua_var.calls[call_id];
+    dlg = call->inv ? call->inv->dlg : call->async_call.dlg;
+    if (!dlg) {
+        PJSUA_UNLOCK();
+        return PJSIP_ESESSIONTERMINATED;
+    }
+    if (pjsip_dlg_try_inc_lock(dlg) != PJ_SUCCESS) {
+        PJSUA_UNLOCK();
+        return PJ_ETIMEDOUT;
+    }
+
+    if (owner) {
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        status = check_call_owner(call, owner, for_hangup);
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    }
+    if (status == PJ_SUCCESS && !no_inv_ok && !call->inv)
+        status = PJ_EINVALIDOP;
+
+    if (status != PJ_SUCCESS) {
+        pjsip_dlg_dec_lock(dlg);
+        PJSUA_UNLOCK();
+        return status;
+    }
+    PJSUA_UNLOCK();
+
+    *p_call = call;
+    *p_dlg = dlg;
+    return PJ_SUCCESS;
+}
+
+/* Unless no_inv_ok, refuse a call that has no INVITE session yet. */
 static pj_status_t acquire_call_lock(const char *title,
                                      pjsua_call_id call_id,
                                      pj_bool_t no_inv_ok,
+                                     const void *owner,
                                      pjsua_call **p_call,
                                      pjsip_dialog **p_dlg)
 {
     unsigned retry;
-    pjsua_call *call = NULL;
     pj_bool_t has_pjsua_lock = PJ_FALSE;
-    pj_status_t status = PJ_SUCCESS;
+    pj_status_t status;
     pj_time_val time_start, timeout;
-    pjsip_dialog *dlg = NULL;
 
     pj_gettimeofday(&time_start);
     timeout.sec = 0;
     timeout.msec = PJSUA_ACQUIRE_CALL_TIMEOUT;
     pj_time_val_normalize(&timeout);
 
-    for (retry=0; ; ++retry) {
-
+    for (retry = 0; ; ++retry) {
         if (retry % 10 == 9) {
             pj_time_val dtime;
 
@@ -3043,63 +3155,29 @@ static pj_status_t acquire_call_lock(const char *title,
                 break;
         }
 
-        has_pjsua_lock = PJ_FALSE;
-
-        status = PJSUA_TRY_LOCK();
-        if (status != PJ_SUCCESS) {
-            pj_thread_sleep(retry/10);
-            continue;
+        status = try_acquire_call_lock(call_id, no_inv_ok, owner, PJ_FALSE,
+                                        p_call, p_dlg, &has_pjsua_lock);
+        if (status != PJ_ETIMEDOUT) {
+            if (status == PJSIP_ESESSIONTERMINATED)
+                PJ_LOG(3,(THIS_FILE, "Call %d unavailable in %s",
+                          call_id, title));
+            else if (status == PJ_EINVALIDOP)
+                PJ_LOG(3,(THIS_FILE, "Call %d has no INVITE session yet in %s",
+                          call_id, title));
+            return status;
         }
-
-        has_pjsua_lock = PJ_TRUE;
-        call = &pjsua_var.calls[call_id];
-        if (call->inv)
-            dlg = call->inv->dlg;
-        else
-            dlg = call->async_call.dlg;
-
-        if (dlg == NULL) {
-            PJSUA_UNLOCK();
-            PJ_LOG(3,(THIS_FILE, "Invalid call_id %d in %s", call_id, title));
-            return PJSIP_ESESSIONTERMINATED;
-        }
-
-        status = pjsip_dlg_try_inc_lock(dlg);
-        if (status != PJ_SUCCESS) {
-            PJSUA_UNLOCK();
-            pj_thread_sleep(retry/10);
-            continue;
-        }
-
-        if (!no_inv_ok && !call->inv) {
-            pjsip_dlg_dec_lock(dlg);
-            PJSUA_UNLOCK();
-            PJ_LOG(3,(THIS_FILE, "Call %d has no INVITE session yet in %s",
-                      call_id, title));
-            return PJ_EINVALIDOP;
-        }
-
-        PJSUA_UNLOCK();
-
-        break;
+        pj_thread_sleep(retry/10);
     }
 
-    if (status != PJ_SUCCESS) {
-        if (has_pjsua_lock == PJ_FALSE)
-            PJ_LOG(1,(THIS_FILE, "Timed-out trying to acquire PJSUA mutex "
-                                 "(possibly system has deadlocked) in %s",
-                                 title));
-        else
-            PJ_LOG(1,(THIS_FILE, "Timed-out trying to acquire dialog mutex "
-                                 "(possibly system has deadlocked) in %s",
-                                 title));
-        return PJ_ETIMEDOUT;
-    }
-
-    *p_call = call;
-    *p_dlg = dlg;
-
-    return PJ_SUCCESS;
+    if (has_pjsua_lock == PJ_FALSE)
+        PJ_LOG(1,(THIS_FILE, "Timed-out trying to acquire PJSUA mutex "
+                             "(possibly system has deadlocked) in %s",
+                             title));
+    else
+        PJ_LOG(1,(THIS_FILE, "Timed-out trying to acquire dialog mutex "
+                             "(possibly system has deadlocked) in %s",
+                             title));
+    return PJ_ETIMEDOUT;
 }
 
 pj_status_t acquire_call(const char *title,
@@ -3107,7 +3185,7 @@ pj_status_t acquire_call(const char *title,
                          pjsua_call **p_call,
                          pjsip_dialog **p_dlg)
 {
-    return acquire_call_lock(title, call_id, PJ_FALSE, p_call, p_dlg);
+    return acquire_call_lock(title, call_id, PJ_FALSE, NULL, p_call, p_dlg);
 }
 
 pj_status_t acquire_call_dlg(const char *title,
@@ -3115,7 +3193,7 @@ pj_status_t acquire_call_dlg(const char *title,
                              pjsua_call **p_call,
                              pjsip_dialog **p_dlg)
 {
-    return acquire_call_lock(title, call_id, PJ_TRUE, p_call, p_dlg);
+    return acquire_call_lock(title, call_id, PJ_TRUE, NULL, p_call, p_dlg);
 }
 
 
@@ -3382,13 +3460,36 @@ PJ_DEF(pjsip_dialog_cap_status) pjsua_call_remote_has_cap(
 PJ_DEF(pj_status_t) pjsua_call_set_user_data( pjsua_call_id call_id,
                                               void *user_data)
 {
+    pjsua_call *call;
+
     PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
                      PJ_EINVAL);
+    call = &pjsua_var.calls[call_id];
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    pjsua_var.calls[call_id].user_data = user_data;
+    if (user_data && user_data != call->user_data)
+        call->hangup_owner = NULL;
+    call->user_data = user_data;
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
     return PJ_SUCCESS;
+}
+
+
+void pjsua_call_detach_disconnected_owner(pjsua_call_id call_id,
+                                          const void *owner)
+{
+    pjsua_call *call;
+
+    PJ_ASSERT_ON_FAIL(owner && call_id >= 0 &&
+                      call_id < (int)pjsua_var.ua_cfg.max_calls, return);
+
+    call = &pjsua_var.calls[call_id];
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    if (call->user_data == owner) {
+        call->hangup_owner = owner;
+        call->user_data = NULL;
+    }
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
 }
 
 
@@ -3581,34 +3682,20 @@ PJ_DEF(pj_status_t) pjsua_call_answer( pjsua_call_id call_id,
 /*
  * Send response to incoming INVITE request.
  */
-static pj_status_t call_answer_with_pending_sdp(pjsua_call_id call_id,
-                                       const pjsua_call_setting *opt,
-                                       unsigned code,
-                                       const pj_str_t *reason,
-                                       const pjsua_msg_data *msg_data,
-                                       pjsip_inv_session *sdp_inv,
-                                       pjmedia_sdp_session *pending_sdp)
+static pj_status_t call_answer_locked(pjsua_call *call, pjsip_dialog *dlg,
+                                      const pjsua_call_setting *opt,
+                                      unsigned code, const pj_str_t *reason,
+                                      const pjsua_msg_data *msg_data,
+                                      pjmedia_sdp_session *pending_sdp)
 {
-    pjsua_call *call;
-    pjsip_dialog *dlg = NULL;
+    pjsua_call_id call_id = call->index;
+    pjsip_inv_session *inv = call->inv;
     pjsip_tx_data *tdata;
     pj_bool_t answer_sdp_handed_off = PJ_FALSE;
-    pj_status_t status;
-
-    PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
-                     PJ_EINVAL);
+    pj_status_t status = PJ_SUCCESS;
 
     PJ_LOG(4,(THIS_FILE, "Answering call %d: code=%d", call_id, code));
     pj_log_push_indent();
-
-    status = acquire_call("pjsua_call_answer()", call_id, &call, &dlg);
-    if (status != PJ_SUCCESS)
-        goto on_return;
-
-    if (pending_sdp && call->inv != sdp_inv) {
-        status = PJ_EINVALIDOP;
-        goto on_return;
-    }
 
     if (!call->inv->invite_tsx ||
         call->inv->invite_tsx->role != PJSIP_ROLE_UAS ||
@@ -3779,41 +3866,23 @@ static pj_status_t call_answer_with_pending_sdp(pjsua_call_id call_id,
                      status);
 
 on_return:
-    if (dlg && pending_sdp && !answer_sdp_handed_off &&
-        call->inv == sdp_inv && call->answer_sdp == pending_sdp)
+    if (pending_sdp && !answer_sdp_handed_off &&
+        call->inv == inv && call->answer_sdp == pending_sdp)
     {
         call->answer_sdp = NULL;
     }
-    if (dlg) pjsip_dlg_dec_lock(dlg);
     pj_log_pop_indent();
     return status;
 }
 
 
-/*
- * Send response to incoming INVITE request.
- */
-PJ_DEF(pj_status_t) pjsua_call_answer2(pjsua_call_id call_id,
-                                       const pjsua_call_setting *opt,
-                                       unsigned code,
-                                       const pj_str_t *reason,
-                                       const pjsua_msg_data *msg_data)
-{
-    return call_answer_with_pending_sdp(call_id, opt, code, reason, msg_data,
-                                        NULL, NULL);
-}
-
-
-/*
- * Send response to incoming INVITE request.
- */
-PJ_DEF(pj_status_t)
-pjsua_call_answer_with_sdp(pjsua_call_id call_id,
-                           const pjmedia_sdp_session *sdp, 
-                           const pjsua_call_setting *opt,
-                           unsigned code,
-                           const pj_str_t *reason,
-                           const pjsua_msg_data *msg_data)
+/* Keep ownership validation, SDP staging, and rollback on one dialog. */
+static pj_status_t answer_call(pjsua_call_id call_id, const void *owner,
+                               pj_bool_t apply_sdp,
+                               const pjmedia_sdp_session *sdp,
+                               const pjsua_call_setting *opt,
+                               unsigned code, const pj_str_t *reason,
+                               const pjsua_msg_data *msg_data)
 {
     pjsua_call *call;
     pjsip_dialog *dlg = NULL;
@@ -3824,14 +3893,21 @@ pjsua_call_answer_with_sdp(pjsua_call_id call_id,
     pj_bool_t local_offer;
     pj_status_t status, cancel_status;
     pjmedia_sdp_session *pending_sdp = NULL;
+    const char *title = apply_sdp ? "pjsua_call_answer_with_sdp()" :
+                                    "pjsua_call_answer()";
 
     PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
                      PJ_EINVAL);
 
-    status = acquire_call("pjsua_call_answer_with_sdp()",
-                          call_id, &call, &dlg);
+    status = acquire_call_lock(title, call_id, PJ_FALSE, owner, &call, &dlg);
     if (status != PJ_SUCCESS)
         return status;
+
+    if (!apply_sdp) {
+        status = call_answer_locked(call, dlg, opt, code, reason, msg_data,
+                                    NULL);
+        goto on_return;
+    }
 
     inv = call->inv;
     old_neg = inv->neg;
@@ -3893,8 +3969,8 @@ pjsua_call_answer_with_sdp(pjsua_call_id call_id,
                 return status;
             }
 
-            /* For an initial offerless INVITE, let call_answer_with_pending_sdp()
-             * initialize media before setting the supplied SDP offer.
+            /* For an initial offerless INVITE, initialize media before
+             * setting the supplied SDP offer.
              */
             if (neg_state == PJMEDIA_SDP_NEG_STATE_NULL)
             {
@@ -3916,25 +3992,13 @@ pjsua_call_answer_with_sdp(pjsua_call_id call_id,
         }
     }
 
-    pjsip_dlg_dec_lock(dlg);
-    
     if (status != PJ_SUCCESS)
-        return status;
+        goto on_return;
 
-    status = call_answer_with_pending_sdp(call_id, opt, code,
-                                          reason, msg_data, inv,
-                                          pending_sdp);
+    status = call_answer_locked(call, dlg, opt, code, reason, msg_data,
+                                pending_sdp);
 
-    if (status == PJ_SUCCESS || status == PJ_EPENDING)
-        return status;
-
-    cancel_status = acquire_call("pjsua_call_answer_with_sdp() rollback",
-                                 call_id, &call, &dlg);
-    if (cancel_status == PJ_SUCCESS) {
-        if (call->inv != inv) {
-            pjsip_dlg_dec_lock(dlg);
-            return status;
-        }
+    if (status != PJ_SUCCESS && status != PJ_EPENDING && call->inv == inv) {
         if (!old_neg) {
             /* pjsip_inv_set_local_sdp() created this negotiator for our
              * offer. It never completed a round, so cancel_offer() would
@@ -3953,10 +4017,33 @@ pjsua_call_answer_with_sdp(pjsua_call_id call_id,
                              cancel_status);
             }
         }
-        pjsip_dlg_dec_lock(dlg);
     }
 
+on_return:
+    pjsip_dlg_dec_lock(dlg);
     return status;
+}
+
+PJ_DEF(pj_status_t) pjsua_call_answer2(pjsua_call_id call_id,
+                                      const pjsua_call_setting *opt,
+                                      unsigned code,
+                                      const pj_str_t *reason,
+                                      const pjsua_msg_data *msg_data)
+{
+    return answer_call(call_id, take_call_owner(call_id), PJ_FALSE, NULL,
+                       opt, code, reason, msg_data);
+}
+
+PJ_DEF(pj_status_t)
+pjsua_call_answer_with_sdp(pjsua_call_id call_id,
+                          const pjmedia_sdp_session *sdp,
+                          const pjsua_call_setting *opt,
+                          unsigned code,
+                          const pj_str_t *reason,
+                          const pjsua_msg_data *msg_data)
+{
+    return answer_call(call_id, take_call_owner(call_id), PJ_TRUE, sdp,
+                       opt, code, reason, msg_data);
 }
 
 static pj_status_t call_inv_send_ack(pjsip_inv_session *inv,
@@ -4184,27 +4271,8 @@ static pj_status_t try_acquire_call(pjsua_call_id call_id,
                                     pjsua_call **p_call,
                                     pjsip_dialog **p_dlg)
 {
-    pjsua_call *call;
-    pjsip_dialog *dlg;
-
-    if (PJSUA_TRY_LOCK() != PJ_SUCCESS)
-        return PJ_ETIMEDOUT;
-
-    call = &pjsua_var.calls[call_id];
-    dlg = call->inv ? call->inv->dlg : call->async_call.dlg;
-    if (dlg == NULL) {
-        PJSUA_UNLOCK();
-        return PJSIP_ESESSIONTERMINATED;
-    }
-    if (pjsip_dlg_try_inc_lock(dlg) != PJ_SUCCESS) {
-        PJSUA_UNLOCK();
-        return PJ_ETIMEDOUT;
-    }
-    PJSUA_UNLOCK();
-
-    *p_call = call;
-    *p_dlg = dlg;
-    return PJ_SUCCESS;
+    return try_acquire_call_lock(call_id, PJ_TRUE, NULL, PJ_FALSE,
+                                  p_call, p_dlg, NULL);
 }
 
 /* How often a deferred hangup tries to lock its call */
@@ -4216,7 +4284,8 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
                                const pjsua_msg_data *msg_data,
                                pj_bool_t released,
                                pj_bool_t no_wait,
-                               pjsip_dialog *locked_dlg);
+                               pjsip_dialog *locked_dlg,
+                               const void *owner);
 
 /* The call's dialog, also while it creates its media before the INVITE */
 static const pjsip_dialog *call_cur_dlg(const pjsua_call *call)
@@ -4275,7 +4344,7 @@ static void hangup_req_timer_cb(void *user_data)
 
     status = call_hangup(call_id, req.code,
                          req.reason.ptr ? &req.reason : NULL, req.msg_data,
-                         req.released, PJ_FALSE, dlg);
+                         req.released, PJ_FALSE, dlg, NULL);
     if (status != PJ_SUCCESS)
         PJ_PERROR(1,(THIS_FILE, status, "Deferred hangup of call %d failed",
                      call_id));
@@ -4291,7 +4360,8 @@ static pj_status_t call_defer_hangup(pjsua_call *call, unsigned code,
                                      const pj_str_t *reason,
                                      const pjsua_msg_data *msg_data,
                                      pj_bool_t released,
-                                     const pjsip_dialog *dlg)
+                                     const pjsip_dialog *dlg,
+                                     const void *owner)
 {
     pj_pool_t *pool;
     pj_str_t reason_copy;
@@ -4309,14 +4379,19 @@ static pj_status_t call_defer_hangup(pjsua_call *call, unsigned code,
         msg_data_copy = pjsua_msg_data_clone(pool, msg_data);
 
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    if (call_cur_dlg(call) != dlg) {
-        /* Reset meanwhile, maybe given to a new call */
+    status = check_call_owner(call, owner, PJ_TRUE);
+    if (status == PJ_SUCCESS && call_cur_dlg(call) != dlg)
+        status = PJSIP_ESESSIONTERMINATED;
+    if (status != PJ_SUCCESS) {
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
         pj_pool_release(pool);
-        return PJSIP_ESESSIONTERMINATED;
+        return status;
     }
     pending = call->hangup_req.pending;
     if (!pending) {
+        /* The owner authorized this request above. Resetting the dialog
+         * clears it, but releasing the Call object does not cancel it.
+         */
         call->hangup_req.pending = PJ_TRUE;
         call->hangup_req.released = released;
         call->hangup_req.code = code;
@@ -4364,6 +4439,7 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
                                           const pjsua_msg_data *msg_data,
                                           pj_bool_t released,
                                           pj_bool_t no_wait,
+                                          const void *owner,
                                           pjsua_call **p_call,
                                           pjsip_dialog **p_dlg)
 {
@@ -4376,7 +4452,8 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
 
     pj_gettickcount(&start);
     for (retry = 0; ; ++retry) {
-        status = try_acquire_call(call_id, p_call, p_dlg);
+        status = try_acquire_call_lock(call_id, PJ_TRUE, owner, PJ_TRUE,
+                                        p_call, p_dlg, NULL);
         if (status != PJ_ETIMEDOUT)
             return status;
 
@@ -4384,30 +4461,45 @@ static pj_status_t acquire_call_to_hangup(pjsua_call_id call_id,
          * A call still creating its media has only the async dialog.
          */
         pj_mutex_lock(pjsua_var.call_owner_mutex);
+        /* Recheck the owner when queuing after this first check. */
+        status = check_call_owner(call, owner, PJ_TRUE);
+        if (status != PJ_SUCCESS) {
+            pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            return status;
+        }
         cur_dlg = call_cur_dlg(call);
         if (!dlg)
             dlg = cur_dlg;
-        if (call->med_wait && cur_dlg && cur_dlg == dlg)
+        if (!owner && call->med_wait && cur_dlg && cur_dlg == dlg)
             call->hangup_req.stop = PJ_TRUE;
         waiting = cur_dlg && cur_dlg == dlg &&
-                  (call->hangup_req.stop || pjsua_var.med_wait_cnt > 0);
+                  (call->med_wait || call->hangup_req.stop ||
+                   pjsua_var.med_wait_cnt > 0);
         pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
         pj_gettickcount(&now);
         PJ_TIME_VAL_SUB(now, start);
-        if (no_wait || PJ_TIME_VAL_MSEC(now) >= PJSUA_ACQUIRE_CALL_TIMEOUT) {
+        /* A scoped hangup waits to cancel media until the request is
+         * authorized and queued. Setting stop during this retry could
+         * abort media even if the owner changed before we queued it.
+         */
+        if ((owner && waiting) || no_wait ||
+            PJ_TIME_VAL_MSEC(now) >= PJSUA_ACQUIRE_CALL_TIMEOUT)
+        {
             if (!waiting)
                 break;
             status = call_defer_hangup(call, code, reason, msg_data,
-                                       released, dlg);
+                                       released, dlg, owner);
             if (status == PJ_SUCCESS)
                 return PJ_EPENDING;
 
-            /* Not deferred: don't leave the call's media inits cancelled */
-            pj_mutex_lock(pjsua_var.call_owner_mutex);
-            if (call_cur_dlg(call) == dlg)
-                call->hangup_req.stop = PJ_FALSE;
-            pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            if (!owner) {
+                /* No deferred request will clear the stop flag. */
+                pj_mutex_lock(pjsua_var.call_owner_mutex);
+                if (call_cur_dlg(call) == dlg)
+                    call->hangup_req.stop = PJ_FALSE;
+                pj_mutex_unlock(pjsua_var.call_owner_mutex);
+            }
             return status;
         }
         pj_thread_sleep(retry/10);
@@ -4431,7 +4523,8 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
                                const pjsua_msg_data *msg_data,
                                pj_bool_t released,
                                pj_bool_t no_wait,
-                               pjsip_dialog *locked_dlg)
+                               pjsip_dialog *locked_dlg,
+                               const void *owner)
 {
     pjsua_call *call;
     pjsip_dialog *dlg = NULL;
@@ -4456,8 +4549,9 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
         status = PJ_SUCCESS;
     } else {
         status = acquire_call_to_hangup(call_id, code, reason, msg_data,
-                                        released, no_wait, &call, &dlg);
-        if (status == PJ_EPENDING) {
+                                        released, no_wait, owner, &call,
+                                        &dlg);
+        if (status == PJ_EPENDING || status == PJ_EIGNORED) {
             status = PJ_SUCCESS;
             goto on_return;
         }
@@ -4534,14 +4628,22 @@ static pj_status_t call_hangup(pjsua_call_id call_id,
                 pj_strncpy(&call->last_text, reason,
                            sizeof(call->last_text_buf_));
             }
-
-            call->hanging_up = PJ_TRUE;
         } else {
             /* Destroy media session. */
             pjsua_media_channel_deinit(call_id);
-            call->hanging_up = PJ_TRUE;
-            pjsua_check_snd_dev_idle();
         }
+        call->hanging_up = PJ_TRUE;
+
+        /* Keep the owner across DISCONNECTED. If the callback already
+         * detached it, keep the owner recorded at detachment.
+         */
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        if (call->user_data)
+            call->hangup_owner = call->user_data;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+        if (!delay_hangup)
+            pjsua_check_snd_dev_idle();
 
         /* Call callback which will report DISCONNECTED state.
          * Use user event rather than NULL to avoid crash in
@@ -4576,8 +4678,10 @@ PJ_DEF(pj_status_t) pjsua_call_hangup(pjsua_call_id call_id,
                                       const pj_str_t *reason,
                                       const pjsua_msg_data *msg_data)
 {
+    const void *owner = take_call_owner(call_id);
+
     return call_hangup(call_id, code, reason, msg_data, PJ_FALSE, PJ_FALSE,
-                       NULL);
+                       NULL, owner);
 }
 
 
@@ -4609,7 +4713,8 @@ static pj_status_t hangup_released_call(pjsua_call_id call_id,
     pj_bool_t retry;
     pj_status_t status;
 
-    status = call_hangup(call_id, 0, NULL, NULL, PJ_TRUE, no_wait, NULL);
+    status = call_hangup(call_id, 0, NULL, NULL, PJ_TRUE, no_wait, NULL,
+                         NULL);
     if (status != PJ_ETIMEDOUT)
         return status;
 
@@ -4652,6 +4757,8 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
      * on a new call.
      */
     pj_mutex_lock(pjsua_var.call_owner_mutex);
+    if (call->hangup_owner == owner)
+        call->hangup_owner = NULL;
     if (call->user_data == owner) {
         call->user_data = NULL;
         call->owner_released = hangup;
@@ -5282,6 +5389,15 @@ PJ_DEF(pj_status_t) pjsua_call_update3(
         PJ_LOG(3,(THIS_FILE,
                   "Can not send UPDATE on call %d while it is hanging up",
                   call_id));
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
+
+    /* UPDATE is sent within an early or confirmed dialog (RFC 3311) */
+    if (dlg->state != PJSIP_DIALOG_STATE_ESTABLISHED) {
+        PJ_LOG(3,(THIS_FILE,
+                  "Can not send UPDATE on call %d before the dialog is "
+                  "established", call_id));
         status = PJ_EINVALIDOP;
         goto on_return;
     }
@@ -6067,6 +6183,14 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
     if (inv->state > PJSIP_INV_STATE_CONFIRMED || inv->cause >= 200)
     {
         return PJ_EINVALIDOP;
+    }
+
+    /* Nothing can be sent before the dialog is established, e.g. after a
+     * provisional response without To tag, so wait for CONFIRMED.
+     */
+    if (inv->dlg->state != PJSIP_DIALOG_STATE_ESTABLISHED) {
+        call->reinv_pending = PJ_TRUE;
+        return PJ_EPENDING;
     }
 
     if (inv->state == PJSIP_INV_STATE_EARLY) {
@@ -8119,6 +8243,9 @@ static void on_call_transferred( pjsip_inv_session *inv,
     pjsua_call *existing_call;
     int new_call;
     const pj_str_t str_refer_to = { "Refer-To", 8};
+    const pj_str_t str_refer_to_s = { "r", 1 };
+    const pj_str_t str_no_refer_to = { "Missing Refer-To", 16 };
+    const pj_str_t str_multi_refer_to = { "Multiple Refer-To", 17 };
     const pj_str_t str_refer_sub = { "Refer-Sub", 9 };
     const pj_str_t str_ref_by = { "Referred-By", 11 };
     pjsip_generic_string_hdr *refer_to;
@@ -8142,14 +8269,27 @@ static void on_call_transferred( pjsip_inv_session *inv,
 
     /* Find the Refer-To header */
     refer_to = (pjsip_generic_string_hdr*)
-        pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &str_refer_to, NULL);
+        pjsip_msg_find_hdr_by_names(rdata->msg_info.msg, &str_refer_to,
+                                    &str_refer_to_s, NULL);
 
-    if (refer_to == NULL) {
+    if (refer_to == NULL || refer_to->hvalue.slen == 0) {
         /* Invalid Request.
          * No Refer-To header!
          */
-        PJ_LOG(4,(THIS_FILE, "Received REFER without Refer-To header!"));
-        pjsip_dlg_respond( inv->dlg, rdata, 400, NULL, NULL, NULL);
+        PJ_LOG(4,(THIS_FILE, "Received REFER without Refer-To URI!"));
+        pjsip_dlg_respond( inv->dlg, rdata, 400, &str_no_refer_to, NULL,
+                           NULL);
+        goto on_return;
+    }
+
+    /* RFC 3515 section 2.4.2: exactly one Refer-To is allowed */
+    if (pjsip_msg_find_hdr_by_names(rdata->msg_info.msg, &str_refer_to,
+                                    &str_refer_to_s, refer_to->next))
+    {
+        PJ_LOG(4,(THIS_FILE, "Received REFER with multiple Refer-To "
+                             "headers"));
+        pjsip_dlg_respond( inv->dlg, rdata, 400, &str_multi_refer_to, NULL,
+                           NULL);
         goto on_return;
     }
 
@@ -8562,11 +8702,62 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
                tsx->state==PJSIP_TSX_STATE_TRYING &&
                pjsip_method_cmp(&tsx->method, &pjsip_info_method)==0)
     {
+        const pj_str_t STR_INFO_PKG = { "Info-Package", 12 };
+        const pj_str_t STR_TRICKLE_ICE = { "trickle-ice", 11 };
         pjsip_rx_data *rdata = e->body.tsx_state.src.rdata;
         pjsip_msg_body *body = rdata->msg_info.msg->body;
+        pjsip_generic_string_hdr *pkg_hdr;
+        pj_str_t pkg = {"", 0};
+
+        pkg_hdr = (pjsip_generic_string_hdr*)
+                  pjsip_msg_find_hdr_by_name(rdata->msg_info.msg,
+                                             &STR_INFO_PKG, NULL);
+        if (pkg_hdr && pkg_hdr->hvalue.slen) {
+            char *semi;
+
+            pkg = pkg_hdr->hvalue;
+            semi = (char*)pj_memchr(pkg.ptr, ';', pkg.slen);
+            if (semi)
+                pkg.slen = semi - pkg.ptr;
+            pj_strtrim(&pkg);
+        }
+
+        /* RFC 6086 section 4.2.2: reject an unsupported Info Package with
+         * 469, listing the supported ones in Recv-Info.
+         */
+        if (pkg_hdr && (!call->trickle_ice.enabled ||
+                        pj_stricmp(&pkg, &STR_TRICKLE_ICE) != 0))
+        {
+            const pj_str_t STR_RECV_INFO = { "Recv-Info", 9 };
+            pj_str_t recv_info = {NULL, 0};
+            pjsip_tx_data *tdata;
+            pj_status_t status;
+
+            PJ_LOG(4,(THIS_FILE, "Call %d: rejecting INFO with unsupported "
+                      "Info-Package '%.*s'", call->index,
+                      (int)pkg.slen, pkg.ptr));
+
+            if (call->trickle_ice.enabled)
+                recv_info = STR_TRICKLE_ICE;
+
+            status = pjsip_endpt_create_response(tsx->endpt, rdata,
+                                                 PJSIP_SC_BAD_INFO_PACKAGE,
+                                                 NULL, &tdata);
+            if (status == PJ_SUCCESS) {
+                pjsip_generic_string_hdr *h;
+
+                h = pjsip_generic_string_hdr_create(tdata->pool,
+                                                    &STR_RECV_INFO,
+                                                    &recv_info);
+                pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)h);
+                status = pjsip_tsx_send_msg(tsx, tdata);
+                if (status != PJ_SUCCESS)
+                    pjsip_tx_data_dec_ref(tdata);
+            }
+        }
 
         /* Check Media Control content in the INFO message */
-        if (body && body->len &&
+        else if (body && body->len &&
             pj_stricmp(&body->content_type.type, &STR_APPLICATION)==0 &&
             pj_stricmp(&body->content_type.subtype, &STR_MEDIA_CONTROL_XML)==0)
         {

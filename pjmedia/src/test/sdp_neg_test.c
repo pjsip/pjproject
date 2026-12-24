@@ -1515,6 +1515,50 @@ static struct test
         }
     },
 
+    /* test 19: */
+    {
+        /*********************************************************************
+         * Remote offer with port counts. The rejected media line in the
+         * answer must not echo the port count of the offer.
+         */
+
+        "Rejected media line with port count",
+        1,
+        {
+          {
+            REMOTE_OFFER,
+            PJ_FALSE,
+            /* Remote offer: */
+            "v=0\r\n"
+            "o=alice 2890844526 2890844526 IN IP4 host.anywhere.com\r\n"
+            "s= \r\n"
+            "c=IN IP4 host.anywhere.com\r\n"
+            "t=0 0\r\n"
+            "m=audio 49170/2 RTP/AVP 0\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "m=video 51372/2 RTP/AVP 31\r\n"
+            "a=rtpmap:31 H261/90000\r\n",
+            /* Answerer initial capability: */
+            "v=0\r\n"
+            "o=bob 2890844730 2890844729 IN IP4 host.example.com\r\n"
+            "s= \r\n"
+            "c=IN IP4 host.example.com\r\n"
+            "t=0 0\r\n"
+            "m=audio 49920 RTP/AVP 0\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n",
+            /* Answer: */
+            "v=0\r\n"
+            "o=bob 2890844730 2890844730 IN IP4 host.example.com\r\n"
+            "s= \r\n"
+            "c=IN IP4 host.example.com\r\n"
+            "t=0 0\r\n"
+            "m=audio 49920 RTP/AVP 0\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "m=video 0 RTP/AVP 31\r\n"
+          }
+        }
+    },
+
 };
 
 static const char *find_diff(const char *s1, const char *s2,

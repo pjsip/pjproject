@@ -238,6 +238,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\src\pj\file_path_win32.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\pj\ioqueue_common_abs.h">
       <Filter>Source Files</Filter>
     </ClInclude>

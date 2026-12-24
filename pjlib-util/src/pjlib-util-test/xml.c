@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -23,6 +23,7 @@
 
 #include <pjlib-util/xml.h>
 #include <pjlib.h>
+#include <stdlib.h>
 
 #define THIS_FILE   "xml_test"
 
@@ -123,6 +124,61 @@ static int xml_parse_print_test(const char *doc)
     return 0;
 }
 
+/* Documents in buffers of their exact length, without a NUL terminator.
+ * The buffers are malloc'd, so ASan catches a read past the end.
+ */
+static int xml_bounded_input_test(void)
+{
+    static const struct {
+        const char *doc;
+        pj_bool_t   valid;
+    } docs[] = {
+        { "<?xml version=\"1.0\"?>", PJ_FALSE },
+        { "<?xml version=\"1.0\"?", PJ_FALSE },
+        { "<!-- comment -->", PJ_FALSE },
+        { "<", PJ_FALSE },
+        { "<a", PJ_FALSE },
+        { "<a/", PJ_FALSE },
+        { "<a x", PJ_FALSE },
+        { "<a x='1'", PJ_FALSE },
+        { "<a>", PJ_FALSE },
+        { "<a><", PJ_FALSE },
+        { "<a>text", PJ_FALSE },
+        { "<a/>", PJ_TRUE },
+        { "<?xml version=\"1.0\"?><a x='1'><b/>text</a>", PJ_TRUE },
+        { "<a><![CDATA[x]]></a>", PJ_TRUE },
+    };
+    unsigned i;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(docs); ++i) {
+        pj_size_t len = pj_ansi_strlen(docs[i].doc);
+        pj_pool_t *pool;
+        pj_bool_t parsed;
+        char *buf;
+
+        buf = (char*)malloc(len);
+        if (!buf)
+            return -30;
+        pj_memcpy(buf, docs[i].doc, len);
+
+        pool = pj_pool_create(mem, "xmlb", 1024, 1024, NULL);
+        if (!pool) {
+            free(buf);
+            return -31;
+        }
+        parsed = (pj_xml_parse(pool, buf, len) != NULL);
+        pj_pool_release(pool);
+        free(buf);
+
+        if (parsed != docs[i].valid) {
+            PJ_LOG(1, (THIS_FILE, "  Error: %s was %s", docs[i].doc,
+                       parsed ? "parsed" : "not parsed"));
+            return -32;
+        }
+    }
+    return 0;
+}
+
 int xml_test()
 {
     unsigned i;
@@ -131,7 +187,7 @@ int xml_test()
         if ((status=xml_parse_print_test(xml_doc[i])) != 0)
             return status;
     }
-    return 0;
+    return xml_bounded_input_test();
 }
 
 #else

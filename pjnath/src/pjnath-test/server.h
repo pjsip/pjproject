@@ -81,6 +81,7 @@ struct test_server
 
     pj_activesock_t     *stun_sock;
     pj_uint16_t          stun_server_port;
+    pj_bool_t            stun_no_respond;   /* Drop STUN requests   */
 
     pj_activesock_t     *turn_sock;
     pj_uint16_t          turn_server_port;

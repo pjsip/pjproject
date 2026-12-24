@@ -24,6 +24,11 @@
 #include <pj/os.h>
 #include "test.h"
 
+#if defined(PJ_WIN32) && PJ_WIN32 != 0
+#   include <pj/unicode.h>
+#   include <limits.h>
+#endif
+
 #define THIS_FILE       "string.c"
 
 /**
@@ -624,6 +629,224 @@ static int strxcat_test(void)
     return 0;
 }
 
+#if defined(PJ_WIN32) && PJ_WIN32 != 0
+/* Expected values come from the full conversion, so the test holds for
+ * any ANSI code page.
+ */
+#define FILL_OUT() (pj_memset(out, 'x', sizeof(out) - 1), \
+                    out[sizeof(out) - 1] = '\0')
+
+/* A negative pol passes a NULL prm */
+static pj_status_t to_ansi2(const wchar_t *ws, pj_ssize_t len, char *buf,
+                            pj_size_t size, int pol, pj_size_t *out_len)
+{
+    pj_unicode_conv_param prm;
+
+    pj_unicode_conv_param_default(&prm);
+    if (pol >= 0)
+        prm.on_overflow = (pj_unicode_conv_overflow)pol;
+    return pj_unicode_to_ansi2(ws, len, buf, size, pol < 0 ? NULL : &prm,
+                               out_len);
+}
+
+static int unicode_to_ansi2_test(void)
+{
+    enum { SIZE = 16, TRUNC = PJ_UNICODE_CONV_TRUNCATE,
+           FAIL = PJ_UNICODE_CONV_FAIL, NULL_PRM = -1 };
+    static const int policies[] = { TRUNC, FAIL, NULL_PRM };
+    static const wchar_t mixed[] = L"Ab\x00e9\x00fc \x3042\x30a2\x6f22"
+                                   L"\x5b57 \xd83c\xdfa7 z\x00df";
+    static const wchar_t embedded[] = L"abc\0def";
+    static const wchar_t split_pair[] = L"a\xd800\0\xdc00";
+    static const wchar_t cut_pair[] = L"a\xd83c\xdfa7";
+    static const int ascii_len[] = { SIZE - 1, SIZE, SIZE + 1, 200 };
+    wchar_t ws[256];
+    char ascii[256], full[256], cp[16], out[256];
+    pj_size_t out_len;
+    pj_status_t status;
+    int i, j, k, n, exp_n, size, full_len, mixed_len, units, cp_len;
+
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ascii_len); ++i) {
+        for (n = 0; n < ascii_len[i]; ++n) {
+            ascii[n] = (char)('a' + n % 26);
+            ws[n] = (wchar_t)ascii[n];
+        }
+        ws[n] = 0;
+        for (j = 0; j < (int)PJ_ARRAY_SIZE(policies); ++j) {
+            for (k = 0; k < 2; ++k) {
+                if (n <= SIZE - 1)
+                    exp_n = n;
+                else
+                    exp_n = (policies[j] == TRUNC) ? SIZE - 1 : 0;
+                FILL_OUT();
+                status = to_ansi2(ws, k ? -1 : n, out, SIZE, policies[j],
+                                  &out_len);
+                if (status != (n <= SIZE - 1 ? PJ_SUCCESS : PJ_ETOOSMALL))
+                    return -400 - i;
+                if (out_len != (pj_size_t)exp_n ||
+                    (int)strlen(out) != exp_n ||
+                    pj_memcmp(out, ascii, exp_n) != 0)
+                {
+                    return -404 - i;
+                }
+            }
+        }
+    }
+
+    mixed_len = (int)wcslen(mixed);
+    pj_unicode_to_ansi(mixed, mixed_len, full, sizeof(full));
+    full_len = (int)strlen(full);
+    for (size = 1; size <= 40; ++size) {
+        for (j = 0; j < (int)PJ_ARRAY_SIZE(policies); ++j) {
+            for (k = 0; k < 2; ++k) {
+                FILL_OUT();
+                status = to_ansi2(mixed, k ? -1 : mixed_len, out, size,
+                                  policies[j], &out_len);
+                n = (int)strlen(out);
+                if (status != (full_len <= size - 1 ? PJ_SUCCESS :
+                                                      PJ_ETOOSMALL))
+                {
+                    return -410;
+                }
+                if (n > size - 1 || out[size] != 'x' ||
+                    out_len != (pj_size_t)n || pj_memcmp(out, full, n) != 0)
+                {
+                    return -411;
+                }
+                if (status == PJ_SUCCESS && n != full_len)
+                    return -412;
+                if (status != PJ_SUCCESS && policies[j] != TRUNC && n != 0)
+                    return -413;
+                /* No code point needs more than 4 bytes in any ANSI code
+                 * page
+                 */
+                if (status != PJ_SUCCESS && policies[j] == TRUNC &&
+                    size - 1 - n >= 4)
+                {
+                    return -414;
+                }
+            }
+        }
+    }
+
+    /* Each code point of mixed[] after SIZE - 2 bytes: a one-byte code
+     * point fills the last slot, a multi-byte one misses it.
+     */
+    for (i = 0; i < mixed_len; i += units) {
+        units = (mixed[i] >= 0xD800 && mixed[i] <= 0xDBFF) ? 2 : 1;
+        pj_unicode_to_ansi(mixed + i, units, cp, sizeof(cp));
+        cp_len = (int)strlen(cp);
+        for (n = 0; n < SIZE - 2; ++n)
+            ws[n] = L'a';
+        pj_memcpy(ws + n, mixed + i, units * sizeof(wchar_t));
+        ws[n + units] = 0;
+        for (j = 0; j < (int)PJ_ARRAY_SIZE(policies); ++j) {
+            for (k = 0; k < 2; ++k) {
+                if (cp_len == 1)
+                    exp_n = SIZE - 1;
+                else
+                    exp_n = (policies[j] == TRUNC) ? SIZE - 2 : 0;
+                FILL_OUT();
+                status = to_ansi2(ws, k ? -1 : SIZE - 2 + units, out, SIZE,
+                                  policies[j], &out_len);
+                if (status != (cp_len == 1 ? PJ_SUCCESS : PJ_ETOOSMALL))
+                    return -420;
+                if (out_len != (pj_size_t)exp_n ||
+                    (int)strlen(out) != exp_n ||
+                    (exp_n && (int)strspn(out, "a") < SIZE - 2) ||
+                    (cp_len == 1 && out[SIZE - 2] != cp[0]))
+                {
+                    return -421;
+                }
+            }
+        }
+    }
+
+    /* Size 6 keeps a conversion that misses the NUL inside the array */
+    FILL_OUT();
+    status = to_ansi2(embedded, -1, out, 6, TRUNC, &out_len);
+    if (status != PJ_SUCCESS || out_len != 3 || strcmp(out, "abc") != 0)
+        return -430;
+    FILL_OUT();
+    status = to_ansi2(embedded, 7, out, SIZE, FAIL, &out_len);
+    if (status != PJ_SUCCESS || out_len != 7 ||
+        pj_memcmp(out, "abc\0def", 8) != 0)
+    {
+        return -431;
+    }
+
+    pj_unicode_to_ansi(split_pair, 2, full, sizeof(full));
+    n = (int)strlen(full);
+    FILL_OUT();
+    status = to_ansi2(split_pair, -1, out, n + 2, TRUNC, &out_len);
+    if (status != PJ_SUCCESS || out_len != (pj_size_t)n ||
+        strcmp(out, full) != 0)
+    {
+        return -432;
+    }
+
+    /* An explicit len that ends inside a surrogate pair */
+    pj_unicode_to_ansi(cut_pair, 2, full, sizeof(full));
+    n = (int)strlen(full);
+    FILL_OUT();
+    status = to_ansi2(cut_pair, 2, out, SIZE, TRUNC, &out_len);
+    if (status != PJ_SUCCESS || out_len != (pj_size_t)n ||
+        strcmp(out, full) != 0)
+    {
+        return -433;
+    }
+
+    for (j = 0; j < (int)PJ_ARRAY_SIZE(policies); ++j) {
+        for (k = 0; k < 2; ++k) {
+            FILL_OUT();
+            status = to_ansi2(L"abc", k ? -1 : 3, out, 1, policies[j],
+                              &out_len);
+            if (status != PJ_ETOOSMALL || out[0] != '\0' || out[1] != 'x' ||
+                out_len != 0)
+            {
+                return -440;
+            }
+        }
+    }
+    FILL_OUT();
+    status = to_ansi2(L"", -1, out, 1, FAIL, &out_len);
+    if (status != PJ_SUCCESS || out[0] != '\0' || out_len != 0)
+        return -441;
+
+    FILL_OUT();
+    status = to_ansi2(L"abc", -1, out, 2, TRUNC, NULL);
+    if (status != PJ_ETOOSMALL || strcmp(out, "a") != 0)
+        return -442;
+
+    /* The space passed per call must not wrap when cast to int; only
+     * four bytes are written.
+     */
+    FILL_OUT();
+    status = to_ansi2(L"abc", -1, out, (pj_size_t)INT_MAX + 2, TRUNC,
+                      &out_len);
+    if (status != PJ_SUCCESS || out_len != 3 || strcmp(out, "abc") != 0)
+        return -443;
+
+#ifdef NDEBUG
+    out_len = 1;
+    status = to_ansi2(NULL, -1, out, SIZE, TRUNC, &out_len);
+    if (status != PJ_EINVAL || out_len != 0)
+        return -450;
+    out_len = 1;
+    status = to_ansi2(L"abc", -1, NULL, SIZE, TRUNC, &out_len);
+    if (status != PJ_EINVAL || out_len != 0)
+        return -451;
+    out_len = 1;
+    status = to_ansi2(L"abc", -1, out, 0, TRUNC, &out_len);
+    if (status != PJ_EINVAL || out_len != 0)
+        return -452;
+#endif
+
+    return 0;
+}
+#undef FILL_OUT
+#endif
+
 int string_test(void)
 {
     const pj_str_t hello_world = { HELLO_WORLD, HELLO_WORLD_LEN };
@@ -774,6 +997,12 @@ int string_test(void)
     i = strxcat_test();
     if (i != 0)
         return i;
+
+#if defined(PJ_WIN32) && PJ_WIN32 != 0
+    i = unicode_to_ansi2_test();
+    if (i != 0)
+        return i;
+#endif
 
     return 0;
 }

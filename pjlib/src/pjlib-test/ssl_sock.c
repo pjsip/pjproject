@@ -3675,6 +3675,229 @@ on_return:
 #endif  /* TEST_CERT_BUFFER */
 
 
+/* Schannel takes the server certificate from the OS store, which may not
+ * hold the test certificate.
+ */
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
+
+/* On iOS, the Darwin and Apple backends verify a server name that is set,
+ * whatever verify_server_name, and report a mismatch as a trust failure.
+ */
+#if ((PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_DARWIN) || \
+     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)) && \
+    defined(PJ_DARWINOS) && PJ_DARWINOS != 0
+#   include <TargetConditionals.h>
+#   define BACKEND_VERIFIES_NAME    TARGET_OS_IPHONE
+#else
+#   define BACKEND_VERIFIES_NAME    0
+#endif
+
+struct name_state
+{
+    pj_bool_t       done;
+    pj_status_t     err;
+    pj_uint32_t     verify_status;
+    pj_ssl_sock_t  *accepted;
+};
+
+static pj_bool_t name_on_accept(pj_ssl_sock_t *ssock,
+                                pj_ssl_sock_t *newsock,
+                                const pj_sockaddr_t *src_addr,
+                                int src_addr_len,
+                                pj_status_t accept_status)
+{
+    struct name_state *st = (struct name_state*)
+                            pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    st->done = PJ_TRUE;
+    st->err = accept_status;
+    if (accept_status == PJ_SUCCESS)
+        st->accepted = newsock;
+    return PJ_TRUE;
+}
+
+static pj_bool_t name_on_connect(pj_ssl_sock_t *ssock, pj_status_t status)
+{
+    struct name_state *st = (struct name_state*)
+                            pj_ssl_sock_get_user_data(ssock);
+    pj_ssl_sock_info info;
+
+    st->err = status;
+    if (pj_ssl_sock_get_info(ssock, &info) == PJ_SUCCESS)
+        st->verify_status = info.verify_status;
+    st->done = PJ_TRUE;
+    return PJ_TRUE;
+}
+
+/* Connect to a server whose certificate is for "sip.pjsip.lab",
+ * "pjsip.lab" and 127.0.0.1, with the specified server name. The name is
+ * checked only with verify_server_name, whichever the backend.
+ */
+static int server_name_test(const char *server_name,
+                            pj_bool_t verify_server_name,
+                            pj_bool_t verify_peer,
+                            pj_bool_t exp_success,
+                            pj_bool_t exp_mismatch)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_timer_heap_t *timer = NULL;
+    pj_ssl_sock_t *ssock_serv = NULL;
+    pj_ssl_sock_t *ssock_cli = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_ssl_cert_t *cert = NULL;
+    pj_str_t ca_file = pj_str(CERT_CA_FILE);
+    pj_str_t cert_file = pj_str(CERT_FILE);
+    pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+    pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+    pj_str_t null_str = pj_str("");
+    struct name_state state_serv, state_cli;
+    pj_sockaddr bind_addr, listen_addr;
+    pj_str_t tmp_st;
+    pj_bool_t mismatch;
+    unsigned loop;
+    pj_status_t status;
+
+    PJ_LOG(3, ("", "...server name %s, verify_server_name=%d, "
+               "verify_peer=%d", server_name, verify_server_name,
+               verify_peer));
+
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
+    /* We store private key in Keychain. */
+    privkey_file = null_str;
+    privkey_pass = null_str;
+#endif
+
+    pj_bzero(&state_serv, sizeof(state_serv));
+    pj_bzero(&state_cli, sizeof(state_cli));
+
+    pool = pj_pool_create(mem, "ssl_name", 512, 512, NULL);
+    status = pj_ioqueue_create(pool, 8, &ioqueue);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+    status = pj_timer_heap_create(pool, 8, &timer);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &name_on_accept;
+    param.cb.on_connect_complete = &name_on_connect;
+    param.ioqueue = ioqueue;
+    param.timer_heap = timer;
+
+    /* === SERVER === */
+    param.user_data = &state_serv;
+    status = pj_ssl_sock_create(pool, &param, &ssock_serv);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pj_ssl_cert_load_from_files(pool, &ca_file, &cert_file,
+                                         &privkey_file, &privkey_pass, &cert);
+    if (status == PJ_SUCCESS)
+        status = pj_ssl_sock_set_certificate(ssock_serv, pool, cert);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    pj_sockaddr_init(PJ_AF_INET, &listen_addr,
+                     pj_strset2(&tmp_st, "127.0.0.1"), 0);
+    status = pj_ssl_sock_start_accept(ssock_serv, pool, &listen_addr,
+                                      pj_sockaddr_get_len(&listen_addr));
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    pj_ssl_sock_get_info(ssock_serv, &info);
+    pj_sockaddr_cp(&listen_addr, &info.local_addr);
+
+    /* === CLIENT: trusts the server certificate === */
+    param.user_data = &state_cli;
+    param.server_name = pj_str((char*)server_name);
+    param.verify_server_name = verify_server_name;
+    param.verify_peer = verify_peer;
+    status = pj_ssl_sock_create(pool, &param, &ssock_cli);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pj_ssl_cert_load_from_files(pool, &ca_file, &null_str,
+                                         &null_str, &null_str, &cert);
+    if (status == PJ_SUCCESS)
+        status = pj_ssl_sock_set_certificate(ssock_cli, pool, cert);
+    if (status != PJ_SUCCESS) {
+        pj_ssl_sock_close(ssock_cli);
+        goto on_return;
+    }
+
+    pj_sockaddr_init(PJ_AF_INET, &bind_addr,
+                     pj_strset2(&tmp_st, "127.0.0.1"), 0);
+    status = pj_ssl_sock_start_connect(ssock_cli, pool, &bind_addr,
+                                       &listen_addr,
+                                       pj_sockaddr_get_len(&listen_addr));
+    if (status == PJ_SUCCESS) {
+        name_on_connect(ssock_cli, PJ_SUCCESS);
+    } else if (status != PJ_EPENDING) {
+        pj_ssl_sock_close(ssock_cli);
+        goto on_return;
+    }
+
+    /* Also wait for the server, so it is not closed while accepting */
+    loop = 0;
+    while ((!state_cli.done || !state_serv.done) && loop++ < 1000) {
+        pj_time_val delay = {0, 100};
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_timer_heap_poll(timer, NULL);
+    }
+
+    pj_ssl_sock_close(ssock_cli);
+    if (!state_cli.done || !state_serv.done) {
+        status = PJ_ETIMEDOUT;
+        goto on_return;
+    }
+
+    status = PJ_SUCCESS;
+    mismatch = (state_cli.verify_status &
+                PJ_SSL_CERT_EIDENTITY_NOT_MATCH) != 0;
+    if ((state_cli.err == PJ_SUCCESS) != exp_success) {
+        PJ_PERROR(1, ("", state_cli.err, "...ERROR: handshake %s",
+                      exp_success? "failed" : "succeeded"));
+        status = PJ_EBUG;
+    } else if (mismatch != exp_mismatch) {
+        PJ_LOG(1, ("", "...ERROR: name mismatch %sreported, verify "
+                   "status 0x%x", mismatch? "" : "not ",
+                   state_cli.verify_status));
+        status = PJ_EBUG;
+    }
+
+on_return:
+    if (state_serv.accepted)
+        pj_ssl_sock_close(state_serv.accepted);
+    if (ssock_serv)
+        pj_ssl_sock_close(ssock_serv);
+
+    /* Let the delayed close of the sockets run */
+    if (ioqueue && timer) {
+        pj_time_val delay = {0, 500};
+        loop = 0;
+        while (pj_ioqueue_poll(ioqueue, &delay) > 0 && loop++ < 100)
+            ;
+        pj_timer_heap_poll(timer, NULL);
+    }
+
+    if (status != PJ_SUCCESS)
+        app_perror("...ERROR server_name_test()", status);
+    if (timer)
+        pj_timer_heap_destroy(timer);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+
+    return (status == PJ_SUCCESS) ? 0 : -1;
+}
+#endif  /* PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL */
+
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -3887,6 +4110,26 @@ int ssl_sock_test(void)
 #else
     PJ_UNUSED_ARG(no_ca_client_test);
 #endif
+#endif
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
+    PJ_LOG(3,("", "..server name verification test"));
+    ret = server_name_test("other.pjsip.lab", PJ_FALSE, PJ_TRUE,
+                           !BACKEND_VERIFIES_NAME, PJ_FALSE);
+    if (ret == 0)
+        ret = server_name_test("pjsip.lab", PJ_TRUE, PJ_TRUE,
+                               PJ_TRUE, PJ_FALSE);
+    if (ret == 0)
+        ret = server_name_test("127.0.0.1", PJ_TRUE, PJ_TRUE,
+                               PJ_TRUE, PJ_FALSE);
+    if (ret == 0)
+        ret = server_name_test("other.pjsip.lab", PJ_TRUE, PJ_TRUE,
+                               PJ_FALSE, !BACKEND_VERIFIES_NAME);
+    if (ret == 0)
+        ret = server_name_test("other.pjsip.lab", PJ_TRUE, PJ_FALSE,
+                               PJ_TRUE, !BACKEND_VERIFIES_NAME);
+    if (ret != 0)
+        return ret;
 #endif
 
     PJ_LOG(3,("", "..large message test"));

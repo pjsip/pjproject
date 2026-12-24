@@ -10,8 +10,8 @@ Usage: tests/pcaputil/pcaputil_test.py [PCAPUTIL] [scenario...]
 PCAPUTIL defaults to the newest pjsip-apps/bin/samples/<target>/pcaputil
 (autoconf) or <build>/pjsip-apps/bin/samples/pcaputil (CMake).
 """
-import ctypes, ctypes.util, glob, math, os, random, struct, subprocess, \
-    sys, tempfile, wave
+import ctypes, ctypes.util, glob, io, math, os, random, struct, \
+    subprocess, sys, tempfile, wave
 
 PTIME = 0.02
 N = 1000
@@ -43,17 +43,22 @@ def frame_id(samples):
 def write_pcap(path, pkts, pt=8, payload_of=None):
     """pkts: list of (arrival_sec, ssrc, seq, ts, marker, fid[, nfid]).
     A packet carries nfid (default 1) consecutive 20 ms frames, or
-    payload_of(fid) if given."""
+    payload_of(fid) if given. fid None makes a non-UDP packet."""
     with open(path, 'wb') as f:
         f.write(struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
         for t, ssrc, seq, ts, m, fid, *n in sorted(pkts, key=lambda p: p[0]):
-            rtp = struct.pack('>BBHII', 0x80, (m << 7) | pt, seq & 0xffff,
-                              ts & 0xffffffff, ssrc) + \
-                  (payload_of(fid) if payload_of else
-                   b''.join(payload(fid + k) for k in range(n[0] if n else 1)))
-            udp = struct.pack('>HHHH', 4000, 4002, 8 + len(rtp), 0) + rtp
+            if fid is None:
+                proto, udp = 1, b'\0' * 1500
+            else:
+                rtp = struct.pack('>BBHII', 0x80, (m << 7) | pt,
+                                  seq & 0xffff, ts & 0xffffffff, ssrc) + \
+                      (payload_of(fid) if payload_of else
+                       b''.join(payload(fid + k)
+                                for k in range(n[0] if n else 1)))
+                proto, udp = 17, struct.pack('>HHHH', 4000, 4002,
+                                             8 + len(rtp), 0) + rtp
             ip = struct.pack('>BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 0, 0,
-                             64, 17, 0, b'\x0a\0\0\x01', b'\x0a\0\0\x02')
+                             64, proto, 0, b'\x0a\0\0\x01', b'\x0a\0\0\x02')
             pkt = b'\0' * 12 + b'\x08\x00' + ip + udp
             us = int(round(t * 1e6)) + 1700000000 * 1000000
             f.write(struct.pack('<IIII', us // 1000000, us % 1000000,
@@ -377,6 +382,42 @@ def opus_encoder(silk):
     return encode
 
 
+def ck_fifo(tool, tmp):
+    """A WAV on a pipe has unknown lengths, a file the real ones."""
+    if not hasattr(os, 'mkfifo'):
+        return 'skipped (no FIFO)'
+    pcap, wav, fifo = [os.path.join(tmp, 'fifo' + e)
+                       for e in ('.pcap', '.wav', '_out.wav')]
+    write_pcap(pcap, stream(100))
+    subprocess.run([tool, pcap, wav], check=True, capture_output=True)
+    os.mkfifo(fifo)
+    # Non-blocking, so that a pcaputil that never opens the FIFO fails
+    # the check instead of hanging it
+    pipe = b''
+    with os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), 'rb') as f:
+        p = subprocess.Popen([tool, pcap, fifo], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        while True:
+            done = p.poll() is not None
+            pipe += f.read() or b''
+            if done:
+                break
+            try:
+                p.wait(0.01)
+            except subprocess.TimeoutExpired:
+                pass
+    if p.returncode:
+        return 'FAIL: exit %d' % p.returncode
+    with open(wav, 'rb') as f:
+        data = f.read()
+    lens = lambda w: struct.unpack('<II', w[4:8] + w[40:44])
+    if lens(data) != (len(data) - 8, len(data) - 44):
+        return 'FAIL: file lengths %r' % (lens(data),)
+    if lens(pipe) != (0xffffffff, 0xffffffff):
+        return 'FAIL: pipe lengths %r' % (lens(pipe),)
+    return 'ok' if pipe[44:] == data[44:] else 'FAIL: pipe data differs'
+
+
 def run_codec(tool, tmp, name):
     pt, codec, segments, *silk = CODECS[name]
     if codec:
@@ -399,7 +440,7 @@ def run_codec(tool, tmp, name):
     r = subprocess.run([tool] + (['--codec=' + codec] if codec else []) +
                        [pcap, wav], capture_output=True, text=True)
     if r.returncode:
-        return 'skipped (no codec)' if 'Codec ID must be' in r.stdout \
+        return 'skipped (no codec)' if 'Codec ID must be' in r.stderr \
             else 'FAIL: exit %d' % r.returncode
     w = wave.open(wav)
     rate, data = w.getframerate(), w.readframes(w.getnframes())
@@ -432,13 +473,73 @@ def run_codec(tool, tmp, name):
 
 
 # Other checks, each returns its result line
+def ck_stdin(tool, tmp):
+    """A pipe reads like the file, also past skipped packets."""
+    if os.name == 'nt':
+        return 'skipped (POSIX only)'
+    pcap = os.path.join(tmp, 'stdin.pcap')
+    wav = [os.path.join(tmp, 'stdin%d.wav' % i) for i in range(2)]
+    write_pcap(pcap, stream(100) + [[1.001 + i * PTIME, 0, 0, 0, 0, None]
+                                    for i in range(5, 100, 10)])
+    subprocess.run([tool, pcap, wav[0]], check=True, capture_output=True)
+    with open(pcap, 'rb') as f:
+        r = subprocess.run([tool, '-', wav[1]], input=f.read(),
+                           capture_output=True)
+    if r.returncode:
+        return 'FAIL: exit %d' % r.returncode
+    out = []
+    for w in wav:
+        with open(w, 'rb') as f:
+            out.append(f.read())
+    return 'ok' if out[0] == out[1] else 'FAIL: output differs from file input'
+
+
+def ck_cut_trailer(tool, tmp):
+    """A capture cut inside the last record's trailer keeps that packet."""
+    pcap = os.path.join(tmp, 'cut.pcap')
+    write_pcap(pcap, stream(1))
+    with open(pcap, 'r+b') as f:
+        f.seek(24 + 8)
+        incl = struct.unpack('<I', f.read(4))[0]
+        f.seek(24 + 8)
+        f.write(struct.pack('<I', incl + 4))
+    r = subprocess.run([tool, pcap, os.path.join(tmp, 'cut.wav')],
+                       capture_output=True)
+    return 'ok' if r.returncode == 0 else 'FAIL: exit %d' % r.returncode
+
+
 def ck_no_rtp(tool, tmp):
     pcap = os.path.join(tmp, 'no_rtp.pcap')
     write_pcap(pcap, [])
     r = subprocess.run([tool, pcap, os.path.join(tmp, 'no_rtp.wav')],
                        capture_output=True, text=True)
-    return 'ok' if r.returncode == 1 and 'No RTP packet' in r.stdout \
+    return 'ok' if r.returncode == 1 and 'No RTP packet' in r.stderr \
         else 'FAIL: exit %d' % r.returncode
+
+
+def ck_stdout(tool, tmp):
+    """Only the WAV goes to stdout, the messages go to stderr."""
+    if not os.path.exists('/dev/stdout'):
+        return 'skipped (no /dev/stdout)'
+    pcap, wav = os.path.join(tmp, 'stdout.pcap'), \
+                os.path.join(tmp, 'stdout.wav')
+    write_pcap(pcap, stream(100))
+    subprocess.run([tool, pcap, wav], check=True, capture_output=True)
+    r = subprocess.run([tool, pcap, '/dev/stdout'], capture_output=True)
+    if r.returncode:
+        return 'FAIL: exit %d' % r.returncode
+    try:
+        with wave.open(io.BytesIO(r.stdout)) as w:
+            pipe = w.readframes(w.getnframes())
+    except (EOFError, wave.Error) as e:
+        return 'FAIL: stdout is not a WAV: %s' % e
+    with wave.open(wav) as w:
+        if pipe != w.readframes(w.getnframes()):
+            return 'FAIL: stdout differs from file output'
+    r = subprocess.run([tool, pcap, os.path.join(tmp, 'stdout.wv')],
+                       capture_output=True)
+    return 'ok' if r.returncode == 1 else \
+        'FAIL: exit %d for a non-WAV name' % r.returncode
 
 
 CHECKS = {k[3:]: v for k, v in globals().items() if k.startswith('ck_')}

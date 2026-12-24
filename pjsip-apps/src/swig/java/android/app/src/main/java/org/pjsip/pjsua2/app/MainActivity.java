@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -389,6 +389,13 @@ public class MainActivity extends Activity
             } catch (Exception e) {}
 
             if (BuildConfig.IS_TEST) {
+                /* The previous incoming call is not deleted when it ends,
+                 * as notifyCallState() only reports the current call. Do it
+                 * here, as the garbage collector would delete it from a
+                 * thread that is not registered with pjlib.
+                 */
+                if (incomingCall != null)
+                    incomingCall.delete();
                 incomingCall = call;
             } else {
                 currentCall = call;

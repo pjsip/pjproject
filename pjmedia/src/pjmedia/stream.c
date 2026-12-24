@@ -2018,25 +2018,40 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
         goto err_cleanup;
     }
 
-    /* The encoding buffer holds PJMEDIA_MAX_FRAME_DURATION_MS of audio, so
-     * cap the packet duration (e.g. requested by remote's ptime) to it.
+    /* The encoding buffer holds PJMEDIA_MAX_FRAME_DURATION_MS of audio, but
+     * no more than the MTU allows, so cap the packet duration (e.g.
+     * requested by remote's ptime) to both.
      */
-    if (stream->codec_param.info.frm_ptime *
-        stream->codec_param.setting.frm_per_pkt >
-        PJMEDIA_MAX_FRAME_DURATION_MS * stream->codec_param.info.frm_ptime_denum)
     {
         unsigned max_frm_per_pkt;
 
         max_frm_per_pkt = PJMEDIA_MAX_FRAME_DURATION_MS *
                           stream->codec_param.info.frm_ptime_denum /
                           stream->codec_param.info.frm_ptime;
+        if (stream->codec_param.info.max_bps) {
+            pj_uint64_t max_frm_by_mtu;
+
+            /* Keep in sync with the buffer size limit in create_channel() */
+            max_frm_by_mtu = (pj_uint64_t)(PJMEDIA_MAX_MTU -
+                                           PJMEDIA_STREAM_RESV_PAYLOAD_LEN -
+                                           sizeof(pjmedia_rtp_hdr)) * 8000 *
+                             stream->codec_param.info.frm_ptime_denum /
+                             ((pj_uint64_t)stream->codec_param.info.max_bps *
+                              stream->codec_param.info.frm_ptime);
+            if (max_frm_by_mtu < max_frm_per_pkt)
+                max_frm_per_pkt = (unsigned)max_frm_by_mtu;
+        }
         if (max_frm_per_pkt < 1)
             max_frm_per_pkt = 1;
-        PJ_LOG(4,(name.ptr, "Frames per packet %d exceeds %d ms, "
-                            "capped to %u",
-                            stream->codec_param.setting.frm_per_pkt,
-                            PJMEDIA_MAX_FRAME_DURATION_MS, max_frm_per_pkt));
-        stream->codec_param.setting.frm_per_pkt = (pj_uint8_t)max_frm_per_pkt;
+
+        if (stream->codec_param.setting.frm_per_pkt > max_frm_per_pkt) {
+            PJ_LOG(4,(name.ptr, "Frames per packet %d exceeds the encoding "
+                                "buffer, capped to %u",
+                                stream->codec_param.setting.frm_per_pkt,
+                                max_frm_per_pkt));
+            stream->codec_param.setting.frm_per_pkt =
+                                                (pj_uint8_t)max_frm_per_pkt;
+        }
     }
 
     if (stream->codec_param.info.enc_ptime_denum < 1)

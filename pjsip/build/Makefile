@@ -206,7 +206,7 @@ export TEST_OBJS += dlg_core_test.o dlg_target_refresh_test.o dns_test.o \
 		    transport_test.o transport_udp_test.o \
 		    tsx_basic_test.o tsx_bench.o tsx_uac_test.o \
 		    tsx_uas_test.o txdata_test.o uri_test.o \
-		    inv_offer_answer_test.o auth_async_test.o \
+		    inv_offer_answer_test.o auth_async_test.o auth_srv_test.o \
 		    pjsua_auth_test.o pjsua_call_test.o \
 		    pjsua_acc_test.o pjsua_dns_test.o pjsua_pres_test.o \
 		    srv_failover_test.o

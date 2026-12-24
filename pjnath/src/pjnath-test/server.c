@@ -473,6 +473,9 @@ static pj_bool_t stun_on_data_recvfrom(pj_activesock_t *asock,
         return PJ_TRUE;
 
     test_srv = (test_server*) pj_activesock_get_user_data(asock);
+    if (test_srv->stun_no_respond)
+        return PJ_TRUE;
+
     pool = pj_pool_create(test_srv->stun_cfg->pf, NULL, 512, 512, NULL);
 
     status = pj_stun_msg_decode(pool, (pj_uint8_t*)data, size, 

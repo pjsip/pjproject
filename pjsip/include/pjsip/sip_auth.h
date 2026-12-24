@@ -924,6 +924,7 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_init2(
  *                      following error codes:
  *                      - PJSIP_EAUTHNOAUTH
  *                      - PJSIP_EINVALIDAUTHSCHEME
+ *                      - PJSIP_EINVALIDALGORITHM
  *                      - PJSIP_EAUTHACCNOTFOUND
  *                      - PJSIP_EAUTHACCDISABLED
  *                      - PJSIP_EAUTHINVALIDREALM
@@ -943,10 +944,11 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
  * to specify a different algorithm, use #pjsip_auth_srv_challenge2.
  *
  * @param auth_srv      The server authentication structure.
- * @param qop           Optional qop value. A server should send one (e.g.
- *                      "auth"), as RFC 3261 section 22.4 requires.
- *                      A request that answers without qop carries no
- *                      nonce count, see #pjsip_auth_srv_verify().
+ * @param qop           Optional qop value. If NULL, "auth" is sent, as
+ *                      RFC 3261 section 22.4 requires a server to send
+ *                      qop. An empty string sends no qop, which is not
+ *                      recommended: a request that answers without qop
+ *                      carries no nonce count, see #pjsip_auth_srv_verify().
  * @param nonce         Optional nonce value.
  * @param opaque        Optional opaque value.
  * @param stale         Stale indication.
@@ -971,9 +973,10 @@ PJ_DECL(pj_status_t) pjsip_auth_srv_challenge( pjsip_auth_srv *auth_srv,
  * Application must specify the algorithm to use.
  *
  * @param auth_srv       The server authentication structure.
- * @param qop            Optional qop value. A server should send one
- *                       (e.g. "auth"), as RFC 3261 section 22.4
- *                       requires. A request that answers without qop
+ * @param qop            Optional qop value. If NULL, "auth" is sent, as
+ *                       RFC 3261 section 22.4 requires a server to send
+ *                       qop. An empty string sends no qop, which is not
+ *                       recommended: a request that answers without qop
  *                       carries no nonce count, see
  *                       #pjsip_auth_srv_verify().
  * @param nonce          Optional nonce value.

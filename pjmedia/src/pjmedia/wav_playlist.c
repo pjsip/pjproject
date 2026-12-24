@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * Original author:
@@ -151,7 +151,7 @@ static pj_status_t file_fill_buffer(struct playlist_port *fport)
             return PJ_ECANCELLED;
         }
 
-        if (size > (pj_ssize_t)fport->data_left_list[current_file]) {
+        if ((pj_uint32_t)size > fport->data_left_list[current_file]) {
             /* We passed the end of the data chunk,
              * only count the portion read from the data chunk.
              */
@@ -582,16 +582,19 @@ PJ_DEF(pj_status_t) pjmedia_wav_playlist_create(pj_pool_t *pool_,
         /* Current file position now points to start of data */
         status = pj_file_getpos(fport->fd_list[index], &pos);
         fport->start_data_list[index] = (unsigned)pos;
-        fport->data_len_list[index] = wavehdr.data_hdr.len;
-        fport->data_left_list[index] = wavehdr.data_hdr.len;
-        
-        /* Validate length. */
+
+        /* Validate length. Play whatever data is there if the actual
+         * length is shorter than declared, as wav_player.c does.
+         */
         if (wavehdr.data_hdr.len > fport->fsize_list[index] - 
                                        fport->start_data_list[index]) 
         {
-            status = PJMEDIA_EWAVEUNSUPP;
-            goto on_error;
+            wavehdr.data_hdr.len = (pj_uint32_t)
+                                   (fport->fsize_list[index] -
+                                    fport->start_data_list[index]);
         }
+        fport->data_len_list[index] = wavehdr.data_hdr.len;
+        fport->data_left_list[index] = wavehdr.data_hdr.len;
         if (wavehdr.data_hdr.len < ptime * wavehdr.fmt_hdr.sample_rate *
                                     wavehdr.fmt_hdr.nchan / 1000)
         {

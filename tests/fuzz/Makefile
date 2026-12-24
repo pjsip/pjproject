@@ -15,6 +15,7 @@ STUN=fuzz-stun
 SIP=fuzz-sip
 SIPTRAN=fuzz-sip-transaction
 SIPDIAL=fuzz-sip-dialog
+INV=fuzz-sip-inv
 DNSRES=fuzz-dns-resolver
 RTCP=fuzz-rtcp
 DNS=fuzz-dns
@@ -50,6 +51,7 @@ $(TARGET):
 	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(SIP).c
 	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(SIPTRAN).c
 	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(SIPDIAL).c
+	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(INV).c
 	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(DNSRES).c
 	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(RTCP).c
 	$(CC) $(PJ_CFLAGS) $(EXTFLAGS) -c $(DNS).c
@@ -80,6 +82,7 @@ $(TARGET):
 	$(CXX) $(PJ_CFLAGS) -o $(SIP)  $(SIP).o  $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
 	$(CXX) $(PJ_CFLAGS) -o $(SIPTRAN)  $(SIPTRAN).o  $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
 	$(CXX) $(PJ_CFLAGS) -o $(SIPDIAL)  $(SIPDIAL).o  $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
+	$(CXX) $(PJ_CFLAGS) -o $(INV) $(INV).o $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
 	$(CXX) $(PJ_CFLAGS) -o $(DNSRES) $(DNSRES).o $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
 	$(CXX) $(PJ_CFLAGS) -o $(RTCP) $(RTCP).o $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
 	$(CXX) $(PJ_CFLAGS) -o $(DNS)  $(DNS).o  $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE)
@@ -103,4 +106,4 @@ $(TARGET):
 	$(CXX) $(PJ_CFLAGS) -o $(CRYPTO) $(CRYPTO).o $(PJ_LDFLAGS) $(PJ_LDLIBS) $(LDFLAGS) $(LIB_FUZZING_ENGINE) -lssl -lcrypto -lz
 
 clean:
-	rm $(JSON) $(XML) $(SDP) $(ICE) $(STUN) $(SIP) $(SIPTRAN) $(SIPDIAL) $(RTCP) $(DNS) $(DNSREC) $(H264) $(VPX) $(HTTP) $(URL) $(URI) $(CRYPTO) $(RTP) $(SRTP) $(PRES) $(VIDEO) $(AUDIO) $(STREAM) $(SDES) $(AUTH)  $(MULTI) $(WAV) $(FMTP) $(DNSRES) *.o
+	rm $(JSON) $(XML) $(SDP) $(ICE) $(STUN) $(SIP) $(SIPTRAN) $(SIPDIAL) $(RTCP) $(DNS) $(DNSREC) $(H264) $(VPX) $(HTTP) $(URL) $(URI) $(CRYPTO) $(RTP) $(SRTP) $(PRES) $(VIDEO) $(AUDIO) $(STREAM) $(SDES) $(AUTH)  $(MULTI) $(WAV) $(FMTP) $(INV) $(DNSRES) *.o

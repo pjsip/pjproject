@@ -164,9 +164,11 @@ fi
 
 # And finally invoke the configure script itself
 ./aconfigure --host=${ARCH_VAL}-apple-darwin_ios --disable-sdl $*
+rc=$?
 
-if test "$?" = "0"; then
+if test "$rc" = "0"; then
   echo "Done configuring for `basename $SDKPATH`"
   echo ""
 fi
+exit $rc
 

@@ -462,6 +462,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
         dev_count = 0;
     } else {
         while (IEnumMoniker_Next(enum_cat, 1, &moniker, &fetched) == S_OK) {
+            IMoniker_Release(moniker);
             dev_count++;
         }
     }
@@ -488,13 +489,16 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                 if (SUCCEEDED(hr) && var_name.bstrVal) {
                     WCHAR *wszDisplayName = NULL;
                     IBaseFilter *filter;
+                    pj_unicode_conv_param prm;
 
                     ddi = &df->dev_info[df->dev_count++];
                     pj_bzero(ddi, sizeof(*ddi));
-                    pj_unicode_to_ansi(var_name.bstrVal,
-                                       wcslen(var_name.bstrVal),
-                                       ddi->info.name,
-                                       sizeof(ddi->info.name));
+                    pj_unicode_conv_param_default(&prm);
+                    prm.on_overflow = PJ_UNICODE_CONV_TRUNCATE;
+                    pj_unicode_to_ansi2(var_name.bstrVal, -1,
+                                        ddi->info.name,
+                                        sizeof(ddi->info.name),
+                                        &prm, NULL);
 
                     hr = IMoniker_GetDisplayName(moniker, NULL, NULL,
                                                  &wszDisplayName);
@@ -517,6 +521,7 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                         ddi->info.fmt_cnt = 0;
                         enum_dev_cap(filter, ddi->info.dir, NULL, NULL,
                                      0, 0, NULL, &ddi->info);
+                        IBaseFilter_Release(filter);
                     }
                 }
                 VariantClear(&var_name);

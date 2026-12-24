@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -20,6 +20,7 @@
 #define __PJ_UNICODE_H__
 
 #include <pj/types.h>
+#include <pj/string.h>
 
 
 /**
@@ -62,6 +63,95 @@ PJ_DECL(wchar_t*) pj_ansi_to_unicode(const char *str, int len,
  */
 PJ_DECL(char*) pj_unicode_to_ansi(const wchar_t *wstr, pj_ssize_t len,
                                   char *buf, int buf_size);
+
+
+/**
+ * What #pj_unicode_to_ansi2() does when the result does not fit in the
+ * output buffer.
+ */
+typedef enum pj_unicode_conv_overflow
+{
+    /**
+     * Leave the output buffer empty. This is the default.
+     */
+    PJ_UNICODE_CONV_FAIL,
+
+    /**
+     * Keep the longest prefix of the full conversion that ends on a code
+     * point boundary and fits in the buffer. A surrogate pair is kept or
+     * dropped as a whole.
+     */
+    PJ_UNICODE_CONV_TRUNCATE
+
+} pj_unicode_conv_overflow;
+
+
+/**
+ * Options for #pj_unicode_to_ansi2(). Initialize it with
+ * #pj_unicode_conv_param_default().
+ */
+typedef struct pj_unicode_conv_param
+{
+    /**
+     * What to do when the result does not fit in the output buffer.
+     *
+     * Default: PJ_UNICODE_CONV_FAIL
+     */
+    pj_unicode_conv_overflow on_overflow;
+
+} pj_unicode_conv_param;
+
+
+/**
+ * Initialize #pj_unicode_conv_param with its default values.
+ *
+ * @param prm               The parameter to be initialized.
+ */
+PJ_INLINE(void) pj_unicode_conv_param_default(pj_unicode_conv_param *prm)
+{
+    pj_bzero(prm, sizeof(*prm));
+}
+
+
+/**
+ * Convert Unicode string to ANSI string, with a choice of what happens
+ * when the result does not fit in \a buf. The result fits when it needs
+ * at most \a buf_size - 1 bytes. On overflow the function returns
+ * PJ_ETOOSMALL under every policy; with PJ_UNICODE_CONV_FAIL \a buf is
+ * left empty, with PJ_UNICODE_CONV_TRUNCATE it holds the longest prefix
+ * of the full conversion that ends on a code point boundary.
+ *
+ * The input is converted one code point at a time, so the cost depends on
+ * \a buf_size, not on the input length: at most \a buf_size - 1
+ * conversion calls.
+ *
+ * @param wstr              The Unicode string to be converted.
+ * @param len               The length of the input string, in elements.
+ *                          Embedded NUL characters are converted. A
+ *                          negative value means up to the first NUL
+ *                          character.
+ * @param buf               Buffer to hold the ANSI string output. Once
+ *                          the arguments are valid it is NUL terminated
+ *                          on every return.
+ * @param buf_size          Size of the output buffer, must be at least 1.
+ * @param prm               Conversion options, or NULL for the default
+ *                          (PJ_UNICODE_CONV_FAIL).
+ * @param out_len           Optional, receives the number of bytes in
+ *                          \a buf, not counting the NUL terminator. It is
+ *                          0 on PJ_EINVAL, and on overflow or an OS
+ *                          error under PJ_UNICODE_CONV_FAIL. May be NULL.
+ *
+ * @return                  PJ_SUCCESS when the whole input was converted,
+ *                          PJ_ETOOSMALL when it does not fit in \a buf,
+ *                          PJ_EINVAL when \a wstr or \a buf is NULL or
+ *                          \a buf_size is 0, or the OS error of a failed
+ *                          conversion. An OS error leaves \a buf as
+ *                          overflow does.
+ */
+PJ_DECL(pj_status_t) pj_unicode_to_ansi2(const wchar_t *wstr, pj_ssize_t len,
+                                         char *buf, pj_size_t buf_size,
+                                         const pj_unicode_conv_param *prm,
+                                         pj_size_t *out_len);
 
 
 #if defined(PJ_NATIVE_STRING_IS_UNICODE) && PJ_NATIVE_STRING_IS_UNICODE!=0

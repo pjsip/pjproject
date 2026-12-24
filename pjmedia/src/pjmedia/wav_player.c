@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -133,7 +133,7 @@ static pj_status_t fill_buffer(struct file_reader_port *fport)
             return PJ_ECANCELLED;
         }
 
-        if (size > (pj_ssize_t)fport->data_left) {
+        if ((pj_uint32_t)size > fport->data_left) {
             /* We passed the end of the data chunk,
              * only count the portion read from the data chunk.
              */
@@ -456,8 +456,6 @@ PJ_DEF(pj_status_t) pjmedia_wav_player_port_create( pj_pool_t *pool_,
     /* Current file position now points to start of data */
     status = pj_file_getpos(fport->fd, &pos);
     fport->start_data = (unsigned)pos;
-    fport->data_len = wave_hdr.data_hdr.len;
-    fport->data_left = wave_hdr.data_hdr.len;
 
     /* Validate length. */
     if (wave_hdr.data_hdr.len > fport->fsize - fport->start_data) {
@@ -469,6 +467,8 @@ PJ_DEF(pj_status_t) pjmedia_wav_player_port_create( pj_pool_t *pool_,
         // pj_file_close(fport->fd);
         // return PJMEDIA_EWAVEUNSUPP;
     }
+    fport->data_len = wave_hdr.data_hdr.len;
+    fport->data_left = wave_hdr.data_hdr.len;
     if (wave_hdr.data_hdr.len < ptime * wave_hdr.fmt_hdr.sample_rate *
                                 wave_hdr.fmt_hdr.nchan / 1000)
     {

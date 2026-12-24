@@ -161,9 +161,81 @@ static int file_test_internal(void)
 }
 
 
+/*
+ * Paths that do not fit the fixed-size temporary buffer of a Unicode Win32
+ * build (MAX_PATH, i.e. 260 wide characters including the terminator) must be
+ * rejected with PJ_ENAMETOOLONG, without overflowing the buffer or being
+ * truncated. A path of 259 characters still fits and must reach the file
+ * system. Every call must fail either way: each name is a single component
+ * longer than common file systems allow (255 per name).
+ */
+static pj_bool_t long_path_status_ok(pj_status_t status, pj_bool_t fits)
+{
+    if (status == PJ_SUCCESS)
+        return PJ_FALSE;
+#if defined(PJ_NATIVE_STRING_IS_UNICODE) && PJ_NATIVE_STRING_IS_UNICODE!=0
+    return fits ? status != PJ_ENAMETOOLONG : status == PJ_ENAMETOOLONG;
+#else
+    PJ_UNUSED_ARG(fits);
+    return PJ_TRUE;
+#endif
+}
+
+static int file_long_path_check(unsigned len, pj_bool_t fits, int err_base)
+{
+    char longname[400];
+    pj_oshandle_t fd = 0;
+    pj_status_t status;
+    pj_file_stat stat;
+
+    pj_assert(len < sizeof(longname) - 4);
+    pj_memset(longname, 'a', len);
+    pj_ansi_strxcpy(longname + len, ".txt", sizeof(longname) - len);
+
+    PJ_TEST_EQ(pj_file_exists(longname), 0, NULL, return err_base);
+    PJ_TEST_TRUE(pj_file_size(longname) < 0, NULL, return err_base - 1);
+
+    status = pj_file_open(NULL, longname, PJ_O_RDONLY, &fd);
+    if (status == PJ_SUCCESS)
+        pj_file_close(fd);
+    PJ_TEST_TRUE(long_path_status_ok(status, fits), NULL, return err_base - 2);
+
+    PJ_TEST_TRUE(long_path_status_ok(pj_file_delete(longname), fits), NULL,
+                 return err_base - 3);
+    PJ_TEST_TRUE(long_path_status_ok(pj_file_getstat(longname, &stat), fits),
+                 NULL, return err_base - 4);
+
+    /* Either name alone must be enough to reject the move. */
+    PJ_TEST_TRUE(long_path_status_ok(pj_file_move(longname, FILENAME), fits),
+                 NULL, return err_base - 5);
+    PJ_TEST_TRUE(long_path_status_ok(pj_file_move(FILENAME, longname), fits),
+                 NULL, return err_base - 6);
+
+    return 0;
+}
+
+static int file_long_path_test(void)
+{
+    int rc;
+
+    PJ_LOG(3,("", "..file long path test.."));
+
+    /* 259 characters fit, 260 and more do not. */
+    rc = file_long_path_check(255, PJ_TRUE, -300);
+    if (rc == 0)
+        rc = file_long_path_check(256, PJ_FALSE, -310);
+    if (rc == 0)
+        rc = file_long_path_check(300, PJ_FALSE, -320);
+    return rc;
+}
+
+
 int file_test(void)
 {
     int rc = file_test_internal();
+
+    if (rc == 0)
+        rc = file_long_path_test();
 
     /* Delete test file if exists. */
     if (pj_file_exists(FILENAME))

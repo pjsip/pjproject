@@ -37,11 +37,9 @@ deltas below".
 TLS comes from **Apple's Network framework** (`PJ_SSL_SOCK_IMP_APPLE`), so the
 artifact links no OpenSSL at all. Two things follow from that:
 
-- The autoconf probe on Darwin selects `PJ_SSL_SOCK_IMP_DARWIN`, the deprecated
-  Secure Transport backend, and there is no `--with-ssl=apple`. The choice is
-  made in `config_site.h` and `--disable-darwin-ssl` keeps autoconf from
-  overriding it. `os_auto.h` is included before `config_site.h`, hence the
-  `#undef` before each `#define`.
+- The choice is made in `config_site.h` (an autoconf build would use
+  `--enable-apple-ssl`). `os_auto.h` is included before `config_site.h`, hence
+  the `#undef` before each `#define`.
 - **DTLS-SRTP is unavailable.** `transport_srtp_dtls.c` includes
   `<openssl/ssl.h>` directly and has no Apple equivalent. SDES-SRTP is
   unaffected, but there is no WebRTC interoperability.

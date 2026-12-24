@@ -446,6 +446,10 @@ static pj_status_t sdl_quit(void *data)
 {
     PJ_UNUSED_ARG(data);
     SDL_Quit();
+#if SDL_VERSION_ATLEAST(2,0,16)
+    /* Since SDL 2.32, SDL_Quit() may leave this thread's TLS data behind */
+    SDL_TLSCleanup();
+#endif
     return PJ_SUCCESS;
 }
 

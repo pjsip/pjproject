@@ -1161,7 +1161,7 @@ static void on_ice_transport_error(int index, pj_ice_strans_op op,
     PJ_UNUSED_ARG(op);
     PJ_UNUSED_ARG(param);
     PJ_PERROR(1,(THIS_FILE, status,
-                 "ICE keep alive failure for transport %d", index));
+                 "ICE keep alive failure for call %d", index));
 }
 
 /*
