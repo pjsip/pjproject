@@ -31,6 +31,7 @@ static struct ai_test_t
     pj_ioqueue_t        *ioqueue;
     pj_timer_heap_t     *timer_heap;
     pj_bool_t            destroy_in_cb;     /* Destroy port in on_event */
+    pjmedia_ai_port     *connecting_port;
     volatile pj_bool_t   quit;
     volatile pj_bool_t   in_rx;             /* Backend is in on_rx_msg */
     volatile pj_bool_t   port_destroyed;    /* pjmedia_port_destroy() done */
@@ -310,6 +311,79 @@ on_return:
     return rc;
 }
 
+/* Destroy the port while it is connecting */
+static pj_status_t be_prepare_connect(pjmedia_ai_backend *be, pj_pool_t *pool,
+                                      const pj_str_t *auth_token,
+                                      pj_websock_connect_param *cparam)
+{
+    PJ_UNUSED_ARG(be);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(auth_token);
+    PJ_UNUSED_ARG(cparam);
+
+    pjmedia_port_destroy(pjmedia_ai_port_get_port(g.connecting_port));
+    if (g.destroy_cnt)
+        g.early_destroy = PJ_TRUE;
+    return PJ_SUCCESS;
+}
+
+/* The port resources must be released only when the connect returns */
+static int destroy_while_connecting_test(void)
+{
+    static const pjmedia_ai_backend_op be_op =
+    {
+        &be_prepare_connect, &be_on_ws_connected, NULL, &be_on_rx_msg,
+        &be_destroy
+    };
+    pjmedia_ai_backend backend;
+    pjmedia_ai_port_param prm;
+    pj_pool_t *pool;
+    pj_str_t url = pj_str("ws://127.0.0.1:9/");
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  destroy port while connecting"));
+
+    pj_bzero(&g, sizeof(g));
+
+    pool = pj_pool_create(mem, "aiporttest", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -10);
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &g.ioqueue), NULL,
+                    { rc = -20; goto on_return; });
+    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 4, &g.timer_heap), NULL,
+                    { rc = -30; goto on_return; });
+
+    pj_bzero(&backend, sizeof(backend));
+    backend.op = &be_op;
+    backend.native_clock_rate = 8000;
+    backend.native_channel_count = 1;
+    backend.native_bits_per_sample = 16;
+
+    pjmedia_ai_port_param_default(&prm);
+    prm.ioqueue = g.ioqueue;
+    prm.timer_heap = g.timer_heap;
+    prm.cb.on_event = &on_event;
+    prm.backend = &backend;
+    PJ_TEST_SUCCESS(pjmedia_ai_port_create(pool, &prm, &g.connecting_port),
+                    NULL, { rc = -40; goto on_return; });
+
+    status = pjmedia_ai_port_connect(g.connecting_port, &url, NULL);
+
+    PJ_TEST_EQ(g.early_destroy, PJ_FALSE, "Released while in use",
+               { rc = -50; goto on_return; });
+    PJ_TEST_EQ(status, PJ_ECANCELLED, NULL, { rc = -60; goto on_return; });
+    PJ_TEST_EQ(g.destroy_cnt, 1U, NULL, { rc = -70; goto on_return; });
+
+on_return:
+    if (g.timer_heap)
+        pj_timer_heap_destroy(g.timer_heap);
+    if (g.ioqueue)
+        pj_ioqueue_destroy(g.ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 int ai_port_test(void)
 {
     int rc;
@@ -321,6 +395,10 @@ int ai_port_test(void)
     rc = destroy_test(PJ_TRUE);
     if (rc != 0)
         return rc - 1000;
+
+    rc = destroy_while_connecting_test();
+    if (rc != 0)
+        return rc - 2000;
 
     return 0;
 }
