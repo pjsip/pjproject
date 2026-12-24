@@ -349,6 +349,11 @@ int auth_srv_test(void)
 
     has_sha256 = pjsip_auth_is_algorithm_supported(
                                         PJSIP_AUTH_ALGORITHM_SHA256);
+#if defined(PJSIP_TEST_REQUIRE_SHA256_DIGEST) && \
+    PJSIP_TEST_REQUIRE_SHA256_DIGEST
+    PJ_TEST_TRUE(has_sha256, "SHA-256 Digest is required by this test build",
+                 return -280);
+#endif
 
     for (i = 0; i < PJ_ARRAY_SIZE(test_cases); ++i) {
         const struct test_case *tc = &test_cases[i];

@@ -25,7 +25,7 @@
  *
  * Scenarios covered:
  *   1. Deferred respond: callback defers, event loop responds with
- *      existing account credentials.
+ *      existing account credentials, including SHA-256 when available.
  *   2. Deferred respond with credentials: callback defers, event loop
  *      sets credentials on auth_sess then responds.
  *   3. Deferred abandon: callback defers, event loop abandons the token.
@@ -53,6 +53,8 @@
 
 /* SIP user name used to filter requests belonging to this test module */
 #define TEST_USER   "pjsua-auth-test"
+#define SHA256_USER "pjsua-auth-sha256"
+#define TEST_PASSWD "secret"
 
 /* Users of the call in sub-tests 5 and 6 */
 #define CALLER_USER "pjsua-auth-caller"
@@ -85,22 +87,87 @@ static struct {
     }
 };
 
+static pj_status_t lookup_sha256_credential(pj_pool_t *pool,
+                                            const pj_str_t *realm,
+                                            const pj_str_t *user,
+                                            pjsip_cred_info *credential)
+{
+    PJ_UNUSED_ARG(pool);
+    if (pj_strcmp2(user, SHA256_USER) != 0)
+        return PJSIP_EAUTHACCNOTFOUND;
+
+    pj_bzero(credential, sizeof(*credential));
+    credential->realm = *realm;
+    credential->scheme = pj_str("digest");
+    credential->username = *user;
+    credential->data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
+    credential->data = pj_str(TEST_PASSWD);
+    credential->algorithm_type = PJSIP_AUTH_ALGORITHM_SHA256;
+    return PJ_SUCCESS;
+}
+
+static int mock_sha256_registrar(pjsip_rx_data *rdata, pjsip_hdr *headers)
+{
+    const pj_str_t realm = pj_str("test");
+    const pj_str_t nonce = pj_str("testnonce");
+    pjsip_authorization_hdr *authorization;
+    pjsip_auth_srv auth_srv;
+    int code;
+
+    authorization = (pjsip_authorization_hdr *)pjsip_msg_find_hdr(
+                        rdata->msg_info.msg, PJSIP_H_AUTHORIZATION, NULL);
+    if (!authorization) {
+        const pj_str_t name = pj_str("WWW-Authenticate");
+        const pj_str_t value =
+            pj_str("Digest realm=\"test\", nonce=\"testnonce\", "
+                   "algorithm=SHA-256, qop=\"auth\"");
+        pjsip_generic_string_hdr *challenge =
+            pjsip_generic_string_hdr_create(rdata->tp_info.pool, &name, &value);
+        pj_list_push_back(headers, challenge);
+        return PJSIP_SC_UNAUTHORIZED;
+    }
+
+    if (pj_stricmp2(&authorization->scheme, "Digest") != 0 ||
+        pj_strcmp(&authorization->credential.digest.realm, &realm) != 0 ||
+        pj_stricmp2(&authorization->credential.digest.algorithm,
+                    "SHA-256") != 0 ||
+        pj_strcmp(&authorization->credential.digest.nonce, &nonce) != 0 ||
+        pj_stricmp2(&authorization->credential.digest.qop, "auth") != 0)
+    {
+        return PJSIP_SC_FORBIDDEN;
+    }
+
+    if (pjsip_auth_srv_init(rdata->tp_info.pool, &auth_srv, &realm,
+                           &lookup_sha256_credential, 0) != PJ_SUCCESS)
+    {
+        return PJSIP_SC_INTERNAL_SERVER_ERROR;
+    }
+    if (pjsip_auth_srv_verify(&auth_srv, rdata, &code) != PJ_SUCCESS)
+        return code;
+
+    g_mock_reg.auth_count++;
+    return PJSIP_SC_OK;
+}
+
 static pj_bool_t mock_registrar_rx_request(pjsip_rx_data *rdata)
 {
     pjsip_msg *msg = rdata->msg_info.msg;
     pjsip_hdr  hdr_list;
     int        code;
+    pj_bool_t  uses_sha256;
 
-    if (msg->line.req.method.id != PJSIP_REGISTER_METHOD ||
-        !is_user_equal(rdata->msg_info.from, TEST_USER))
-    {
+    if (msg->line.req.method.id != PJSIP_REGISTER_METHOD)
         return PJ_FALSE;
-    }
+    uses_sha256 = is_user_equal(rdata->msg_info.from, SHA256_USER);
+    if (!uses_sha256 && !is_user_equal(rdata->msg_info.from, TEST_USER))
+        return PJ_FALSE;
 
     g_mock_reg.req_count++;
     pj_list_init(&hdr_list);
 
-    if (pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL) == NULL) {
+    if (uses_sha256) {
+        code = mock_sha256_registrar(rdata, &hdr_list);
+    } else if (pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL) == NULL) {
         const pj_str_t hname  = pj_str("WWW-Authenticate");
         const pj_str_t hvalue =
             pj_str("Digest realm=\"test\", nonce=\"testnonce\"");
@@ -530,8 +597,8 @@ static void on_call_tsx_state(pjsua_call_id call_id, pjsip_transaction *tsx,
 static void on_reg_state2(pjsua_acc_id acc_id, pjsua_reg_info *info)
 {
     PJ_UNUSED_ARG(acc_id);
-    g_ctx.done     = PJ_TRUE;
     g_ctx.reg_code = info->cbparam->code;
+    g_ctx.done     = PJ_TRUE;
 }
 
 
@@ -689,15 +756,18 @@ static int wait_and_service(unsigned max_ms)
  * Account has credentials. 401 -> callback defers. Event loop responds
  * using existing creds. Expect 200 OK.
  *****************************************************************************/
-static int deferred_respond_test(pjsua_transport_id tp_id, int port)
+static int deferred_respond_test(pjsua_transport_id tp_id, int port,
+                                 pj_bool_t uses_sha256)
 {
     pjsua_acc_config acc_cfg;
     pjsua_acc_id     acc_id;
     char             reg_uri[64];
+    int              reg_code;
     pj_status_t      status;
     int              rc;
 
-    PJ_LOG(3, (THIS_FILE, "  pjsua auth: deferred respond"));
+    PJ_LOG(3, (THIS_FILE, "  pjsua auth: deferred respond (%s)",
+               uses_sha256 ? "SHA-256" : "MD5"));
 
     pj_bzero(&g_ctx, sizeof(g_ctx));
     g_ctx.action = ACTION_RESPOND;
@@ -709,15 +779,18 @@ static int deferred_respond_test(pjsua_transport_id tp_id, int port)
                      "sip:127.0.0.1:%d", port);
 
     pjsua_acc_config_default(&acc_cfg);
-    acc_cfg.id       = pj_str("sip:" TEST_USER "@pjsip.org");
+    acc_cfg.id       = uses_sha256 ? pj_str("sip:" SHA256_USER "@pjsip.org") :
+                                    pj_str("sip:" TEST_USER "@pjsip.org");
     acc_cfg.reg_uri  = pj_str(reg_uri);
     acc_cfg.cred_count = 1;
     pj_bzero(&acc_cfg.cred_info[0], sizeof(pjsip_cred_info));
     acc_cfg.cred_info[0].realm     = pj_str("*");
     acc_cfg.cred_info[0].scheme    = pj_str("digest");
-    acc_cfg.cred_info[0].username  = pj_str(TEST_USER);
+    acc_cfg.cred_info[0].username  = pj_str(uses_sha256 ? SHA256_USER : TEST_USER);
     acc_cfg.cred_info[0].data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
-    acc_cfg.cred_info[0].data      = pj_str("secret");
+    acc_cfg.cred_info[0].data      = pj_str(TEST_PASSWD);
+    if (uses_sha256)
+        acc_cfg.cred_info[0].algorithm_type = PJSIP_AUTH_ALGORITHM_SHA256;
     acc_cfg.allow_contact_rewrite = PJ_FALSE;
     acc_cfg.transport_id = tp_id;
 
@@ -729,6 +802,7 @@ static int deferred_respond_test(pjsua_transport_id tp_id, int port)
 
     /* Account auto-registers, triggering the mock registrar's 401 */
     rc = wait_and_service(30000);
+    reg_code = g_ctx.reg_code;
 
     /* Disable deferring before acc_del so the unregister's 401 goes
      * through the normal sync auth path (prevents a second un-serviced
@@ -746,9 +820,9 @@ static int deferred_respond_test(pjsua_transport_id tp_id, int port)
         PJ_LOG(3, (THIS_FILE, "    error: challenge callback never invoked"));
         return -2030;
     }
-    if (g_ctx.reg_code != 200) {
+    if (reg_code != 200) {
         PJ_LOG(3, (THIS_FILE, "    error: expected 200, got %d",
-                   g_ctx.reg_code));
+                   reg_code));
         return -2040;
     }
     if (g_mock_reg.req_count < 2) {
@@ -1797,6 +1871,8 @@ int pjsua_auth_test(void)
     }
 
     pjsua_config_default(&ua_cfg);
+    /* Dispatch SIP callbacks on the event loop that owns g_ctx. */
+    ua_cfg.thread_cnt            = 0;
     ua_cfg.cb.on_auth_challenge = &on_auth_challenge;
     ua_cfg.cb.on_reg_state2     = &on_reg_state2;
     ua_cfg.cb.on_incoming_call  = &on_incoming_call;
@@ -1872,11 +1948,17 @@ int pjsua_auth_test(void)
     rc = sess_timer_hdr_test();
     if (rc != 0) goto on_return;
 
-    rc = deferred_respond_test(tp_id, (int)port);
+    rc = deferred_respond_test(tp_id, (int)port, PJ_FALSE);
     if (rc != 0) goto on_return;
 
     /* Let unregistration from acc_del settle before next test */
     pjsua_handle_events(1000);
+
+    if (pjsip_auth_is_algorithm_supported(PJSIP_AUTH_ALGORITHM_SHA256)) {
+        rc = deferred_respond_test(tp_id, (int)port, PJ_TRUE);
+        if (rc != 0) goto on_return;
+        pjsua_handle_events(1000);
+    }
 
     rc = deferred_respond_creds_test(tp_id, (int)port);
     if (rc != 0) goto on_return;
