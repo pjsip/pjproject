@@ -1423,6 +1423,216 @@ on_return:
 #endif
 
 
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP
+/*
+ * Connect a key again although the result of its failed connect has not been
+ * polled yet, with and without clearing the key in between. The ioqueue must
+ * keep one pending connect per key only.
+ */
+struct connect_again
+{
+    pj_ioqueue_key_t    *key;
+    pj_sock_t            sock;
+    unsigned             cnt;
+    pj_status_t          status;
+    /* The callback clears this key */
+    pj_ioqueue_key_t    *clear_key;
+};
+
+static void connect_again_on_connect(pj_ioqueue_key_t *key, pj_status_t status)
+{
+    struct connect_again *ca;
+
+    ca = (struct connect_again*)pj_ioqueue_get_user_data(key);
+    ++ca->cnt;
+    ca->status = status;
+    if (ca->clear_key)
+        pj_ioqueue_clear_key(ca->clear_key);
+}
+
+/* Poll until one of the keys has got a callback, and a bit longer to see
+ * whether the callbacks are called too often.
+ */
+static void connect_again_poll(pj_ioqueue_t *ioqueue,
+                               const struct connect_again ca[],
+                               unsigned count)
+{
+    enum { TIMEOUT_MSEC = 10000, LINGER_MSEC = 100 };
+    const pj_time_val delay = { 0, 10 };
+    pj_timestamp start, now;
+    unsigned i, cnt;
+
+    pj_get_timestamp(&start);
+    do {
+        pj_ioqueue_poll(ioqueue, &delay);
+        for (i = 0, cnt = 0; i < count; ++i)
+            cnt += ca[i].cnt;
+        pj_get_timestamp(&now);
+    } while (cnt == 0 && pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+
+    start = now;
+    do {
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_get_timestamp(&now);
+    } while (pj_elapsed_msec(&start, &now) < LINGER_MSEC);
+}
+
+/* Wait until the connect has failed, but do not poll the ioqueue */
+static pj_bool_t connect_again_wait_failed(pj_sock_t sock)
+{
+    pj_time_val timeout = { 10, 0 };
+    pj_fd_set_t xset;
+
+    PJ_FD_ZERO(&xset);
+    PJ_FD_SET(sock, &xset);
+    if (pj_sock_select((int)sock+1, NULL, NULL, &xset, &timeout) != 1)
+        return PJ_FALSE;
+
+    /* The event of the ioqueue can follow a little later */
+    pj_thread_sleep(20);
+    return PJ_TRUE;
+}
+
+static int connect_again_test(void)
+{
+    enum { CONNREFUSED = 10061 /* WSAECONNREFUSED */ };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    const pj_time_val no_delay = { 0, 0 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_sock_t server = PJ_INVALID_SOCKET;
+    struct connect_again ca[2];
+    pj_ioqueue_callback cb;
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    int i, rc = 0;
+
+    pool = pj_pool_create(mem, "connectagain", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -600);
+    pj_bzero(ca, sizeof(ca));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_connect_complete = &connect_again_on_connect;
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, PJ_ARRAY_SIZE(ca), &ioqueue),
+                    NULL, { rc = -610; goto on_return; });
+
+    /* The port is bound only, so it refuses connections */
+    pj_sockaddr_in_init(&addr, &loopback, 0);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                   &server),
+                    NULL, { rc = -611; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(server, &addr, sizeof(addr)), NULL,
+                    { rc = -612; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(server, &addr, &addr_len), NULL,
+                    { rc = -613; goto on_return; });
+
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        pj_status_t status;
+
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                       &ca[i].sock),
+                        NULL, { rc = -620; goto on_return; });
+        status = pj_ioqueue_register_sock(pool, ioqueue, ca[i].sock, &ca[i],
+                                          &cb, &ca[i].key);
+        if (status != PJ_SUCCESS)
+            pj_sock_close(ca[i].sock);
+        PJ_TEST_SUCCESS(status, NULL, { rc = -621; goto on_return; });
+        PJ_TEST_EQ(pj_ioqueue_connect(ca[i].key, &addr, sizeof(addr)),
+                   PJ_EPENDING, NULL, { rc = -622; goto on_return; });
+    }
+
+    /* Both connects can be completed by the same poll. The first callback
+     * clears the other key, which must not get a callback then.
+     */
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        PJ_TEST_TRUE(connect_again_wait_failed(ca[i].sock),
+                     "connect does not fail", { rc = -630; goto on_return; });
+        ca[i].clear_key = ca[1-i].key;
+    }
+    connect_again_poll(ioqueue, ca, PJ_ARRAY_SIZE(ca));
+    PJ_TEST_EQ(ca[0].cnt + ca[1].cnt, 1, "callback of a cleared key",
+               { rc = -631; goto on_return; });
+    ca[0].cnt = ca[1].cnt = 0;
+    ca[0].clear_key = ca[1].clear_key = NULL;
+
+    /* Without clearing the key, the failed connect is still pending. Its
+     * result must be reported once.
+     */
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        PJ_TEST_EQ(pj_ioqueue_connect(ca[i].key, &addr, sizeof(addr)),
+                   PJ_EPENDING, NULL, { rc = -640; goto on_return; });
+    }
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        PJ_TEST_TRUE(connect_again_wait_failed(ca[i].sock),
+                     "connect does not fail", { rc = -641; goto on_return; });
+        PJ_TEST_EQ(pj_ioqueue_connect(ca[i].key, &addr, sizeof(addr)),
+                   PJ_EPENDING, NULL, { rc = -642; goto on_return; });
+    }
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        connect_again_poll(ioqueue, &ca[i], 1);
+        PJ_TEST_EQ(ca[i].cnt, 1, "wrong number of callbacks",
+                   { rc = -643; goto on_return; });
+        PJ_TEST_EQ(ca[i].status, PJ_STATUS_FROM_OS(CONNREFUSED),
+                   "wrong connect status", { rc = -644; goto on_return; });
+        ca[i].cnt = 0;
+    }
+
+    /* Clear the keys after the connect has failed, and connect again */
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        PJ_TEST_EQ(pj_ioqueue_connect(ca[i].key, &addr, sizeof(addr)),
+                   PJ_EPENDING, NULL, { rc = -650; goto on_return; });
+    }
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        PJ_TEST_TRUE(connect_again_wait_failed(ca[i].sock),
+                     "connect does not fail", { rc = -651; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ioqueue_clear_key(ca[i].key), NULL,
+                        { rc = -652; goto on_return; });
+        PJ_TEST_EQ(pj_ioqueue_connect(ca[i].key, &addr, sizeof(addr)),
+                   PJ_EPENDING, NULL, { rc = -653; goto on_return; });
+    }
+
+    /* The first connect has left its event set. This must not complete the
+     * second one, which normally has not failed yet.
+     */
+    pj_ioqueue_poll(ioqueue, &no_delay);
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        PJ_TEST_TRUE(ca[i].cnt == 0 ||
+                     ca[i].status == PJ_STATUS_FROM_OS(CONNREFUSED),
+                     "callback of a cleared connect",
+                     { rc = -654; goto on_return; });
+    }
+
+    /* Nothing must be left for an unregistered key */
+    PJ_TEST_TRUE(ca[0].cnt || connect_again_wait_failed(ca[0].sock),
+                 "connect does not fail", { rc = -660; goto on_return; });
+    ca[0].cnt = 0;
+    pj_ioqueue_unregister(ca[0].key);
+    ca[0].key = NULL;
+
+    /* The other key must get the result of its second connect only */
+    connect_again_poll(ioqueue, &ca[1], 1);
+    PJ_TEST_EQ(ca[0].cnt, 0, "callback of an unregistered key",
+               { rc = -661; goto on_return; });
+    PJ_TEST_EQ(ca[1].cnt, 1, "wrong number of callbacks",
+               { rc = -662; goto on_return; });
+    PJ_TEST_EQ(ca[1].status, PJ_STATUS_FROM_OS(CONNREFUSED),
+               "wrong connect status", rc = -663);
+
+on_return:
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(ca); ++i) {
+        if (ca[i].key)
+            pj_ioqueue_unregister(ca[i].key);
+    }
+    if (server != PJ_INVALID_SOCKET)
+        pj_sock_close(server);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
+
 static int tcp_ioqueue_test_impl(const pj_ioqueue_cfg *cfg)
 {
     int status;
@@ -1480,6 +1690,13 @@ int tcp_ioqueue_test()
 #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS
     PJ_LOG(3, (THIS_FILE, "..testing unregister while connecting"));
     rc = connect_unreg_test();
+    if (rc != 0)
+        return rc;
+#endif
+
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP
+    PJ_LOG(3, (THIS_FILE, "..testing connecting a key again"));
+    rc = connect_again_test();
     if (rc != 0)
         return rc;
 #endif

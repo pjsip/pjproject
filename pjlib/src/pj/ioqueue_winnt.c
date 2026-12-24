@@ -167,6 +167,8 @@ struct pj_ioqueue_key_t
 
 #if PJ_HAS_TCP
     int                 connecting;
+    /* Changed by pj_ioqueue_clear_key(), to drop a result already polled */
+    unsigned            clear_count;
 #endif
 
     pj_bool_t           closing;
@@ -302,6 +304,7 @@ static void erase_connecting_socket( pj_ioqueue_t *ioqueue, unsigned pos)
     pj_array_erase(ioqueue->connecting_handles, sizeof(HANDLE),
                    ioqueue->connecting_count, pos);
     --ioqueue->connecting_count;
+    key->connecting = 0;
 
     /* Disassociate the socket from the event. */
     WSAEventSelect((pj_sock_t)key->hnd, hEvent, 0);
@@ -319,6 +322,26 @@ static void erase_connecting_socket( pj_ioqueue_t *ioqueue, unsigned pos)
 
 }
 
+/* Remove the pending connect of a key. Must be called with the ioqueue lock
+ * held.
+ */
+static void cancel_connecting(pj_ioqueue_key_t *key)
+{
+    pj_ioqueue_t *ioqueue = key->ioqueue;
+    unsigned pos;
+
+    if (!key->connecting)
+        return;
+
+    /* pj_ioqueue_connect() never adds a key twice */
+    for (pos=0; pos < ioqueue->connecting_count; ++pos) {
+        if (ioqueue->connecting_keys[pos] == key) {
+            erase_connecting_socket(ioqueue, pos);
+            break;
+        }
+    }
+}
+
 /*
  * Poll for the completion of non-blocking connect().
  * If there's a completion, the function return the key of the completed
@@ -333,6 +356,7 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
         struct 
         {
             pj_ioqueue_key_t *key;
+            unsigned          clear_count;
             pj_status_t       status;
         } events[PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL-1];
 
@@ -349,10 +373,11 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
                 WSANETWORKEVENTS net_events;
 
                 /* Got completed connect(). Keep the key until its callback
-                 * is called, an earlier callback may unregister it.
+                 * is called, an earlier callback may unregister or clear it.
                  */
                 unsigned pos = result - WAIT_OBJECT_0;
                 events[count].key = ioqueue->connecting_keys[pos];
+                events[count].clear_count = events[count].key->clear_count;
                 increment_counter(events[count].key);
 
                 /* See whether connect has succeeded. */
@@ -377,8 +402,11 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
             void (*on_connect_complete)(pj_ioqueue_key_t*, pj_status_t);
 
             on_connect_complete = key->cb.on_connect_complete;
-            if (!key->closing && on_connect_complete)
+            if (!key->closing && on_connect_complete &&
+                key->clear_count == events[i].clear_count)
+            {
                 on_connect_complete(key, events[i].status);
+            }
             decrement_counter(key);
         }
 
@@ -410,6 +438,13 @@ PJ_DEF(pj_status_t) pj_ioqueue_clear_key( pj_ioqueue_key_t *key )
     PJ_ASSERT_RETURN(key, PJ_EINVAL);
 
     cancel_all_pending_op(key);
+
+#if PJ_HAS_TCP
+    pj_lock_acquire(key->ioqueue->lock);
+    cancel_connecting(key);
+    ++key->clear_count;
+    pj_lock_release(key->ioqueue->lock);
+#endif
 
     return PJ_SUCCESS;
 
@@ -689,6 +724,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
 
 #if PJ_HAS_TCP
     rec->connecting = 0;
+    rec->clear_count = 0;
 #endif
 
     /* Set socket to nonblocking. */
@@ -1039,9 +1075,6 @@ static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
     } while (0);
 #endif
 
-#if PJ_HAS_TCP
-    key->connecting = 0;
-#endif
     pj_ioqueue_unlock_key(key);
 
     if (rc == 0) {
@@ -1460,23 +1493,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
 
     pj_lock_acquire(key->ioqueue->lock);
 #if PJ_HAS_TCP
-    {
-        unsigned pos;
-        pj_ioqueue_t *ioqueue;
-
-        ioqueue = key->ioqueue;
-
-        /* Erase from connecting_handles, pj_ioqueue_clear_key() may have
-         * cleared the connecting flag only.
-         */
-        for (pos=0; pos < ioqueue->connecting_count; ++pos) {
-            if (ioqueue->connecting_keys[pos] == key) {
-                erase_connecting_socket(ioqueue, pos);
-                break;
-            }
-        }
-        key->connecting = 0;
-    }
+    cancel_connecting(key);
 #endif
 
     /* Mark key as closing before closing handle. Do this with the ioqueue
@@ -2012,6 +2029,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (key->closing)
         return PJ_ECANCELLED;
 
+#if PJ_HAS_TCP
+    /* The result of the previous connect() has not been polled yet */
+    if (key->connecting)
+        return PJ_EPENDING;
+#endif
+
     /* Initiate connect() */
     if (connect((pj_sock_t)key->hnd, addr, addrlen) != 0) {
         DWORD dwStatus;
@@ -2036,6 +2059,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         return PJ_ECANCELLED;
     }
 
+    /* Another thread may have added the key in the meantime */
+    if (key->connecting) {
+        pj_lock_release(ioqueue->lock);
+        return PJ_EPENDING;
+    }
+
     if (ioqueue->connecting_count >= MAXIMUM_WAIT_OBJECTS) {
         pj_lock_release(ioqueue->lock);
         return PJ_ETOOMANYCONN;
@@ -2045,6 +2074,11 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (ioqueue->event_count) {
         hEvent = ioqueue->event_pool[ioqueue->event_count - 1];
         --ioqueue->event_count;
+
+        /* The event is still set if its previous socket was unregistered
+         * after the connect had completed, but before it was polled.
+         */
+        WSAResetEvent(hEvent);
     } else {
         hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
         if (hEvent == NULL) {
@@ -2054,11 +2088,6 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         }
     }
 
-    /* Mark key as connecting.
-     * We can't use array index since key can be removed dynamically. 
-     */
-    key->connecting = 1;
-
     /* Associate socket events to the event object. */
     if (WSAEventSelect((pj_sock_t)key->hnd, hEvent, FD_CONNECT) != 0) {
         CloseHandle(hEvent);
@@ -2066,7 +2095,10 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         return PJ_RETURN_OS_ERROR(WSAGetLastError());
     }
 
-    /* Add to array. */
+    /* Add to array, and mark key as connecting.
+     * We can't use array index since key can be removed dynamically.
+     */
+    key->connecting = 1;
     ioqueue->connecting_keys[ ioqueue->connecting_count ] = key;
     ioqueue->connecting_handles[ ioqueue->connecting_count ] = hEvent;
     ioqueue->connecting_count++;
