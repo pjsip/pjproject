@@ -317,7 +317,6 @@ static void erase_connecting_socket( pj_ioqueue_t *ioqueue, unsigned pos)
     pj_array_erase(ioqueue->connecting_handles, sizeof(HANDLE),
                    ioqueue->connecting_count, pos);
     --ioqueue->connecting_count;
-    key->connecting = 0;
 
     /* Disassociate the socket from the event. */
     WSAEventSelect((pj_sock_t)key->hnd, hEvent, 0);
@@ -336,7 +335,7 @@ static void erase_connecting_socket( pj_ioqueue_t *ioqueue, unsigned pos)
 }
 
 /* Remove the pending connect of a key. Must be called with the ioqueue lock
- * held.
+ * held. The key is not in the array any more if its result has been polled.
  */
 static void cancel_connecting(pj_ioqueue_key_t *key)
 {
@@ -353,6 +352,7 @@ static void cancel_connecting(pj_ioqueue_key_t *key)
             break;
         }
     }
+    key->connecting = 0;
 }
 
 /*
@@ -413,13 +413,22 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
         for (i=0; i<count; ++i) {
             pj_ioqueue_key_t *key = events[i].key;
             void (*on_connect_complete)(pj_ioqueue_key_t*, pj_status_t);
+            pj_bool_t is_valid;
+
+            /* The connect stays pending until here, so that an earlier
+             * callback can not start another one, which would then get this
+             * result.
+             */
+            pj_lock_acquire(ioqueue->lock);
+            is_valid = !key->closing &&
+                       key->clear_count == events[i].clear_count;
+            if (is_valid)
+                key->connecting = 0;
+            pj_lock_release(ioqueue->lock);
 
             on_connect_complete = key->cb.on_connect_complete;
-            if (!key->closing && on_connect_complete &&
-                key->clear_count == events[i].clear_count)
-            {
+            if (is_valid && on_connect_complete)
                 on_connect_complete(key, events[i].status);
-            }
             decrement_counter(key);
         }
 
@@ -2151,7 +2160,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         return PJ_ECANCELLED;
 
 #if PJ_HAS_TCP
-    /* The result of the previous connect() has not been polled yet */
+    /* The result of the previous connect() has not been reported yet */
     if (key->connecting)
         return PJ_EPENDING;
 #endif
