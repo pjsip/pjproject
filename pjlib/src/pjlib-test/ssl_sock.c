@@ -1995,9 +1995,14 @@ on_return:
  * Large message test: send 64KB data (multiple TLS records),
  * verify byte-for-byte echo. Uses dedicated state/callbacks with
  * larger buffers than the echo_test infrastructure.
+ *
+ * The client's send buffer size limits the size of the TLS records that some
+ * backends (e.g: Schannel) send. The receiver must accept records of the
+ * maximum size, however small its own read buffer is.
  */
 #define LARGE_MSG_SIZE      (64 * 1024)
 #define LARGE_MSG_BUF_SIZE  8192
+#define LARGE_MSG_MAX_RECORD_SEND_BUF_SIZE  (32 * 1024)
 
 struct large_msg_state
 {
@@ -2189,7 +2194,7 @@ static pj_bool_t lm_on_data_sent(pj_ssl_sock_t *ssock,
     return (st->err == PJ_SUCCESS) ? PJ_TRUE : PJ_FALSE;
 }
 
-static int large_msg_test(void)
+static int large_msg_test(pj_size_t send_buffer_size)
 {
     pj_pool_t *pool = NULL;
     pj_ioqueue_t *ioqueue = NULL;
@@ -2262,6 +2267,8 @@ static int large_msg_test(void)
     state_cli.send_str_len = LARGE_MSG_SIZE;
     state_cli.check_echo_ptr = large_buf;
     param.user_data = &state_cli;
+    if (send_buffer_size)
+        param.send_buffer_size = send_buffer_size;
 
     status = pj_ssl_sock_create(pool, &param, &ssock_cli);
     if (status != PJ_SUCCESS) {
@@ -4308,7 +4315,12 @@ int ssl_sock_test(void)
 #endif
 
     PJ_LOG(3,("", "..large message test"));
-    ret = large_msg_test();
+    ret = large_msg_test(0);
+    if (ret != 0)
+        return ret;
+
+    PJ_LOG(3,("", "..large message test, TLS records of maximum size"));
+    ret = large_msg_test(LARGE_MSG_MAX_RECORD_SEND_BUF_SIZE);
     if (ret != 0)
         return ret;
 

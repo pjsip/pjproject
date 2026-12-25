@@ -93,6 +93,11 @@
 #define MIN_READ_BUF_CAP    (1024*8)
 #define MIN_WRITE_BUF_CAP   (1024*8)
 
+/* Maximum size of a TLS record on the wire: 5 bytes header and up to
+ * 2^14 + 2048 bytes of protected data (RFC 5246 section 6.2.3).
+ */
+#define MAX_TLS_RECORD_SIZE (5 + 1024*16 + 2048)
+
 
 /*
  * Schannel global vars.
@@ -327,9 +332,12 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
     read_cap  = PJ_MAX(MIN_READ_BUF_CAP,  ssock->param.read_buffer_size);
     write_cap = PJ_MAX(MIN_WRITE_BUF_CAP, ssock->param.send_buffer_size);
 
-    /* Allocate read buffer */
-    sch_ssock->read_buf_cap = read_cap;
-    sch_ssock->read_buf = (pj_uint8_t*)pj_pool_zalloc(pool, read_cap);
+    /* Allocate read buffer. Schannel can only decrypt complete records, so it
+     * must have room for the largest one, regardless of the app's setting.
+     */
+    sch_ssock->read_buf_cap = PJ_MAX(MAX_TLS_RECORD_SIZE, read_cap);
+    sch_ssock->read_buf = (pj_uint8_t*)pj_pool_zalloc(pool,
+                                                    sch_ssock->read_buf_cap);
     if (!sch_ssock->read_buf) {
         status = PJ_ENOMEM;
         goto on_return;
