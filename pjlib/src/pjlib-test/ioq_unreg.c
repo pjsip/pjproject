@@ -419,7 +419,7 @@ static int udp_ioqueue_unreg_test_imp(pj_bool_t allow_concur)
 }
 
 #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS && \
-    PJ_IOQUEUE_CALLBACK_NO_LOCK
+    PJ_HAS_SEMAPHORE && PJ_IOQUEUE_CALLBACK_NO_LOCK
 /*
  * With concurrency disabled, a key is unregistered in its read callback while
  * another thread has got the completion of a second read, and waits for the
@@ -657,7 +657,7 @@ int udp_ioqueue_unreg_test(void)
     int rc;
 
 #if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP && PJ_HAS_THREADS && \
-    PJ_IOQUEUE_CALLBACK_NO_LOCK
+    PJ_HAS_SEMAPHORE && PJ_IOQUEUE_CALLBACK_NO_LOCK
     rc = queued_read_unreg_test();
     if (rc != 0)
         return rc;
