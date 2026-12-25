@@ -114,6 +114,10 @@ static struct test_case
       RESP_AS_IS, PJ_FALSE, PJ_SUCCESS, 200 },
     { "valid SHA-256 response", CRED_PASSWD, PJ_FALSE, USER, REALM,
       "SHA-256", NULL, RESP_AS_IS, PJ_TRUE, PJ_SUCCESS, 200 },
+    { "known SHA-256 response", CRED_PASSWD, PJ_FALSE, USER, REALM, "SHA-256",
+      "82b3e138443a7681f294631313aaea674"
+      "aaeb4c45060213cc017a9a85578be0e",
+      RESP_AS_IS, PJ_TRUE, PJ_SUCCESS, 200 },
     { "valid response, upper case", CRED_PASSWD, PJ_FALSE, USER, REALM, NULL,
       NULL, RESP_UPPER_CASE, PJ_FALSE, PJ_SUCCESS, 200 },
     { "one character off", CRED_PASSWD, PJ_FALSE, USER, REALM, NULL, NULL,
@@ -341,6 +345,33 @@ on_return:
     return rc;
 }
 
+static int sha256_qop_auth_test(void)
+{
+    char buffer[PJSIP_SHA256STRLEN];
+    pj_str_t response = {buffer, sizeof(buffer)};
+    pj_str_t nonce = pj_str(NONCE), realm = pj_str(REALM);
+    pj_str_t nc = pj_str("00000001"), cnonce = pj_str("clientnonce");
+    pj_str_t qop = pj_str("auth"), uri = pj_str(URI);
+    pj_str_t method = pj_str("REGISTER");
+    pjsip_cred_info cred;
+
+    pj_bzero(&cred, sizeof(cred));
+    cred.username = pj_str(USER);
+    cred.data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
+    cred.data = pj_str(PASSWD);
+
+    PJ_TEST_SUCCESS(pjsip_auth_create_digest2(&response, &nonce, &nc,
+                    &cnonce, &qop, &uri, &realm, &cred, &method,
+                    PJSIP_AUTH_ALGORITHM_SHA256),
+                    "SHA-256 Digest with qop=auth", return -290);
+    PJ_TEST_EQ(pj_strcmp2(&response,
+               "faea438034e1563269c388d17b7ca10ac"
+               "10b4b3d4fa61b62c9e4a18fb71ed694"), 0,
+               "Known SHA-256 Digest with qop=auth", return -300);
+
+    return 0;
+}
+
 int auth_srv_test(void)
 {
     pj_bool_t has_sha256;
@@ -349,6 +380,12 @@ int auth_srv_test(void)
 
     has_sha256 = pjsip_auth_is_algorithm_supported(
                                         PJSIP_AUTH_ALGORITHM_SHA256);
+#if defined(_MSC_VER) && _MSC_VER >= 1900 && \
+    defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK != 0 && \
+    PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_SCHANNEL
+    PJ_TEST_TRUE(has_sha256, "Schannel builds support SHA-256 Digest",
+                 return -280);
+#endif
 
     for (i = 0; i < PJ_ARRAY_SIZE(test_cases); ++i) {
         const struct test_case *tc = &test_cases[i];
@@ -369,6 +406,9 @@ int auth_srv_test(void)
 
     if (rc == 0)
         rc = challenge_qop_test();
+
+    if (rc == 0 && has_sha256)
+        rc = sha256_qop_auth_test();
 
     return rc;
 }
