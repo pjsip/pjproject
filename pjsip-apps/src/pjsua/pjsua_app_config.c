@@ -252,6 +252,9 @@ static void usage(void)
 #if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0)
     puts  ("  --srtp-keying       SRTP keying method for outgoing SDP offer.");
     puts  ("                      0=SDES (default), 1=DTLS");
+    puts  ("  --srtp-crypto=NAME[,NAME]");
+    puts  ("                      SRTP crypto suites to use, in priority order");
+    puts  ("                      (default: all available)");
 #endif
 #if PJ_HAS_SSL_SOCK
     puts  ("");
@@ -441,7 +444,7 @@ static pj_status_t parse_args(int argc, char *argv[],
            OPT_TURN_TLS_NEG_TIMEOUT, OPT_TURN_TLS_CIPHER,
            OPT_TURN_TLS_VERIFY_SERVER,
            OPT_TURN_TLS_PRIV_FILE, OPT_TURN_TLS_PASSWORD,
-           OPT_RTCP_MUX, OPT_RTCP_XR, OPT_SRTP_KEYING,
+           OPT_RTCP_MUX, OPT_RTCP_XR, OPT_SRTP_KEYING, OPT_SRTP_CRYPTO,
            OPT_PLAY_FILE, OPT_PLAY_TONE, OPT_RTP_PORT, OPT_ADD_CODEC,
            OPT_ILBC_MODE, OPT_REC_FILE, OPT_AUTO_REC,
            OPT_COMPLEXITY, OPT_QUALITY, OPT_PTIME, OPT_NO_VAD,
@@ -572,6 +575,7 @@ static pj_status_t parse_args(int argc, char *argv[],
         { "use-srtp",   1, 0, OPT_USE_SRTP},
         { "srtp-secure",1, 0, OPT_SRTP_SECURE},
         { "srtp-keying",1, 0, OPT_SRTP_KEYING},
+        { "srtp-crypto",1, 0, OPT_SRTP_CRYPTO},
 #endif
         { "add-codec",  1, 0, OPT_ADD_CODEC},
         { "dis-codec",  1, 0, OPT_DIS_CODEC},
@@ -1413,6 +1417,44 @@ static pj_status_t parse_args(int argc, char *argv[],
                 cur_acc->srtp_opt.keying[1] = PJMEDIA_SRTP_KEYING_SDES;
             }
             break;
+        case OPT_SRTP_CRYPTO:
+            {
+                pjsua_srtp_opt *srtp_opt = &app_config.cfg.srtp_opt;
+                pjmedia_srtp_crypto avail[PJMEDIA_SRTP_MAX_CRYPTOS];
+                unsigned j, avail_cnt = PJ_ARRAY_SIZE(avail);
+                pj_str_t names = pj_str(pj_optarg), name;
+                pj_ssize_t pos = 0;
+
+                pjmedia_srtp_enum_crypto(&avail_cnt, avail);
+                srtp_opt->crypto_count = 0;
+                do {
+                    pos = pj_strtok2(&names, ",", &name, pos);
+                    for (j=0; j<avail_cnt; ++j) {
+                        if (pj_stricmp(&name, &avail[j].name) == 0)
+                            break;
+                    }
+                    if (j == avail_cnt ||
+                        srtp_opt->crypto_count == PJ_ARRAY_SIZE(avail))
+                    {
+                        PJ_LOG(1,(THIS_FILE,
+                                  "Invalid value for --srtp-crypto option"));
+                        printf("Available SRTP crypto suites (%u):\n",
+                               avail_cnt);
+                        for (j=0; j<avail_cnt; ++j) {
+                            printf("- %.*s\n", (int)avail[j].name.slen,
+                                   avail[j].name.ptr);
+                        }
+                        return -1;
+                    }
+                    srtp_opt->crypto[srtp_opt->crypto_count++] = avail[j];
+                    pos += name.slen;
+                } while (pos < names.slen);
+
+                cur_acc->srtp_opt.crypto_count = srtp_opt->crypto_count;
+                pj_memcpy(cur_acc->srtp_opt.crypto, srtp_opt->crypto,
+                          sizeof(srtp_opt->crypto));
+            }
+            break;
 #endif
 
         case OPT_RTP_PORT:
@@ -2113,6 +2155,22 @@ static void cfg_addf(pj_str_t *cfg, pj_size_t max, const char *fmt, ...)
         cfg->slen += len;
 }
 
+#if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0)
+static void write_srtp_crypto(const pjsua_srtp_opt *srtp_opt,
+                              pj_str_t *result, pj_size_t max)
+{
+    unsigned i;
+
+    for (i=0; i<srtp_opt->crypto_count; ++i) {
+        cfg_addf(result, max, "%s%.*s", (i==0 ? "--srtp-crypto " : ","),
+                 (int)srtp_opt->crypto[i].name.slen,
+                 srtp_opt->crypto[i].name.ptr);
+    }
+    if (srtp_opt->crypto_count)
+        cfg_add(result, max, "\n");
+}
+#endif
+
 static void write_account_settings(int acc_index, pj_str_t *result,
                                    pj_size_t max)
 {
@@ -2202,6 +2260,7 @@ static void write_account_settings(int acc_index, pj_str_t *result,
         cfg_addf(result, max, "--srtp-secure %d\n",
                         acc_cfg->srtp_secure_signaling);
     }
+    write_srtp_crypto(&acc_cfg->srtp_opt, result, max);
 #endif
 
     /* Proxy */
@@ -2637,6 +2696,8 @@ int write_settings(pjsua_app_config *config, char *buf, pj_size_t max)
         cfg_addf(&cfg, max, "--srtp-keying %d\n",
                         app_config.srtp_keying);
     }
+    if (config->acc_cnt == 0)
+        write_srtp_crypto(&config->cfg.srtp_opt, &cfg, max);
 #endif
 
     /* Media */
