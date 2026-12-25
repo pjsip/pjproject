@@ -308,6 +308,7 @@ PJ_DECL(const pjsip_auth_algorithm *) pjsip_auth_get_algorithm_by_iana_name(
 
 /**
  * Check if a digest algorithm is supported.
+ * Windows Schannel builds support SHA-256 using Windows CNG.
  * Algorithms that require support from OpenSSL will be checked
  * at runtime to determine if they are actually available in
  * the current version of OpenSSL.
