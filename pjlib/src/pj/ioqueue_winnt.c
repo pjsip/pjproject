@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -158,8 +158,17 @@ struct pj_ioqueue_key_t
     pj_bool_t           allow_concurrent;
     pj_grp_lock_t      *grp_lock;
 
+    /* Only used when the group lock is supplied by app: it may outlive the
+     * key, so the key needs its own counter to know when it can be reused.
+     */
+    pj_bool_t           app_grp_lock;
+    volatile LONG       ref_cnt;
+    pj_time_val         free_time;
+
 #if PJ_HAS_TCP
     int                 connecting;
+    /* Changed by pj_ioqueue_clear_key(), to drop a result already polled */
+    unsigned            clear_count;
 #endif
 
     pj_bool_t           closing;
@@ -188,6 +197,7 @@ struct pj_ioqueue_t
     pj_size_t         max_fd;
 
     pj_ioqueue_key_t  active_list;
+    pj_ioqueue_key_t  closing_list;
     pj_ioqueue_key_t  free_list;
 
     /* These are to keep track of connecting sockets */
@@ -211,6 +221,8 @@ static FnCancelIoEx fnCancelIoEx = NULL;
 
 /* Prototypes of internal functions */
 static void key_on_destroy(void* data);
+static void recycle_key(pj_ioqueue_key_t *key);
+static void scan_closing_keys(pj_ioqueue_t *ioqueue, pj_bool_t force);
 static void increment_counter(pj_ioqueue_key_t* key);
 static void decrement_counter(pj_ioqueue_key_t* key);
 static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key);
@@ -309,6 +321,27 @@ static void erase_connecting_socket( pj_ioqueue_t *ioqueue, unsigned pos)
 
 }
 
+/* Remove the pending connect of a key. Must be called with the ioqueue lock
+ * held. The key is not in the array any more if its result has been polled.
+ */
+static void cancel_connecting(pj_ioqueue_key_t *key)
+{
+    pj_ioqueue_t *ioqueue = key->ioqueue;
+    unsigned pos;
+
+    if (!key->connecting)
+        return;
+
+    /* pj_ioqueue_connect() never adds a key twice */
+    for (pos=0; pos < ioqueue->connecting_count; ++pos) {
+        if (ioqueue->connecting_keys[pos] == key) {
+            erase_connecting_socket(ioqueue, pos);
+            break;
+        }
+    }
+    key->connecting = 0;
+}
+
 /*
  * Poll for the completion of non-blocking connect().
  * If there's a completion, the function return the key of the completed
@@ -323,6 +356,7 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
         struct 
         {
             pj_ioqueue_key_t *key;
+            unsigned          clear_count;
             pj_status_t       status;
         } events[PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL-1];
 
@@ -338,9 +372,13 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
             {
                 WSANETWORKEVENTS net_events;
 
-                /* Got completed connect(). */
+                /* Got completed connect(). Keep the key until its callback
+                 * is called, an earlier callback may unregister or clear it.
+                 */
                 unsigned pos = result - WAIT_OBJECT_0;
                 events[count].key = ioqueue->connecting_keys[pos];
+                events[count].clear_count = events[count].key->clear_count;
+                increment_counter(events[count].key);
 
                 /* See whether connect has succeeded. */
                 WSAEnumNetworkEvents((pj_sock_t)events[count].key->hnd, 
@@ -360,10 +398,25 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
 
         /* Call callbacks. */
         for (i=0; i<count; ++i) {
-            if (events[i].key->cb.on_connect_complete) {
-                events[i].key->cb.on_connect_complete(events[i].key, 
-                                                      events[i].status);
-            }
+            pj_ioqueue_key_t *key = events[i].key;
+            void (*on_connect_complete)(pj_ioqueue_key_t*, pj_status_t);
+            pj_bool_t is_valid;
+
+            /* The connect stays pending until here, so that an earlier
+             * callback can not start another one, which would then get this
+             * result.
+             */
+            pj_lock_acquire(ioqueue->lock);
+            is_valid = !key->closing &&
+                       key->clear_count == events[i].clear_count;
+            if (is_valid)
+                key->connecting = 0;
+            pj_lock_release(ioqueue->lock);
+
+            on_connect_complete = key->cb.on_connect_complete;
+            if (is_valid && on_connect_complete)
+                on_connect_complete(key, events[i].status);
+            decrement_counter(key);
         }
 
         return count;
@@ -394,6 +447,13 @@ PJ_DEF(pj_status_t) pj_ioqueue_clear_key( pj_ioqueue_key_t *key )
     PJ_ASSERT_RETURN(key, PJ_EINVAL);
 
     cancel_all_pending_op(key);
+
+#if PJ_HAS_TCP
+    pj_lock_acquire(key->ioqueue->lock);
+    cancel_connecting(key);
+    ++key->clear_count;
+    pj_lock_release(key->ioqueue->lock);
+#endif
 
     return PJ_SUCCESS;
 
@@ -474,6 +534,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_create2(pj_pool_t *pool,
      * Create and initialize key pools.
      */
     pj_list_init(&ioqueue->active_list);
+    pj_list_init(&ioqueue->closing_list);
     pj_list_init(&ioqueue->free_list);
 
     /* Preallocate keys according to max_fd setting, and put them
@@ -545,6 +606,11 @@ PJ_DEF(pj_status_t) pj_ioqueue_destroy( pj_ioqueue_t *ioqueue )
     while (1) {
         pj_time_val timeout = {0, 100};
         pj_size_t pending_key_cnt;
+
+        /* Keys in closing list have no pending op, no need to wait */
+        pj_lock_acquire(ioqueue->lock);
+        scan_closing_keys(ioqueue, PJ_TRUE);
+        pj_lock_release(ioqueue->lock);
 
         pending_key_cnt = ioqueue->max_fd - pj_list_size(&ioqueue->free_list);
         if (!pending_key_cnt)
@@ -620,6 +686,9 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
 
     pj_lock_acquire(ioqueue->lock);
 
+    /* Scan closing keys first to let them come back to free_list */
+    scan_closing_keys(ioqueue, PJ_FALSE);
+
     /* Verify that there is a free key */
     if (pj_list_empty(&ioqueue->free_list)) {
         pj_lock_release(ioqueue->lock);
@@ -645,6 +714,8 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
 
 
     rec->closing = 0;
+    rec->grp_lock = NULL;
+    rec->app_grp_lock = PJ_FALSE;
     
     /* Build the key for this socket. */
     rec->ioqueue = ioqueue;
@@ -655,39 +726,48 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
 
     /* Set concurrency for this handle */
     status = pj_ioqueue_set_concurrency(rec, ioqueue->default_concurrency);
-    if (status != PJ_SUCCESS)
-        return status;
-
-#if PJ_HAS_TCP
-    rec->connecting = 0;
-#endif
-
-    /* Set socket to nonblocking. */
-    value = 1;
-    rc = ioctlsocket(sock, FIONBIO, &value);
-    if (rc != 0)
-        return PJ_RETURN_OS_ERROR(WSAGetLastError());
-
-    /* Associate with IOCP */
-    hioq = CreateIoCompletionPort((HANDLE)sock, ioqueue->iocp,
-                                  (ULONG_PTR)rec, 0);
-    if (!hioq)
-        return PJ_RETURN_OS_ERROR(GetLastError());
-
-    /* Create group lock if not specified */
-    if (!grp_lock) {
-        status = pj_grp_lock_create_w_handler(rec->pool, NULL, rec,
-                                              &key_on_destroy, &grp_lock);
-    } else {
-        status = pj_grp_lock_add_handler(grp_lock, rec->pool, rec,
-                                         &key_on_destroy);
-    }
     if (status != PJ_SUCCESS) {
         key_on_destroy(rec);
         return status;
     }
 
+#if PJ_HAS_TCP
+    rec->connecting = 0;
+    rec->clear_count = 0;
+#endif
+
+    /* Set socket to nonblocking. */
+    value = 1;
+    rc = ioctlsocket(sock, FIONBIO, &value);
+    if (rc != 0) {
+        status = PJ_RETURN_OS_ERROR(WSAGetLastError());
+        key_on_destroy(rec);
+        return status;
+    }
+
+    /* Associate with IOCP */
+    hioq = CreateIoCompletionPort((HANDLE)sock, ioqueue->iocp,
+                                  (ULONG_PTR)rec, 0);
+    if (!hioq) {
+        status = PJ_RETURN_OS_ERROR(GetLastError());
+        key_on_destroy(rec);
+        return status;
+    }
+
+    /* Create group lock if not specified */
+    if (grp_lock) {
+        rec->app_grp_lock = PJ_TRUE;
+    } else {
+        status = pj_grp_lock_create_w_handler(rec->pool, NULL, rec,
+                                              &key_on_destroy, &grp_lock);
+        if (status != PJ_SUCCESS) {
+            key_on_destroy(rec);
+            return status;
+        }
+    }
+
     rec->grp_lock = grp_lock;
+    rec->ref_cnt = 0;
 
     /* Set initial reference count to 1 */
     increment_counter(rec);
@@ -745,10 +825,18 @@ static void key_on_destroy(void *data) {
     pj_ioqueue_key_t *key = (pj_ioqueue_key_t*)data;
     pj_ioqueue_t* ioqueue = key->ioqueue;
 
-    /* Reset pool & keys */
     key->grp_lock = NULL;
     pj_pool_safe_release(&key->pool);
 
+    pj_lock_acquire(ioqueue->lock);
+    recycle_key(key);
+    pj_lock_release(ioqueue->lock);
+}
+
+
+/* Return key to free list. Must be called with ioqueue lock held. */
+static void recycle_key(pj_ioqueue_key_t *key)
+{
     /* Reset free pending lists */
     pj_assert(pj_list_empty(&key->pending_list));
     pj_list_init(&key->free_pending_list);
@@ -760,50 +848,97 @@ static void key_on_destroy(void *data) {
     pj_list_init(&key->write_cb_list);
 #endif
 
-    /* Return key to free list */
-    pj_lock_acquire(ioqueue->lock);
     pj_list_erase(key);
-    pj_list_push_back(&ioqueue->free_list, key);
+    pj_list_push_back(&key->ioqueue->free_list, key);
 
     TRACE((THIS_FILE, "FREE key %p", key));
+}
 
-    pj_lock_release(ioqueue->lock);
+
+/* Return closing keys to free list once PJ_IOQUEUE_KEY_FREE_DELAY has elapsed,
+ * or immediately if force is set. Must be called with ioqueue lock held.
+ */
+static void scan_closing_keys(pj_ioqueue_t *ioqueue, pj_bool_t force)
+{
+    pj_time_val now;
+    pj_ioqueue_key_t *key;
+
+    if (pj_list_empty(&ioqueue->closing_list))
+        return;
+
+    pj_gettickcount(&now);
+    key = ioqueue->closing_list.next;
+    while (key != &ioqueue->closing_list) {
+        pj_ioqueue_key_t *next = key->next;
+
+        /* Leave grp_lock as it is, another thread that has just waited for
+         * it in pj_ioqueue_lock_key() still needs to release it.
+         */
+        if (force || PJ_TIME_VAL_GTE(now, key->free_time))
+            recycle_key(key);
+        key = next;
+    }
 }
 
 
 /* Increment the key's reference counter. */
 static void increment_counter(pj_ioqueue_key_t* key)
 {
+    InterlockedIncrement(&key->ref_cnt);
     pj_grp_lock_add_ref_dbg(key->grp_lock, "ioqueue", 0);
 }
 
 
 /* Decrement the key's reference counter, and when the counter reach zero,
- * destroy the key.
+ * destroy the key. With app's group lock, other threads may still access the
+ * key, so it is only reused after PJ_IOQUEUE_KEY_FREE_DELAY.
  */
 static void decrement_counter(pj_ioqueue_key_t *key)
 {
-    pj_grp_lock_dec_ref_dbg(key->grp_lock, "ioqueue", 0);
+    pj_grp_lock_t *grp_lock = key->grp_lock;
+
+    if (InterlockedDecrement(&key->ref_cnt) == 0 && key->app_grp_lock) {
+        pj_ioqueue_t *ioqueue = key->ioqueue;
+
+        pj_pool_safe_release(&key->pool);
+
+        pj_lock_acquire(ioqueue->lock);
+        pj_gettickcount(&key->free_time);
+        key->free_time.msec += PJ_IOQUEUE_KEY_FREE_DELAY;
+        pj_time_val_normalize(&key->free_time);
+        pj_list_erase(key);
+        pj_list_push_back(&ioqueue->closing_list, key);
+        pj_lock_release(ioqueue->lock);
+    }
+
+    pj_grp_lock_dec_ref_dbg(grp_lock, "ioqueue", 0);
 }
 
+/* Returns NULL when out of memory or when the key is closing. */
 static struct pending_op *alloc_pending_op(pj_ioqueue_key_t *key,
                                            pj_ioqueue_op_key_t *op_key,
                                            void *buf,
                                            pj_ssize_t len)
 {
+    pj_grp_lock_t *grp_lock = key->grp_lock;
     struct pending_op *op = NULL;
     int ref_cnt;
 
     pj_assert(key && op_key);
 
     /* Get pending op from free op list, or create a new one if none */
-    pj_ioqueue_lock_key(key);
-    ref_cnt = pj_grp_lock_get_ref(key->grp_lock);
+    pj_grp_lock_acquire(grp_lock);
+    if (key->closing) {
+        /* Key's pool may have been released */
+        pj_grp_lock_release(grp_lock);
+        return NULL;
+    }
+    ref_cnt = pj_grp_lock_get_ref(grp_lock);
 
     if (pj_list_empty(&key->free_pending_list)) {
         op = PJ_POOL_ZALLOC_T(key->pool, struct pending_op);
         if (!op) {
-            pj_ioqueue_unlock_key(key);
+            pj_grp_lock_release(grp_lock);
             return NULL;
         }
         pj_list_init(op);
@@ -813,7 +948,7 @@ static struct pending_op *alloc_pending_op(pj_ioqueue_key_t *key,
     }
     pj_list_push_back(&key->pending_list, op);
     increment_counter(key);
-    pj_ioqueue_unlock_key(key);
+    pj_grp_lock_release(grp_lock);
 
     /* Init the pending op */
     op->app_op_key = op_key;
@@ -830,17 +965,20 @@ static struct pending_op *alloc_pending_op(pj_ioqueue_key_t *key,
 
 static void release_pending_op(pj_ioqueue_key_t *key, struct pending_op *op)
 {
+    pj_grp_lock_t *grp_lock = key->grp_lock;
     int ref_cnt;
 
     pj_assert(key && op);
-    pj_ioqueue_lock_key(key);
+    pj_grp_lock_acquire(grp_lock);
     pj_list_erase(op);
     pj_list_push_back(&key->free_pending_list, op);
-    decrement_counter(key);
-    ref_cnt = pj_grp_lock_get_ref(key->grp_lock);
-    pj_ioqueue_unlock_key(key);
+    ref_cnt = pj_grp_lock_get_ref(grp_lock);
+    pj_grp_lock_release(grp_lock);
 
-    TRACE((THIS_FILE, "RELEASE op key %p (cnt=%d) op %p", key, ref_cnt-1, op));
+    TRACE((THIS_FILE, "RELEASE op key %p (cnt=%d) op %p", key, ref_cnt-2, op));
+
+    /* This may acquire the ioqueue lock, so don't hold the group lock */
+    decrement_counter(key);
 }
 
 static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
@@ -946,9 +1084,6 @@ static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
     } while (0);
 #endif
 
-#if PJ_HAS_TCP
-    key->connecting = 0;
-#endif
     pj_ioqueue_unlock_key(key);
 
     if (rc == 0) {
@@ -1365,28 +1500,17 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
     if (!key->grp_lock || key->closing)
         return PJ_SUCCESS;
 
+    pj_lock_acquire(key->ioqueue->lock);
 #if PJ_HAS_TCP
-    if (key->connecting) {
-        unsigned pos;
-        pj_ioqueue_t *ioqueue;
-
-        ioqueue = key->ioqueue;
-
-        /* Erase from connecting_handles */
-        pj_lock_acquire(ioqueue->lock);
-        for (pos=0; pos < ioqueue->connecting_count; ++pos) {
-            if (ioqueue->connecting_keys[pos] == key) {
-                erase_connecting_socket(ioqueue, pos);
-                break;
-            }
-        }
-        key->connecting = 0;
-        pj_lock_release(ioqueue->lock);
-    }
+    cancel_connecting(key);
 #endif
 
-    /* Mark key as closing before closing handle. */
+    /* Mark key as closing before closing handle. Do this with the ioqueue
+     * lock held, so that pj_ioqueue_connect() can not add the key to
+     * connecting_handles again.
+     */
     key->closing = 1;
+    pj_lock_release(key->ioqueue->lock);
 
     /* If concurrency is disabled, wait until the key has finished
      * processing the callback
@@ -1500,6 +1624,13 @@ PJ_DEF(int) pj_ioqueue_poll( pj_ioqueue_t *ioqueue, const pj_time_val *timeout)
     }
 #endif
 
+    /* Check the closing keys only when there's no activity. */
+    if (event_count == 0 && !pj_list_empty(&ioqueue->closing_list)) {
+        pj_lock_acquire(ioqueue->lock);
+        scan_closing_keys(ioqueue, PJ_FALSE);
+        pj_lock_release(ioqueue->lock);
+    }
+
     /* Return number of events. */
     return event_count;
 }
@@ -1559,7 +1690,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_recv(  pj_ioqueue_key_t *key,
 
     op = alloc_pending_op(key, op_key, buffer, *length);
     if (!op)
-        return PJ_ENOMEM;
+        return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
 
     op_key_rec = &op->pending_key;
 
@@ -1642,7 +1773,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_recvfrom( pj_ioqueue_key_t *key,
 
     op = alloc_pending_op(key, op_key, buffer, *length);
     if (!op)
-        return PJ_ENOMEM;
+        return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
 
     op_key_rec = &op->pending_key;
 
@@ -1742,7 +1873,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_sendto( pj_ioqueue_key_t *key,
 
     op = alloc_pending_op(key, op_key, (void *)data, *length);
     if (!op)
-        return PJ_ENOMEM;
+        return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
 
     op_key_rec = &op->pending_key;
 
@@ -1842,7 +1973,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
      */
     op = alloc_pending_op(key, op_key, NULL, 0);
     if (!op)
-        return PJ_ENOMEM;
+        return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
 
     op_key_rec = &op->pending_key;
 
@@ -1868,11 +1999,10 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
                    &bytesReceived,
                    &op_key_rec->accept.overlapped );
 
-    if (rc == TRUE) {
-        ioqueue_on_accept_complete(key, &op_key_rec->accept);
-        release_pending_op(key, op);
-        return PJ_SUCCESS;
-    } else {
+    /* A completion is also queued when AcceptEx() succeeds immediately, so
+     * the pending op must not be released here.
+     */
+    if (rc == FALSE) {
         DWORD dwStatus = WSAGetLastError();
         if (dwStatus!=WSA_IO_PENDING) {
             release_pending_op(key, op);
@@ -1908,6 +2038,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (key->closing)
         return PJ_ECANCELLED;
 
+#if PJ_HAS_TCP
+    /* The result of the previous connect() has not been reported yet */
+    if (key->connecting)
+        return PJ_EPENDING;
+#endif
+
     /* Initiate connect() */
     if (connect((pj_sock_t)key->hnd, addr, addrlen) != 0) {
         DWORD dwStatus;
@@ -1926,6 +2062,18 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     /* Add to the array of connecting socket to be polled */
     pj_lock_acquire(ioqueue->lock);
 
+    /* The key may have been unregistered in the meantime */
+    if (key->closing) {
+        pj_lock_release(ioqueue->lock);
+        return PJ_ECANCELLED;
+    }
+
+    /* Another thread may have added the key in the meantime */
+    if (key->connecting) {
+        pj_lock_release(ioqueue->lock);
+        return PJ_EPENDING;
+    }
+
     if (ioqueue->connecting_count >= MAXIMUM_WAIT_OBJECTS) {
         pj_lock_release(ioqueue->lock);
         return PJ_ETOOMANYCONN;
@@ -1935,6 +2083,11 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (ioqueue->event_count) {
         hEvent = ioqueue->event_pool[ioqueue->event_count - 1];
         --ioqueue->event_count;
+
+        /* The event is still set if its previous socket was unregistered
+         * after the connect had completed, but before it was polled.
+         */
+        WSAResetEvent(hEvent);
     } else {
         hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
         if (hEvent == NULL) {
@@ -1944,11 +2097,6 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         }
     }
 
-    /* Mark key as connecting.
-     * We can't use array index since key can be removed dynamically. 
-     */
-    key->connecting = 1;
-
     /* Associate socket events to the event object. */
     if (WSAEventSelect((pj_sock_t)key->hnd, hEvent, FD_CONNECT) != 0) {
         CloseHandle(hEvent);
@@ -1956,7 +2104,10 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
         return PJ_RETURN_OS_ERROR(WSAGetLastError());
     }
 
-    /* Add to array. */
+    /* Add to array, and mark key as connecting.
+     * We can't use array index since key can be removed dynamically.
+     */
+    key->connecting = 1;
     ioqueue->connecting_keys[ ioqueue->connecting_count ] = key;
     ioqueue->connecting_handles[ ioqueue->connecting_count ] = hEvent;
     ioqueue->connecting_count++;
@@ -2023,16 +2174,36 @@ PJ_DEF(pj_status_t) pj_ioqueue_post_completion( pj_ioqueue_key_t *key,
 {
     BOOL rc;
     struct pending_op* op;
+    pj_ioqueue_operation_e operation;
 
-    op = get_pending_op(op_key);
-    if (!op)
+    if (!get_pending_op(op_key))
         return PJ_EINVAL;
+
+    operation = OPKEY_OPERATION(op_key);
+    if (operation == PJ_IOQUEUE_OP_NONE)
+        return PJ_EINVALIDOP;
+
+    /* The original op will still be completed by the system, so this
+     * completion needs its own pending op.
+     */
+    op = alloc_pending_op(key, op_key, NULL, 0);
+    if (!op)
+        return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
+
+    pj_bzero(&op->pending_key, sizeof(op->pending_key));
+    op->pending_key.generic.operation = operation;
+#if PJ_HAS_TCP
+    if (operation == PJ_IOQUEUE_OP_ACCEPT)
+        op->pending_key.accept.newsock = PJ_INVALID_SOCKET;
+#endif
 
     rc = PostQueuedCompletionStatus(key->ioqueue->iocp, (DWORD)bytes_status,
                                     (ULONG_PTR)key,
                                     (OVERLAPPED*)&op->pending_key );
     if (rc == FALSE) {
-        return PJ_RETURN_OS_ERROR(GetLastError());
+        DWORD dwError = GetLastError();
+        release_pending_op(key, op);
+        return PJ_RETURN_OS_ERROR(dwError);
     }
 
     return PJ_SUCCESS;
