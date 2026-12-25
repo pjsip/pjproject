@@ -675,6 +675,712 @@ static int many_handles_test(const pj_ioqueue_cfg *cfg)
     return 0;
 }
 
+/*
+ * Register and unregister more sockets than the ioqueue has handles, all with
+ * the same long-lived group lock. The keys must be reusable while the group
+ * lock is still alive.
+ */
+typedef struct shared_lock_data
+{
+    pj_ioqueue_op_key_t read_op;
+    char                buf[16];
+    unsigned            recv_cnt;
+} shared_lock_data;
+
+static void shared_lock_on_read(pj_ioqueue_key_t *key,
+                                pj_ioqueue_op_key_t *op_key,
+                                pj_ssize_t bytes_read)
+{
+    shared_lock_data *data = (shared_lock_data*)pj_ioqueue_get_user_data(key);
+
+    PJ_UNUSED_ARG(op_key);
+    if (bytes_read > 0)
+        ++data->recv_cnt;
+}
+
+static int shared_grp_lock_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { MAX_HANDLES = 2, LOOP_CNT = 3 * MAX_HANDLES,
+           REF_CNT = 1 + LOOP_CNT,
+           TIMEOUT_MSEC = PJ_IOQUEUE_KEY_FREE_DELAY + 10000 };
+    const pj_time_val poll_delay = { 0, 10 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_grp_lock_t *grp_lock = NULL;
+    pj_ioqueue_key_t *key = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET, send_sock = PJ_INVALID_SOCKET;
+    pj_ioqueue_callback cb;
+    pj_timestamp start, now;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing keys sharing a group lock"));
+
+    pool = pj_pool_create(mem, "sharedlock", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -400);
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, MAX_HANDLES, cfg, &ioqueue),
+                    NULL, { rc = -410; goto on_return; });
+    PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &grp_lock),
+                    NULL, { rc = -420; goto on_return; });
+    /* Spare references, to report surplus releases instead of crashing */
+    for (i = 0; i < REF_CNT; ++i)
+        pj_grp_lock_add_ref(grp_lock);
+    /* Zephyr drops packets that a socket sends to itself */
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &send_sock),
+                    NULL, { rc = -425; goto on_return; });
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_read_complete = &shared_lock_on_read;
+
+    for (i = 0; i < LOOP_CNT; ++i) {
+        shared_lock_data *data = PJ_POOL_ZALLOC_T(pool, shared_lock_data);
+        pj_sockaddr_in addr;
+        int addr_len = sizeof(addr);
+        pj_ssize_t len;
+        pj_status_t status;
+
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                       &sock),
+                        NULL, { rc = -430; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sockaddr_in_init(&addr, &loopback, 0),
+                        NULL, { rc = -431; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)),
+                        NULL, { rc = -432; goto on_return; });
+        PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &addr_len),
+                        NULL, { rc = -433; goto on_return; });
+
+        /* All keys are waiting for PJ_IOQUEUE_KEY_FREE_DELAY, and some
+         * backends assert when there is no free key.
+         */
+        if (i && i % MAX_HANDLES == 0) {
+            pj_get_timestamp(&start);
+            do {
+                pj_ioqueue_poll(ioqueue, &poll_delay);
+                pj_get_timestamp(&now);
+            } while (pj_elapsed_msec(&start, &now) <
+                     PJ_IOQUEUE_KEY_FREE_DELAY + 100);
+        }
+
+        /* The delay may start late, when a cancelled read is polled */
+        pj_get_timestamp(&start);
+        for (;;) {
+            status = pj_ioqueue_register_sock2(pool, ioqueue, sock, grp_lock,
+                                               data, &cb, &key);
+            pj_get_timestamp(&now);
+            if (status != PJ_ETOOMANY ||
+                pj_elapsed_msec(&start, &now) > TIMEOUT_MSEC)
+            {
+                break;
+            }
+            pj_ioqueue_poll(ioqueue, &poll_delay);
+        }
+        if (status != PJ_SUCCESS) {
+            key = NULL;
+            PJ_PERROR(1,(THIS_FILE, status, "....registration %d failed", i));
+            rc = -440;
+            goto on_return;
+        }
+
+        /* The key must work */
+        len = sizeof(data->buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &data->read_op, data->buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -450; goto on_return; });
+        len = 5;
+        PJ_TEST_SUCCESS(pj_sock_sendto(send_sock, "hello", &len, 0, &addr,
+                                       sizeof(addr)),
+                        NULL, { rc = -451; goto on_return; });
+        pj_get_timestamp(&start);
+        do {
+            pj_ioqueue_poll(ioqueue, &poll_delay);
+            pj_get_timestamp(&now);
+        } while (!data->recv_cnt &&
+                 pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+        PJ_TEST_EQ(data->recv_cnt, 1, NULL, { rc = -452; goto on_return; });
+
+        /* Unregister with a pending read */
+        len = sizeof(data->buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &data->read_op, data->buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -460; goto on_return; });
+        if (i % 2) {
+            PJ_TEST_SUCCESS(pj_ioqueue_post_completion(key, &data->read_op,
+                                                       1),
+                            NULL, { rc = -461; goto on_return; });
+            pj_get_timestamp(&start);
+            do {
+                pj_ioqueue_poll(ioqueue, &poll_delay);
+                pj_get_timestamp(&now);
+            } while (data->recv_cnt < 2 &&
+                     pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+            PJ_TEST_EQ(data->recv_cnt, 2, NULL,
+                       { rc = -463; goto on_return; });
+        }
+        PJ_TEST_SUCCESS(pj_ioqueue_unregister(key), NULL,
+                        { rc = -462; goto on_return; });
+        key = NULL;
+        sock = PJ_INVALID_SOCKET;
+    }
+
+    /* The keys must not hold the group lock */
+    pj_get_timestamp(&start);
+    do {
+        pj_ioqueue_poll(ioqueue, &poll_delay);
+        pj_get_timestamp(&now);
+    } while (pj_grp_lock_get_ref(grp_lock) != REF_CNT &&
+             pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+    PJ_TEST_EQ(pj_grp_lock_get_ref(grp_lock), REF_CNT, NULL, rc = -470);
+
+on_return:
+    if (key)
+        pj_ioqueue_unregister(key);
+    else if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (send_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(send_sock);
+    /* The group lock may outlive the ioqueue */
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    if (grp_lock) {
+        for (i = 0; i < REF_CNT; ++i) {
+            if (pj_grp_lock_dec_ref(grp_lock) == PJ_EGONE)
+                break;
+        }
+    }
+    pj_pool_release(pool);
+    return rc;
+}
+
+/*
+ * A posted completion replaces the pending operation: its callback is called
+ * once with the posted status, and the operation must not take the next
+ * packet or write to its buffer.
+ */
+typedef struct post_completion_data
+{
+    unsigned    cnt;
+    pj_ssize_t  bytes_read;
+} post_completion_data;
+
+static void post_completion_on_read(pj_ioqueue_key_t *key,
+                                    pj_ioqueue_op_key_t *op_key,
+                                    pj_ssize_t bytes_read)
+{
+    post_completion_data *data =
+                        (post_completion_data*)pj_ioqueue_get_user_data(key);
+
+    PJ_UNUSED_ARG(op_key);
+    ++data->cnt;
+    data->bytes_read = bytes_read;
+}
+
+/* Poll until the callback has been called cnt times, and a bit longer to see
+ * whether it is called too often.
+ */
+static void post_completion_poll(pj_ioqueue_t *ioqueue,
+                                 const post_completion_data *data,
+                                 unsigned cnt)
+{
+    enum { TIMEOUT_MSEC = 5000, LINGER_MSEC = 100 };
+    const pj_time_val delay = { 0, 10 };
+    pj_timestamp start, now;
+
+    pj_get_timestamp(&start);
+    do {
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_get_timestamp(&now);
+    } while (data->cnt < cnt &&
+             pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+
+    start = now;
+    do {
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_get_timestamp(&now);
+    } while (pj_elapsed_msec(&start, &now) < LINGER_MSEC);
+}
+
+static int post_completion_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { LOOP_CNT = 3 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ioqueue_key_t *key = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET, send_sock = PJ_INVALID_SOCKET;
+    pj_ioqueue_callback cb;
+    pj_ioqueue_op_key_t op_key;
+    post_completion_data data;
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    char old_buf[16], new_buf[16];
+    pj_ssize_t len;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing posted completion"));
+
+    pool = pj_pool_create(mem, "postcomp", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -500);
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, 2, cfg, &ioqueue),
+                    NULL, { rc = -510; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
+                    NULL, { rc = -520; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sockaddr_in_init(&addr, &loopback, 0),
+                    NULL, { rc = -521; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)),
+                    NULL, { rc = -522; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &addr_len),
+                    NULL, { rc = -523; goto on_return; });
+    /* Zephyr drops packets that a socket sends to itself */
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &send_sock),
+                    NULL, { rc = -524; goto on_return; });
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_read_complete = &post_completion_on_read;
+    PJ_TEST_SUCCESS(pj_ioqueue_register_sock(pool, ioqueue, sock, &data, &cb,
+                                             &key),
+                    NULL, { rc = -530; goto on_return; });
+    pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+
+    for (i = 0; i < LOOP_CNT; ++i) {
+        pj_bzero(&data, sizeof(data));
+        pj_bzero(old_buf, sizeof(old_buf));
+        pj_bzero(new_buf, sizeof(new_buf));
+
+        len = sizeof(old_buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key, old_buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -550; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ioqueue_post_completion(key, &op_key,
+                                                   -PJ_ECANCELLED),
+                        NULL, { rc = -551; goto on_return; });
+
+        /* The op key can be used again at once */
+        len = sizeof(new_buf);
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key, new_buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -560; goto on_return; });
+
+        post_completion_poll(ioqueue, &data, 1);
+        PJ_TEST_EQ(data.cnt, 1, NULL,
+                   { rc = -570; goto on_return; });
+        PJ_TEST_EQ(data.bytes_read, -PJ_ECANCELLED, NULL,
+                   { rc = -571; goto on_return; });
+
+        len = 5;
+        PJ_TEST_SUCCESS(pj_sock_sendto(send_sock, "hello", &len, 0, &addr,
+                                       sizeof(addr)),
+                        NULL, { rc = -580; goto on_return; });
+        post_completion_poll(ioqueue, &data, 2);
+        PJ_TEST_EQ(data.cnt, 2, NULL,
+                   { rc = -581; goto on_return; });
+        PJ_TEST_EQ(data.bytes_read, 5, NULL,
+                   { rc = -582; goto on_return; });
+        PJ_TEST_EQ(old_buf[0], 0, NULL, { rc = -583; goto on_return; });
+        PJ_TEST_EQ(pj_memcmp(new_buf, "hello", 5), 0, NULL,
+                   { rc = -584; goto on_return; });
+
+        /* The completed op is not pending any more */
+        PJ_TEST_EQ(pj_ioqueue_post_completion(key, &op_key, -PJ_ECANCELLED),
+                   PJ_EINVALIDOP, NULL, { rc = -590; goto on_return; });
+    }
+
+on_return:
+    if (key)
+        pj_ioqueue_unregister(key);
+    else if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (send_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(send_sock);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
+/*
+ * A posted completion must release the operation when the key has no callback
+ * for it. Otherwise the key can not be used again after unregistering it.
+ */
+static int post_no_callback_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { LOOP_CNT = 2, TIMEOUT_MSEC = PJ_IOQUEUE_KEY_FREE_DELAY + 5000 };
+    const pj_time_val poll_delay = { 0, 10 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ioqueue_callback cb;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing posted completion without callback"));
+
+    pool = pj_pool_create(mem, "postnocb", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -660);
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, 1, cfg, &ioqueue),
+                    NULL, { rc = -661; goto on_return; });
+    pj_bzero(&cb, sizeof(cb));
+
+    for (i = 0; i < LOOP_CNT && rc == 0; ++i) {
+        pj_sock_t sock;
+        pj_ioqueue_key_t *key;
+        pj_ioqueue_op_key_t op_key;
+        pj_timestamp start, now;
+        pj_status_t status;
+        char buf[16];
+        pj_ssize_t len = sizeof(buf);
+
+        PJ_TEST_SUCCESS(app_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, 0,
+                                   &sock),
+                        NULL, { rc = -662; goto on_return; });
+
+        /* The only key is waiting for PJ_IOQUEUE_KEY_FREE_DELAY, and some
+         * backends assert when there is no free key.
+         */
+        if (i) {
+            pj_get_timestamp(&start);
+            do {
+                pj_ioqueue_poll(ioqueue, &poll_delay);
+                pj_get_timestamp(&now);
+            } while (pj_elapsed_msec(&start, &now) <
+                     PJ_IOQUEUE_KEY_FREE_DELAY + 100);
+        }
+
+        /* The delay may start late, when a cancelled read is polled */
+        pj_get_timestamp(&start);
+        do {
+            status = pj_ioqueue_register_sock(pool, ioqueue, sock, NULL, &cb,
+                                              &key);
+            if (status != PJ_ETOOMANY)
+                break;
+            pj_ioqueue_poll(ioqueue, &poll_delay);
+            pj_get_timestamp(&now);
+        } while (pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+        if (status != PJ_SUCCESS)
+            pj_sock_close(sock);
+        PJ_TEST_SUCCESS(status, "key is not released",
+                        { rc = -663; goto on_return; });
+
+        /* The IOCP ioqueue does not take this from the configuration */
+        PJ_TEST_SUCCESS(pj_ioqueue_set_concurrency(key,
+                                                   cfg->default_concurrency),
+                        NULL, rc = -666);
+
+        pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key, buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, rc = -664);
+        if (rc == 0) {
+            PJ_TEST_SUCCESS(pj_ioqueue_post_completion(key, &op_key,
+                                                       -PJ_ECANCELLED),
+                            NULL, rc = -665);
+        }
+        pj_ioqueue_unregister(key);
+    }
+
+on_return:
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
+#if PJ_HAS_THREADS
+/*
+ * Posted completions with the IOCP ioqueue, where the system completes the
+ * operations, while packets arrive and other callbacks are running.
+ */
+enum { POST_RACE_PKT_SIZE = 60000 };
+
+typedef struct post_race_data
+{
+    pj_ioqueue_t        *ioqueue;
+    pj_ioqueue_key_t    *key;
+    pj_ioqueue_op_key_t  op_key[2];
+    pj_sockaddr_in       addr;
+    pj_sock_t            send_sock;
+    char                *send_buf;
+    volatile char       *recv_end;      /* Last byte of the read buffer */
+    volatile pj_bool_t   quit;
+    volatile unsigned    send_cnt, sent_cnt;
+
+    /* Set by the callback */
+    volatile unsigned    cnt;
+    volatile pj_bool_t   in_callback, overlapped;
+    volatile pj_ssize_t  last_status;
+    char                 end_byte;
+    pj_bool_t            do_sleep, do_post;
+    pj_status_t          post_status;
+    unsigned             post_cnt;
+} post_race_data;
+
+static void post_race_on_read(pj_ioqueue_key_t *key,
+                              pj_ioqueue_op_key_t *op_key,
+                              pj_ssize_t bytes_read)
+{
+    post_race_data *data = (post_race_data*)pj_ioqueue_get_user_data(key);
+
+    if (data->recv_end)
+        data->end_byte = *data->recv_end;
+    if (data->in_callback)
+        data->overlapped = PJ_TRUE;
+    data->last_status = bytes_read;
+    ++data->cnt;
+
+    if (bytes_read < 0)
+        return;
+
+    if (data->do_sleep) {
+        data->in_callback = PJ_TRUE;
+        pj_thread_sleep(200);
+        data->in_callback = PJ_FALSE;
+    }
+    if (data->do_post) {
+        pj_ioqueue_op_key_t *other = &data->op_key[op_key == data->op_key];
+
+        data->post_status = pj_ioqueue_post_completion(key, other,
+                                                       -PJ_ECANCELLED);
+        data->post_cnt = data->cnt;
+    }
+}
+
+static void post_race_spin(unsigned usec)
+{
+    pj_timestamp start, now;
+
+    pj_get_timestamp(&start);
+    do {
+        pj_get_timestamp(&now);
+    } while (pj_elapsed_usec(&start, &now) < usec);
+}
+
+static int post_race_send_thread(void *arg)
+{
+    post_race_data *data = (post_race_data*)arg;
+
+    while (!data->quit) {
+        pj_ssize_t len = POST_RACE_PKT_SIZE;
+
+        if (data->sent_cnt == data->send_cnt)
+            continue;
+
+        pj_sock_sendto(data->send_sock, data->send_buf, &len, 0, &data->addr,
+                       sizeof(data->addr));
+        ++data->sent_cnt;
+    }
+    return 0;
+}
+
+static int post_race_poll_thread(void *arg)
+{
+    post_race_data *data = (post_race_data*)arg;
+
+    while (!data->quit) {
+        const pj_time_val delay = { 0, 10 };
+        pj_ioqueue_poll(data->ioqueue, &delay);
+    }
+    return 0;
+}
+
+static pj_status_t post_race_create_key(pj_pool_t *pool, post_race_data *data)
+{
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_ioqueue_callback cb;
+    pj_sock_t sock;
+    int addr_len = sizeof(data->addr);
+    pj_status_t status;
+
+    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    pj_sockaddr_in_init(&data->addr, &loopback, 0);
+    status = pj_sock_bind(sock, &data->addr, sizeof(data->addr));
+    if (status == PJ_SUCCESS)
+        status = pj_sock_getsockname(sock, &data->addr, &addr_len);
+    if (status == PJ_SUCCESS) {
+        pj_bzero(&cb, sizeof(cb));
+        cb.on_read_complete = &post_race_on_read;
+        status = pj_ioqueue_register_sock(pool, data->ioqueue, sock, data,
+                                          &cb, &data->key);
+    }
+    if (status != PJ_SUCCESS)
+        pj_sock_close(sock);
+    return status;
+}
+
+static int post_completion_race_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { RACE_MSEC = 1000, WAIT_MSEC = 5000 };
+    pj_pool_t *pool;
+    post_race_data *data, *other;
+    pj_thread_t *thread = NULL;
+    pj_timestamp start, now;
+    pj_time_val zero = { 0, 0 };
+    char *buf, small_buf[2][16];
+    pj_ssize_t len;
+    unsigned i, late_cnt = 0;
+    int sndbuf = 1024 * 1024, rc = 0;
+
+    if (pj_ansi_strcmp(pj_ioqueue_name(), "iocp"))
+        return 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing posted completion races"));
+
+    pool = pj_pool_create(mem, "postrace", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -600);
+    data = PJ_POOL_ZALLOC_T(pool, post_race_data);
+    other = PJ_POOL_ZALLOC_T(pool, post_race_data);
+    data->send_sock = PJ_INVALID_SOCKET;
+    buf = (char*)pj_pool_zalloc(pool, POST_RACE_PKT_SIZE);
+    data->recv_end = &buf[POST_RACE_PKT_SIZE-1];
+    data->send_buf = (char*)pj_pool_alloc(pool, POST_RACE_PKT_SIZE);
+    pj_memset(data->send_buf, 'x', POST_RACE_PKT_SIZE);
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, 2, cfg, &data->ioqueue),
+                    NULL, { rc = -601; goto on_return; });
+    other->ioqueue = data->ioqueue;
+    PJ_TEST_SUCCESS(post_race_create_key(pool, data),
+                    NULL, { rc = -602; goto on_return; });
+    PJ_TEST_SUCCESS(post_race_create_key(pool, other),
+                    NULL, { rc = -603; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &data->send_sock),
+                    NULL, { rc = -604; goto on_return; });
+    pj_sock_setsockopt(data->send_sock, pj_SOL_SOCKET(), pj_SO_SNDBUF(),
+                       &sndbuf, sizeof(sndbuf));
+
+    /* A completed operation of another key that has not been polled yet must
+     * not get lost.
+     */
+    len = sizeof(small_buf[0]);
+    PJ_TEST_EQ(pj_ioqueue_recv(other->key, &other->op_key[0], small_buf[0],
+                               &len, PJ_IOQUEUE_ALWAYS_ASYNC),
+               PJ_EPENDING, NULL, { rc = -610; goto on_return; });
+    len = 5;
+    PJ_TEST_SUCCESS(pj_sock_sendto(data->send_sock, "hello", &len, 0,
+                                   &other->addr, sizeof(other->addr)),
+                    NULL, { rc = -611; goto on_return; });
+    pj_thread_sleep(50);
+
+    /* The buffer must not be written any more after the callback */
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "postrace", &post_race_send_thread,
+                                     data, 0, 0, &thread),
+                    NULL, { rc = -620; goto on_return; });
+    pj_get_timestamp(&start);
+    i = 0;
+    do {
+        pj_status_t status;
+
+        /* Read until nothing is left from the previous round */
+        while (data->sent_cnt != data->send_cnt)
+            ;
+        do {
+            len = POST_RACE_PKT_SIZE;
+            status = pj_ioqueue_recv(data->key, &data->op_key[0], buf, &len,
+                                     0);
+        } while (status == PJ_SUCCESS);
+        PJ_TEST_EQ(status, PJ_EPENDING, NULL, { rc = -621; goto on_return; });
+
+        /* Cancel the read while the system is copying the packet */
+        *data->recv_end = 0;
+        ++data->send_cnt;
+        post_race_spin(i % 60);
+        PJ_TEST_SUCCESS(pj_ioqueue_post_completion(data->key,
+                                                   &data->op_key[0],
+                                                   -PJ_ECANCELLED),
+                        NULL, { rc = -622; goto on_return; });
+        ++i;
+        PJ_TEST_EQ(data->cnt, i, NULL, { rc = -623; goto on_return; });
+        PJ_TEST_EQ(data->last_status, -PJ_ECANCELLED, NULL,
+                   { rc = -624; goto on_return; });
+
+        post_race_spin(50);
+        if (*data->recv_end != data->end_byte)
+            ++late_cnt;
+        pj_get_timestamp(&now);
+    } while (pj_elapsed_msec(&start, &now) < RACE_MSEC);
+    PJ_TEST_EQ(late_cnt, 0, "buffer written after the callback",
+               { rc = -625; goto on_return; });
+
+    data->quit = PJ_TRUE;
+    pj_thread_join(thread);
+    pj_thread_destroy(thread);
+    thread = NULL;
+    data->quit = PJ_FALSE;
+
+    for (i = 0; i < 100 && other->cnt == 0; ++i)
+        pj_ioqueue_poll(data->ioqueue, &zero);
+    PJ_TEST_EQ(other->cnt, 1, NULL, { rc = -630; goto on_return; });
+    PJ_TEST_EQ(other->last_status, 5, NULL, { rc = -631; goto on_return; });
+
+    /* With concurrency disabled, the callback must not be called while
+     * another thread is in a callback (first round), but it may be called
+     * from the callback (second round).
+     */
+    PJ_TEST_SUCCESS(pj_ioqueue_set_concurrency(other->key, PJ_FALSE),
+                    NULL, { rc = -640; goto on_return; });
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "postrace", &post_race_poll_thread,
+                                     data, 0, 0, &thread),
+                    NULL, { rc = -641; goto on_return; });
+    for (i = 0; i < 2; ++i) {
+        unsigned j;
+
+        other->cnt = 0;
+        other->do_sleep = (i == 0);
+        other->do_post = (i == 1);
+        for (j = 0; j < 2; ++j) {
+            len = sizeof(small_buf[j]);
+            PJ_TEST_EQ(pj_ioqueue_recv(other->key, &other->op_key[j],
+                                       small_buf[j], &len,
+                                       PJ_IOQUEUE_ALWAYS_ASYNC),
+                       PJ_EPENDING, NULL, { rc = -642; goto on_return; });
+        }
+        len = 5;
+        PJ_TEST_SUCCESS(pj_sock_sendto(data->send_sock, "hello", &len, 0,
+                                       &other->addr, sizeof(other->addr)),
+                        NULL, { rc = -643; goto on_return; });
+
+        if (i == 0) {
+            /* The system uses the first operation for the packet */
+            for (j = 0; j < WAIT_MSEC && !other->in_callback; ++j)
+                pj_thread_sleep(1);
+            PJ_TEST_SUCCESS(pj_ioqueue_post_completion(other->key,
+                                                       &other->op_key[1],
+                                                       -PJ_ECANCELLED),
+                            NULL, { rc = -644; goto on_return; });
+        }
+        for (j = 0; j < WAIT_MSEC && other->cnt < 2; ++j)
+            pj_thread_sleep(1);
+        pj_thread_sleep(20);
+
+        PJ_TEST_EQ(other->cnt, 2, NULL, { rc = -645; goto on_return; });
+        PJ_TEST_EQ(other->last_status, -PJ_ECANCELLED, NULL,
+                   { rc = -646; goto on_return; });
+        PJ_TEST_EQ(other->overlapped, PJ_FALSE, "callbacks overlapped",
+                   { rc = -647; goto on_return; });
+    }
+    PJ_TEST_SUCCESS(other->post_status, NULL, { rc = -650; goto on_return; });
+    PJ_TEST_EQ(other->post_cnt, 2, NULL, { rc = -651; goto on_return; });
+
+on_return:
+    if (thread) {
+        data->quit = PJ_TRUE;
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    if (data->key)
+        pj_ioqueue_unregister(data->key);
+    if (other->key)
+        pj_ioqueue_unregister(other->key);
+    if (data->send_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(data->send_sock);
+    if (data->ioqueue)
+        pj_ioqueue_destroy(data->ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif  /* PJ_HAS_THREADS */
+
 /* parallel_recv_test() needs a stream socket pair, so it is only
  * available when TCP is enabled.
  */
@@ -1457,6 +2163,24 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
     if ((status=many_handles_test(cfg)) != 0) {
         return status;
     }
+
+    if ((status=shared_grp_lock_test(cfg)) != 0) {
+        return status;
+    }
+
+    if ((status=post_completion_test(cfg)) != 0) {
+        return status;
+    }
+
+    if ((status=post_no_callback_test(cfg)) != 0) {
+        return status;
+    }
+
+#if PJ_HAS_THREADS
+    if ((status=post_completion_race_test(cfg)) != 0) {
+        return status;
+    }
+#endif
     
     //return 0;
 
