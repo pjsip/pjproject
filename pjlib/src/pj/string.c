@@ -236,23 +236,23 @@ PJ_DEF(pj_str_t*) pj_strrtrim( pj_str_t *str )
 
 PJ_DEF(char*) pj_create_random_string(char *str, pj_size_t len)
 {
-    unsigned i;
-    char *p = str;
+    /* An error can't be reported here, but the string is always filled */
+    pj_create_random_string2(str, len);
+    return str;
+}
+
+PJ_DEF(pj_status_t) pj_create_random_string2(char *str, pj_size_t len)
+{
+    pj_status_t status;
+    pj_size_t i;
 
     PJ_CHECK_STACK();
 
-    for (i=0; i<len/8; ++i) {
-        pj_uint32_t val = pj_rand();
-        pj_val_to_hex_digit( (val & 0xFF000000) >> 24, p+0 );
-        pj_val_to_hex_digit( (val & 0x00FF0000) >> 16, p+2 );
-        pj_val_to_hex_digit( (val & 0x0000FF00) >>  8, p+4 );
-        pj_val_to_hex_digit( (val & 0x000000FF) >>  0, p+6 );
-        p += 8;
-    }
-    for (i=i * 8; i<len; ++i) {
-        *p++ = pj_hex_digits[ pj_rand() & 0x0F ];
-    }
-    return str;
+    status = pj_rand_bytes(str, len);
+    for (i=0; i<len; ++i)
+        str[i] = pj_hex_digits[ str[i] & 0x0F ];
+
+    return status;
 }
 
 PJ_DEF(long) pj_strtol(const pj_str_t *str)

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -50,7 +50,7 @@ static void init_guid_chars(void)
 
 PJ_DEF(pj_str_t*) pj_generate_unique_string(pj_str_t *str)
 {
-    char *p, *end;
+    unsigned i;
 
     PJ_CHECK_STACK();
 
@@ -62,17 +62,10 @@ PJ_DEF(pj_str_t*) pj_generate_unique_string(pj_str_t *str)
         pj_leave_critical_section();
     }
 
-    /* This would only work if PJ_GUID_STRING_LENGTH is multiple of 2 bytes */
-    pj_assert(PJ_GUID_STRING_LENGTH % 2 == 0);
-
-    for (p=str->ptr, end=p+PJ_GUID_STRING_LENGTH; p<end; ) {
-        pj_uint32_t rand_val = pj_rand();
-        pj_uint32_t rand_idx = RAND_MAX;
-
-        for ( ; rand_idx>0 && p<end; rand_idx>>=8, rand_val>>=8, p++) {
-            *p = guid_chars[(rand_val & 0xFF) & 63];
-        }
-    }
+    /* An error can't be reported here, but the buffer is always filled */
+    pj_rand_bytes(str->ptr, PJ_GUID_STRING_LENGTH);
+    for (i=0; i<PJ_GUID_STRING_LENGTH; ++i)
+        str->ptr[i] = guid_chars[str->ptr[i] & 63];
 
     str->slen = PJ_GUID_STRING_LENGTH;
     return str;

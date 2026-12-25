@@ -91,6 +91,24 @@ PJ_DECL(int) pj_rand(void);
 PJ_DECL(pj_status_t) pj_csrand_bytes(void *buf, pj_size_t len);
 
 
+/**
+ * Fill a buffer with random bytes for values that should be unpredictable
+ * but are needed on every platform, such as transaction identifiers. The
+ * bytes come from pj_csrand_bytes(), or from pj_rand() when the platform
+ * has no secure generator.
+ *
+ * When there is a secure generator but it fails, the buffer is filled from
+ * pj_rand() too and the function returns the error, so that the caller can
+ * refuse to use the weaker bytes.
+ *
+ * @param buf       Buffer to fill. May be NULL when \a len is zero.
+ * @param len       Number of bytes to fill.
+ *
+ * @return          PJ_SUCCESS, or the secure generator's error.
+ */
+PJ_DECL(pj_status_t) pj_rand_bytes(void *buf, pj_size_t len);
+
+
 /** @} */
 
 

@@ -57,13 +57,13 @@ int rand_test(void)
 /*
  * csrand_test(): pj_csrand_bytes() either reports PJ_ENOTSUP or fills
  * exactly the requested bytes, every one of them, with output that looks
- * random. Never anything in between.
+ * random. Never anything in between. pj_rand_bytes() always fills them.
  */
 #define CSRAND_GUARD    0x5A
 #define CSRAND_FILL     0xA5
 #define CSRAND_MAX      8192
 
-int csrand_test(void)
+static int rand_func_test(pj_status_t (*rand_func)(void*, pj_size_t))
 {
     static const unsigned sizes[] = { 1, 3, 16, 255, 256, 257, 1027,
                                       CSRAND_MAX };
@@ -74,17 +74,17 @@ int csrand_test(void)
     unsigned i, j, k, ones;
     int rc = 0;
 
-    PJ_TEST_SUCCESS(pj_csrand_bytes(NULL, 0), "zero length", return -10);
+    PJ_TEST_SUCCESS(rand_func(NULL, 0), "zero length", return -10);
 
     pj_bzero(a, sizeof(a));
     pj_bzero(b, sizeof(b));
-    status = pj_csrand_bytes(a, sizeof(a));
-    if (status == PJ_ENOTSUP) {
+    status = rand_func(a, sizeof(a));
+    if (status == PJ_ENOTSUP && rand_func == &pj_csrand_bytes) {
         PJ_LOG(3,(THIS_FILE, "  pj_csrand_bytes() not supported here"));
         return 0;
     }
-    PJ_TEST_SUCCESS(status, "pj_csrand_bytes()", return -20);
-    PJ_TEST_SUCCESS(pj_csrand_bytes(b, sizeof(b)), NULL, return -21);
+    PJ_TEST_SUCCESS(status, "random bytes", return -20);
+    PJ_TEST_SUCCESS(rand_func(b, sizeof(b)), NULL, return -21);
     PJ_TEST_TRUE(pj_memcmp(a, b, sizeof(a)) != 0, "identical outputs",
                  return -22);
     for (i=0; i<sizeof(a) && a[i]==0; ++i)
@@ -111,7 +111,7 @@ int csrand_test(void)
             pj_memset(buf, CSRAND_FILL, n + 2);
             buf[0] = buf[n + 1] = CSRAND_GUARD;
 
-            PJ_TEST_SUCCESS(pj_csrand_bytes(buf + 1, n), NULL,
+            PJ_TEST_SUCCESS(rand_func(buf + 1, n), NULL,
                             {rc = -40; goto on_return;});
             PJ_TEST_TRUE(buf[0] == CSRAND_GUARD && buf[n+1] == CSRAND_GUARD,
                          "write outside the buffer",
@@ -149,6 +149,18 @@ int csrand_test(void)
 
 on_return:
     pj_pool_release(pool);
+    return rc;
+}
+
+int csrand_test(void)
+{
+    int rc = rand_func_test(&pj_csrand_bytes);
+
+    if (rc == 0) {
+        rc = rand_func_test(&pj_rand_bytes);
+        if (rc != 0)
+            rc -= 100;
+    }
     return rc;
 }
 

@@ -174,8 +174,8 @@ static pj_bool_t asock_on_data_sent(pj_activesock_t *asock,
  */
 
 /**
- * Encode a WebSocket frame into buf. Returns the total frame size.
- * Client frames are always masked.
+ * Encode a WebSocket frame into buf. Returns the total frame size, or 0 if
+ * the masking key can't be generated. Client frames are always masked.
  */
 static pj_size_t encode_frame(pj_uint8_t *buf, pj_websock_opcode opcode,
                               pj_bool_t fin, const void *payload,
@@ -208,10 +208,8 @@ static pj_size_t encode_frame(pj_uint8_t *buf, pj_websock_opcode opcode,
     }
 
     /* Masking key */
-    mask_key[0] = (pj_uint8_t)(pj_rand() & 0xFF);
-    mask_key[1] = (pj_uint8_t)(pj_rand() & 0xFF);
-    mask_key[2] = (pj_uint8_t)(pj_rand() & 0xFF);
-    mask_key[3] = (pj_uint8_t)(pj_rand() & 0xFF);
+    if (pj_rand_bytes(mask_key, sizeof(mask_key)) != PJ_SUCCESS)
+        return 0;
     pj_memcpy(&buf[pos], mask_key, 4);
     pos += 4;
 
@@ -340,11 +338,12 @@ static pj_status_t send_handshake(pj_websock *ws)
     pj_uint8_t raw_key[WS_KEY_RAW_LEN];
     int b64_len = sizeof(ws->ws_key_b64);
     unsigned i;
+    pj_status_t status;
 
     /* Generate random key */
-    for (i = 0; i < WS_KEY_RAW_LEN; ++i) {
-        raw_key[i] = (pj_uint8_t)(pj_rand() & 0xFF);
-    }
+    status = pj_rand_bytes(raw_key, sizeof(raw_key));
+    if (status != PJ_SUCCESS)
+        return status;
     pj_base64_encode(raw_key, WS_KEY_RAW_LEN, ws->ws_key_b64, &b64_len);
     ws->ws_key_b64[b64_len] = '\0';
 
@@ -559,6 +558,8 @@ static pj_status_t send_raw_ctl(pj_websock *ws, pj_websock_opcode opcode,
 
     len = (pj_ssize_t)encode_frame(ws->ctl_buf, opcode, PJ_TRUE,
                                    payload, payload_len);
+    if (len == 0)
+        return PJ_EUNKNOWN;
 
 #if PJ_HAS_SSL_SOCK
     if (ws->is_ssl && ws->ssl_sock) {
@@ -1526,6 +1527,10 @@ PJ_DEF(pj_status_t) pj_websock_send(pj_websock *ws,
     }
 
     frame_len = encode_frame(ws->tx_buf, opcode, PJ_TRUE, data, len);
+    if (frame_len == 0) {
+        pj_grp_lock_release(ws->grp_lock);
+        return PJ_EUNKNOWN;
+    }
 
     {
         pj_status_t status;
