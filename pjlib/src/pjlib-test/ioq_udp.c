@@ -1006,6 +1006,7 @@ on_return:
 static int post_no_callback_test(const pj_ioqueue_cfg *cfg)
 {
     enum { LOOP_CNT = 2, TIMEOUT_MSEC = PJ_IOQUEUE_KEY_FREE_DELAY + 5000 };
+    const pj_time_val poll_delay = { 0, 10 };
     pj_pool_t *pool;
     pj_ioqueue_t *ioqueue = NULL;
     pj_ioqueue_callback cb;
@@ -1032,14 +1033,26 @@ static int post_no_callback_test(const pj_ioqueue_cfg *cfg)
                                    &sock),
                         NULL, { rc = -662; goto on_return; });
 
-        /* Wait until the only key is free again */
+        /* The only key is waiting for PJ_IOQUEUE_KEY_FREE_DELAY, and some
+         * backends assert when there is no free key.
+         */
+        if (i) {
+            pj_get_timestamp(&start);
+            do {
+                pj_ioqueue_poll(ioqueue, &poll_delay);
+                pj_get_timestamp(&now);
+            } while (pj_elapsed_msec(&start, &now) <
+                     PJ_IOQUEUE_KEY_FREE_DELAY + 100);
+        }
+
+        /* The delay may start late, when a cancelled read is polled */
         pj_get_timestamp(&start);
         do {
             status = pj_ioqueue_register_sock(pool, ioqueue, sock, NULL, &cb,
                                               &key);
             if (status != PJ_ETOOMANY)
                 break;
-            pj_thread_sleep(10);
+            pj_ioqueue_poll(ioqueue, &poll_delay);
             pj_get_timestamp(&now);
         } while (pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
         if (status != PJ_SUCCESS)
