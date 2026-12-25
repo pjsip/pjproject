@@ -21,6 +21,7 @@
 #include <pjsip.h>
 #include <pjlib.h>
 #include <pj/compat/socket.h>
+#include <stdlib.h>
 
 #define THIS_FILE   "transport_udp_test.c"
 
@@ -721,7 +722,7 @@ static int restart_early_packet_test(void)
  */
 enum {
     BUSY_THREADS = 4, BUSY_READS = 8, BUSY_LOOP = 8, BUSY_PACKETS = 20000,
-    BUSY_TIMEOUT_MSEC = 10000
+    BUSY_TIMEOUT_MSEC = 60000
 };
 
 static struct busy_test
@@ -729,47 +730,39 @@ static struct busy_test
     pjsip_transport *tp;
     pj_sockaddr      bind_addr;
     pj_atomic_t     *quit;
-    pj_atomic_t     *done_cnt;
-    pj_status_t      status;
 } br;
 
-static int busy_restart_thread(void *arg)
+/* A restart that never returns still uses the transport, so the test suite
+ * can not go on: report it and abort instead.
+ */
+static int busy_watchdog_thread(void *arg)
 {
-    PJ_UNUSED_ARG(arg);
-    br.status = pjsip_udp_transport_restart2(br.tp,
-                                        PJSIP_UDP_TRANSPORT_DESTROY_SOCKET,
-                                        PJ_INVALID_SOCKET, &br.bind_addr,
-                                        NULL);
-    pj_atomic_inc(br.done_cnt);
-    return 0;
-}
-
-/* Restart in a thread of its own, to detect one that never returns */
-static int busy_restart(pj_pool_t *pool, int loop, pj_bool_t *stuck)
-{
-    pj_thread_t *th;
     pj_time_val now, deadline;
 
-    PJ_TEST_SUCCESS(pj_thread_create(pool, "udprbusy", &busy_restart_thread,
-                                     NULL, 0, 0, &th),
-                    NULL, return -94);
+    PJ_UNUSED_ARG(arg);
 
     pj_gettickcount(&deadline);
     deadline.msec += BUSY_TIMEOUT_MSEC;
     pj_time_val_normalize(&deadline);
-    while (pj_atomic_get(br.done_cnt) != loop + 1) {
-        pj_thread_sleep(1);
+    while (!pj_atomic_get(br.quit)) {
+        pj_thread_sleep(10);
         pj_gettickcount(&now);
         if (PJ_TIME_VAL_GTE(now, deadline)) {
-            PJ_LOG(3,(THIS_FILE, "   error: restart %d does not return",
-                      loop));
-            *stuck = PJ_TRUE;
-            return -95;
+            PJ_LOG(1,(THIS_FILE, "   error: UDP transport restart does not "
+                                 "return, aborting"));
+            abort();
         }
     }
-    pj_thread_join(th);
-    pj_thread_destroy(th);
-    PJ_TEST_SUCCESS(br.status, NULL, return -96);
+    return 0;
+}
+
+static int busy_restart(void)
+{
+    PJ_TEST_SUCCESS(pjsip_udp_transport_restart2(br.tp,
+                                        PJSIP_UDP_TRANSPORT_DESTROY_SOCKET,
+                                        PJ_INVALID_SOCKET, &br.bind_addr,
+                                        NULL),
+                    NULL, return -96);
 
     /* The new reads must work */
     PJ_TEST_SUCCESS(early_send(&br.tp->local_addr, br.tp->addr_len), NULL,
@@ -781,18 +774,15 @@ static int restart_busy_test(void)
 {
     pjsip_tpmgr *tpmgr = pjsip_endpt_get_tpmgr(endpt);
     pj_pool_t *pool;
-    pj_thread_t *poll_th[BUSY_THREADS];
+    pj_thread_t *poll_th[BUSY_THREADS], *watchdog_th = NULL;
     pj_str_t s;
     unsigned i, th_cnt = 0;
     int loop, rc = 0;
-    pj_bool_t stuck = PJ_FALSE;
 
     pj_bzero(&br, sizeof(br));
     pool = pjsip_endpt_create_pool(endpt, "udprbusy", 512, 512);
     PJ_TEST_NOT_NULL(pool, NULL, return -90);
     PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &br.quit), NULL,
-                    {rc = -91; goto on_return;});
-    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &br.done_cnt), NULL,
                     {rc = -91; goto on_return;});
     (void)pj_sockaddr_init(pj_AF_INET(), &br.bind_addr,
                            pj_cstr(&s, "127.0.0.1"), 0);
@@ -808,6 +798,11 @@ static int restart_busy_test(void)
         ++th_cnt;
     }
 
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "udprwatch",
+                                     &busy_watchdog_thread, NULL, 0, 0,
+                                     &watchdog_th),
+                    NULL, {rc = -94; goto on_return;});
+
     pjsip_tpmgr_set_drop_data_cb(tpmgr, &early_on_rx_newlines);
     for (loop = 0; loop < BUSY_LOOP && rc == 0; ++loop) {
         for (i = 0; i < BUSY_PACKETS; ++i) {
@@ -815,7 +810,7 @@ static int restart_busy_test(void)
             (void)pj_sock_sendto(rt.flood_sock, "\r\n\r\n", &len, 0,
                                  &br.tp->local_addr, br.tp->addr_len);
         }
-        rc = busy_restart(pool, loop, &stuck);
+        rc = busy_restart();
     }
 
 on_return:
@@ -825,20 +820,17 @@ on_return:
         pj_thread_join(poll_th[i]);
         pj_thread_destroy(poll_th[i]);
     }
-    pjsip_tpmgr_set_drop_data_cb(tpmgr, NULL);
-    if (stuck) {
-        /* The thread still uses the transport and the pool: leak them */
-        pj_grp_lock_add_ref(br.tp->grp_lock);
-        return rc;
+    if (watchdog_th) {
+        pj_thread_join(watchdog_th);
+        pj_thread_destroy(watchdog_th);
     }
+    pjsip_tpmgr_set_drop_data_cb(tpmgr, NULL);
     if (br.tp) {
         pjsip_transport_dec_ref(br.tp);
         pjsip_transport_destroy(br.tp);
     }
     if (br.quit)
         pj_atomic_destroy(br.quit);
-    if (br.done_cnt)
-        pj_atomic_destroy(br.done_cnt);
     pj_pool_release(pool);
     return rc;
 }
