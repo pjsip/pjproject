@@ -1150,16 +1150,16 @@ static unsigned ioqueue_dispatch_read_event_no_lock(pj_ioqueue_key_t* h,
         pj_ioqueue_unlock_key(h);
         PJ_RACE_ME(5);
 
-        /* Invoke the callback or return */
+        if (!read_op)
+            break;
+
+        /* The operation must be released even without a callback */
         if (on_read_complete) {
             (*on_read_complete)(h, read_op->app_op_key,
                                 read_op->pending_key.overlapped.bytes_read);
-
-            release_pending_op(h, read_op);
-            ++event_cnt;
-        } else {
-            break;
         }
+        release_pending_op(h, read_op);
+        ++event_cnt;
     }
 
     return event_cnt;
@@ -1198,16 +1198,16 @@ static unsigned ioqueue_dispatch_write_event_no_lock(pj_ioqueue_key_t* h,
         pj_ioqueue_unlock_key(h);
         PJ_RACE_ME(5);
 
-        /* Invoke the callback or return */
+        if (!write_op)
+            break;
+
+        /* The operation must be released even without a callback */
         if (on_write_complete) {
             (*on_write_complete)(h, write_op->app_op_key,
                                  write_op->pending_key.overlapped.bytes_read);
-
-            release_pending_op(h, write_op);
-            ++event_cnt;
-        } else {
-            break;
         }
+        release_pending_op(h, write_op);
+        ++event_cnt;
     }
 
     return event_cnt;

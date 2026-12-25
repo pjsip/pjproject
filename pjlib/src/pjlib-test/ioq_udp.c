@@ -999,6 +999,78 @@ on_return:
     return rc;
 }
 
+/*
+ * A posted completion must release the operation when the key has no callback
+ * for it. Otherwise the key can not be used again after unregistering it.
+ */
+static int post_no_callback_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { LOOP_CNT = 2, TIMEOUT_MSEC = PJ_IOQUEUE_KEY_FREE_DELAY + 5000 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ioqueue_callback cb;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing posted completion without callback"));
+
+    pool = pj_pool_create(mem, "postnocb", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -660);
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, 1, cfg, &ioqueue),
+                    NULL, { rc = -661; goto on_return; });
+    pj_bzero(&cb, sizeof(cb));
+
+    for (i = 0; i < LOOP_CNT && rc == 0; ++i) {
+        pj_sock_t sock;
+        pj_ioqueue_key_t *key;
+        pj_ioqueue_op_key_t op_key;
+        pj_timestamp start, now;
+        pj_status_t status;
+        char buf[16];
+        pj_ssize_t len = sizeof(buf);
+
+        PJ_TEST_SUCCESS(app_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, 0,
+                                   &sock),
+                        NULL, { rc = -662; goto on_return; });
+
+        /* Wait until the only key is free again */
+        pj_get_timestamp(&start);
+        do {
+            status = pj_ioqueue_register_sock(pool, ioqueue, sock, NULL, &cb,
+                                              &key);
+            if (status != PJ_ETOOMANY)
+                break;
+            pj_thread_sleep(10);
+            pj_get_timestamp(&now);
+        } while (pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+        if (status != PJ_SUCCESS)
+            pj_sock_close(sock);
+        PJ_TEST_SUCCESS(status, "key is not released",
+                        { rc = -663; goto on_return; });
+
+        /* The IOCP ioqueue does not take this from the configuration */
+        PJ_TEST_SUCCESS(pj_ioqueue_set_concurrency(key,
+                                                   cfg->default_concurrency),
+                        NULL, rc = -666);
+
+        pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key, buf, &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, rc = -664);
+        if (rc == 0) {
+            PJ_TEST_SUCCESS(pj_ioqueue_post_completion(key, &op_key,
+                                                       -PJ_ECANCELLED),
+                            NULL, rc = -665);
+        }
+        pj_ioqueue_unregister(key);
+    }
+
+on_return:
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 #if PJ_HAS_THREADS
 /*
  * Posted completions with the IOCP ioqueue, where the system completes the
@@ -2084,6 +2156,10 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
     }
 
     if ((status=post_completion_test(cfg)) != 0) {
+        return status;
+    }
+
+    if ((status=post_no_callback_test(cfg)) != 0) {
         return status;
     }
 
