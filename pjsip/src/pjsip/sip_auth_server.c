@@ -22,9 +22,7 @@
 #include <pjsip/sip_auth_msg.h>
 #include <pjsip/sip_errno.h>
 #include <pjsip/sip_transport.h>
-#include <pj/ctype.h>
 #include <pj/log.h>
-#include <pj/rand.h>
 #include <pj/string.h>
 #include <pj/assert.h>
 
@@ -286,38 +284,6 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
 }
 
 
-/* Write CHALLENGE_RAND_LEN hexadecimal characters to buf, from the OS
- * secure random generator. The nonce is what stops a captured digest
- * response from being replayed or precomputed, so pj_rand(), which an
- * application seeds from the clock at best and not at all at worst, is
- * not strong enough to generate it. Platforms with no OS generator fall
- * back to pj_rand(); a generator that exists but fails is an error.
- */
-static pj_status_t create_challenge_random(char *buf)
-{
-    pj_uint8_t bytes[CHALLENGE_RAND_LEN / 2];
-    pj_status_t status;
-    unsigned i;
-
-    status = pj_csrand_bytes(bytes, sizeof(bytes));
-    if (status == PJ_ENOTSUP) {
-        PJ_LOG(3,(THIS_FILE, "Warning: simple random generator is used for "
-                             "generating the digest challenge"));
-        pj_create_random_string(buf, CHALLENGE_RAND_LEN);
-        return PJ_SUCCESS;
-    } else if (status != PJ_SUCCESS) {
-        PJ_PERROR(3,(THIS_FILE, status,
-                     "Failed generating the digest challenge"));
-        return status;
-    }
-
-    for (i=0; i<PJ_ARRAY_SIZE(bytes); ++i)
-        pj_val_to_hex_digit(bytes[i], buf + i*2);
-
-    return PJ_SUCCESS;
-}
-
-
 /*
  * Add authentication challenge headers to the outgoing response in tdata. 
  * Application may specify its customized nonce and opaque for the challenge, 
@@ -363,7 +329,7 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
     if (nonce) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.nonce, nonce);
     } else {
-        status = create_challenge_random(nonce_buf);
+        status = pj_create_random_string2(nonce_buf, sizeof(nonce_buf));
         if (status != PJ_SUCCESS)
             return status;
         pj_strdup(tdata->pool, &hdr->challenge.digest.nonce, &random);
@@ -371,7 +337,7 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_challenge2(  pjsip_auth_srv *auth_srv,
     if (opaque) {
         pj_strdup(tdata->pool, &hdr->challenge.digest.opaque, opaque);
     } else {
-        status = create_challenge_random(nonce_buf);
+        status = pj_create_random_string2(nonce_buf, sizeof(nonce_buf));
         if (status != PJ_SUCCESS)
             return status;
         pj_strdup(tdata->pool, &hdr->challenge.digest.opaque, &random);

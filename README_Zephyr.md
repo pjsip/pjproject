@@ -776,7 +776,7 @@ The steps below are for the NUCLEO-H563ZI, the board the port was developed on; 
 The sample is written for real hardware and the emulated boards are the exception:
 
 - `prj.conf` asks for an address from DHCP and waits for the lease; the emulated boards' static TAP address is in the sample's `boards/` files, which Zephyr merges after `prj.conf`.
-- Random numbers come from the board's hardware generator through `CONFIG_ENTROPY_GENERATOR`: `pj_rand()`, which SIP Call-IDs and tags come from, and `pj_csrand_bytes()`, which SRTP keys come from, both draw from it. The emulated boards get a software one from the `pjproject-target` snippet (section 9).
+- Random numbers come from the board's hardware generator through `CONFIG_ENTROPY_GENERATOR`: `pj_csrand_bytes()`, which SIP Call-IDs, tags and SRTP keys come from, and `pj_rand()` both draw from it. The emulated boards get a software one from the `pjproject-target` snippet (section 9).
 - Zephyr's board files give the NUCLEO-H563ZI only 256 KB of its 640 KB; the snippet carries the devicetree overlay that gives it the rest, so nothing has to be added for it.
 
 Things to adjust for another board, in a `boards/<your board>.conf` file in the sample directory or in your own copy of `prj.conf`:

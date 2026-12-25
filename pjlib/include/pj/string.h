@@ -635,6 +635,20 @@ PJ_IDECL(pj_str_t*) pj_strtrim( pj_str_t *str );
 PJ_DECL(char*) pj_create_random_string(char *str, pj_size_t length);
 
 /**
+ * Variant of #pj_create_random_string() for a string that must not be
+ * guessed, such as a password: it reports when the platform's secure random
+ * generator fails. The string should not be used then. On a platform that
+ * has no secure generator the string comes from pj_rand() and PJ_SUCCESS is
+ * returned. See also #pj_rand_bytes().
+ *
+ * @param str       the string to store the result.
+ * @param length    the length of the random string to generate.
+ *
+ * @return PJ_SUCCESS, or the secure generator's error.
+ */
+PJ_DECL(pj_status_t) pj_create_random_string2(char *str, pj_size_t length);
+
+/**
  * Convert string to signed integer. The conversion will stop as
  * soon as non-digit character is found or all the characters have
  * been processed.

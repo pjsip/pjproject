@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -161,12 +161,12 @@ void pj_hash_init_key(void)
         return;
 
     /* Combine whatever entropy is portably available without an OS CSPRNG:
-     * fresh GUID(s) (real OS entropy on proper UUID backends), a high-
+     * fresh GUID(s) (real OS entropy on most platforms), a high-
      * resolution timestamp, the process id, address-space layout (ASLR)
      * via a couple of pointer values, and pj_rand(). No single source is
      * strong on its own, but together they make the per-process key hard
-     * to predict remotely even on the weak guid_simple GUID backend; the
-     * strongest entropy still comes from an OS UUID backend.
+     * to predict remotely even on a platform without a secure generator,
+     * where the guid_simple GUID backend is weak.
      */
     pj_bzero(k, sizeof(k));
 

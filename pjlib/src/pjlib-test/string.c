@@ -19,6 +19,7 @@
 #include <pj/string.h>
 #include <pj/assert.h>
 #include <pj/errno.h>
+#include <pj/guid.h>
 #include <pj/pool.h>
 #include <pj/log.h>
 #include <pj/os.h>
@@ -922,6 +923,39 @@ static int ct_compare_test(void)
 }
 
 
+/* Random strings: exactly the requested length, and only the characters that
+ * the generator is meant to use.
+ */
+static int random_string_test(void)
+{
+    char buf[PJ_GUID_MAX_LENGTH + 2];
+    pj_str_t guid;
+    unsigned len, i;
+
+    for (len=0; len<=PJ_GUID_MAX_LENGTH; ++len) {
+        pj_memset(buf, '#', sizeof(buf));
+        PJ_TEST_TRUE(pj_create_random_string(buf+1, len)==buf+1, NULL,
+                     return -900);
+        PJ_TEST_TRUE(buf[0]=='#' && buf[len+1]=='#',
+                     "write outside the string", return -901);
+        for (i=1; i<=len; ++i)
+            PJ_TEST_TRUE(pj_isxdigit(buf[i]), "not a hex digit", return -902);
+    }
+
+    pj_memset(buf, '#', sizeof(buf));
+    guid.ptr = buf+1;
+    PJ_TEST_TRUE(pj_generate_unique_string(&guid)==&guid, NULL, return -910);
+    PJ_TEST_TRUE(guid.slen==(pj_ssize_t)PJ_GUID_STRING_LENGTH, NULL,
+                 return -911);
+    PJ_TEST_TRUE(buf[0]=='#' && buf[guid.slen+1]=='#',
+                 "write outside the GUID", return -912);
+    for (i=1; i<=(unsigned)guid.slen; ++i)
+        PJ_TEST_TRUE(pj_isalnum(buf[i]) || buf[i]=='-' || buf[i]=='.',
+                     "not a GUID character", return -913);
+
+    return 0;
+}
+
 int string_test(void)
 {
     const pj_str_t hello_world = { HELLO_WORLD, HELLO_WORLD_LEN };
@@ -1047,6 +1081,11 @@ int string_test(void)
 
     /* Done. */
     pj_pool_release(pool);
+
+    /* Random string test. */
+    i = random_string_test();
+    if (i != 0)
+        return i;
 
     /* Case sensitive comparison test. */
     i = strcmp_test();
