@@ -1178,6 +1178,31 @@ on_return:
 }
 
 
+/* All 96 bits of a generated transaction ID must be random (RFC 8489
+ * section 5), so no part of it may repeat from one message to the next.
+ */
+static int random_tsx_id_test(void)
+{
+    pj_stun_msg msg1, msg2;
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, "  random transaction ID"));
+
+    PJ_TEST_SUCCESS(pj_stun_msg_init(&msg1, PJ_STUN_BINDING_REQUEST,
+                                     PJ_STUN_MAGIC, NULL),
+                    NULL, return -4600);
+    PJ_TEST_SUCCESS(pj_stun_msg_init(&msg2, PJ_STUN_BINDING_REQUEST,
+                                     PJ_STUN_MAGIC, NULL),
+                    NULL, return -4601);
+    for (i=0; i<sizeof(msg1.hdr.tsx_id); i+=4) {
+        PJ_TEST_TRUE(pj_memcmp(msg1.hdr.tsx_id+i, msg2.hdr.tsx_id+i, 4) != 0,
+                     "constant part in the transaction ID", return -4610);
+    }
+
+    return 0;
+}
+
+
 int stun_test(void)
 {
     int pad, rc;
@@ -1205,6 +1230,10 @@ int stun_test(void)
         goto on_return;
 
     rc = attr_after_msgint();
+    if (rc != 0)
+        goto on_return;
+
+    rc = random_tsx_id_test();
     if (rc != 0)
         goto on_return;
 

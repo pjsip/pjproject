@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -146,11 +146,12 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
     for (i=0; i<sock_cnt; ++i) {
         unsigned j;
         for (j=0; j<PJ_ARRAY_SIZE(rec[i].srv); ++j) {
-            rec[i].srv[j].tsx_id[0] = pj_htonl(opt->use_stun2 ? STUN_MAGIC :
-                                                pj_rand());
-            rec[i].srv[j].tsx_id[1] = pj_htonl(pj_rand());
-            rec[i].srv[j].tsx_id[2] = pj_htonl(pj_rand());
-            rec[i].srv[j].tsx_id[3] = pj_htonl(pj_rand());
+            status = pj_rand_bytes(rec[i].srv[j].tsx_id,
+                                   sizeof(rec[i].srv[j].tsx_id));
+            if (status != PJ_SUCCESS)
+                goto on_error;
+            if (opt->use_stun2)
+                rec[i].srv[j].tsx_id[0] = pj_htonl(STUN_MAGIC);
         }
     }
 
