@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -184,7 +184,6 @@ struct pj_ioqueue_t
     HANDLE            iocp;
     pj_lock_t        *lock;
     pj_bool_t         auto_delete_lock;
-    pj_bool_t         default_concurrency;
     pj_size_t         max_fd;
 
     pj_ioqueue_key_t  active_list;
@@ -468,7 +467,6 @@ PJ_DEF(pj_status_t) pj_ioqueue_create2(pj_pool_t *pool,
     }
 
     ioqueue->auto_delete_lock = PJ_TRUE;
-    ioqueue->default_concurrency = PJ_IOQUEUE_DEFAULT_ALLOW_CONCURRENCY;
 
     /*
      * Create and initialize key pools.
@@ -519,14 +517,6 @@ PJ_DEF(pj_status_t) pj_ioqueue_destroy( pj_ioqueue_t *ioqueue )
 
     pj_lock_acquire(ioqueue->lock);
 
-#if PJ_HAS_TCP
-    /* Destroy events in the pool */
-    for (i=0; i<ioqueue->event_count; ++i) {
-        CloseHandle(ioqueue->event_pool[i]);
-    }
-    ioqueue->event_count = 0;
-#endif
-
     /* Destroy active keys */
     key = ioqueue->active_list.next;
     while (key != &ioqueue->active_list) {
@@ -561,6 +551,16 @@ PJ_DEF(pj_status_t) pj_ioqueue_destroy( pj_ioqueue_t *ioqueue )
         }
     }
 
+#if PJ_HAS_TCP
+    /* Destroy events in the pool, unregistering a connecting key above has
+     * put its event there.
+     */
+    for (i=0; i<ioqueue->event_count; ++i) {
+        CloseHandle(ioqueue->event_pool[i]);
+    }
+    ioqueue->event_count = 0;
+#endif
+
     if (CloseHandle(ioqueue->iocp) != TRUE)
         return PJ_RETURN_OS_ERROR(GetLastError());
 
@@ -575,7 +575,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_set_default_concurrency(pj_ioqueue_t *ioqueue,
                                                        pj_bool_t allow)
 {
     PJ_ASSERT_RETURN(ioqueue != NULL, PJ_EINVAL);
-    ioqueue->default_concurrency = allow;
+    ioqueue->cfg.default_concurrency = allow;
     return PJ_SUCCESS;
 }
 
@@ -654,7 +654,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_register_sock2(pj_pool_t *pool,
     pj_memcpy(&rec->cb, cb, sizeof(pj_ioqueue_callback));
 
     /* Set concurrency for this handle */
-    status = pj_ioqueue_set_concurrency(rec, ioqueue->default_concurrency);
+    status = pj_ioqueue_set_concurrency(rec, ioqueue->cfg.default_concurrency);
     if (status != PJ_SUCCESS)
         return status;
 
