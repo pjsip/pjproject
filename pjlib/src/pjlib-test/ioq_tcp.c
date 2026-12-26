@@ -1266,6 +1266,90 @@ cleanup:
 #endif
 
 
+#if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP
+/*
+ * Destroy an ioqueue while keys are still connecting. The event objects of
+ * these connects must be closed as well.
+ */
+static int connect_destroy_round(const pj_sockaddr_in *addr, unsigned count)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ioqueue_callback cb;
+    unsigned i;
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "conndestroy", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -690);
+    pj_bzero(&cb, sizeof(cb));
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, count, &ioqueue), NULL,
+                    { rc = -691; goto on_return; });
+
+    for (i = 0; i < count; ++i) {
+        pj_ioqueue_key_t *key;
+        pj_sock_t sock;
+        pj_status_t status;
+
+        PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                       &sock),
+                        NULL, { rc = -692; goto on_return; });
+        status = pj_ioqueue_register_sock(pool, ioqueue, sock, NULL, &cb,
+                                          &key);
+        if (status != PJ_SUCCESS)
+            pj_sock_close(sock);
+        PJ_TEST_SUCCESS(status, NULL, { rc = -693; goto on_return; });
+        PJ_TEST_EQ(pj_ioqueue_connect(key, addr, sizeof(*addr)), PJ_EPENDING,
+                   NULL, { rc = -694; goto on_return; });
+    }
+
+on_return:
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
+/* Counts the handles of the process, so no other test may run meanwhile */
+int tcp_ioqueue_destroy_test(void)
+{
+    enum { CONNECT_CNT = 50 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_sock_t server = PJ_INVALID_SOCKET;
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    DWORD before, after;
+    int i, rc = 0;
+
+    /* This port is bound only, so it refuses the connects */
+    pj_sockaddr_in_init(&addr, &loopback, 0);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                   &server),
+                    NULL, return -695);
+    PJ_TEST_SUCCESS(pj_sock_bind(server, &addr, sizeof(addr)), NULL,
+                    { rc = -696; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(server, &addr, &addr_len), NULL,
+                    { rc = -697; goto on_return; });
+
+    /* The first round may open handles that the system keeps */
+    for (i = 0; i < 2; ++i) {
+        PJ_TEST_TRUE(GetProcessHandleCount(GetCurrentProcess(), &before),
+                     NULL, { rc = -698; goto on_return; });
+        rc = connect_destroy_round(&addr, CONNECT_CNT);
+        if (rc != 0)
+            goto on_return;
+    }
+    PJ_TEST_TRUE(GetProcessHandleCount(GetCurrentProcess(), &after), NULL,
+                 { rc = -699; goto on_return; });
+    PJ_TEST_LT(after, before + CONNECT_CNT/2, "event handles are leaked",
+               rc = -700);
+
+on_return:
+    pj_sock_close(server);
+    return rc;
+}
+#endif
+
+
 static int tcp_ioqueue_test_impl(const pj_ioqueue_cfg *cfg)
 {
     int status;

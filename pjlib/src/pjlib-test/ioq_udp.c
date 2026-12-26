@@ -1419,6 +1419,170 @@ cleanup:
 
 #endif
 
+#if PJ_HAS_THREADS
+/*
+ * The concurrency in the configuration must apply to a new key. Two threads
+ * poll two completed reads, and the first callback waits for the second one.
+ */
+typedef struct cfg_concurrency_data
+{
+    pj_ioqueue_t        *ioqueue;
+    pj_atomic_t         *cb_cnt;
+    unsigned             wait_msec;
+    pj_bool_t            overlapped;
+    volatile pj_bool_t   quit;
+} cfg_concurrency_data;
+
+static void cfg_concurrency_on_read(pj_ioqueue_key_t *key,
+                                    pj_ioqueue_op_key_t *op_key,
+                                    pj_ssize_t bytes_read)
+{
+    cfg_concurrency_data *data;
+    pj_timestamp start, now;
+
+    PJ_UNUSED_ARG(op_key);
+    PJ_UNUSED_ARG(bytes_read);
+
+    data = (cfg_concurrency_data*)pj_ioqueue_get_user_data(key);
+    if (pj_atomic_inc_and_get(data->cb_cnt) != 1)
+        return;
+
+    pj_get_timestamp(&start);
+    do {
+        pj_thread_sleep(1);
+        data->overlapped = (pj_atomic_get(data->cb_cnt) > 1);
+        pj_get_timestamp(&now);
+    } while (!data->overlapped &&
+             pj_elapsed_msec(&start, &now) < data->wait_msec);
+}
+
+static int cfg_concurrency_thread(void *arg)
+{
+    cfg_concurrency_data *data = (cfg_concurrency_data*)arg;
+
+    while (!data->quit) {
+        const pj_time_val delay = { 0, 10 };
+        pj_ioqueue_poll(data->ioqueue, &delay);
+    }
+    return 0;
+}
+
+static int cfg_concurrency_test(const pj_ioqueue_cfg *cfg)
+{
+    enum { READ_CNT = 2, TIMEOUT_MSEC = 10000, NO_OVERLAP_MSEC = 300 };
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_pool_t *pool;
+    pj_ioqueue_key_t *key = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET, send_sock = PJ_INVALID_SOCKET;
+    pj_ioqueue_callback cb;
+    pj_ioqueue_op_key_t op_key[READ_CNT];
+    cfg_concurrency_data data;
+    pj_thread_t *thread[2] = { NULL, NULL };
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    char buf[READ_CNT][16];
+    pj_timestamp start, now;
+    int i, rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "...testing concurrency from the configuration"));
+
+    pj_bzero(&data, sizeof(data));
+    data.wait_msec = NO_OVERLAP_MSEC;
+#if PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_IOCP
+    if (cfg->default_concurrency)
+        data.wait_msec = TIMEOUT_MSEC / 2;
+#endif
+
+    pool = pj_pool_create(mem, "cfgconcur", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -670);
+    PJ_TEST_SUCCESS(pj_atomic_create(pool, 0, &data.cb_cnt), NULL,
+                    { rc = -671; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ioqueue_create2(pool, 1, cfg, &data.ioqueue), NULL,
+                    { rc = -672; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
+                    NULL, { rc = -673; goto on_return; });
+    pj_sockaddr_in_init(&addr, &loopback, 0);
+    PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)), NULL,
+                    { rc = -674; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &addr_len), NULL,
+                    { rc = -675; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &send_sock),
+                    NULL, { rc = -676; goto on_return; });
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_read_complete = &cfg_concurrency_on_read;
+    PJ_TEST_SUCCESS(pj_ioqueue_register_sock(pool, data.ioqueue, sock, &data,
+                                             &cb, &key),
+                    NULL, { rc = -677; goto on_return; });
+
+    for (i = 0; i < READ_CNT; ++i) {
+        pj_ssize_t len = sizeof(buf[i]);
+
+        pj_ioqueue_op_key_init(&op_key[i], sizeof(op_key[i]));
+        PJ_TEST_EQ(pj_ioqueue_recv(key, &op_key[i], buf[i], &len,
+                                   PJ_IOQUEUE_ALWAYS_ASYNC),
+                   PJ_EPENDING, NULL, { rc = -678; goto on_return; });
+    }
+    for (i = 0; i < READ_CNT; ++i) {
+        pj_ssize_t len = 4;
+
+        PJ_TEST_SUCCESS(pj_sock_sendto(send_sock, "data", &len, 0, &addr,
+                                       sizeof(addr)),
+                        NULL, { rc = -679; goto on_return; });
+    }
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(thread); ++i) {
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "cfgconcur",
+                                         &cfg_concurrency_thread, &data, 0, 0,
+                                         &thread[i]),
+                        NULL, { rc = -680; goto on_return; });
+    }
+
+    pj_get_timestamp(&start);
+    do {
+        pj_thread_sleep(10);
+        pj_get_timestamp(&now);
+    } while (pj_atomic_get(data.cb_cnt) < READ_CNT &&
+             pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+
+on_return:
+    data.quit = PJ_TRUE;
+    for (i = 0; i < (int)PJ_ARRAY_SIZE(thread); ++i) {
+        if (thread[i]) {
+            pj_thread_join(thread[i]);
+            pj_thread_destroy(thread[i]);
+        }
+    }
+    if (rc == 0) {
+        PJ_TEST_EQ(pj_atomic_get(data.cb_cnt), READ_CNT, NULL, rc = -681);
+    }
+    if (rc == 0 && !cfg->default_concurrency) {
+        PJ_TEST_EQ(data.overlapped, PJ_FALSE,
+                   "callbacks overlap with concurrency disabled", rc = -682);
+    }
+#if PJ_IOQUEUE_IMP == PJ_IOQUEUE_IMP_IOCP
+    /* Other backends need not poll the second read during the callback */
+    if (rc == 0 && cfg->default_concurrency) {
+        PJ_TEST_EQ(data.overlapped, PJ_TRUE,
+                   "callbacks do not overlap with concurrency enabled",
+                   rc = -683);
+    }
+#endif
+    if (key)
+        pj_ioqueue_unregister(key);
+    else if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (send_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(send_sock);
+    if (data.ioqueue)
+        pj_ioqueue_destroy(data.ioqueue);
+    if (data.cb_cnt)
+        pj_atomic_destroy(data.cb_cnt);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
 static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
 {
     int status;
@@ -1457,6 +1621,12 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
     if ((status=many_handles_test(cfg)) != 0) {
         return status;
     }
+
+#if PJ_HAS_THREADS
+    if ((status=cfg_concurrency_test(cfg)) != 0) {
+        return status;
+    }
+#endif
     
     //return 0;
 

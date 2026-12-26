@@ -312,6 +312,10 @@ static int features_tests(int argc, char *argv[])
 
 #if PJ_HAS_TCP && INCLUDE_TCP_IOQUEUE_TEST
     UT_ADD_TEST(&test_app.ut_app, tcp_ioqueue_test, 0);
+#  if PJ_IOQUEUE_IMP==PJ_IOQUEUE_IMP_IOCP
+    UT_ADD_TEST(&test_app.ut_app, tcp_ioqueue_destroy_test,
+                PJ_TEST_EXCLUSIVE);
+#  endif
 #endif
 
     /* Consistently encountered retcode 520 on Windows virtual machine
