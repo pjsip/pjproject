@@ -1584,6 +1584,7 @@ struct accept_reset
 {
     struct accept_cancel ac;
     volatile pj_bool_t   quit;
+    volatile pj_bool_t   connected;
 };
 
 static int accept_reset_client(void *arg)
@@ -1610,7 +1611,8 @@ static int accept_reset_client(void *arg)
         pj_sock_connect(client, &ar->ac.addr, sizeof(ar->ac.addr));
         PJ_FD_ZERO(&wset);
         PJ_FD_SET(client, &wset);
-        pj_sock_select((int)client+1, NULL, &wset, NULL, &timeout);
+        if (pj_sock_select((int)client+1, NULL, &wset, NULL, &timeout) == 1)
+            ar->connected = PJ_TRUE;
         pj_sock_close(client);
         pj_thread_sleep(0);
     }
@@ -1659,7 +1661,7 @@ static int accept_reset_test(void)
 
     pool = pj_pool_create(mem, "acceptreset", 4000, 4000, NULL);
     PJ_TEST_NOT_NULL(pool, NULL, return -790);
-    ar.quit = PJ_FALSE;
+    ar.quit = ar.connected = PJ_FALSE;
     PJ_TEST_SUCCESS(accept_cancel_init(pool, PJ_FALSE,
                                        &accept_cancel_on_accept, &ar.ac), NULL,
                     { rc = -791; goto on_return; });
@@ -1706,6 +1708,8 @@ static int accept_reset_test(void)
      * be connections left from the other clients.
      */
     accept_reset_stop(&ar, thread, CLIENT_CNT);
+    PJ_TEST_TRUE(ar.connected, "no client has connected",
+                 { rc = -800; goto on_return; });
     pj_get_timestamp(&start);
     do {
         pj_sock_t sock = PJ_INVALID_SOCKET;
@@ -1717,10 +1721,13 @@ static int accept_reset_test(void)
             ar.ac.cnt = 0;
             status = pj_ioqueue_accept(ar.ac.key, &op_key, &new_sock, NULL,
                                        NULL, NULL);
-            if (status == PJ_SUCCESS)
+            if (status == PJ_SUCCESS) {
                 sock = new_sock;
-            else if (status == PJ_EPENDING)
+            } else if (status != PJ_STATUS_FROM_OS(WSAECONNRESET)) {
+                PJ_TEST_EQ(status, PJ_EPENDING, NULL,
+                           { rc = -801; goto on_return; });
                 pending = PJ_TRUE;
+            }
         }
         if (pending) {
             if (client == PJ_INVALID_SOCKET &&
@@ -1732,6 +1739,8 @@ static int accept_reset_test(void)
             }
             pj_ioqueue_poll(ar.ac.ioqueue, &delay);
             if (ar.ac.cnt != 0) {
+                PJ_TEST_SUCCESS(ar.ac.status, "reset connection is an error",
+                                { rc = -802; goto on_return; });
                 pending = PJ_FALSE;
                 sock = ar.ac.sock;
                 ar.ac.sock = PJ_INVALID_SOCKET;
