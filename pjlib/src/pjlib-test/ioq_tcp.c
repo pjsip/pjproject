@@ -1617,6 +1617,33 @@ static int accept_reset_client(void *arg)
     return 0;
 }
 
+static void accept_reset_stop(struct accept_reset *ar, pj_thread_t *thread[],
+                              unsigned count)
+{
+    unsigned i;
+
+    ar->quit = PJ_TRUE;
+    for (i = 0; i < count; ++i) {
+        if (thread[i]) {
+            pj_thread_join(thread[i]);
+            pj_thread_destroy(thread[i]);
+            thread[i] = NULL;
+        }
+    }
+}
+
+/* Check whether both sockets belong to the same connection */
+static pj_bool_t accept_reset_is_peer(pj_sock_t sock, pj_sock_t client)
+{
+    pj_sockaddr_in peer, local;
+    int peer_len = sizeof(peer), local_len = sizeof(local);
+
+    return client != PJ_INVALID_SOCKET &&
+           pj_sock_getpeername(sock, &peer, &peer_len) == PJ_SUCCESS &&
+           pj_sock_getsockname(client, &local, &local_len) == PJ_SUCCESS &&
+           peer.sin_port == local.sin_port;
+}
+
 static int accept_reset_test(void)
 {
     enum { CLIENT_CNT = 4, ACCEPT_CNT = 2000, TIMEOUT_MSEC = 10000 };
@@ -1625,7 +1652,8 @@ static int accept_reset_test(void)
     struct accept_reset ar;
     pj_ioqueue_op_key_t op_key;
     pj_thread_t *thread[CLIENT_CNT] = { NULL };
-    pj_sock_t new_sock = PJ_INVALID_SOCKET;
+    pj_sock_t new_sock = PJ_INVALID_SOCKET, client = PJ_INVALID_SOCKET;
+    pj_bool_t pending = PJ_FALSE, accepted = PJ_FALSE;
     pj_timestamp start, now;
     int i, rc = 0;
 
@@ -1662,8 +1690,10 @@ static int accept_reset_test(void)
                 pj_get_timestamp(&now);
             } while (ar.ac.cnt == 0 &&
                      pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
-            if (ar.ac.cnt == 0)
+            if (ar.ac.cnt == 0) {
+                pending = PJ_TRUE;
                 break;
+            }
             PJ_TEST_SUCCESS(ar.ac.status, "reset connection is an error",
                             { rc = -794; goto on_return; });
             pj_sock_close(ar.ac.sock);
@@ -1671,16 +1701,54 @@ static int accept_reset_test(void)
         }
         pj_get_timestamp(&now);
     }
-    PJ_TEST_GT(i, 0, "no connection accepted", rc = -795);
+
+    /* The listener must still accept a client that does not reset. There may
+     * be connections left from the other clients.
+     */
+    accept_reset_stop(&ar, thread, CLIENT_CNT);
+    pj_get_timestamp(&start);
+    do {
+        pj_sock_t sock = PJ_INVALID_SOCKET;
+
+        if (!pending) {
+            pj_status_t status;
+
+            pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+            ar.ac.cnt = 0;
+            status = pj_ioqueue_accept(ar.ac.key, &op_key, &new_sock, NULL,
+                                       NULL, NULL);
+            if (status == PJ_SUCCESS)
+                sock = new_sock;
+            else if (status == PJ_EPENDING)
+                pending = PJ_TRUE;
+        }
+        if (pending) {
+            if (client == PJ_INVALID_SOCKET &&
+                accept_cancel_connect(&ar.ac, &client) != PJ_SUCCESS &&
+                client != PJ_INVALID_SOCKET)
+            {
+                pj_sock_close(client);
+                client = PJ_INVALID_SOCKET;
+            }
+            pj_ioqueue_poll(ar.ac.ioqueue, &delay);
+            if (ar.ac.cnt != 0) {
+                pending = PJ_FALSE;
+                sock = ar.ac.sock;
+                ar.ac.sock = PJ_INVALID_SOCKET;
+            }
+        }
+        if (sock != PJ_INVALID_SOCKET) {
+            accepted = accept_reset_is_peer(sock, client);
+            pj_sock_close(sock);
+        }
+        pj_get_timestamp(&now);
+    } while (!accepted && pj_elapsed_msec(&start, &now) < TIMEOUT_MSEC);
+    PJ_TEST_TRUE(accepted, "listener does not accept any more", rc = -795);
 
 on_return:
-    ar.quit = PJ_TRUE;
-    for (i = 0; i < CLIENT_CNT; ++i) {
-        if (thread[i]) {
-            pj_thread_join(thread[i]);
-            pj_thread_destroy(thread[i]);
-        }
-    }
+    accept_reset_stop(&ar, thread, CLIENT_CNT);
+    if (client != PJ_INVALID_SOCKET)
+        pj_sock_close(client);
     accept_cancel_destroy(&ar.ac);
     pj_pool_release(pool);
     return rc;
@@ -1697,7 +1765,8 @@ static void accept_race_on_accept(pj_ioqueue_key_t *key,
         if (status == PJ_SUCCESS)
             pj_sock_close(sock);
         status = pj_ioqueue_accept(key, op_key, new_sock, NULL, NULL, NULL);
-        sock = *new_sock;
+        if (status == PJ_SUCCESS)
+            sock = *new_sock;
     }
 }
 
@@ -1754,13 +1823,7 @@ static int accept_race_count_handles(void)
         ar.ac.listener = PJ_INVALID_SOCKET;
 
 on_return:
-        ar.quit = PJ_TRUE;
-        for (i = 0; i < THREAD_CNT; ++i) {
-            if (thread[i]) {
-                pj_thread_join(thread[i]);
-                pj_thread_destroy(thread[i]);
-            }
-        }
+        accept_reset_stop(&ar, thread, THREAD_CNT);
         accept_cancel_destroy(&ar.ac);
         pj_pool_release(pool);
     }
