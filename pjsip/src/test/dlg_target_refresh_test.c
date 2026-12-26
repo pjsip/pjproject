@@ -69,6 +69,8 @@
  * Case 11 has two target refreshes pending at once, the second with a
  * Contact equal to the current target, accepted in order. Cases 12 and 13
  * accept two pending refreshes in reverse order: the newer request wins.
+ * Case 14 checks that the header fields of a Contact are not kept in the
+ * remote target.
  */
 
 static char contact_buf[80];
@@ -951,6 +953,35 @@ int dlg_target_refresh_test(void)
     PJ_TEST_EQ(pj_strcmp2(&target_after, "<sip:kim@127.0.0.1:44456>"), 0,
               "the older refresh, accepted last, replaced the current target",
               { rc = -275; goto on_return; });
+    release_held();
+
+    /*
+     * Case 14: the header fields of a Contact are not kept in the remote
+     * target, whose requests would get them (RFC 3261 Table 1), from an
+     * accepted target refresh request and from a 2xx response.
+     */
+    PJ_TEST_SUCCESS(send_update_with_contact(uac_dlg,
+                        "<sip:mia@127.0.0.1:44458"
+                        "?Route=%3Csip:192.0.2.8%3Blr%3E>"),
+                    NULL, { rc = -280; goto on_return; });
+    flush_events(500);
+    target_after = print_target(dlg_tr_test.uas_dlg, legit_buf,
+                                sizeof(legit_buf));
+    PJ_TEST_EQ(pj_strcmp2(&target_after, "<sip:mia@127.0.0.1:44458>"), 0,
+              "the header fields of a target refresh request's Contact "
+              "were kept in the target",
+              { rc = -281; goto on_return; });
+
+    dlg_tr_test.uas_response_contact =
+        "<sip:ned@127.0.0.1:44459?Route=%3Csip:192.0.2.8%3Blr%3E>";
+    PJ_TEST_SUCCESS(send_update_with_contact(uac_dlg, contact_buf),
+                    NULL, { rc = -282; goto on_return; });
+    flush_events(500);
+    target_after = print_target(uac_dlg, legit_buf, sizeof(legit_buf));
+    PJ_TEST_EQ(pj_strcmp2(&target_after, "<sip:ned@127.0.0.1:44459>"), 0,
+              "the header fields of a 2xx response's Contact were kept in "
+              "the target",
+              { rc = -283; goto on_return; });
 
 on_return:
     release_held();

@@ -97,7 +97,7 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
         char digest_buf[PJSIP_AUTH_MAX_DIGEST_BUFFER_LENGTH * 2];
         pj_str_t digest;
         pj_status_t status;
-        int result = 0;
+        pj_bool_t matched;
 
         AUTH_TRACE_((THIS_FILE, "Authenticating with realm-digest %.*s-%.*s",
                 (int)dig->realm.slen, dig->realm.ptr,
@@ -158,13 +158,16 @@ static pj_status_t pjsip_auth_verify( const pjsip_authorization_hdr *hdr,
         if (status != PJ_SUCCESS)
             return status;
 
-        /* Compare digest. */
-        result = pj_stricmp(&digest, &hdr->credential.digest.response);
+        /* Compare digest. The comparison must not stop at the first
+         * differing character, or the time it takes would tell a client how
+         * much of a guessed response is correct, letting it recover the
+         * expected digest one character at a time.
+         */
+        matched = pj_strieq_ct(&digest, &hdr->credential.digest.response);
         AUTH_TRACE_((THIS_FILE, "Digest comparison: %s",
-                result ? "failed" : "matched"));
+                matched ? "matched" : "failed"));
 
-        return (result == 0) ?
-               PJ_SUCCESS : PJSIP_EAUTHINVALIDDIGEST;
+        return matched? PJ_SUCCESS : PJSIP_EAUTHINVALIDDIGEST;
 
     } else {
         return PJSIP_EINVALIDAUTHSCHEME;
@@ -229,8 +232,12 @@ PJ_DEF(pj_status_t) pjsip_auth_srv_verify( pjsip_auth_srv *auth_srv,
     algorithm = pjsip_auth_get_algorithm_by_iana_name(
             &h_auth->credential.digest.algorithm);
 
-    /* Check that algorithm is supported. */
-    if (!algorithm || !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type)) {
+    /* Check that algorithm is supported. AKA is not, as a server. */
+    if (!algorithm ||
+        algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_AKAV1_MD5 ||
+        algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_AKAV2_MD5 ||
+        !pjsip_auth_is_algorithm_supported(algorithm->algorithm_type))
+    {
         *status_code = auth_srv->is_proxy ? 407 : 401;
         return PJSIP_EINVALIDALGORITHM;
     }

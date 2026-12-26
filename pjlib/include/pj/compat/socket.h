@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -160,6 +160,7 @@
 #  define OSERR_ENOTCONN       WSAENOTCONN
 #  define OSERR_EAFNOSUPPORT   WSAEAFNOSUPPORT
 #  define OSERR_ENOPROTOOPT    WSAENOPROTOOPT
+#  define OSERR_EMSGSIZE       WSAEMSGSIZE
 #elif defined(PJ_SYMBIAN) && PJ_SYMBIAN!=0
 #  define OSERR_EWOULDBLOCK    -1
 #  define OSERR_EINPROGRESS    -1
@@ -167,6 +168,7 @@
 #  define OSERR_ENOTCONN       -1
 #  define OSERR_EAFNOSUPPORT   -1
 #  define OSERR_ENOPROTOOPT    -1
+#  define OSERR_EMSGSIZE       -1
 #else
 #  define OSERR_EWOULDBLOCK    EWOULDBLOCK
 #  define OSERR_EINPROGRESS    EINPROGRESS
@@ -174,6 +176,7 @@
 #  define OSERR_ENOTCONN       ENOTCONN
 #  define OSERR_EAFNOSUPPORT   EAFNOSUPPORT
 #  define OSERR_ENOPROTOOPT    ENOPROTOOPT
+#  define OSERR_EMSGSIZE       EMSGSIZE
 #endif
 
 

@@ -510,6 +510,7 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
             pjmedia_frame frame_in, frame_out;
             pj_bool_t use_dec_buf = PJ_FALSE;
             unsigned exp_decoded_samples;
+            unsigned out_room;
 
             stream->plc_cnt = 0;
 
@@ -553,6 +554,9 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
                 frame_out.size = stream->dec_buf_size;
             }
 
+            /* The codec may change frame_out.size, also when it fails */
+            out_room = (unsigned)frame_out.size / BYTES_PER_SAMPLE;
+
             status = pjmedia_codec_decode( stream->codec, &frame_in,
                                            (unsigned)frame_out.size,
                                            &frame_out);
@@ -566,14 +570,30 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
                     stream->dec_buf_count = 0;
                 } else {
                     unsigned samples_needed = samples_required - samples_count;
-                    if (samples_needed > frame_out.size / 2)
-                        samples_needed = (unsigned)frame_out.size / 2;
+                    if (samples_needed > out_room)
+                        samples_needed = out_room;
                     pjmedia_zero_samples(p_out_samp + samples_count,
                                          samples_needed);
                 }
             } else if (use_dec_buf) {
                 stream->dec_buf_count = (unsigned)frame_out.size /
                                         sizeof(pj_int16_t);
+            } else {
+                /* Silence what the codec did not fill, e.g. Opus outputs
+                 * nothing for the first packet.
+                 */
+                unsigned decoded = (unsigned)frame_out.size /
+                                   BYTES_PER_SAMPLE;
+                unsigned samples_needed = samples_required - samples_count;
+
+                if (samples_needed > samples_per_frame)
+                    samples_needed = samples_per_frame;
+                if (samples_needed > out_room)
+                    samples_needed = out_room;
+                if (decoded < samples_needed) {
+                    pjmedia_zero_samples(p_out_samp + samples_count + decoded,
+                                         samples_needed - decoded);
+                }
             }
 
             if (c_strm->jb_last_frm != frame_type) {
@@ -1642,14 +1662,18 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
         goto on_return;
     }
 
-    /* Put "good" packet to jitter buffer, or reset the jitter buffer
-     * when RTP session is restarted.
+    /* Put "good" packet to jitter buffer. When RTP session is restarted,
+     * reset the jitter buffer and the last RTP timestamp first, the packet
+     * starts the new sequence.
      */
     pj_mutex_lock( c_strm->jb_mutex );
     if (seq_st.status.flag.restart) {
-        status = pjmedia_jbuf_reset(c_strm->jb);
+        pjmedia_jbuf_reset(c_strm->jb);
+        c_strm->rtp_rx_last_ts = 0;
         PJ_LOG(4,(c_strm->port.info.name.ptr, "Jitter buffer reset"));
-    } else {
+    }
+
+    {
         /*
          * Packets may contain more than one frames, while the jitter
          * buffer can only take one frame per "put" operation. So we need
@@ -1669,7 +1693,13 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
                      "Codec parse() error"));
             count = 0;
         } else if (count == 0) {
-                PJ_LOG(2, (c_strm->port.info.name.ptr, "codec parsed 0 frames"));
+            /* G.711 may need more samples to complete a frame. */
+            if (stream->codec_param.info.pt != PJMEDIA_RTP_PT_PCMU &&
+                stream->codec_param.info.pt != PJMEDIA_RTP_PT_PCMA)
+            {
+                PJ_LOG(2, (c_strm->port.info.name.ptr,
+                           "codec parsed 0 frames"));
+            }
         } else if (stream->detect_ptime_change &&
                    frames[0].bit_info > 0xFFFF)
         {

@@ -515,7 +515,13 @@ PJ_DECL(pj_status_t) pjmedia_conf_create2(pj_pool_t *pool,
 
 /**
  * Destroy conference bridge. This will also remove any port, thus application
- * might get notified from the callback set from #pjmedia_conf_set_op_cb(). 
+ * might get notified from the callback set from #pjmedia_conf_set_op_cb().
+ *
+ * Anything holding a reference to the master port must release it before
+ * the bridge is destroyed: destroy a splitcomb whose channel was set to it
+ * with #pjmedia_splitcomb_set_channel(), and if it was added to another
+ * bridge with #pjmedia_conf_add_port(), remove it from that bridge and let
+ * the removal complete (see #pjmedia_conf_set_op_cb()).
  *
  * @param conf              The conference bridge.
  *
@@ -816,6 +822,61 @@ PJ_DECL(unsigned) pjmedia_conf_get_connect_count(pjmedia_conf *conf);
  */
 PJ_DECL(pj_status_t) pjmedia_conf_remove_port( pjmedia_conf *conf,
                                                unsigned slot );
+
+
+/**
+ * Parameters for #pjmedia_conf_remove_port2().
+ */
+typedef struct pjmedia_conf_remove_port_param
+{
+    /**
+     * Expected media port in the slot. The bridge compares port addresses,
+     * so the caller must keep this port alive while calling the function.
+     *
+     * The default is NULL, which selects removal by slot alone.
+     */
+    const pjmedia_port *port;
+
+} pjmedia_conf_remove_port_param;
+
+
+/**
+ * Initialize conference port removal parameters with their default values.
+ *
+ * @param prm           The parameters to initialize.
+ */
+PJ_INLINE(void) pjmedia_conf_remove_port_param_default(
+                                            pjmedia_conf_remove_port_param *prm)
+{
+    pj_bzero(prm, sizeof(*prm));
+}
+
+
+/**
+ * Remove a port from the conference bridge, with optional parameters.
+ * Passing NULL for \a prm or its port field selects removal by slot alone.
+ * If an expected port is supplied, the bridge checks that the slot still
+ * holds that port as part of the removal request.
+ * Removal may complete asynchronously. See #pjmedia_conf_remove_port()
+ * for completion notification and how long to keep the port's resources.
+ *
+ * @param conf          The conference bridge.
+ * @param slot          The port index to be removed.
+ * @param prm           The removal parameters, or NULL for defaults.
+ *
+ * @return              PJ_SUCCESS on success. With an expected port, an
+ *                      empty slot or removal in progress yields
+ *                      PJ_ENOTFOUND. Otherwise, a pending detach or
+ *                      replace yields PJ_EBUSY before the address check.
+ *                      Retry after pending operations complete, as notified
+ *                      by #pjmedia_conf_set_op_cb(). Once the address can
+ *                      be checked, a detached or different port yields
+ *                      PJ_ENOTFOUND.
+ */
+PJ_DECL(pj_status_t) pjmedia_conf_remove_port2(
+                                    pjmedia_conf *conf,
+                                    unsigned slot,
+                                    const pjmedia_conf_remove_port_param *prm);
 
 
 /**

@@ -69,10 +69,10 @@ PJ_DECL(pj_status_t) pj_dns_server_create(pj_pool_factory *pf,
 /**
  * Get the DNS server address
  *
- * @param srv	    The DNS server instance.
+ * @param srv       The DNS server instance.
  * @param bound_addr It will be filled with the server's bound address.
  *
- * @return	    PJ_SUCCESS on success or the appropriate error code.
+ * @return          PJ_SUCCESS on success or the appropriate error code.
  */
 PJ_DECL(pj_status_t) pj_dns_server_get_addr(pj_dns_server *srv,
                                             pj_sockaddr *bound_addr);

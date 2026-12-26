@@ -1,0 +1,328 @@
+/*
+ * Copyright (C) 2026 Teluu Inc. (http://www.teluu.com)
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ */
+#include "test.h"
+#include <pjlib-util.h>
+
+#if HAS_AI_PORT_TEST
+
+#define THIS_FILE       "ai_port_test.c"
+#define WS_GUID         "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/* Maximum number of 10 ms waits for anything that must happen */
+#define MAX_WAIT        1000
+
+static struct ai_test_t
+{
+    pj_ioqueue_t        *ioqueue;
+    pj_timer_heap_t     *timer_heap;
+    pj_bool_t            destroy_in_cb;     /* Destroy port in on_event */
+    volatile pj_bool_t   quit;
+    volatile pj_bool_t   in_rx;             /* Backend is in on_rx_msg */
+    volatile pj_bool_t   port_destroyed;    /* pjmedia_port_destroy() done */
+    volatile pj_bool_t   early_destroy;     /* Backend destroyed while used */
+    volatile unsigned    rx_cnt;
+    volatile unsigned    event_cnt;
+    volatile unsigned    destroy_cnt;
+} g;
+
+
+/* Backend operations */
+static pj_status_t be_on_ws_connected(pjmedia_ai_backend *be, pj_websock *ws)
+{
+    PJ_UNUSED_ARG(be);
+    PJ_UNUSED_ARG(ws);
+    return PJ_SUCCESS;
+}
+
+static pj_status_t be_on_rx_msg(pjmedia_ai_backend *be, pj_pool_t *pool,
+                                const void *data, pj_size_t len,
+                                pj_int16_t *audio_out,
+                                unsigned *sample_count,
+                                pjmedia_ai_event *event,
+                                const char **reply, pj_size_t *reply_len)
+{
+    unsigned i;
+
+    PJ_UNUSED_ARG(be);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(data);
+    PJ_UNUSED_ARG(len);
+
+    g.in_rx = PJ_TRUE;
+    g.rx_cnt++;
+
+    /* Let the main thread destroy the port while we are here */
+    for (i = 0; !g.destroy_in_cb && !g.port_destroyed && i < MAX_WAIT; ++i)
+        pj_thread_sleep(10);
+
+    g.in_rx = PJ_FALSE;
+
+    /* Do not touch anything if it has been released */
+    if (g.early_destroy)
+        return PJ_EUNKNOWN;
+
+    *sample_count = 160;
+    pj_bzero(audio_out, *sample_count * sizeof(pj_int16_t));
+    event->type = PJMEDIA_AI_EVENT_RESPONSE_DONE;
+    *reply = NULL;
+    *reply_len = 0;
+    return PJ_SUCCESS;
+}
+
+static pj_status_t be_destroy(pjmedia_ai_backend *be)
+{
+    PJ_UNUSED_ARG(be);
+    if (g.in_rx)
+        g.early_destroy = PJ_TRUE;
+    g.destroy_cnt++;
+    return PJ_SUCCESS;
+}
+
+static void on_event(pjmedia_ai_port *ai_port, const pjmedia_ai_event *event)
+{
+    if (event->type != PJMEDIA_AI_EVENT_RESPONSE_DONE)
+        return;
+
+    g.event_cnt++;
+    if (g.destroy_in_cb && !g.port_destroyed) {
+        g.port_destroyed = PJ_TRUE;
+        pjmedia_port_destroy(pjmedia_ai_port_get_port(ai_port));
+    }
+}
+
+static int worker_thread(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+
+    while (!g.quit) {
+        pj_time_val delay = {0, 10};
+
+        pj_ioqueue_poll(g.ioqueue, &delay);
+        pj_timer_heap_poll(g.timer_heap, NULL);
+    }
+    return 0;
+}
+
+static pj_bool_t wait_readable(pj_sock_t sock)
+{
+    pj_time_val timeout = {MAX_WAIT / 100, 0};
+    pj_fd_set_t rset;
+
+    PJ_FD_ZERO(&rset);
+    PJ_FD_SET(sock, &rset);
+    return pj_sock_select((int)sock + 1, &rset, NULL, NULL, &timeout) == 1;
+}
+
+/* Accept the WebSocket client, then send two messages in one write */
+static pj_status_t serve_client(pj_sock_t srv_sock, pj_sock_t *client_sock)
+{
+    static const char KEY_HDR[] = "Sec-WebSocket-Key: ";
+    static const pj_uint8_t FRAMES[] = {0x81, 2, 'h', 'i', 0x81, 2, 'h', 'i'};
+    char buf[1024];
+    pj_ssize_t len = 0;
+    char *key, *end;
+    pj_sha1_context sha;
+    pj_uint8_t hash[PJ_SHA1_DIGEST_SIZE];
+    int b64_len;
+    pj_status_t status;
+
+    if (!wait_readable(srv_sock))
+        return PJ_ETIMEDOUT;
+    status = pj_sock_accept(srv_sock, client_sock, NULL, NULL);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    do {
+        pj_ssize_t rx_len = sizeof(buf) - 1 - len;
+
+        if (rx_len == 0)
+            return PJ_ETOOBIG;
+        if (!wait_readable(*client_sock))
+            return PJ_ETIMEDOUT;
+        status = pj_sock_recv(*client_sock, buf + len, &rx_len, 0);
+        if (status != PJ_SUCCESS || rx_len <= 0)
+            return status != PJ_SUCCESS ? status : PJ_EEOF;
+        len += rx_len;
+        buf[len] = '\0';
+    } while (!pj_ansi_strstr(buf, "\r\n\r\n"));
+
+    key = pj_ansi_strstr(buf, KEY_HDR);
+    if (!key)
+        return PJ_ENOTFOUND;
+    key += sizeof(KEY_HDR) - 1;
+    end = pj_ansi_strstr(key, "\r\n");
+
+    pj_sha1_init(&sha);
+    pj_sha1_update(&sha, (const pj_uint8_t*)key, end - key);
+    pj_sha1_update(&sha, (const pj_uint8_t*)WS_GUID, sizeof(WS_GUID) - 1);
+    pj_sha1_final(&sha, hash);
+
+    len = pj_ansi_snprintf(buf, sizeof(buf),
+                           "HTTP/1.1 101 Switching Protocols\r\n"
+                           "Upgrade: websocket\r\n"
+                           "Connection: Upgrade\r\n"
+                           "Sec-WebSocket-Accept: ");
+    b64_len = (int)(sizeof(buf) - len);
+    status = pj_base64_encode(hash, sizeof(hash), buf + len, &b64_len);
+    if (status != PJ_SUCCESS)
+        return status;
+    len += b64_len;
+    pj_memcpy(buf + len, "\r\n\r\n", 4);
+    len += 4;
+    pj_memcpy(buf + len, FRAMES, sizeof(FRAMES));
+    len += sizeof(FRAMES);
+
+    return pj_sock_send(*client_sock, buf, &len, 0);
+}
+
+/* Destroy the port while a message is being processed, either from on_event()
+ * or from another thread. The port resources must be released only after the
+ * callback returns, and the second message must not be delivered.
+ */
+static int destroy_test(pj_bool_t destroy_in_cb)
+{
+    static const pjmedia_ai_backend_op be_op =
+    {
+        NULL, &be_on_ws_connected, NULL, &be_on_rx_msg, &be_destroy
+    };
+    pjmedia_ai_backend backend;
+    pjmedia_ai_port_param prm;
+    pjmedia_ai_port *aip;
+    pj_pool_t *pool;
+    pj_thread_t *thread = NULL;
+    pj_sock_t srv_sock = PJ_INVALID_SOCKET, client_sock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    pj_str_t s;
+    char url[64];
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  destroy port %s",
+               destroy_in_cb ? "in on_event()" : "from another thread"));
+
+    pj_bzero(&g, sizeof(g));
+    g.destroy_in_cb = destroy_in_cb;
+
+    pool = pj_pool_create(mem, "aiporttest", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -10);
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &g.ioqueue), NULL,
+                    { rc = -20; goto on_return; });
+    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 4, &g.timer_heap), NULL,
+                    { rc = -30; goto on_return; });
+
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                   &srv_sock),
+                    NULL, { rc = -40; goto on_return; });
+    pj_sockaddr_in_init(&addr, pj_cstr(&s, "127.0.0.1"), 0);
+    PJ_TEST_SUCCESS(pj_sock_bind(srv_sock, &addr, sizeof(addr)), NULL,
+                    { rc = -50; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(srv_sock, &addr, &addr_len), NULL,
+                    { rc = -60; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_listen(srv_sock, 1), NULL,
+                    { rc = -70; goto on_return; });
+
+    pj_bzero(&backend, sizeof(backend));
+    backend.op = &be_op;
+    backend.native_clock_rate = 8000;
+    backend.native_channel_count = 1;
+    backend.native_bits_per_sample = 16;
+
+    pjmedia_ai_port_param_default(&prm);
+    prm.ioqueue = g.ioqueue;
+    prm.timer_heap = g.timer_heap;
+    prm.cb.on_event = &on_event;
+    prm.backend = &backend;
+    PJ_TEST_SUCCESS(pjmedia_ai_port_create(pool, &prm, &aip), NULL,
+                    { rc = -80; goto on_return; });
+
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "aiporttest", &worker_thread,
+                                     NULL, 0, 0, &thread),
+                    NULL, { rc = -90; goto on_destroy_port; });
+
+    pj_ansi_snprintf(url, sizeof(url), "ws://127.0.0.1:%d/",
+                     pj_sockaddr_in_get_port(&addr));
+    PJ_TEST_SUCCESS(pjmedia_ai_port_connect(aip, pj_cstr(&s, url), NULL),
+                    NULL, { rc = -100; goto on_destroy_port; });
+    PJ_TEST_SUCCESS(serve_client(srv_sock, &client_sock), NULL,
+                    { rc = -110; goto on_destroy_port; });
+
+    for (i = 0; g.rx_cnt == 0 && i < MAX_WAIT; ++i)
+        pj_thread_sleep(10);
+    PJ_TEST_EQ(g.rx_cnt, 1U, NULL, { rc = -120; goto on_destroy_port; });
+
+    if (!destroy_in_cb) {
+        pjmedia_port_destroy(pjmedia_ai_port_get_port(aip));
+        g.port_destroyed = PJ_TRUE;
+    }
+
+    for (i = 0; g.destroy_cnt == 0 && i < MAX_WAIT; ++i)
+        pj_thread_sleep(10);
+
+    g.quit = PJ_TRUE;
+    pj_thread_join(thread);
+
+    PJ_TEST_EQ(g.early_destroy, PJ_FALSE, "Released while in use",
+               { rc = -130; goto on_return; });
+    PJ_TEST_EQ(g.destroy_cnt, 1U, NULL, { rc = -140; goto on_return; });
+    PJ_TEST_EQ(g.rx_cnt, 1U, "Message delivered after destroy",
+               { rc = -150; goto on_return; });
+    PJ_TEST_EQ(g.event_cnt, destroy_in_cb ? 1U : 0U, NULL,
+               { rc = -160; goto on_return; });
+    goto on_return;
+
+on_destroy_port:
+    /* Stop the worker first, so nothing else can destroy the port */
+    g.quit = PJ_TRUE;
+    if (thread)
+        pj_thread_join(thread);
+    if (!g.port_destroyed)
+        pjmedia_port_destroy(pjmedia_ai_port_get_port(aip));
+
+on_return:
+    if (thread)
+        pj_thread_destroy(thread);
+    if (client_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(client_sock);
+    if (srv_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(srv_sock);
+    if (g.timer_heap)
+        pj_timer_heap_destroy(g.timer_heap);
+    if (g.ioqueue)
+        pj_ioqueue_destroy(g.ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
+int ai_port_test(void)
+{
+    int rc;
+
+    rc = destroy_test(PJ_FALSE);
+    if (rc != 0)
+        return rc;
+
+    rc = destroy_test(PJ_TRUE);
+    if (rc != 0)
+        return rc - 1000;
+
+    return 0;
+}
+
+#endif  /* HAS_AI_PORT_TEST */

@@ -462,9 +462,13 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
             pj_int32_t d;
             pj_uint32_t jitter;
 
-            d = transit - sess->transit;
-            if (d < 0) 
-                d = -d;
+            /* The transits wrap with the 32-bit timestamps, so subtract
+             * modulo 2^32.
+             */
+            d = (pj_int32_t)((pj_uint32_t)transit -
+                             (pj_uint32_t)sess->transit);
+            if (d < 0)
+                d = (d == (pj_int32_t)PJ_MININT32) ? PJ_MAXINT32 : -d;
             
             sess->jitter += d - ((sess->jitter + 8) >> 4);
 
@@ -897,7 +901,8 @@ static void parse_rtcp_fb(pjmedia_rtcp_session *sess,
 
     pj_get_timestamp(&ts_now);
 
-    if (pjmedia_rtcp_fb_parse_nack(pkt, size, &cnt, nack)==PJ_SUCCESS)
+    if (pjmedia_rtcp_fb_parse_nack(pkt, size, &cnt, nack)==PJ_SUCCESS &&
+        cnt > 0)
     {
         pjmedia_event_init(&ev, PJMEDIA_EVENT_RX_RTCP_FB, &ts_now, sess);
         ev.data.rx_rtcp_fb.cap.type = PJMEDIA_RTCP_FB_NACK;

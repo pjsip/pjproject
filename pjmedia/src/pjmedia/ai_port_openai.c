@@ -355,8 +355,10 @@ static pj_status_t openai_on_rx_msg(pjmedia_ai_backend *be,
  */
 static pj_status_t openai_destroy(pjmedia_ai_backend *be)
 {
-    PJ_UNUSED_ARG(be);
-    /* Backend is pool-allocated, nothing to free */
+    pj_pool_t *pool = (pj_pool_t*)be->backend_data;
+
+    be->backend_data = NULL;
+    pj_pool_safe_release(&pool);
     return PJ_SUCCESS;
 }
 
@@ -383,7 +385,15 @@ PJ_DEF(pj_status_t) pjmedia_ai_openai_backend_create(
 
     PJ_ASSERT_RETURN(pool && p_backend, PJ_EINVAL);
 
+    /* Use own pool, as the AI port may still be using the backend after the
+     * media port is destroyed.
+     */
+    pool = pj_pool_create(pool->factory, "aibe%p", 512, 512, NULL);
+    if (!pool)
+        return PJ_ENOMEM;
+
     be = PJ_POOL_ZALLOC_T(pool, pjmedia_ai_backend);
+    be->backend_data = pool;
     be->op = &openai_backend_op;
     be->native_clock_rate = OPENAI_CLOCK_RATE;
     be->native_channel_count = OPENAI_CHANNEL_COUNT;

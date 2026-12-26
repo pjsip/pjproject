@@ -36,6 +36,33 @@ extern pjsip_endpoint *endpt;
  */
 pj_status_t init_ua_layer(const pjsip_ua_init_param *prm);
 pj_status_t init_inv_usage(const pjsip_inv_callback *cb);
+
+/*
+ * Register a module of a test that may run in several threads at once,
+ * likewise: the first caller registers it and the others wait for it. Each
+ * module needs its own busy flag, initially PJ_FALSE. Don't register a
+ * module while in the critical section: registration waits for the threads
+ * that are calling modules, which may be waiting for the critical section.
+ */
+pj_status_t register_module_once(pjsip_module *mod, pj_bool_t *busy);
+
+/* An external resolver that holds the query until the test answers it */
+typedef struct held_query_t
+{
+    pj_bool_t                started;
+    void                    *token;
+    pjsip_resolver_callback *cb;
+} held_query_t;
+extern held_query_t held_query;
+extern pjsip_ext_resolver held_resolver;
+
+/* Add a loopback address of this type, port 9, to the answer */
+void held_query_add_addr(pjsip_server_addresses *addr,
+                         pjsip_transport_type_e type);
+
+/* Answer the held query, if any, with the UDP loopback or with a failure */
+void held_query_answer(pj_bool_t resolved);
+
 extern pj_caching_pool caching_pool;
 
 /* Check if we are using ASan */
@@ -126,6 +153,8 @@ extern pj_caching_pool caching_pool;
 #define INCLUDE_PJSUA_DNS_TEST  (INCLUDE_TRANSPORT_GROUP && PJSIP_TEST_HAS_PJSUA)
 #define INCLUDE_DLG_CORE_TEST   INCLUDE_MESSAGING_GROUP
 #define INCLUDE_AUTH_SRV_TEST   INCLUDE_MESSAGING_GROUP
+#define INCLUDE_AUTH_AKA_TEST   (INCLUDE_MESSAGING_GROUP && \
+                                 PJSIP_HAS_DIGEST_AKA_AUTH)
 
 
 /* The tests */
@@ -138,6 +167,7 @@ int tsx_bench(void);
 int tsx_destroy_test(void);
 int transport_udp_test(void);
 int transport_udp_restart_test(void);
+int transport_udp_rx_overflow_test(void);
 int transport_loop_test(void);
 int transport_loop_multi_test(void);
 int transport_loop_resolve_error_test(void);
@@ -149,6 +179,7 @@ int srv_failover_test(void);
 int regc_test(void);
 int auth_async_test(void);
 int auth_srv_test(void);
+int auth_aka_test(void);
 int pjsua_auth_test(void);
 int pjsua_call_test(void);
 int pjsua_late_sdp_offer_test(void);

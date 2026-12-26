@@ -383,7 +383,13 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
          *    is in progress.
          *  - must not send UPDATE with SDP if SDP negotiation is in progress
          */
-        pjmedia_sdp_neg_state neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+        pjmedia_sdp_neg_state neg_state = PJMEDIA_SDP_NEG_STATE_NULL;
+
+        /* There is no negotiator until an offer has been sent or received,
+         * e.g. in the early dialog of an INVITE without an offer.
+         */
+        if (inv->neg)
+            neg_state = pjmedia_sdp_neg_get_state(inv->neg);
 
         inv->timer->timer.id = 0;
 
@@ -477,6 +483,8 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
         inv->timer->refresh_tdata = tdata;
 
         status = pjsip_inv_send_msg(inv, tdata);        
+    } else if (tdata) {
+        pjsip_tx_data_dec_ref(tdata);
     }
 
     /*
@@ -867,12 +875,15 @@ PJ_DEF(pj_status_t) pjsip_timer_process_resp(pjsip_inv_session *inv,
         add_timer_headers(inv, tdata, PJ_TRUE, PJ_TRUE);
 
         /* Restart UAC if this is initial INVITE, or simply reset tsx for
-         * subsequent INVITE.
+         * subsequent INVITE. An UPDATE, e.g. a refresh in the early dialog,
+         * must leave the pending INVITE alone.
          */
-        if (inv->state < PJSIP_INV_STATE_CONFIRMED)
-            pjsip_inv_uac_restart(inv, PJ_FALSE);
-        else if (tdata->msg->line.req.method.id == PJSIP_INVITE_METHOD)
-            inv->invite_tsx = NULL;
+        if (tdata->msg->line.req.method.id == PJSIP_INVITE_METHOD) {
+            if (inv->state < PJSIP_INV_STATE_CONFIRMED)
+                pjsip_inv_uac_restart(inv, PJ_FALSE);
+            else
+                inv->invite_tsx = NULL;
+        }
 
         /* Resend the updated request */
         pjsip_inv_send_msg(inv, tdata);

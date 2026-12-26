@@ -19,6 +19,7 @@
 #include "test.h"
 #include <pjmedia/errno.h>
 #include <pjmedia/rtp.h>
+#include <pjmedia/rtcp_fb.h>
 
 #define THIS_FILE   "rtp_test.c"
 
@@ -76,6 +77,58 @@ static int rtp_ssrc_switch_test(void)
 }
 
 /*
+ * An RTCP feedback message whose FCI list is empty must be rejected, so the
+ * caller is never handed an entry that was not parsed. A message carrying
+ * one entry must still be accepted.
+ */
+static int rtcp_fb_parse_test(void)
+{
+    /* V=2, FMT=1, PT=205 (RTPFB), length=2: 12 bytes, no FCI entry */
+    const pj_uint8_t nack0[] = { 0x81, 0xCD, 0x00, 0x02,
+                                 0x11, 0x22, 0x33, 0x44,
+                                 0x55, 0x66, 0x77, 0x88 };
+    /* The same, length=3 and one FCI entry: pid=0x1234, blp=0x5678 */
+    const pj_uint8_t nack1[] = { 0x81, 0xCD, 0x00, 0x03,
+                                 0x11, 0x22, 0x33, 0x44,
+                                 0x55, 0x66, 0x77, 0x88,
+                                 0x12, 0x34, 0x56, 0x78 };
+    /* V=2, FMT=2, PT=206 (PSFB), length=2: 12 bytes, no FCI entry */
+    const pj_uint8_t sli0[]  = { 0x82, 0xCE, 0x00, 0x02,
+                                 0x11, 0x22, 0x33, 0x44,
+                                 0x55, 0x66, 0x77, 0x88 };
+    pjmedia_rtcp_fb_nack nack[2];
+    pjmedia_rtcp_fb_sli sli[2];
+    unsigned cnt;
+
+    PJ_LOG(3, (THIS_FILE, "  RTCP-FB empty FCI list test"));
+
+    cnt = PJ_ARRAY_SIZE(nack);
+    if (pjmedia_rtcp_fb_parse_nack(nack0, sizeof(nack0), &cnt, nack) ==
+        PJ_SUCCESS)
+    {
+        return -200;
+    }
+
+    cnt = PJ_ARRAY_SIZE(sli);
+    if (pjmedia_rtcp_fb_parse_sli(sli0, sizeof(sli0), &cnt, sli) ==
+        PJ_SUCCESS)
+    {
+        return -210;
+    }
+
+    cnt = PJ_ARRAY_SIZE(nack);
+    if (pjmedia_rtcp_fb_parse_nack(nack1, sizeof(nack1), &cnt, nack) !=
+        PJ_SUCCESS)
+    {
+        return -220;
+    }
+    if (cnt != 1 || nack[0].pid != 0x1234 || nack[0].blp != 0x5678)
+        return -230;
+
+    return 0;
+}
+
+/*
  * A packet shorter than the RTP header must be rejected before any of it
  * is read. Each packet is placed at the end of the array, so a read past
  * it is out of bounds, and its bytes don't carry a valid RTP version.
@@ -88,7 +141,7 @@ int rtp_test(void)
     const void *rtphdr, *payload;
     unsigned payloadlen;
     pj_uint8_t pkt[sizeof(pjmedia_rtp_hdr)];
-    int hdrlen, len;
+    int hdrlen, len, rc;
     pj_status_t status;
 
     PJ_LOG(3, (THIS_FILE, "  RTP decode short packet test"));
@@ -118,5 +171,9 @@ int rtp_test(void)
         }
     }
 
-    return rtp_ssrc_switch_test();
+    rc = rtp_ssrc_switch_test();
+    if (rc != 0)
+        return rc;
+
+    return rtcp_fb_parse_test();
 }

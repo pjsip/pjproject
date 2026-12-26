@@ -49,12 +49,14 @@
 #   define HAS_CODEC_VECTOR_TEST 1
 #endif
 #define HAS_MIPS_TEST           WITH_BENCHMARK
+#define HAS_G711_PARSE_TEST     PJMEDIA_HAS_G711_CODEC
 #define HAS_OPUS_FMTP_TEST      PJMEDIA_HAS_OPUS_CODEC
 #define HAS_OPUS_PARSE_TEST     PJMEDIA_HAS_OPUS_CODEC
 #define HAS_TONE_DETECTOR_TEST  1
 /* The text stream paces its RTP with a clock thread */
 #define HAS_TXT_STREAM_TEST     PJ_HAS_THREADS
 #define HAS_AUDIO_STREAM_TEST   1
+#define HAS_AI_PORT_TEST        (PJ_HAS_THREADS && PJ_HAS_TCP)
 #define HAS_TRANSPORT_SRTP_TEST (PJMEDIA_HAS_SRTP && \
                                  PJMEDIA_SRTP_CHECK_ROC_ON_RESTART)
 
@@ -67,6 +69,7 @@ int sdp_neg_test(void);
 int sdp_attr_test(void);
 int mips_test(void);
 int codec_test_vectors(void);
+int codec_g711_parse_test(void);
 int codec_opus_fmtp_test(void);
 int codec_opus_parse_test(void);
 int vid_codec_test(void);
@@ -74,8 +77,10 @@ int vid_dev_test(void);
 int vid_port_test(void);
 int vid_conf_test(void);
 int tone_detector_test(void);
+int tonegen_test(void);
 int txt_stream_test(void);
 int audio_stream_test(void);
+int ai_port_test(void);
 int transport_srtp_test(void);
 
 extern pj_pool_factory *mem;

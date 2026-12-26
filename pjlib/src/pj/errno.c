@@ -249,8 +249,8 @@ static void pj_perror_imp(int log_level, const char *sender,
     /* Build the title */
     len = pj_ansi_vsnprintf(titlebuf, sizeof(titlebuf), title_fmt, marker);
     if (len < 0) {
-    	/* if you see this message in your log, please increase or set
-    	   PJ_PERROR_TITLE_BUF_SIZE in your config_site.h */
+        /* if you see this message in your log, please increase or set
+           PJ_PERROR_TITLE_BUF_SIZE in your config_site.h */
         len = pj_ansi_snprintf(titlebuf, sizeof(titlebuf),
                                "<pj_perror_imp error: msg too long>");
     }

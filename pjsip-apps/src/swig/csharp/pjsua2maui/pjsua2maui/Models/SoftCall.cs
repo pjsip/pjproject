@@ -7,6 +7,11 @@ namespace pjsua2maui.Models
         public VideoWindow vidWin;
         public VideoPreview vidPrev;
 
+        // For the video layout. Kept here as the call may be deleted when the
+        // UI needs them.
+        public Size vidInSize;
+        public bool vidSending;
+
         public SoftCall(SoftAccount acc, int call_id) : base(acc, call_id)
         {
             vidWin = null;
@@ -48,6 +53,8 @@ namespace pjsua2maui.Models
             }
 
             CallMediaInfoVector cmiv = ci.media;
+            VideoWindow win = null;
+            VideoPreview prev = null;
 
             for (int i = 0; i < cmiv.Count; i++)
             {
@@ -74,15 +81,54 @@ namespace pjsua2maui.Models
                     }
                 }
                 else if (cmi.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
-                           cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE &&
+                           (cmi.status ==
+                              pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                            cmi.status ==
+                              pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD) &&
                            cmi.videoIncomingWindowId != pjsua2.INVALID_ID)
                 {
-                    vidWin = new VideoWindow(cmi.videoIncomingWindowId);
-                    vidPrev = new VideoPreview(cmi.videoCapDev);
+                    win = new VideoWindow(cmi.videoIncomingWindowId);
+                    prev = new VideoPreview(cmi.videoCapDev);
+                    updateVideoInfo(i);
                 }
             }
 
+            // Null when the video was removed
+            vidWin = win;
+            vidPrev = prev;
             SoftApp.observer.notifyCallMediaState(this);
+        }
+
+        override public void onCallMediaEvent(OnCallMediaEventParam prm)
+        {
+            if (prm.ev.type != pjmedia_event_type.PJMEDIA_EVENT_FMT_CHANGED ||
+                vidWin == null)
+            {
+                return;
+            }
+
+            updateVideoInfo((int)prm.medIdx);
+            SoftApp.observer.notifyCallMediaState(this);
+        }
+
+        private void updateVideoInfo(int medIdx)
+        {
+            try
+            {
+                StreamInfo si = getStreamInfo((uint)medIdx);
+                if (si.type != pjmedia_type.PJMEDIA_TYPE_VIDEO)
+                    return;
+
+                MediaFormatVideo dec = si.vidCodecParam.decFmt;
+                vidInSize = new Size(dec.width, dec.height);
+                vidSending = ((int)si.dir &
+                              (int)pjmedia_dir.PJMEDIA_DIR_ENCODING) != 0;
+                GC.KeepAlive(si);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Error : " + ex.Message);
+            }
         }
     }
 }

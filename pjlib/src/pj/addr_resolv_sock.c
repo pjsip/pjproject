@@ -261,7 +261,6 @@ PJ_DEF(pj_status_t) pj_getaddrinfo(int af, const pj_str_t *nodename,
      * so that the library can be compiled with the minimal API 21.
      * Otherwise, PJLIB would only compile with APP_PLATFORM=23 at minimum.
      */
-	 
 
     if (__builtin_available(android 29, *)) {
         /* Define function pointers type for ns_initparse and ns_parserr.
@@ -296,7 +295,7 @@ PJ_DEF(pj_status_t) pj_getaddrinfo(int af, const pj_str_t *nodename,
                 /* Perform asynchronous DNS resolution
                  * Use NETWORK_UNSPECIFIED lets system choose the network */
                 unsigned int netid = NETWORK_UNSPECIFIED;
-				/* Buffer for the DNS response */
+                /* Buffer for the DNS response */
                 unsigned char answer[NS_PACKETSZ];
                 int rcode = -1;
                 struct addrinfo *result = NULL, *last = NULL;
@@ -367,7 +366,7 @@ PJ_DEF(pj_status_t) pj_getaddrinfo(int af, const pj_str_t *nodename,
 
                     /* We handle A records (IPv4) and AAAA records (IPv6) */
                     if ((type == ns_t_a && rdlen == 4) || (type == ns_t_aaaa
-						&& rdlen == 16)) {
+                                                           && rdlen == 16)) {
 
                         /* For IPv4, fill a temporary sockaddr_in */
                         /* For IPv6 fill a sockaddr_in6. */
@@ -391,7 +390,7 @@ PJ_DEF(pj_status_t) pj_getaddrinfo(int af, const pj_str_t *nodename,
 
                         /* Store canonical name into ai[].ai_canonname */
                         pj_ansi_strxcpy(ai[resolved_count].ai_canonname,
-                                nodename->ptr,
+                                nodecopy,
                                 sizeof(ai[resolved_count].ai_canonname));
                         resolved_count++;
                     }

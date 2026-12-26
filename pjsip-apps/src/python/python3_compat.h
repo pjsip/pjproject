@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -25,15 +25,15 @@
 
 #define PY_SSIZE_T_CLEAN
 
-#define PyEval_InitThreads                   	Py_Initialize
-#define Py_InitModule3( name, methods, doc ) 	( PyModule_Create( &py_pjsua_module ) )
+#define PyEval_InitThreads                      Py_Initialize
+#define Py_InitModule3( name, methods, doc )    ( PyModule_Create( &py_pjsua_module ) )
 
 #if PY_MINOR_VERSION >= 10
-#define DL_EXPORT( x )                       	PyObject*
-#define init_pjsua( x ) 			PyInit__pjsua( x )
-#define INIT_RETURN				( m )
+#define DL_EXPORT( x )                          PyObject*
+#define init_pjsua( x )                         PyInit__pjsua( x )
+#define INIT_RETURN                             ( m )
 #else
-#define DL_EXPORT( x )                       	void
+#define DL_EXPORT( x )                          void
 #define INIT_RETURN
 #endif
 

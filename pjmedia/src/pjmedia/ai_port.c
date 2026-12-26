@@ -87,6 +87,14 @@ struct pjmedia_ai_port
     pjmedia_port             base;
     pj_pool_t               *pool;
 
+    /* Group lock shared with the WebSocket, protects the states below.
+     * The port memory is released when this lock is destroyed, not when
+     * the media port's group lock is, as a WebSocket callback may still be
+     * running in another thread at that time.
+     */
+    pj_grp_lock_t           *lock;
+    pj_bool_t                destroying;
+
     /* Parameters */
     pjmedia_ai_port_cb       cb;
     void                    *user_data;
@@ -148,7 +156,7 @@ static void on_ws_close(pj_websock *ws, pj_uint16_t status_code,
  * Flush TX circular buffer: read available samples, encode, and send.
  * Only flushes when enough samples have accumulated (TX_FLUSH_MSEC
  * worth), unless force is PJ_TRUE (e.g. on disconnect).
- * Must be called with grp_lock held.
+ * Must be called with the lock held.
  */
 static void flush_tx_buf(pjmedia_ai_port *aip, pj_bool_t force)
 {
@@ -200,12 +208,12 @@ static void flush_tx_buf(pjmedia_ai_port *aip, pj_bool_t force)
                avail, enc_len));
 
     /* Release lock before sending to avoid holding lock during I/O */
-    pj_grp_lock_release(aip->base.grp_lock);
+    pj_grp_lock_release(aip->lock);
 
     status = pj_websock_send(aip->ws, PJ_WEBSOCK_OP_TEXT,
                              aip->encode_buf, (pj_size_t)enc_len);
 
-    pj_grp_lock_acquire(aip->base.grp_lock);
+    pj_grp_lock_acquire(aip->lock);
 
     if (status == PJ_SUCCESS || status == PJ_EPENDING) {
         /* Send completed or in progress, consume the samples */
@@ -234,10 +242,10 @@ static pj_status_t ai_port_put_frame(pjmedia_port *this_port,
     if (frame->type != PJMEDIA_FRAME_TYPE_AUDIO || frame->size == 0)
         return PJ_SUCCESS;
 
-    pj_grp_lock_acquire(aip->base.grp_lock);
+    pj_grp_lock_acquire(aip->lock);
 
     if (aip->state != AI_STATE_CONNECTED) {
-        pj_grp_lock_release(aip->base.grp_lock);
+        pj_grp_lock_release(aip->lock);
         return PJ_SUCCESS;
     }
 
@@ -253,7 +261,7 @@ static pj_status_t ai_port_put_frame(pjmedia_port *this_port,
         if (is_silence) {
             /* Flush any accumulated speech before going silent */
             flush_tx_buf(aip, PJ_TRUE);
-            pj_grp_lock_release(aip->base.grp_lock);
+            pj_grp_lock_release(aip->lock);
             return PJ_SUCCESS;
         }
     }
@@ -271,7 +279,7 @@ static pj_status_t ai_port_put_frame(pjmedia_port *this_port,
     /* Try to flush */
     flush_tx_buf(aip, PJ_FALSE);
 
-    pj_grp_lock_release(aip->base.grp_lock);
+    pj_grp_lock_release(aip->lock);
     return PJ_SUCCESS;
 }
 
@@ -296,7 +304,7 @@ static pj_status_t ai_port_get_frame(pjmedia_port *this_port,
     port_spf = PJMEDIA_PIA_SPF(&aip->base.info);
     dst = (pj_int16_t*)frame->buf;
 
-    pj_grp_lock_acquire(aip->base.grp_lock);
+    pj_grp_lock_acquire(aip->lock);
 
     avail = pjmedia_circ_buf_get_len(aip->rx_buf);
 
@@ -317,14 +325,14 @@ static pj_status_t ai_port_get_frame(pjmedia_port *this_port,
 
     if (aip->rx_started && avail >= port_spf) {
         pjmedia_circ_buf_read(aip->rx_buf, dst, port_spf);
-        pj_grp_lock_release(aip->base.grp_lock);
+        pj_grp_lock_release(aip->lock);
 
         frame->type = PJMEDIA_FRAME_TYPE_AUDIO;
         frame->size = port_spf * 2;
         return PJ_SUCCESS;
     }
 
-    pj_grp_lock_release(aip->base.grp_lock);
+    pj_grp_lock_release(aip->lock);
 
     /* Not enough data or pre-buffering, return silence */
     frame->type = PJMEDIA_FRAME_TYPE_NONE;
@@ -343,7 +351,12 @@ static void on_ws_connect(pj_websock *ws, pj_status_t status)
     aip = (pjmedia_ai_port*)pj_websock_get_user_data(ws);
     PJ_ASSERT_ON_FAIL(aip != NULL, return);
 
-    pj_grp_lock_acquire(aip->base.grp_lock);
+    pj_grp_lock_acquire(aip->lock);
+
+    if (aip->destroying) {
+        pj_grp_lock_release(aip->lock);
+        return;
+    }
 
     if (status == PJ_SUCCESS) {
         aip->state = AI_STATE_CONNECTED;
@@ -351,7 +364,7 @@ static void on_ws_connect(pj_websock *ws, pj_status_t status)
         /* Let backend send session init */
         aip->backend->op->on_ws_connected(aip->backend, aip->ws);
 
-        pj_grp_lock_release(aip->base.grp_lock);
+        pj_grp_lock_release(aip->lock);
 
         pj_bzero(&ev, sizeof(ev));
         ev.type = PJMEDIA_AI_EVENT_CONNECTED;
@@ -360,7 +373,7 @@ static void on_ws_connect(pj_websock *ws, pj_status_t status)
             aip->cb.on_event(aip, &ev);
     } else {
         aip->state = AI_STATE_IDLE;
-        pj_grp_lock_release(aip->base.grp_lock);
+        pj_grp_lock_release(aip->lock);
 
         PJ_PERROR(3, (THIS_FILE, status, "AI WebSocket connect failed"));
 
@@ -439,7 +452,7 @@ static void on_ws_rx_msg(pj_websock *ws, pj_websock_opcode opcode,
 
     /* Write decoded audio to RX circular buffer */
     if (sample_count > 0) {
-        pj_grp_lock_acquire(aip->base.grp_lock);
+        pj_grp_lock_acquire(aip->lock);
 
         /* Drop oldest if full */
         if (pjmedia_circ_buf_get_len(aip->rx_buf) +
@@ -453,11 +466,11 @@ static void on_ws_rx_msg(pj_websock *ws, pj_websock_opcode opcode,
         pjmedia_circ_buf_write(aip->rx_buf, aip->decode_buf,
                                sample_count);
 
-        pj_grp_lock_release(aip->base.grp_lock);
+        pj_grp_lock_release(aip->lock);
     }
 
     /* Deliver event to application */
-    if ((int)ev.type != -1 && aip->cb.on_event) {
+    if ((int)ev.type != -1 && !aip->destroying && aip->cb.on_event) {
         aip->cb.on_event(aip, &ev);
     }
 }
@@ -480,11 +493,17 @@ static void on_ws_close(pj_websock *ws, pj_uint16_t status_code,
                (int)(reason ? reason->slen : 0),
                (reason && reason->ptr ? reason->ptr : "")));
 
-    pj_grp_lock_acquire(aip->base.grp_lock);
+    pj_grp_lock_acquire(aip->lock);
+
+    if (aip->destroying) {
+        pj_grp_lock_release(aip->lock);
+        return;
+    }
+
     aip->state = AI_STATE_IDLE;
     pjmedia_circ_buf_reset(aip->tx_buf);
     pjmedia_circ_buf_reset(aip->rx_buf);
-    pj_grp_lock_release(aip->base.grp_lock);
+    pj_grp_lock_release(aip->lock);
 
     pj_bzero(&ev, sizeof(ev));
     ev.type = PJMEDIA_AI_EVENT_DISCONNECTED;
@@ -496,14 +515,12 @@ static void on_ws_close(pj_websock *ws, pj_uint16_t status_code,
 
 
 /*
- * Port destroy handler.
+ * Release the port resources. This is the destroy handler of the group lock
+ * shared with the WebSocket, so no WebSocket callback is running anymore.
  */
-static pj_status_t ai_port_on_destroy(pjmedia_port *this_port)
+static void ai_port_free(void *arg)
 {
-    pjmedia_ai_port *aip = (pjmedia_ai_port*)this_port;
-    pj_pool_t *pool;
-
-    PJ_LOG(4, (THIS_FILE, "AI port destroying"));
+    pjmedia_ai_port *aip = (pjmedia_ai_port*)arg;
 
 #if AI_PORT_DUMP_RX_JSON
     if (aip->log_file) {
@@ -512,25 +529,34 @@ static pj_status_t ai_port_on_destroy(pjmedia_port *this_port)
     }
 #endif
 
-    if (aip->ws) {
-        pj_websock_destroy(aip->ws);
-        aip->ws = NULL;
-    }
-
     if (aip->backend && aip->backend->op->destroy) {
         aip->backend->op->destroy(aip->backend);
         aip->backend = NULL;
     }
 
-    if (aip->tmp_pool) {
-        pj_pool_release(aip->tmp_pool);
-        aip->tmp_pool = NULL;
-    }
+    pj_pool_safe_release(&aip->tmp_pool);
+    pj_pool_safe_release(&aip->pool);
+}
 
-    pool = aip->pool;
-    aip->pool = NULL;
-    if (pool)
-        pj_pool_release(pool);
+
+/*
+ * Port destroy handler.
+ */
+static pj_status_t ai_port_on_destroy(pjmedia_port *this_port)
+{
+    pjmedia_ai_port *aip = (pjmedia_ai_port*)this_port;
+
+    PJ_LOG(4, (THIS_FILE, "AI port destroying"));
+
+    pj_grp_lock_acquire(aip->lock);
+    aip->destroying = PJ_TRUE;
+    aip->state = AI_STATE_IDLE;
+    pj_grp_lock_release(aip->lock);
+
+    if (aip->ws)
+        pj_websock_destroy(aip->ws);
+
+    pj_grp_lock_dec_ref(aip->lock);
 
     return PJ_SUCCESS;
 }
@@ -593,13 +619,22 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_create(
     aip->backend = param->backend;
     aip->state = AI_STATE_IDLE;
 
+    /* Create the lock shared with the WebSocket */
+    status = pj_grp_lock_create_w_handler(own_pool, NULL, aip, &ai_port_free,
+                                          &aip->lock);
+    if (status != PJ_SUCCESS) {
+        ai_port_free(aip);
+        return status;
+    }
+    pj_grp_lock_add_ref(aip->lock);
+
     /* Initialize port info at backend's native rate */
     name = pj_str("ai-port");
     status = pjmedia_port_info_init(&aip->base.info, &name, SIGNATURE,
                                     clock_rate, channel_count,
                                     bits_per_sample, port_spf);
     if (status != PJ_SUCCESS) {
-        pj_pool_release(own_pool);
+        pj_grp_lock_dec_ref(aip->lock);
         return status;
     }
 
@@ -611,7 +646,7 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_create(
     /* Initialize group lock */
     status = pjmedia_port_init_grp_lock(&aip->base, own_pool, NULL);
     if (status != PJ_SUCCESS) {
-        pj_pool_release(own_pool);
+        pj_grp_lock_dec_ref(aip->lock);
         return status;
     }
 
@@ -675,6 +710,7 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_create(
         ws_param.cb.on_rx_msg = &on_ws_rx_msg;
         ws_param.cb.on_close = &on_ws_close;
         ws_param.user_data = aip;
+        ws_param.grp_lock = aip->lock;
 
         /* Copy ssl_param into our pool so the caller's stack/temp
          * allocation doesn't become a dangling pointer.
@@ -739,15 +775,15 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_connect(pjmedia_ai_port *ai_port,
 
     PJ_ASSERT_RETURN(ai_port && url, PJ_EINVAL);
 
-    pj_grp_lock_acquire(ai_port->base.grp_lock);
+    pj_grp_lock_acquire(ai_port->lock);
 
     if (ai_port->state != AI_STATE_IDLE) {
-        pj_grp_lock_release(ai_port->base.grp_lock);
+        pj_grp_lock_release(ai_port->lock);
         return PJ_EBUSY;
     }
 
     ai_port->state = AI_STATE_CONNECTING;
-    pj_grp_lock_release(ai_port->base.grp_lock);
+    pj_grp_lock_release(ai_port->lock);
 
     /* Let backend prepare connect params (extra headers, etc.) */
     pj_websock_connect_param_default(&cparam);
@@ -756,18 +792,18 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_connect(pjmedia_ai_port *ai_port,
                     ai_port->backend, ai_port->pool,
                     auth_token, &cparam);
         if (status != PJ_SUCCESS) {
-            pj_grp_lock_acquire(ai_port->base.grp_lock);
+            pj_grp_lock_acquire(ai_port->lock);
             ai_port->state = AI_STATE_IDLE;
-            pj_grp_lock_release(ai_port->base.grp_lock);
+            pj_grp_lock_release(ai_port->lock);
             return status;
         }
     }
 
     status = pj_websock_connect(ai_port->ws, url, &cparam);
     if (status != PJ_SUCCESS) {
-        pj_grp_lock_acquire(ai_port->base.grp_lock);
+        pj_grp_lock_acquire(ai_port->lock);
         ai_port->state = AI_STATE_IDLE;
-        pj_grp_lock_release(ai_port->base.grp_lock);
+        pj_grp_lock_release(ai_port->lock);
         PJ_PERROR(3, (THIS_FILE, status, "WebSocket connect failed"));
     }
 
@@ -781,15 +817,15 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_disconnect(pjmedia_ai_port *ai_port)
 
     PJ_ASSERT_RETURN(ai_port, PJ_EINVAL);
 
-    pj_grp_lock_acquire(ai_port->base.grp_lock);
+    pj_grp_lock_acquire(ai_port->lock);
 
     if (ai_port->state != AI_STATE_CONNECTED) {
-        pj_grp_lock_release(ai_port->base.grp_lock);
+        pj_grp_lock_release(ai_port->lock);
         return PJ_EINVALIDOP;
     }
 
     ai_port->state = AI_STATE_DISCONNECTING;
-    pj_grp_lock_release(ai_port->base.grp_lock);
+    pj_grp_lock_release(ai_port->lock);
 
     status = pj_websock_close(ai_port->ws, 1000, NULL);
     return status;
@@ -798,13 +834,23 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_disconnect(pjmedia_ai_port *ai_port)
 
 PJ_DEF(void*) pjmedia_ai_port_get_user_data(pjmedia_ai_port *ai_port)
 {
+    void *user_data;
+
     PJ_ASSERT_RETURN(ai_port, NULL);
-    return ai_port->user_data;
+
+    pj_grp_lock_acquire(ai_port->lock);
+    user_data = ai_port->user_data;
+    pj_grp_lock_release(ai_port->lock);
+
+    return user_data;
 }
 
 PJ_DEF(void) pjmedia_ai_port_set_user_data(pjmedia_ai_port *ai_port,
                                             void *user_data)
 {
     PJ_ASSERT_ON_FAIL(ai_port, return);
+
+    pj_grp_lock_acquire(ai_port->lock);
     ai_port->user_data = user_data;
+    pj_grp_lock_release(ai_port->lock);
 }

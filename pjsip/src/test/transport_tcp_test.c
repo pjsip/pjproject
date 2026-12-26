@@ -338,6 +338,143 @@ static void tp_destroyed(void *arg)
     pj_atomic_inc((pj_atomic_t*)arg);
 }
 
+static pj_bool_t lis_sel_done;
+static pj_ssize_t lis_sel_sent;
+
+static void lis_sel_send_cb(pjsip_send_state *st, pj_ssize_t sent,
+                            pj_bool_t *cont)
+{
+    PJ_UNUSED_ARG(st);
+    lis_sel_sent = sent;
+    lis_sel_done = PJ_TRUE;
+    *cont = PJ_FALSE;
+}
+
+/*
+ * A request whose transport selector refers to a listener keeps the
+ * listener's memory after the listener is destroyed, and isn't sent through
+ * it, even when its selector is set again. The listener is freed once the
+ * request is.
+ */
+static int listener_destroy_selector_test(void)
+{
+    pjsip_tpfactory *tpfactory = NULL;
+    pjsip_tx_data *tdata = NULL;
+    pjsip_tpselector tp_sel;
+    pjsip_tpmgr_fla2_param prm;
+    pjsip_host_port a_name;
+    pj_str_t localhost = pj_str("127.0.0.1");
+    pj_str_t target, from;
+    char target_buf[64];
+    pj_pool_t *pool;
+    pj_atomic_t *destroyed = NULL;
+    pj_status_t status;
+    unsigned i;
+    int ret = 0;
+
+    pool = pjsip_endpt_create_pool(endpt, "lissel", 128, 128);
+    if (!pool || pj_atomic_create(pool, 0, &destroyed) != PJ_SUCCESS)
+        return -130;
+
+    pj_bzero(&a_name, sizeof(a_name));
+    a_name.host = localhost;
+    status = pjsip_tcp_transport_start2(endpt, NULL, &a_name, 1, &tpfactory);
+    if (status != PJ_SUCCESS) {
+        app_perror("   Error: unable to start TCP transport", status);
+        ret = -131;
+        goto on_return;
+    }
+    if (!tpfactory->grp_lock ||
+        pj_grp_lock_add_handler(tpfactory->grp_lock, pool, destroyed,
+                                &tp_destroyed) != PJ_SUCCESS)
+    {
+        (*tpfactory->destroy)(tpfactory);
+        ret = -132;
+        goto on_return;
+    }
+
+    pj_ansi_snprintf(target_buf, sizeof(target_buf),
+                     "sip:127.0.0.1:%d;transport=tcp",
+                     tpfactory->addr_name.port);
+    target = pj_str(target_buf);
+    from = pj_str("<sip:tcp-test@127.0.0.1>");
+    status = pjsip_endpt_create_request(endpt, &pjsip_options_method, &target,
+                                        &from, &target, NULL, NULL, -1, NULL,
+                                        &tdata);
+    if (status != PJ_SUCCESS) {
+        (*tpfactory->destroy)(tpfactory);
+        ret = -133;
+        goto on_return;
+    }
+
+    pj_bzero(&tp_sel, sizeof(tp_sel));
+    tp_sel.type = PJSIP_TPSELECTOR_LISTENER;
+    tp_sel.u.listener = tpfactory;
+    pjsip_tx_data_set_transport(tdata, &tp_sel);
+
+    (*tpfactory->destroy)(tpfactory);
+    flush_events(100);
+    if (pj_atomic_get(destroyed) != 0) {
+        PJ_LOG(3,(THIS_FILE, "   error: listener freed while referenced"));
+        pjsip_tx_data_dec_ref(tdata);
+        ret = -134;
+        goto on_return;
+    }
+
+    /* Setting it again, from a copy or from the request's own selector,
+     * must keep it: the request holds its last reference
+     */
+    tp_sel = tdata->tp_sel;
+    pjsip_tx_data_set_transport(tdata, &tp_sel);
+    pjsip_tx_data_set_transport(tdata, &tdata->tp_sel);
+    if (pj_atomic_get(destroyed) != 0) {
+        PJ_LOG(3,(THIS_FILE, "   error: listener freed by its own selector"));
+        /* The request still refers to it */
+        return -137;
+    }
+
+    /* Both read the listener of the selector */
+    pjsip_tpmgr_fla2_param_default(&prm);
+    prm.tp_type = PJSIP_TRANSPORT_TCP;
+    prm.tp_sel = &tdata->tp_sel;
+    pjsip_tpmgr_find_local_addr2(pjsip_endpt_get_tpmgr(endpt), tdata->pool,
+                                 &prm);
+
+    lis_sel_done = PJ_FALSE;
+    lis_sel_sent = 0;
+    status = pjsip_endpt_send_request_stateless(endpt, tdata, NULL,
+                                                &lis_sel_send_cb);
+    if (status != PJ_SUCCESS) {
+        /* Failed at once, the request is still ours */
+        pjsip_tx_data_dec_ref(tdata);
+    } else {
+        for (i = 0; i < 50 && !lis_sel_done; ++i)
+            flush_events(100);
+        if (!lis_sel_done || lis_sel_sent >= 0) {
+            PJ_LOG(3,(THIS_FILE, "   error: request sent through a "
+                                 "destroyed listener (%ld)",
+                      (long)lis_sel_sent));
+            ret = -135;
+        }
+    }
+    tdata = NULL;
+
+    /* The request is gone, so is the listener */
+    for (i = 0; i < 50 && pj_atomic_get(destroyed) == 0; ++i)
+        flush_events(100);
+    if (pj_atomic_get(destroyed) != 1) {
+        PJ_LOG(3,(THIS_FILE, "   error: listener not freed"));
+        /* A late destroy may still use the pool */
+        return ret ? ret : -136;
+    }
+
+on_return:
+    if (destroyed)
+        pj_atomic_destroy(destroyed);
+    pj_pool_release(pool);
+    return ret;
+}
+
 int transport_tcp_test(void)
 {
     enum { SEND_RECV_LOOP = 8 };
@@ -362,6 +499,10 @@ int transport_tcp_test(void)
         return status;
 
     status = listener_destroy_local_name_test();
+    if (status != 0)
+        return status;
+
+    status = listener_destroy_selector_test();
     if (status != 0)
         return status;
 
@@ -547,9 +688,17 @@ int transport_tcp_keep_alive_test(void)
     const char ping[] = { '\r', '\n', '\r', '\n' };
     /* Non-ping data whose leading byte is not CRLF, followed by a double CRLF.
      * The double CRLF here is a continuation, not a ping, so it must be
-     * ignored by the keep-alive responder.
+     * ignored by the keep-alive responder. ACK, as it is never responded to.
      */
-    const char not_ping[] = { 'X', '\r', '\n', '\r', '\n' };
+    const char not_ping[] =
+                    "ACK sip:keepalive@127.0.0.1 SIP/2.0\r\n"
+                    "Via: SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bK-ka\r\n"
+                    "Max-Forwards: 70\r\n"
+                    "From: <sip:tester@127.0.0.1>;tag=ka\r\n"
+                    "To: <sip:keepalive@127.0.0.1>;tag=ka\r\n"
+                    "Call-ID: keepalive\r\n"
+                    "CSeq: 1 ACK\r\n"
+                    "Content-Length: 0\r\n\r\n";
     /* What a peer sends back in reply to a ping of ours. Note that it is
      * also the first two bytes of a ping.
      */
@@ -612,7 +761,7 @@ int transport_tcp_keep_alive_test(void)
     /* Phase 2: a double CRLF that is not at the front of the stream must not
      * be treated as a ping, hence no pong.
      */
-    status = ka_send_raw(sock, not_ping, sizeof(not_ping));
+    status = ka_send_raw(sock, not_ping, sizeof(not_ping) - 1);
     if (status != PJ_SUCCESS) {
         app_perror("   Error: unable to send non-ping data", status);
         ret = -230;
@@ -941,19 +1090,337 @@ on_return:
 
 
 /*
+ * The part of an oversized request that did not fit the receive buffer must
+ * not be parsed as a new message. The request embeds another one exactly
+ * where the buffer ends, and a valid request follows on the same connection:
+ * - when the body overflows, only the valid request must be received,
+ * - when the header block overflows, the rest takes too long to arrive, or
+ *   Content-Length is implausible, missing or invalid, the end of the request
+ *   is unknown, so nothing more must be received and the connection must be
+ *   closed.
+ */
+enum rx_overflow_type
+{
+    RX_OVERFLOW_BODY,
+    RX_OVERFLOW_HDR,
+    RX_OVERFLOW_CLEN,
+    RX_OVERFLOW_TIMEOUT,
+    RX_OVERFLOW_NO_CLEN,
+    RX_OVERFLOW_BAD_CLEN
+};
+
+static volatile int rx_overflow_embedded_cnt;
+static volatile int rx_overflow_next_cnt;
+static volatile int rx_overflow_disc_cnt;
+static volatile int rx_overflow_usable_cnt;
+static pj_status_t rx_overflow_exp_status;
+static unsigned rx_overflow_age_sec;
+static pjsip_tpfactory *rx_overflow_factory;
+static pjsip_tp_state_callback rx_overflow_old_state_cb;
+
+/* Once reported as disconnected, the transport must not be reusable, and all
+ * further input must be discarded.
+ */
+static void rx_overflow_on_tp_state(pjsip_transport *tp,
+                                    pjsip_transport_state state,
+                                    const pjsip_transport_state_info *info)
+{
+    if (tp->factory == rx_overflow_factory &&
+        state == PJSIP_TP_STATE_DISCONNECTED &&
+        info->status == rx_overflow_exp_status)
+    {
+        ++rx_overflow_disc_cnt;
+        if (!tp->is_shutdown || tp->rx_skip_len != ~(pj_size_t)0)
+            ++rx_overflow_usable_cnt;
+    }
+    if (rx_overflow_old_state_cb)
+        (*rx_overflow_old_state_cb)(tp, state, info);
+}
+
+/* Once the discarding has started, make it look older than it is. */
+static void rx_overflow_set_age(pjsip_tp_dropped_data *data)
+{
+    pj_timestamp freq;
+
+    if (data->tp->factory != rx_overflow_factory || data->tp->rx_skip_len == 0)
+        return;
+
+    pj_get_timestamp_freq(&freq);
+    for (; rx_overflow_age_sec > 0; --rx_overflow_age_sec)
+        pj_sub_timestamp(&data->tp->rx_skip_ts, &freq);
+}
+
+static pj_bool_t rx_overflow_on_rx_request(pjsip_rx_data *rdata)
+{
+    const pj_str_t *call_id = &rdata->msg_info.cid->id;
+
+    if (pj_strcmp2(call_id, "rxovf-embedded") == 0) {
+        ++rx_overflow_embedded_cnt;
+        return PJ_TRUE;
+    }
+    if (pj_strcmp2(call_id, "rxovf-next") == 0) {
+        /* A wrong start of the message would give another method. */
+        if (rdata->msg_info.msg->line.req.method.id == PJSIP_OPTIONS_METHOD)
+            ++rx_overflow_next_cnt;
+        return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+static pjsip_module rx_overflow_mod =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-rxovf", 9 },                 /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TSX_LAYER - 1,   /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    &rx_overflow_on_rx_request,         /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    NULL,                               /* on_tx_request.       */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+/* Print the start of a request, up to but not including Content-Length. */
+static int rx_overflow_print_req(char *buf, pj_size_t size, const char *id)
+{
+    return pj_ansi_snprintf(buf, size,
+                    "OPTIONS sip:overflow@127.0.0.1 SIP/2.0\r\n"
+                    "Via: SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bK-%s\r\n"
+                    "Max-Forwards: 70\r\n"
+                    "From: <sip:tester@127.0.0.1>;tag=rxovf\r\n"
+                    "To: <sip:overflow@127.0.0.1>\r\n"
+                    "Call-ID: %s\r\n"
+                    "CSeq: 1 OPTIONS\r\n", id, id);
+}
+
+static int rx_overflow_framing_test(enum rx_overflow_type type)
+{
+    const char *title[] = { "oversized body", "oversized header block",
+                            "request with a false Content-Length",
+                            "late oversized body",
+                            "request without Content-Length",
+                            "request with an invalid Content-Length" };
+    const pj_bool_t exp_close = (type != RX_OVERFLOW_BODY);
+    /* Odd chunk size, so that reads start at either half of a CRLF. */
+    enum { TIMEOUT_MSEC = 10000, CHUNK = 1023, EXTRA = 4096 };
+    const char *END_HDR = "Content-Length: 0\r\n\r\n";
+    pjsip_tpmgr *tpmgr = pjsip_endpt_get_tpmgr(endpt);
+    pjsip_tpfactory *tpfactory = NULL;
+    pj_pool_t *pool = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in rem_addr;
+    pj_time_val deadline, now;
+    pj_size_t buf_size, len, body_start, sent_total;
+    pj_bool_t closed = PJ_FALSE;
+    char *buf;
+    int rc = 0;
+    pj_status_t status;
+
+    PJ_LOG(3,(THIS_FILE, "  rest of %s is not parsed as a new message",
+                         title[type]));
+
+    buf_size = PJSIP_MAX_PKT_LEN + EXTRA + 1024;
+    pool = pjsip_endpt_create_pool(endpt, "rxovf", buf_size + 1024, 1024);
+    if (pool == NULL)
+        return -600;
+
+    rx_overflow_embedded_cnt = rx_overflow_next_cnt = 0;
+    rx_overflow_disc_cnt = rx_overflow_usable_cnt = 0;
+    rx_overflow_exp_status = type == RX_OVERFLOW_NO_CLEN? PJSIP_EMISSINGHDR :
+                             type == RX_OVERFLOW_BAD_CLEN? PJSIP_EINVALIDHDR :
+                             PJSIP_ERXOVERFLOW;
+    rx_overflow_age_sec = type == RX_OVERFLOW_TIMEOUT?
+                          PJSIP_TD_TIMEOUT / 1000 + 1 :
+                          PJSIP_TD_TIMEOUT / 1000 / 2;
+    status = pjsip_endpt_register_module(endpt, &rx_overflow_mod);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to register module", status);
+        pjsip_endpt_release_pool(endpt, pool);
+        return -605;
+    }
+
+    status = pjsip_tcp_transport_start(endpt, NULL, 1, &tpfactory);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to start TCP listener", status);
+        rc = -610;
+        goto on_return;
+    }
+
+    rx_overflow_factory = tpfactory;
+    rx_overflow_old_state_cb = pjsip_tpmgr_get_state_cb(tpmgr);
+    pjsip_tpmgr_set_state_cb(tpmgr, &rx_overflow_on_tp_state);
+    pjsip_tpmgr_set_drop_data_cb(tpmgr, &rx_overflow_set_age);
+
+    status = pj_sockaddr_in_init(&rem_addr, &tpfactory->addr_name.host,
+                                 (pj_uint16_t)tpfactory->addr_name.port);
+    if (status == PJ_SUCCESS)
+        status = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &sock);
+    if (status == PJ_SUCCESS)
+        status = pj_sock_connect(sock, &rem_addr, sizeof(rem_addr));
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to connect to TCP listener", status);
+        rc = -615;
+        goto on_return;
+    }
+
+    /* The oversized request, padded up to the end of the receive buffer. */
+    buf = (char*) pj_pool_alloc(pool, buf_size);
+    len = rx_overflow_print_req(buf, buf_size, "rxovf-big");
+    if (type == RX_OVERFLOW_HDR) {
+        len += pj_ansi_snprintf(buf + len, buf_size - len, "X-Pad: ");
+        body_start = 0;
+    } else {
+        if (type == RX_OVERFLOW_CLEN) {
+            len += pj_ansi_snprintf(buf + len, buf_size - len,
+                                    "Content-Length: 2000000000\r\n");
+        } else if (type == RX_OVERFLOW_BAD_CLEN) {
+            len += pj_ansi_snprintf(buf + len, buf_size - len,
+                                    "Content-Length: 99999999999\r\n");
+        } else if (type != RX_OVERFLOW_NO_CLEN) {
+            len += pj_ansi_snprintf(buf + len, buf_size - len,
+                                    "Content-Length: %u\r\n",
+                                    (unsigned)(PJSIP_MAX_PKT_LEN + EXTRA));
+        }
+        len += pj_ansi_snprintf(buf + len, buf_size - len, "\r\n");
+        body_start = len;
+    }
+    pj_memset(buf + len, 'x', PJSIP_MAX_PKT_LEN - len);
+    len = PJSIP_MAX_PKT_LEN;
+
+    /* The embedded request, as header value or as part of the body. */
+    len += rx_overflow_print_req(buf + len, buf_size - len, "rxovf-embedded");
+    len += pj_ansi_snprintf(buf + len, buf_size - len, "%s", END_HDR);
+
+    /* End the body with CRLFs, which must not be taken as keep-alive. */
+    if (type != RX_OVERFLOW_HDR) {
+        while (len < body_start + PJSIP_MAX_PKT_LEN + EXTRA) {
+            buf[len] = ((len - body_start) & 1)? '\n' : '\r';
+            ++len;
+        }
+        buf[len - 1] = 'x';
+    }
+
+    /* The valid request. */
+    len += rx_overflow_print_req(buf + len, buf_size - len, "rxovf-next");
+    len += pj_ansi_snprintf(buf + len, buf_size - len, "%s", END_HDR);
+
+    for (sent_total = 0; sent_total < len; ) {
+        pj_ssize_t chunk = len - sent_total;
+
+        if (chunk > CHUNK)
+            chunk = CHUNK;
+
+        status = pj_sock_send(sock, buf + sent_total, &chunk, 0);
+        if (status != PJ_SUCCESS) {
+            /* The connection may be closed already. */
+            if (exp_close)
+                break;
+            app_perror("   error: unable to send the requests", status);
+            rc = -620;
+            goto on_return;
+        }
+        sent_total += chunk;
+        flush_events(1);
+    }
+
+    pj_gettimeofday(&deadline);
+    deadline.msec += TIMEOUT_MSEC;
+    pj_time_val_normalize(&deadline);
+
+    while (exp_close? !closed : rx_overflow_next_cnt == 0) {
+        pj_fd_set_t rset;
+        pj_time_val zero = { 0, 0 };
+
+        flush_events(10);
+
+        PJ_FD_ZERO(&rset);
+        PJ_FD_SET(sock, &rset);
+        if (!closed &&
+            pj_sock_select((int)sock + 1, &rset, NULL, NULL, &zero) > 0)
+        {
+            char tmp[512];
+            pj_ssize_t received = sizeof(tmp);
+
+            status = pj_sock_recv(sock, tmp, &received, 0);
+            closed = (status != PJ_SUCCESS || received <= 0);
+        }
+
+        pj_gettimeofday(&now);
+        if (PJ_TIME_VAL_GTE(now, deadline))
+            break;
+    }
+
+    if (rx_overflow_embedded_cnt != 0) {
+        PJ_LOG(3,(THIS_FILE, "   error: the embedded request was received"));
+        rc = -625;
+    } else if (rx_overflow_next_cnt != (exp_close? 0 : 1)) {
+        PJ_LOG(3,(THIS_FILE, "   error: the next request was received %d "
+                             "time(s)", rx_overflow_next_cnt));
+        rc = -630;
+    } else if (closed != exp_close) {
+        PJ_LOG(3,(THIS_FILE, "   error: the connection was %sclosed",
+                  closed? "" : "not "));
+        rc = -635;
+    } else if (rx_overflow_disc_cnt != (exp_close? 1 : 0) ||
+               rx_overflow_usable_cnt != 0)
+    {
+        PJ_LOG(3,(THIS_FILE, "   error: %d disconnection(s) reported, %d "
+                             "with a usable transport",
+                  rx_overflow_disc_cnt, rx_overflow_usable_cnt));
+        rc = -640;
+    }
+
+on_return:
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+
+    if (tpfactory) {
+        flush_events(100);
+        if (rx_overflow_factory) {
+            pjsip_tpmgr_set_drop_data_cb(tpmgr, NULL);
+            pjsip_tpmgr_set_state_cb(tpmgr, rx_overflow_old_state_cb);
+            rx_overflow_factory = NULL;
+        }
+        pjsip_tpmgr_unregister_tpfactory(tpmgr, tpfactory);
+    }
+
+    flush_events(500);
+
+    pjsip_endpt_unregister_module(endpt, &rx_overflow_mod);
+    pjsip_endpt_release_pool(endpt, pool);
+
+    return rc;
+}
+
+
+/*
  * Both header block terminators the parser accepts: pjsip_find_msg() ends
  * the headers at "\n\r\n", so a last header line closed by a bare LF is a
  * complete header block too.
  */
 int transport_rx_overflow_test(void)
 {
-    int rc;
+    int i, rc;
 
     rc = rx_overflow_test("\r\n", "z9hG4bK-rxovf-crlf");
     if (rc != 0)
         return rc;
 
-    return rx_overflow_test("\n", "z9hG4bK-rxovf-lf");
+    rc = rx_overflow_test("\n", "z9hG4bK-rxovf-lf");
+    if (rc != 0)
+        return rc;
+
+    for (i = RX_OVERFLOW_BODY; i <= RX_OVERFLOW_BAD_CLEN; ++i) {
+        rc = rx_overflow_framing_test((enum rx_overflow_type)i);
+        if (rc != 0)
+            return rc;
+    }
+
+    return 0;
 }
 #else   /* PJ_HAS_TCP */
 int transport_tcp_test(void)

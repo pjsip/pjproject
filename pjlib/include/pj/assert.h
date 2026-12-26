@@ -74,8 +74,8 @@
  * computes to false during run-time, then the program will stop at the
  * offending statements.
  * For release build, this macro only print message on the log.
- * @param expr	    The expression to be evaluated.
- * @param ...	    File name. The format string for the log message
+ * @param expr      The expression to be evaluated.
+ * @param ...       File name. The format string for the log message
  *                  ("config.c", " PJ_VERSION: %s", PJ_VERSION)
  */
 #ifndef PJ_ASSERT_LOG

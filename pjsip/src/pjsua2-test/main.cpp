@@ -63,6 +63,7 @@ int main()
             authChallengeTests.deferredRespondAfterDelete(true);
             authChallengeTests.digestToPj();
             authChallengeTests.credAuthOtherParam();
+            authChallengeTests.md5AndAkaChallenges();
         }
 
         {

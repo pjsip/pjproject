@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -601,9 +601,12 @@ static pj_status_t gsm_codec_decode( pjmedia_codec *codec,
     if (input->size < 33)
         return PJMEDIA_CODEC_EFRMTOOSHORT;
 
-    gsm_decode(gsm_data->decoder, 
-               (unsigned char*)input->buf, 
-               (short*)output->buf);
+    if (gsm_decode(gsm_data->decoder,
+                   (unsigned char*)input->buf,
+                   (short*)output->buf) != 0)
+    {
+        return PJMEDIA_CODEC_EFAILED;
+    }
 
     output->size = 320;
     output->type = PJMEDIA_FRAME_TYPE_AUDIO;

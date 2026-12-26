@@ -155,6 +155,7 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, jbuf_test, 0);
 #endif
     UT_ADD_TEST(&test_app.ut_app, conf_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, tonegen_test, 0);
 #if HAS_TONE_DETECTOR_TEST
     UT_ADD_TEST(&test_app.ut_app, tone_detector_test, 0);
 #endif
@@ -165,6 +166,9 @@ int test_main(int argc, char *argv[])
 #if HAS_AUDIO_STREAM_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, audio_stream_test, PJ_TEST_EXCLUSIVE);
+#endif
+#if HAS_AI_PORT_TEST
+    UT_ADD_TEST(&test_app.ut_app, ai_port_test, 0);
 #endif
 #if HAS_TRANSPORT_SRTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
@@ -177,6 +181,10 @@ int test_main(int argc, char *argv[])
      * been destroyed, causing an assertion failure.
      */
     UT_ADD_TEST(&test_app.ut_app, codec_test_vectors, PJ_TEST_EXCLUSIVE);
+#endif
+#if HAS_G711_PARSE_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, codec_g711_parse_test, PJ_TEST_EXCLUSIVE);
 #endif
 #if HAS_OPUS_FMTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -298,19 +298,21 @@ static int tel_uri_cmp( pjsip_uri_context_e context,
     } else if (url2->context.slen)
         return -1;
 
-    /* Compare extension. */
-    if (url1->ext_param.slen) {
-        result = pjsip_tel_nb_cmp(&url1->ext_param, &url2->ext_param);
-        if (result != 0)
-            return result;
-    }
+    /* Compare extension. pjsip_tel_nb_cmp() is called unconditionally, so
+     * that an extension holding visual separators only, e.g. ';ext=-',
+     * equals an absent one in either order.
+     */
+    result = pjsip_tel_nb_cmp(&url1->ext_param, &url2->ext_param);
+    if (result != 0)
+        return result;
 
     /* Compare isub bytes by bytes. */
     if (url1->isub_param.slen) {
         result = pj_stricmp(&url1->isub_param, &url2->isub_param);
         if (result != 0)
             return result;
-    }
+    } else if (url2->isub_param.slen)
+        return -1;
 
     /* Other parameters are compared regardless of the order.
      * If one URI has parameter not found in the other URI, the URIs are

@@ -28,6 +28,8 @@
  *      initial Authorization headers. The NOTIFY that follows the 200 is
  *      created before the 200 is sent: its Request-URI and the URI in its
  *      Authorization header must both be the new Contact.
+ *   3. As 1, but the second NOTIFY has an X-PIDF body, which carries no
+ *      RPID note: the note of the PIDF NOTIFY must not be kept.
  */
 
 #include "test.h"
@@ -40,9 +42,10 @@
 
 
 /*****************************************************************************
- * Sub-test 1: empty_notify_test
+ * Sub-tests 1 and 3: second_notify_test
  *****************************************************************************/
-static int empty_notify_test(pjsua_transport_id tp_id, int port)
+static int second_notify_test(pjsua_transport_id tp_id, int port,
+                              pj_bool_t xpidf)
 {
     pjsua_acc_config   acc_cfg;
     pjsua_buddy_config bud_cfg;
@@ -59,7 +62,8 @@ static int empty_notify_test(pjsua_transport_id tp_id, int port)
     unsigned           elapsed;
     int                rc = 0;
 
-    PJ_LOG(3, (THIS_FILE, "  pjsua pres: NOTIFY without body"));
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: %s",
+               xpidf? "X-PIDF NOTIFY after PIDF" : "NOTIFY without body"));
 
     pj_bzero(&info, sizeof(info));
 
@@ -110,14 +114,30 @@ static int empty_notify_test(pjsua_transport_id tp_id, int port)
         goto on_return;
     }
 
-    /* Send a NOTIFY without body from the server subscription */
+    /* Send a NOTIFY without body, or with an X-PIDF body, from the server
+     * subscription
+     */
     PJSUA_LOCK();
     uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
     if (uapres != &pjsua_var.acc[acc_id].pres_srv_list &&
         pjsip_pres_current_notify(uapres->sub, &tdata) == PJ_SUCCESS)
     {
-        tdata->msg->body = NULL;
-        status = pjsip_pres_send_request(uapres->sub, tdata);
+        status = PJ_SUCCESS;
+        if (xpidf) {
+            pjsip_pres_status pres_st;
+
+            pj_bzero(&pres_st, sizeof(pres_st));
+            pres_st.info_cnt = 1;
+            pres_st.info[0].basic_open = PJ_TRUE;
+            status = pjsip_pres_create_xpidf(tdata->pool, &pres_st,
+                                             &acc_cfg.id, &tdata->msg->body);
+        } else {
+            tdata->msg->body = NULL;
+        }
+        if (status == PJ_SUCCESS)
+            status = pjsip_pres_send_request(uapres->sub, tdata);
+        else
+            pjsip_tx_data_dec_ref(tdata);
     } else {
         status = PJ_ENOTFOUND;
     }
@@ -130,10 +150,21 @@ static int empty_notify_test(pjsua_transport_id tp_id, int port)
     for (elapsed = 0; elapsed < 1000; elapsed += 50)
         pjsua_handle_events(50);
 
-    /* Presence status is unchanged */
     status = pjsua_buddy_get_info(buddy_id, &info);
-    if (status != PJ_SUCCESS || info.status != PJSUA_BUDDY_STATUS_ONLINE ||
-        pj_strcmp(&info.status_text, &note) != 0)
+    if (xpidf) {
+        /* Online and no note left: check only the length, a stale note
+         * would point to freed memory
+         */
+        if (status != PJ_SUCCESS ||
+            info.status != PJSUA_BUDDY_STATUS_ONLINE ||
+            info.rpid.note.slen != 0)
+        {
+            PJ_LOG(3, (THIS_FILE, "    error: stale presence status"));
+            rc = -3360;
+        }
+    } else if (status != PJ_SUCCESS ||
+               info.status != PJSUA_BUDDY_STATUS_ONLINE ||
+               pj_strcmp(&info.status_text, &note) != 0)
     {
         PJ_LOG(3, (THIS_FILE, "    error: presence status changed"));
         rc = -3350;
@@ -406,9 +437,11 @@ int pjsua_pres_test(void)
     pjsip_cfg()->endpt.disable_tcp_switch = PJ_TRUE;
 
     /* ---- Run sub-tests ---- */
-    rc = empty_notify_test(tp_id, (int)port);
+    rc = second_notify_test(tp_id, (int)port, PJ_FALSE);
     if (rc == 0)
         rc = refresh_new_contact_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 

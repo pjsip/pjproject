@@ -110,6 +110,10 @@ typedef struct pjmedia_ai_port_cb
      * Called when an AI event occurs. This may be called from the
      * ioqueue worker thread.
      *
+     * The application may destroy the port from this callback. When the
+     * port is destroyed from another thread, a callback that is already
+     * in progress may still be running after that.
+     *
      * @param ai_port   The AI port instance.
      * @param event     The event data.
      */
@@ -150,8 +154,10 @@ typedef struct pjmedia_ai_port_param
      * backend's native settings.
      *
      * The AI port takes ownership of the backend. The backend will be
-     * destroyed when the port is destroyed via pjmedia_port_destroy().
-     * The caller must not use or destroy the backend after passing it.
+     * destroyed after the port is destroyed via pjmedia_port_destroy(),
+     * once no callback is using it, or when the port creation fails.
+     * The caller must not use or destroy the backend after passing it,
+     * and must keep its memory valid until its destroy() is called.
      */
     pjmedia_ai_backend      *backend;
 
@@ -270,7 +276,8 @@ typedef struct pjmedia_ai_backend_op
                              pj_size_t *reply_len);
 
     /**
-     * Destroy the backend and release resources.
+     * Destroy the backend and release resources. This may be called from
+     * the ioqueue worker thread, after the media port has been destroyed.
      *
      * @param be            The backend instance.
      *
@@ -379,10 +386,8 @@ PJ_DECL(pj_status_t) pjmedia_ai_port_disconnect(pjmedia_ai_port *ai_port);
 PJ_DECL(void*) pjmedia_ai_port_get_user_data(pjmedia_ai_port *ai_port);
 
 /**
- * Set the user data associated with the AI port. If callbacks may
- * be running concurrently, the caller should hold the port's
- * grp_lock (via pjmedia_ai_port_get_port()->grp_lock) when calling
- * this function.
+ * Set the user data associated with the AI port. This can be called
+ * while callbacks are running.
  *
  * @param ai_port   The AI port instance.
  * @param user_data The user data pointer.
@@ -393,7 +398,8 @@ PJ_DECL(void) pjmedia_ai_port_set_user_data(pjmedia_ai_port *ai_port,
 /**
  * Create an OpenAI Realtime API backend.
  *
- * @param pool          Pool for allocations.
+ * @param pool          Pool whose factory is used to create the backend's
+ *                      own pool.
  * @param p_backend     Pointer to receive the backend instance.
  *
  * @return              PJ_SUCCESS on success.

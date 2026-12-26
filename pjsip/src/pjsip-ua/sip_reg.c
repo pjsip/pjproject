@@ -42,6 +42,10 @@
  * If the calculated expiry for the refresh timer falls below this; it will be clamped to this value.
  */
 #define MIN_REFRESH_MSEC        500
+
+/* Maximum number of consecutive 423 responses retried automatically */
+#define MAX_423_RETRY           3
+
 #define THIS_FILE               "sip_reg.c"
 
 /* Outgoing transaction timeout when server sends 100 but never replies
@@ -93,6 +97,7 @@ struct pjsip_regc
     pjsip_expires_hdr           *expires_hdr;
     pj_uint32_t                  expires;
     pj_uint32_t                  expires_requested;
+    unsigned                     retry_423_cnt;
     pj_uint32_t                  delay_before_refresh;
     pjsip_route_hdr              route_set;
     pjsip_hdr                    hdr_list;
@@ -350,7 +355,7 @@ PJ_DEF(pj_pool_t*) pjsip_regc_get_pool(pjsip_regc *regc)
 
 static void set_expires( pjsip_regc *regc, pj_uint32_t expires)
 {
-    if (expires != regc->expires) {
+    if (expires != PJSIP_REGC_EXPIRATION_NOT_SPECIFIED) {
         regc->expires_hdr = pjsip_expires_hdr_create(regc->pool, expires);
     } else {
         regc->expires_hdr = NULL;
@@ -607,11 +612,17 @@ PJ_DEF(pj_status_t) pjsip_regc_set_route_set( pjsip_regc *regc,
 PJ_DEF(pj_status_t) pjsip_regc_set_transport( pjsip_regc *regc,
                                               const pjsip_tpselector *sel)
 {
+    pjsip_tpselector old_sel;
+
     PJ_ASSERT_RETURN(regc && sel, PJ_EINVAL);
 
-    pjsip_tpselector_dec_ref(&regc->tp_sel);
-    pj_memcpy(&regc->tp_sel, sel, sizeof(*sel));
+    /* Reference the new selector before releasing the old one, which may
+     * hold the last reference to what the new one refers to.
+     */
+    old_sel = regc->tp_sel;
+    pj_memmove(&regc->tp_sel, sel, sizeof(*sel));
     pjsip_tpselector_add_ref(&regc->tp_sel);
+    pjsip_tpselector_dec_ref(&old_sel);
 
     return PJ_SUCCESS;
 }
@@ -1598,6 +1609,13 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         /* reset current op */
         regc->current_op = REGC_IDLE;
 
+        if (regc->retry_423_cnt >= MAX_423_RETRY) {
+            handled = PJ_FALSE;
+            PJ_LOG(4,(THIS_FILE, "Registration failed: too many 423 "
+                                 "responses"));
+            goto handle_err;
+        }
+
         /* Update requested expiration */
         me_hdr = (pjsip_min_expires_hdr*)
                  pjsip_msg_find_hdr(rdata->msg_info.msg,
@@ -1627,9 +1645,11 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
             }
         }
 
-        if (regc->expires_hdr && regc->expires_hdr->ivalue >= min_exp) {
-            /* But we already send with greater expiration time, why does
-             * the server send us with 423? Oh well, just fail the request.
+        if (min_exp > PJ_MAXINT32 ||
+            (regc->expires_hdr && regc->expires_hdr->ivalue >= min_exp))
+        {
+            /* The value is out of range, or we already sent a greater
+             * expiration time. Just fail the request.
              */
             handled = PJ_FALSE;
             PJ_LOG(4,(THIS_FILE, "Registration failed: invalid "
@@ -1638,6 +1658,7 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         }
 
         set_expires(regc, min_exp);
+        ++regc->retry_423_cnt;
 
         cseq = tsx->cseq;
         status = pjsip_regc_register(regc, regc->auto_reg, &tdata);
@@ -1653,6 +1674,8 @@ static void regc_tsx_callback(void *token, pjsip_event *event)
         }
 
         if (status != PJ_SUCCESS) {
+            regc->retry_423_cnt = 0;
+
             /* Only call callback if application is still interested
              * in it.
              */
@@ -1736,6 +1759,7 @@ handle_err:
             /* Update registration */
             // if (expiration==NOEXP) expiration=-1;
             regc->expires = expiration;
+            regc->retry_423_cnt = 0;
 
             /* Mark operation as complete */
             regc->current_op = REGC_IDLE;
@@ -1956,6 +1980,12 @@ PJ_DEF(pj_status_t) pjsip_regc_reserve(pjsip_regc *regc,
 
 PJ_DEF(pj_status_t) pjsip_regc_send(pjsip_regc *regc, pjsip_tx_data *tdata)
 {
+    PJ_ASSERT_RETURN(regc && tdata, PJ_EINVAL);
+
+    pj_lock_acquire(regc->lock);
+    regc->retry_423_cnt = 0;
+    pj_lock_release(regc->lock);
+
     return regc_send(regc, tdata, PJ_FALSE, NULL, NULL);
 }
 

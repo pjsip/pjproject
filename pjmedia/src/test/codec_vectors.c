@@ -235,6 +235,10 @@ static int read_ITU_format(FILE  *fp_bitstream,
     nsamp = (short)fread(in_array, 2, 2 + 16*number_of_16bit_words_per_frame,
                          fp_bitstream);
 
+    /* A short read is the end of the file: in_array holds no full frame */
+    if (nsamp < 2 + 16*number_of_16bit_words_per_frame)
+        return 0;
+
     j = 0;
     bit = in_array[j++];
     if (bit != frame_start) {
@@ -639,6 +643,159 @@ int codec_test_vectors(void)
     pjmedia_endpt_destroy2(endpt);
     return rc_final;
 }
+
+#if HAS_G711_PARSE_TEST
+struct g711_packet {
+    pj_uint32_t ts;         /* Input RTP timestamp */
+    unsigned    len;        /* Payload size */
+    unsigned    count;      /* Expected number of 80-byte frames */
+    pj_uint64_t first;      /* Expected timestamp of the first frame */
+};
+
+struct g711_case {
+    const char *name;
+    struct g711_packet pkt[6];
+};
+
+/* Give each sample a predictable value, including across timestamp wrap. */
+static void g711_fill(pj_uint8_t *buf, unsigned len, pj_uint32_t ts)
+{
+    unsigned i;
+    for (i = 0; i < len; ++i, ++ts)
+        buf[i] = (pj_uint8_t)(ts ^ (ts >> 8));
+}
+
+static int g711_check_parse(pjmedia_codec *codec, unsigned pt,
+                            const struct g711_case *tc)
+{
+    pj_uint8_t pkt[240], expected[80];
+    pjmedia_frame frames[4];
+    char desc[64];
+    unsigned i, j;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(tc->pkt) && tc->pkt[i].len; ++i) {
+        const struct g711_packet *p = &tc->pkt[i];
+        unsigned count = PJ_ARRAY_SIZE(frames);
+        pj_uint32_t offset = 0;
+        pj_timestamp ts;
+
+        /* Direct callers may supply fresh audio with every timestamp zero. */
+        if (i && p->ts == 0 && tc->pkt[i-1].ts == 0)
+            offset = i * p->len;
+
+        pj_ansi_snprintf(desc, sizeof(desc), "PT %u, %s, packet %u",
+                         pt, tc->name, i + 1);
+        ts.u64 = p->ts;
+        pj_assert(p->len <= sizeof(pkt));
+        g711_fill(pkt, p->len, p->ts + offset);
+        pj_bzero(frames, sizeof(frames));
+        PJ_TEST_SUCCESS(pjmedia_codec_parse(codec, pkt, p->len, &ts,
+                                            &count, frames),
+                        desc, return -10);
+        PJ_TEST_EQ(count, p->count, desc, return -20);
+        for (j = 0; j < count; ++j) {
+            pj_uint64_t start = p->first + j * sizeof(expected);
+            PJ_TEST_EQ(frames[j].type, PJMEDIA_FRAME_TYPE_AUDIO, desc,
+                       return -30);
+            PJ_TEST_EQ(frames[j].size, sizeof(expected), desc, return -40);
+            PJ_TEST_TRUE(frames[j].timestamp.u64 == start, desc, return -50);
+            PJ_TEST_NOT_NULL(frames[j].buf, desc, return -60);
+            g711_fill(expected, sizeof(expected), (pj_uint32_t)start + offset);
+            PJ_TEST_EQ(pj_memcmp(frames[j].buf, expected, sizeof(expected)),
+                       0, desc, return -70);
+        }
+        /* Any pending samples must survive reuse of the RTP buffer. */
+        pj_memset(pkt, 0xFF, sizeof(pkt));
+    }
+    return 0;
+}
+
+int codec_g711_parse_test(void)
+{
+    enum { LIMIT = PJMEDIA_MAX_FRAME_DURATION_MS * 8,
+           BASE_TS = LIMIT + 300 * 8 };
+    static const unsigned pts[] = {PJMEDIA_RTP_PT_PCMA, PJMEDIA_RTP_PT_PCMU};
+    static const struct g711_case cases[] = {
+        {"10/20/30 ms", {{0, 80, 1, 0}, {80, 160, 2, 80}, {240, 240, 3, 240}}},
+        {"16 ms", {{0, 128, 1, 0}, {128, 128, 2, 80}, {256, 128, 1, 240},
+                   {384, 128, 2, 320}, {512, 128, 2, 480}, {640, 80, 1, 640}}},
+        {"5 ms", {{0, 40, 0, 0}, {40, 40, 1, 0},
+                  {80, 40, 0, 0}, {120, 40, 1, 80}}},
+        {"reordered", {{0, 128, 1, 0}, {256, 128, 1, 256},
+                       {128, 128, 1, 128}, {384, 128, 2, 336}}},
+        {"duplicate", {{0, 128, 1, 0}, {128, 128, 2, 80},
+                       {128, 128, 1, 128}, {256, 128, 1, 240}}},
+        {"constant timestamp", {{0, 128, 1, 0}, {0, 128, 1, 0},
+                                {0, 128, 1, 0}, {0, 128, 1, 0},
+                                {128, 128, 2, 80}}},
+        {"loss", {{0, 128, 1, 0}, {256, 128, 1, 256}, {384, 128, 2, 336}}},
+        {"late", {{BASE_TS, 128, 1, BASE_TS},
+                  {BASE_TS+128, 128, 2, BASE_TS+80},
+                  {2128, 128, 1, 2128}, {BASE_TS+256, 128, 1, BASE_TS+240}}},
+        {"restart", {{BASE_TS, 128, 1, BASE_TS},
+                     {BASE_TS+128, 128, 2, BASE_TS+80},
+                     {2128, 128, 1, 2128}, {2256, 128, 2, 2208}}},
+        /* The second packet is LIMIT or LIMIT+1 samples behind. Only
+         * the latter may contribute its tail to the third packet.
+         */
+        {"at limit", {{LIMIT, 80, 1, LIMIT}, {80, 128, 1, 80},
+                      {208, 128, 1, 208}}},
+        {"past limit", {{LIMIT+1, 80, 1, LIMIT+1}, {80, 128, 1, 80},
+                        {208, 128, 2, 160}}},
+        {"wrap", {{0xFFFFFF80u, 128, 1, 0xFFFFFF80u},
+                  {0, 128, 2, 0xFFFFFFD0u}}},
+        {"25 ms reordered", {{0, 200, 2, 0}, {400, 200, 2, 400},
+                             {200, 200, 2, 200}, {600, 200, 3, 560}}}
+    };
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    pjmedia_codec *codec = NULL;
+    pj_pool_t *pool = NULL;
+    unsigned i, j;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+    PJ_TEST_SUCCESS(pjmedia_codec_g711_init(endpt), NULL,
+                    {rc = -2; goto on_return;});
+    pool = pj_pool_create(mem, "g711parse", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, {rc = -3; goto on_return;});
+
+    for (i = 0; i < PJ_ARRAY_SIZE(pts); ++i) {
+        const pjmedia_codec_info *info;
+        pjmedia_codec_param param;
+
+        PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_codec_info(mgr, pts[i], &info),
+                        NULL, {rc = -4; goto on_return;});
+        PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, info, &param),
+                        NULL, {rc = -5; goto on_return;});
+        PJ_TEST_SUCCESS(pjmedia_codec_mgr_alloc_codec(mgr, info, &codec),
+                        NULL, {rc = -6; goto on_return;});
+        PJ_TEST_SUCCESS(pjmedia_codec_init(codec, pool), NULL,
+                        {rc = -7; goto on_return;});
+        for (j = 0; j < PJ_ARRAY_SIZE(cases); ++j) {
+            int status;
+            PJ_TEST_SUCCESS(pjmedia_codec_open(codec, &param), NULL,
+                            {rc = -8; goto on_return;});
+            status = g711_check_parse(codec, pts[i], &cases[j]);
+            pjmedia_codec_close(codec);
+            if (status != 0)
+                rc = status;
+        }
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+        codec = NULL;
+    }
+
+on_return:
+    if (codec)
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+    if (pool)
+        pj_pool_release(pool);
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif  /* HAS_G711_PARSE_TEST */
 
 #if PJMEDIA_HAS_OPUS_CODEC
 #include <opus/opus.h>

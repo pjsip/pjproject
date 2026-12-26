@@ -472,8 +472,11 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_request(const pj_uint8_t *pkt,
     pj_hmac_sha1_final(&ctx, digest);
 
 
-    /* Compare HMACs */
-    if (pj_memcmp(amsgi->hmac, digest, 20)) {
+    /* Compare HMACs. The comparison must not stop at the first differing
+     * byte, or the time it takes would tell an attacker how much of a
+     * guessed MESSAGE-INTEGRITY is correct.
+     */
+    if (!pj_memeq_ct(amsgi->hmac, digest, 20)) {
         /* HMAC value mismatch */
         /* According to rfc3489bis-10 Sec 10.1.2 we should return 401 */
         err_code = PJ_STUN_SC_UNAUTHORIZED;
@@ -608,8 +611,8 @@ PJ_DEF(pj_status_t) pj_stun_authenticate_response(const pj_uint8_t *pkt,
 #endif
     pj_hmac_sha1_final(&ctx, digest);
 
-    /* Compare HMACs */
-    if (pj_memcmp(amsgi->hmac, digest, 20)) {
+    /* Compare HMACs in constant time, see pj_stun_authenticate_request(). */
+    if (!pj_memeq_ct(amsgi->hmac, digest, 20)) {
         /* HMAC value mismatch */
         return PJ_STATUS_FROM_STUN_CODE(PJ_STUN_SC_UNAUTHORIZED);
     }

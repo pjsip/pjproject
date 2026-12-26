@@ -90,7 +90,9 @@ struct AuthCredInfo : public PersistentObject
     /** Operator variant key. */
     string      akaOp;
 
-    /** Authentication Management Field */
+    /** Authentication Management Field. Not used by
+     *  pjsip_auth_create_aka_response().
+     */
     string      akaAmf;
 
 public:

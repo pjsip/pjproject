@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -141,6 +141,14 @@ pjmedia_format_get_video_format_detail(const pjmedia_format *fmt,
 }
 
 
+/* With a NULL buffer the planes get their offsets (see
+ * pjmedia_video_apply_fmt_param), computed without arithmetic on NULL.
+ */
+static pj_uint8_t *plane_at(pj_uint8_t *buffer, pj_size_t offset)
+{
+    return buffer ? buffer + offset : (pj_uint8_t*)offset;
+}
+
 static pj_status_t apply_packed_fmt(const pjmedia_video_format_info *fi,
                                     pjmedia_video_apply_fmt_param *aparam)
 {
@@ -183,8 +191,8 @@ static pj_status_t apply_planar_420(const pjmedia_video_format_info *fi,
     aparam->strides[1] = aparam->strides[2] = (aparam->size.w>>1);
 
     aparam->planes[0] = aparam->buffer;
-    aparam->planes[1] = aparam->planes[0] + Y_bytes;
-    aparam->planes[2] = aparam->planes[1] + (Y_bytes>>2);
+    aparam->planes[1] = plane_at(aparam->buffer, Y_bytes);
+    aparam->planes[2] = plane_at(aparam->buffer, Y_bytes + (Y_bytes>>2));
 
     aparam->plane_bytes[0] = Y_bytes;
     aparam->plane_bytes[1] = aparam->plane_bytes[2] = (Y_bytes>>2);
@@ -216,8 +224,8 @@ static pj_status_t apply_planar_422(const pjmedia_video_format_info *fi,
     aparam->strides[1] = aparam->strides[2] = (aparam->size.w>>1);
 
     aparam->planes[0] = aparam->buffer;
-    aparam->planes[1] = aparam->planes[0] + Y_bytes;
-    aparam->planes[2] = aparam->planes[1] + (Y_bytes>>1);
+    aparam->planes[1] = plane_at(aparam->buffer, Y_bytes);
+    aparam->planes[2] = plane_at(aparam->buffer, Y_bytes + (Y_bytes>>1));
 
     aparam->plane_bytes[0] = Y_bytes;
     aparam->plane_bytes[1] = aparam->plane_bytes[2] = (Y_bytes>>1);
@@ -249,8 +257,8 @@ static pj_status_t apply_planar_444(const pjmedia_video_format_info *fi,
                          aparam->strides[2] = aparam->size.w;
 
     aparam->planes[0] = aparam->buffer;
-    aparam->planes[1] = aparam->planes[0] + Y_bytes;
-    aparam->planes[2] = aparam->planes[1] + Y_bytes;
+    aparam->planes[1] = plane_at(aparam->buffer, Y_bytes);
+    aparam->planes[2] = plane_at(aparam->buffer, Y_bytes << 1);
 
     aparam->plane_bytes[0] = aparam->plane_bytes[1] =
                              aparam->plane_bytes[2] = Y_bytes;
@@ -282,7 +290,7 @@ static pj_status_t apply_biplanar_420(const pjmedia_video_format_info *fi,
     aparam->strides[1] = aparam->size.w;
 
     aparam->planes[0] = aparam->buffer;
-    aparam->planes[1] = aparam->planes[0] + Y_bytes;
+    aparam->planes[1] = plane_at(aparam->buffer, Y_bytes);
 
     aparam->plane_bytes[0] = Y_bytes;
     aparam->plane_bytes[1] = (Y_bytes>>1);

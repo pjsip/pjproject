@@ -168,6 +168,9 @@ static pj_status_t lis_destroy(pjsip_tpfactory *factory);
 /* Clean up listener resources (group lock handler) */
 static void lis_on_destroy(void *arg);
 
+/* Free the listener (handler of the factory's group lock) */
+static void lis_on_free(void *arg);
+
 /* This callback is called by transport manager to create transport */
 static pj_status_t lis_create_transport(pjsip_tpfactory *factory,
                                         pjsip_tpmgr *mgr,
@@ -766,6 +769,18 @@ PJ_DEF(pj_status_t) pjsip_tls_transport_start2( pjsip_endpoint *endpt,
 
     listener->async_cnt = async_cnt;    
 
+    /* The factory's group lock only keeps the listener's memory for the
+     * transport selectors that refer to it. The socket has its own group
+     * lock: selectors must not delay its closing, nor the wiping of keys.
+     */
+    status = pj_grp_lock_create(pool, NULL, &listener->factory.grp_lock);
+    if (status != PJ_SUCCESS)
+        goto on_error;
+
+    pj_grp_lock_add_ref(listener->factory.grp_lock);
+    pj_grp_lock_add_handler(listener->factory.grp_lock, NULL, listener,
+                            &lis_on_free);
+
     /* Create group lock */
     status = pj_grp_lock_create(pool, NULL, &listener->grp_lock);
     if (status != PJ_SUCCESS)
@@ -834,6 +849,21 @@ static void lis_on_destroy(void *arg)
         pj_ssl_cert_wipe_keys(listener->cert);
         listener->cert = NULL;
     }
+
+    /* The pool, zeroed when it's released, may outlive the listener */
+    pjsip_tls_setting_wipe_keys(&listener->tls_setting);
+
+    if (listener->factory.grp_lock) {
+        /* Freed with the last selector reference */
+        pj_grp_lock_dec_ref(listener->factory.grp_lock);
+    } else {
+        lis_on_free(listener);
+    }
+}
+
+static void lis_on_free(void *arg)
+{
+    struct tls_listener *listener = (struct tls_listener*)arg;
 
     if (listener->factory.lock) {
         pj_lock_destroy(listener->factory.lock);
@@ -2095,8 +2125,9 @@ static pj_bool_t on_data_read(pj_ssl_sock_t *ssock,
          * "ping" (double CRLF) with a single CRLF "pong". Handle this before
          * parsing and consume the ping byte(s), so they are not passed to the
          * SIP parser (which would otherwise drop them as a malformed message).
+         * Not while the rest of an oversized message is being discarded.
          */
-        {
+        if (tls->base.rx_skip_len == 0) {
             pj_size_t ka_len = tls_get_crlf_ka_len((char*)data, size);
 
             if (ka_len) {

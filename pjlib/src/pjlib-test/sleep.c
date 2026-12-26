@@ -115,6 +115,10 @@ static int sleep_duration_test(void)
     unsigned avg_diff, max_diff;
     pj_bool_t slip_exceeded;
     pj_status_t rc;
+    /* A loaded CI runner can stall a single sleep by more than any sane
+     * tolerance, so in CI mode only fail a duration that misses repeatedly.
+     */
+    const unsigned max_attempts = test_app.ut_app.prm_ci_mode? 3 : 1;
 
     PJ_LOG(3,(THIS_FILE, "..running sleep duration test"));
 
@@ -123,40 +127,52 @@ static int sleep_duration_test(void)
     for (i=0, avg_diff=0, max_diff=0; i<PJ_ARRAY_SIZE(duration); ++i) {
         pj_time_val start, stop;
         long msec;
-        unsigned diff, slip;
+        unsigned diff, slip, attempt;
 
-        /* Mark start of test. */
-        rc = pj_gettimeofday(&start);
-        if (rc != PJ_SUCCESS) {
-            app_perror("...error: pj_gettimeofday()", rc);
-            return -10;
-        }
-
-        /* Sleep */
-        rc = pj_thread_sleep((unsigned)duration[i]);
-        if (rc != PJ_SUCCESS) {
-            app_perror("...error: pj_thread_sleep()", rc);
-            return -20;
-        }
-
-        /* Mark end of test. */
-        rc = pj_gettimeofday(&stop);
-        if (rc != PJ_SUCCESS) {
-            app_perror("...error: pj_gettimeofday()", rc);
-            return -22;
-        }
-
-        /* Calculate duration (store in stop). */
-        PJ_TIME_VAL_SUB(stop, start);
-
-        /* Convert to msec. */
-        msec = PJ_TIME_VAL_MSEC(stop);
-
-        /* Check if it's within range. */
-        diff = (unsigned)PJ_ABS(msec - duration[i]);
-        avg_diff = ((avg_diff * i) + diff) / (i+1);
-        max_diff = diff>max_diff ? diff : max_diff;
         slip = max_slip(duration[i]);
+        for (attempt=1; ; ++attempt) {
+            /* Mark start of test. */
+            rc = pj_gettimeofday(&start);
+            if (rc != PJ_SUCCESS) {
+                app_perror("...error: pj_gettimeofday()", rc);
+                return -10;
+            }
+
+            /* Sleep */
+            rc = pj_thread_sleep((unsigned)duration[i]);
+            if (rc != PJ_SUCCESS) {
+                app_perror("...error: pj_thread_sleep()", rc);
+                return -20;
+            }
+
+            /* Mark end of test. */
+            rc = pj_gettimeofday(&stop);
+            if (rc != PJ_SUCCESS) {
+                app_perror("...error: pj_gettimeofday()", rc);
+                return -22;
+            }
+
+            /* Calculate duration (store in stop). */
+            PJ_TIME_VAL_SUB(stop, start);
+
+            /* Convert to msec. */
+            msec = PJ_TIME_VAL_MSEC(stop);
+
+            /* Check if it's within range. */
+            diff = (unsigned)PJ_ABS(msec - duration[i]);
+            max_diff = diff>max_diff ? diff : max_diff;
+
+            /* Load can only make a sleep run long, so retry only that. */
+            if (msec <= duration[i] + (long)slip || attempt >= max_attempts)
+                break;
+
+            PJ_LOG(3,(THIS_FILE,
+                      "...slept for %ld ms instead of %ld ms, retrying "
+                      "(%d/%d)",
+                      msec, duration[i], attempt, max_attempts));
+        }
+
+        avg_diff = ((avg_diff * i) + diff) / (i+1);
         if (diff > slip) {
             slip_exceeded = PJ_TRUE;
             PJ_LOG(3,(THIS_FILE,
@@ -176,47 +192,59 @@ static int sleep_duration_test(void)
         pj_time_val t1, t2;
         pj_timestamp start, stop;
         long msec;
-        unsigned diff, slip;
+        unsigned diff, slip, attempt;
 
-        pj_thread_sleep(0);
-
-        /* Mark start of test. */
-        rc = pj_get_timestamp(&start);
-        if (rc != PJ_SUCCESS) {
-            app_perror("...error: pj_get_timestamp()", rc);
-            return -60;
-        }
-
-        /* ..also with gettimeofday() */
-        pj_gettimeofday(&t1);
-
-        /* Sleep */
-        rc = pj_thread_sleep((unsigned)duration[i]);
-        if (rc != PJ_SUCCESS) {
-            app_perror("...error: pj_thread_sleep()", rc);
-            return -70;
-        }
-
-        /* Mark end of test. */
-        pj_get_timestamp(&stop);
-
-        /* ..also with gettimeofday() */
-        pj_gettimeofday(&t2);
-
-        /* Compare t1 and t2. */
-        if (PJ_TIME_VAL_LT(t2, t1)) {
-            PJ_LOG(3,(THIS_FILE, "...error: t2 is less than t1!!"));
-            return -75;
-        }
-
-        /* Get elapsed time in msec */
-        msec = pj_elapsed_msec(&start, &stop);
-
-        /* Check if it's within range. */
-        diff = (unsigned)PJ_ABS(msec - duration[i]);
-        avg_diff = ((avg_diff * i) + diff) / (i+1);
-        max_diff = diff>max_diff ? diff : max_diff;
         slip = max_slip(duration[i]);
+        for (attempt=1; ; ++attempt) {
+            pj_thread_sleep(0);
+
+            /* Mark start of test. */
+            rc = pj_get_timestamp(&start);
+            if (rc != PJ_SUCCESS) {
+                app_perror("...error: pj_get_timestamp()", rc);
+                return -60;
+            }
+
+            /* ..also with gettimeofday() */
+            pj_gettimeofday(&t1);
+
+            /* Sleep */
+            rc = pj_thread_sleep((unsigned)duration[i]);
+            if (rc != PJ_SUCCESS) {
+                app_perror("...error: pj_thread_sleep()", rc);
+                return -70;
+            }
+
+            /* Mark end of test. */
+            pj_get_timestamp(&stop);
+
+            /* ..also with gettimeofday() */
+            pj_gettimeofday(&t2);
+
+            /* Compare t1 and t2. */
+            if (PJ_TIME_VAL_LT(t2, t1)) {
+                PJ_LOG(3,(THIS_FILE, "...error: t2 is less than t1!!"));
+                return -75;
+            }
+
+            /* Get elapsed time in msec */
+            msec = pj_elapsed_msec(&start, &stop);
+
+            /* Check if it's within range. */
+            diff = (unsigned)PJ_ABS(msec - duration[i]);
+            max_diff = diff>max_diff ? diff : max_diff;
+
+            /* Load can only make a sleep run long, so retry only that. */
+            if (msec <= duration[i] + (long)slip || attempt >= max_attempts)
+                break;
+
+            PJ_LOG(3,(THIS_FILE,
+                      "...slept for %ld ms instead of %ld ms, retrying "
+                      "(%d/%d)",
+                      msec, duration[i], attempt, max_attempts));
+        }
+
+        avg_diff = ((avg_diff * i) + diff) / (i+1);
         if (diff > slip) {
             slip_exceeded = PJ_TRUE;
             PJ_LOG(3,(THIS_FILE,

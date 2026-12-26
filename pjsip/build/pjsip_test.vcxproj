@@ -547,6 +547,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\src\test\auth_aka_test.c" />
     <ClCompile Include="..\src\test\auth_async_test.c" />
     <ClCompile Include="..\src\test\auth_srv_test.c" />
     <ClCompile Include="..\src\test\pjsua_auth_test.c" />

@@ -24,6 +24,7 @@
 #include <pjsip/sip_transaction.h>
 #include <pjsip/sip_module.h>
 #include <pjsip/sip_errno.h>
+#include <pjsip/sip_parser.h>
 #include <pj/array.h>
 #include <pj/log.h>
 #include <pj/string.h>
@@ -183,6 +184,29 @@ PJ_DEF(pj_status_t) pjsip_target_assign_status( pjsip_target *target,
 
 
 
+/* A header param of the target URI is added as is, so its name must be a
+ * token and its value must not break the line.
+ */
+static pj_bool_t is_hparam_valid(const pjsip_param *hparam)
+{
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t i;
+
+    if (hparam->name.slen <= 0)
+        return PJ_FALSE;
+    for (i = 0; i < hparam->name.slen; ++i) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC,
+                          (pj_uint8_t)hparam->name.ptr[i]))
+        {
+            return PJ_FALSE;
+        }
+    }
+    return hparam->value.slen <= 0 ||
+           (!pj_memchr(hparam->value.ptr, '\r', hparam->value.slen) &&
+            !pj_memchr(hparam->value.ptr, '\n', hparam->value.slen) &&
+            !pj_memchr(hparam->value.ptr, '\0', hparam->value.slen));
+}
+
 /*
  * Initialize transmit data (msg) with the headers and optional body.
  * This will just put the headers in the message as it is. Be carefull
@@ -259,10 +283,15 @@ static void init_request_throw( pjsip_endpoint *endpt,
         while (hparam != &uri->header_param) {
             pjsip_generic_string_hdr *hdr;
 
-            hdr = pjsip_generic_string_hdr_create(tdata->pool, 
-                                                  &hparam->name,
-                                                  &hparam->value);
-            pjsip_msg_add_hdr(msg, (pjsip_hdr*)hdr);
+            if (is_hparam_valid(hparam)) {
+                hdr = pjsip_generic_string_hdr_create(tdata->pool,
+                                                      &hparam->name,
+                                                      &hparam->value);
+                pjsip_msg_add_hdr(msg, (pjsip_hdr*)hdr);
+            } else {
+                PJ_LOG(4,(THIS_FILE, "Invalid header in the target URI "
+                          "ignored"));
+            }
             hparam = hparam->next;
         }
     }
@@ -1155,6 +1184,9 @@ PJ_DEF(void) pjsip_restore_strict_route_set(pjsip_tx_data *tdata)
 }
 
 
+/* Defined in sip_transaction.c */
+pj_bool_t pjsip_tsx_layer_is_tx_cancelled(pjsip_tx_data *tdata);
+
 /* Transport callback for sending stateless request. 
  * This is one of the most bizzare function in pjsip, so
  * good luck if you happen to debug this function!!
@@ -1232,6 +1264,14 @@ static void stateless_send_transport_cb( void *token,
              */
             pjsip_tx_data_dec_ref(tdata);
             return;
+        }
+
+        /* Don't connect for, nor send, the request of a transaction that
+         * has ended meanwhile.
+         */
+        if (pjsip_tsx_layer_is_tx_cancelled(tdata)) {
+            sent = -PJ_ECANCELLED;
+            continue;
         }
 
         /* Keep current server address information handy. */

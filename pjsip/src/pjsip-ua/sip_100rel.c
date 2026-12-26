@@ -47,6 +47,8 @@ static pj_status_t mod_100rel_load(pjsip_endpoint *endpt);
 
 static void on_retransmit(pj_timer_heap_t *timer_heap,
                           struct pj_timer_entry *entry);
+static void on_retransmit_timer(pj_timer_heap_t *timer_heap,
+                                struct pj_timer_entry *entry);
 
 
 static const pj_str_t tag_100rel = { "100rel", 6 };
@@ -560,8 +562,27 @@ PJ_DEF(pj_status_t) pjsip_100rel_on_rx_prack( pjsip_inv_session *inv,
 
 
 /*
- * This is retransmit timer callback, called initially to send the response,
- * and subsequently when the retransmission time elapses.
+ * Retransmission timer callback. The timer is scheduled with the dialog's
+ * group lock, which keeps the dialog (and dd, allocated from its pool) alive
+ * until this callback returns, even if the dialog is being destroyed. The
+ * dialog lock serializes it with PRACK processing and session teardown,
+ * which modify the same transmission list.
+ */
+static void on_retransmit_timer(pj_timer_heap_t *timer_heap,
+                                struct pj_timer_entry *entry)
+{
+    dlg_data *dd = (dlg_data*) entry->user_data;
+    pjsip_dialog *dlg = dd->inv->dlg;
+
+    pjsip_dlg_inc_lock(dlg);
+    on_retransmit(timer_heap, entry);
+    pjsip_dlg_dec_lock(dlg);
+}
+
+
+/*
+ * Send the first response in the transmission list, initially and on each
+ * retransmission. Must be called with the dialog lock held.
  */
 static void on_retransmit(pj_timer_heap_t *timer_heap,
                           struct pj_timer_entry *entry)
@@ -608,7 +629,12 @@ static void on_retransmit(pj_timer_heap_t *timer_heap,
         return;
     }
 
-    pj_assert(!pj_list_empty(&dd->uas_state->tx_data_list));
+    /* A PRACK or session teardown may have emptied the list while this
+     * timer was firing. Nothing to do.
+     */
+    if (pj_list_empty(&dd->uas_state->tx_data_list))
+        return;
+
     tl = dd->uas_state->tx_data_list.next;
     tdata = tl->tdata;
 
@@ -661,11 +687,11 @@ static void on_retransmit(pj_timer_heap_t *timer_heap,
     }
 
 
-    pjsip_endpt_schedule_timer(dd->inv->dlg->endpt, 
-                               &dd->uas_state->retransmit_timer,
-                               &delay);
-
-    entry->id = PJ_TRUE;
+    /* See on_retransmit_timer() for why the group lock is needed */
+    pjsip_endpt_schedule_timer_w_grp_lock(dd->inv->dlg->endpt,
+                                          &dd->uas_state->retransmit_timer,
+                                          &delay, PJ_TRUE,
+                                          pjsip_dlg_get_lock(dd->inv->dlg));
 }
 
 
@@ -883,7 +909,7 @@ PJ_DEF(pj_status_t) pjsip_100rel_tx_response(pjsip_inv_session *inv,
             dd->uas_state->last_sent_rseq = dd->uas_state->rseq - 1;
             pj_list_init(&dd->uas_state->tx_data_list);
             dd->uas_state->retransmit_timer.user_data = dd;
-            dd->uas_state->retransmit_timer.cb = &on_retransmit;
+            dd->uas_state->retransmit_timer.cb = &on_retransmit_timer;
         }
         
         /* Check that CSeq match */

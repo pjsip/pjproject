@@ -1,6 +1,11 @@
 /* To suppress warning: label ‘TODO*’ defined but not used [-Wunused-label] */
 #define PJ_TODO(x)
 
+/* Exercise the optional short window for regular ICE nomination. */
+#ifndef PJ_ICE_DIRECT_NOMINATION_DELAY
+#   define PJ_ICE_DIRECT_NOMINATION_DELAY 50
+#endif
+
 /* Exercise both Windows audio backends. WMME is enabled by default, WASAPI is
  * not on the desktop, so without this the desktop WASAPI backend would not
  * even be compiled by the tests. aud_dev_test then initializes whichever of

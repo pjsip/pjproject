@@ -245,6 +245,10 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
         /* Completion of connect() operation */
         pj_status_t status;
         pj_bool_t has_lock;
+        /* Unregistration clears the callback once the key is unlocked */
+        void (*on_connect_complete)(pj_ioqueue_key_t *key,
+                                    pj_status_t status) =
+                                        h->cb.on_connect_complete;
 
         /* Clear operation. */
         h->connecting = 0;
@@ -317,8 +321,8 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
         }
 
         /* Call callback. */
-        if (h->cb.on_connect_complete && !IS_CLOSING(h))
-            (*h->cb.on_connect_complete)(h, status);
+        if (on_connect_complete && !IS_CLOSING(h))
+            (*on_connect_complete)(h, status);
 
         /* Unlock if we still hold the lock */
         if (has_lock) {
@@ -408,6 +412,11 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
             h->fd_type == pj_SOCK_DGRAM()) 
         {
             pj_bool_t has_lock;
+            /* Unregistration clears the callback once the key is unlocked */
+            void (*on_write_complete)(pj_ioqueue_key_t *key,
+                                      pj_ioqueue_op_key_t *op_key,
+                                      pj_ssize_t bytes_sent) =
+                                        h->cb.on_write_complete;
 
             write_op->op = PJ_IOQUEUE_OP_NONE;
 
@@ -465,10 +474,9 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
              * layers need the callback to release resources (e.g.,
              * pjsip_tx_data_dec_ref). See #4878.
              */
-            if (h->cb.on_write_complete) {
-                (*h->cb.on_write_complete)(h,
-                                           (pj_ioqueue_op_key_t*)write_op,
-                                           write_op->written);
+            if (on_write_complete) {
+                (*on_write_complete)(h, (pj_ioqueue_op_key_t*)write_op,
+                                     write_op->written);
             }
 
             if (has_lock) {
@@ -714,7 +722,13 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
 
         struct accept_operation *accept_op;
         pj_bool_t has_lock;
-        
+        /* Unregistration clears the callback once the key is unlocked */
+        void (*on_accept_complete)(pj_ioqueue_key_t *key,
+                                   pj_ioqueue_op_key_t *op_key,
+                                   pj_sock_t sock,
+                                   pj_status_t status) =
+                                        h->cb.on_accept_complete;
+
         /* Get one accept operation from the list. */
         accept_op = h->accept_list.next;
         pj_list_erase(accept_op);
@@ -747,10 +761,9 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
         }
 
         /* Call callback. */
-        if (h->cb.on_accept_complete && !IS_CLOSING(h)) {
-            (*h->cb.on_accept_complete)(h, 
-                                        (pj_ioqueue_op_key_t*)accept_op,
-                                        *accept_op->accept_fd, rc);
+        if (on_accept_complete && !IS_CLOSING(h)) {
+            (*on_accept_complete)(h, (pj_ioqueue_op_key_t*)accept_op,
+                                  *accept_op->accept_fd, rc);
         }
 
         if (has_lock) {
@@ -932,7 +945,9 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
                                                    pj_ioqueue_key_t *h )
 {
     pj_bool_t has_lock;
+    pj_status_t status = -1;
     pj_status_t rc;
+    void (*on_connect_complete)(pj_ioqueue_key_t *key, pj_status_t status);
 
     /* Try lock the key. */
     rc = pj_ioqueue_trylock_key(h);
@@ -959,6 +974,24 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
 
     ioqueue_remove_from_set2(ioqueue, h, WRITEABLE_EVENT|EXCEPTION_EVENT);
 
+    /* Unregistration clears the callback once the key is unlocked */
+    on_connect_complete = h->cb.on_connect_complete;
+
+#if (defined(PJ_HAS_SO_ERROR) && PJ_HAS_SO_ERROR!=0)
+    /* Read the error before unlocking: unregistration closes the socket
+     * with the key locked.
+     */
+    {
+        int value;
+        int vallen = sizeof(value);
+        int gs_rc = pj_sock_getsockopt(h->fd, SOL_SOCKET, SO_ERROR,
+                                       &value, &vallen);
+        if (gs_rc == 0) {
+            status = PJ_RETURN_OS_ERROR(value);
+        }
+    }
+#endif
+
     /* Unlock; from this point we don't need to hold key's mutex
      * (unless concurrency is disabled, which in this case we should
      * hold the mutex while calling the callback) */
@@ -970,24 +1003,19 @@ static pj_bool_t ioqueue_dispatch_exception_event( pj_ioqueue_t *ioqueue,
         pj_ioqueue_unlock_key(h);
         PJ_RACE_ME(5);
     } else {
+#if PJ_IOQUEUE_CALLBACK_NO_LOCK
+        /* Do not hold mutex while invoking callback */
+        has_lock = PJ_FALSE;
+        pj_ioqueue_unlock_key(h);
+        PJ_RACE_ME(5);
+#else
         has_lock = PJ_TRUE;
+#endif
     }
 
     /* Call callback. */
-    if (h->cb.on_connect_complete && !IS_CLOSING(h)) {
-        pj_status_t status = -1;
-#if (defined(PJ_HAS_SO_ERROR) && PJ_HAS_SO_ERROR!=0)
-        int value;
-        int vallen = sizeof(value);
-        int gs_rc = pj_sock_getsockopt(h->fd, SOL_SOCKET, SO_ERROR, 
-                                       &value, &vallen);
-        if (gs_rc == 0) {
-            status = PJ_RETURN_OS_ERROR(value);
-        }
-#endif
-
-        (*h->cb.on_connect_complete)(h, status);
-    }
+    if (on_connect_complete && !IS_CLOSING(h))
+        (*on_connect_complete)(h, status);
 
     if (has_lock) {
         pj_ioqueue_unlock_key(h);

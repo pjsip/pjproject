@@ -133,6 +133,9 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                                             pj_bool_t is_offer,
                                             pj_bool_t update_only);
 
+static pj_bool_t rtpmap_same_codec(const pjmedia_sdp_attr *attr,
+                                   const pjmedia_sdp_rtpmap *rtpmap);
+
 /* Init PT number mapping variables. */
 static void init_mapping(pjmedia_sdp_neg *neg)
 {
@@ -599,8 +602,8 @@ PJ_DEF(pj_status_t) pjmedia_sdp_neg_send_local_offer( pj_pool_t *pool,
         pjmedia_sdp_session *new_offer;
 
         /* If in STATE_DONE, set the active SDP as the offer. */
-        PJ_ASSERT_RETURN(neg->active_local_sdp && neg->last_sent,
-                         PJMEDIA_SDPNEG_ENOACTIVE);
+        if (!neg->active_local_sdp || !neg->last_sent)
+            return PJMEDIA_SDPNEG_ENOACTIVE;
 
         /* Retain initial SDP */
         if (neg->initial_sdp) {
@@ -766,6 +769,72 @@ static void str_swap(pj_str_t *str1, pj_str_t *str2)
     pj_str_t tmp = *str1;
     *str1 = *str2;
     *str2 = tmp;
+}
+
+/* Remove a format, with all rtpmap and fmtp of its PT unless another
+ * format still has the PT.
+ */
+static void remove_fmt(pjmedia_sdp_media *m, unsigned idx)
+{
+    static const char *attr_names[] = { "rtpmap", "fmtp" };
+    const pj_str_t *fmt = &m->desc.fmt[idx];
+    pj_bool_t pt_in_use = PJ_FALSE;
+    unsigned long pt, pt2;
+    unsigned i;
+
+    if (pj_strtoul3(fmt, &pt, 10) == PJ_SUCCESS) {
+        for (i = 0; i < m->desc.fmt_count && !pt_in_use; ++i) {
+            pt_in_use = (i != idx &&
+                         pj_strtoul3(&m->desc.fmt[i], &pt2, 10) ==
+                             PJ_SUCCESS &&
+                         pt2 == pt);
+        }
+    }
+
+    if (!pt_in_use) {
+        for (i = 0; i < PJ_ARRAY_SIZE(attr_names); ++i) {
+            pjmedia_sdp_attr *a;
+
+            for (;;) {
+                a = pjmedia_sdp_media_find_attr2(m, attr_names[i], fmt);
+                if (!a || pjmedia_sdp_media_remove_attr(m, a) != PJ_SUCCESS)
+                    break;
+            }
+        }
+    }
+
+    pj_array_erase(m->desc.fmt, sizeof(m->desc.fmt[0]), m->desc.fmt_count,
+                   idx);
+    --m->desc.fmt_count;
+}
+
+/* Remove the rtpmap of any codec on the PT of a format other than the one
+ * of its first rtpmap, which is the one matched.
+ */
+static void remove_other_codecs(pjmedia_sdp_media *m, const pj_str_t *fmt)
+{
+    const pjmedia_sdp_attr *a_codec;
+    unsigned long pt, pt2;
+    unsigned i;
+
+    a_codec = pjmedia_sdp_media_find_attr2(m, "rtpmap", fmt);
+    if (!a_codec || pj_strtoul3(fmt, &pt, 10) != PJ_SUCCESS)
+        return;
+
+    for (i = 0; i < m->attr_count; ) {
+        pjmedia_sdp_attr *a = m->attr[i];
+        pjmedia_sdp_rtpmap r;
+
+        if (a != a_codec && pj_strcmp2(&a->name, "rtpmap") == 0 &&
+            pjmedia_sdp_attr_get_rtpmap(a, &r) == PJ_SUCCESS &&
+            pj_strtoul3(&r.pt, &pt2, 10) == PJ_SUCCESS && pt2 == pt &&
+            !rtpmap_same_codec(a_codec, &r))
+        {
+            pjmedia_sdp_media_remove_attr(m, a);
+        } else {
+            ++i;
+        }
+    }
 }
 
 static void remove_all_media_directions(pjmedia_sdp_media *m)
@@ -962,7 +1031,7 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
             unsigned pt;
             pj_uint32_t j;
             pj_str_t *fmt = &offer->desc.fmt[i];
-            
+
 
             /* Find matching answer */
             pt = (unsigned)pj_strtoul(fmt);
@@ -1000,7 +1069,10 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                                                      &answer->desc.fmt[j]);
                     if (a) {
                         pjmedia_sdp_rtpmap ar;
-                        pjmedia_sdp_attr_get_rtpmap(a, &ar);
+
+                        /* An rtpmap that can't be parsed matches nothing */
+                        if (pjmedia_sdp_attr_get_rtpmap(a, &ar) != PJ_SUCCESS)
+                            continue;
 
                         /* For audio, channel count is 1 if not specified */
                         if (is_audio && ar.param.slen == 0)
@@ -1030,23 +1102,7 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
                 /* This format has no matching answer.
                  * Remove it from our offer.
                  */
-                pjmedia_sdp_attr *a;
-
-                /* Remove rtpmap associated with this format */
-                a = pjmedia_sdp_media_find_attr2(offer, "rtpmap", fmt);
-                if (a)
-                    pjmedia_sdp_media_remove_attr(offer, a);
-
-                /* Remove fmtp associated with this format */
-                a = pjmedia_sdp_media_find_attr2(offer, "fmtp", fmt);
-                if (a)
-                    pjmedia_sdp_media_remove_attr(offer, a);
-
-                /* Remove this format from offer's array */
-                pj_array_erase(offer->desc.fmt, sizeof(offer->desc.fmt[0]),
-                               offer->desc.fmt_count, i);
-                --offer->desc.fmt_count;
-
+                remove_fmt(offer, i);
             } else {
                 offer_fmt_prior[i] = j;
                 ++i;
@@ -1078,32 +1134,22 @@ static pj_status_t process_m_answer( pj_pool_t *pool,
 
         /* Remove unmatched answer formats */
         {
-            unsigned del_cnt = 0;
-            for (i=0; i<answer->desc.fmt_count;) {
-                /* The offer is ordered now, also the offer_fmt_prior */
-                if (i >= offer->desc.fmt_count || 
-                    offer_fmt_prior[i]-del_cnt != i)
+            unsigned ai, oi = 0, a_cnt = answer->desc.fmt_count;
+
+            /* The offer is ordered now, also the offer_fmt_prior, which
+             * repeats an answer index matched by a repeated offer format.
+             */
+            for (ai=0, i=0; ai<a_cnt; ++ai) {
+                while (oi < offer->desc.fmt_count &&
+                       offer_fmt_prior[oi] < ai)
                 {
-                    pj_str_t *fmt = &answer->desc.fmt[i];
-                    pjmedia_sdp_attr *a;
+                    ++oi;
+                }
 
-                    /* Remove rtpmap associated with this format */
-                    a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", fmt);
-                    if (a)
-                        pjmedia_sdp_media_remove_attr(answer, a);
-
-                    /* Remove fmtp associated with this format */
-                    a = pjmedia_sdp_media_find_attr2(answer, "fmtp", fmt);
-                    if (a)
-                        pjmedia_sdp_media_remove_attr(answer, a);
-
-                    /* Remove this format from answer's array */
-                    pj_array_erase(answer->desc.fmt, 
-                                   sizeof(answer->desc.fmt[0]),
-                                   answer->desc.fmt_count, i);
-                    --answer->desc.fmt_count;
-
-                    ++del_cnt;
+                if (oi == offer->desc.fmt_count ||
+                    offer_fmt_prior[oi] != ai)
+                {
+                    remove_fmt(answer, i);
                 } else {
                     ++i;
                 }
@@ -1200,39 +1246,54 @@ PJ_INLINE(void) rewrite_pt(pj_pool_t *pool, pj_str_t *attr_val,
 {
     int len_diff = (int)(new_pt->slen - old_pt->slen);
 
-    /* Note that attribute value should be null-terminated. */
+    /* The value may not be null-terminated, e.g. a format of a cloned
+     * media, so move only its own bytes and terminate it here.
+     */
     if (len_diff > 0) {
         pj_str_t new_val;
         new_val.ptr = (char*)pj_pool_alloc(pool, attr_val->slen+len_diff+1);
         new_val.slen = attr_val->slen + len_diff;
-        pj_memcpy(new_val.ptr + len_diff, attr_val->ptr, attr_val->slen + 1);
+        pj_memcpy(new_val.ptr + len_diff, attr_val->ptr, attr_val->slen);
+        new_val.ptr[new_val.slen] = '\0';
         *attr_val = new_val;
     } else if (len_diff < 0) {
         attr_val->slen += len_diff;
-        pj_memmove(attr_val->ptr, attr_val->ptr - len_diff,
-                   attr_val->slen + 1);
+        pj_memmove(attr_val->ptr, attr_val->ptr - len_diff, attr_val->slen);
+        attr_val->ptr[attr_val->slen] = '\0';
     }
     pj_memcpy(attr_val->ptr, new_pt->ptr, new_pt->slen);
+}
+
+/* Rewrite the PT that starts a format or an rtpmap or fmtp attribute value,
+ * however many digits it is spelled with.
+ */
+PJ_INLINE(void) rewrite_lead_pt(pj_pool_t *pool, pj_str_t *attr_val,
+                                const pj_str_t *new_pt)
+{
+    pj_str_t old_pt;
+
+    old_pt.ptr = attr_val->ptr;
+    old_pt.slen = 0;
+    while (old_pt.slen < attr_val->slen && pj_isdigit(old_pt.ptr[old_pt.slen]))
+        ++old_pt.slen;
+
+    rewrite_pt(pool, attr_val, &old_pt, new_pt);
 }
 
 /* Internal function to rewrite the format string in SDP attribute rtpmap
  * and fmtp.
  */
 PJ_INLINE(void) rewrite_pt2(pj_pool_t *pool, pj_str_t *attr_val,
-                            unsigned pt, unsigned new_pt)
+                            unsigned new_pt)
 {
-    pj_str_t new_pt_str, old_pt_str = {0};
+    pj_str_t new_pt_str;
     char buf[4];
 
     /* Rewrite the PT with the new one. */
     pj_utoa(new_pt, buf);
     new_pt_str = pj_str(buf);
 
-    /* This is intentional, rewrite_pt() doesn't need the string content,
-     * only the length.
-     */
-    old_pt_str.slen = pt >= 100? 3: 2;
-    rewrite_pt(pool, attr_val, &old_pt_str, &new_pt_str);
+    rewrite_lead_pt(pool, attr_val, &new_pt_str);
 }
 
 
@@ -1260,27 +1321,33 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
         /* Rewrite payload type in the answer to match to the offer */
         pj_strdup(pool, &answer->desc.fmt[i], &pt_offer[i]);
 
-        /* Also update payload type in rtpmap */
-        a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", &pt_answer[i]);
-        if (a) {
+        /* Also update payload type in every rtpmap of the format */
+        for (;;) {
             pjmedia_sdp_rtpmap r;
 
-            rewrite_pt(pool, &a->value, &pt_answer[i], &pt_offer[i]);
+            a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", &pt_answer[i]);
             /* Temporarily remove the attribute in case the new payload
              * type is being used by another format in the media.
              */
-            pjmedia_sdp_media_remove_attr(answer, a);
+            if (!a || pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
+                break;
+
+            rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
             a_tmp[a_tmp_cnt++] = a;
 
-            pjmedia_sdp_attr_get_rtpmap(a, &r);
-            if (!pj_stricmp2(&r.enc_name, "red")) {
+            if (pjmedia_sdp_attr_get_rtpmap(a, &r) == PJ_SUCCESS &&
+                !pj_stricmp2(&r.enc_name, "red"))
+            {
                 is_red = PJ_TRUE;
             }
         }
 
-        /* Also update payload type in fmtp */
-        a = pjmedia_sdp_media_find_attr2(answer, "fmtp", &pt_answer[i]);
-        if (a) {
+        /* Also update payload type in every fmtp of the format */
+        for (;;) {
+            a = pjmedia_sdp_media_find_attr2(answer, "fmtp", &pt_answer[i]);
+            if (!a)
+                break;
+
             if (is_red) {
                 enum { MAX_FMTP_STR_LEN = 32 };
                 pjmedia_codec_fmtp fmtp;
@@ -1325,12 +1392,13 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
                     rewrite_pt(pool, &a->value, &a->value, &new_fmtp);
                 }
             } else {
-                rewrite_pt(pool, &a->value, &pt_answer[i], &pt_offer[i]);
+                rewrite_lead_pt(pool, &a->value, &pt_offer[i]);
             }
             /* Temporarily remove the attribute in case the new payload
              * type is being used by another format in the media.
              */
-            pjmedia_sdp_media_remove_attr(answer, a);
+            if (pjmedia_sdp_media_remove_attr(answer, a) != PJ_SUCCESS)
+                break;
             a_tmp[a_tmp_cnt++] = a;
         }
     }
@@ -1341,15 +1409,25 @@ static void apply_answer_symmetric_pt(pj_pool_t *pool,
 }
 
 
-/* Check whether a local format has already been put in the answer. */
+/* Check whether a local format has already been put in the answer,
+ * comparing PTs by number as the attribute lookup does, and other
+ * formats as strings.
+ */
 static pj_bool_t pt_answer_has(const pj_str_t *pt_answer, unsigned count,
                                const pj_str_t *fmt)
 {
+    unsigned long pt, pt2;
+    pj_bool_t is_pt;
     unsigned i;
 
+    is_pt = (pj_strtoul3(fmt, &pt, 10) == PJ_SUCCESS);
     for (i = 0; i < count; ++i) {
-        if (!pj_strcmp(&pt_answer[i], fmt))
+        if (is_pt && pj_strtoul3(&pt_answer[i], &pt2, 10) == PJ_SUCCESS) {
+            if (pt2 == pt)
+                return PJ_TRUE;
+        } else if (!pj_strcmp(&pt_answer[i], fmt)) {
             return PJ_TRUE;
+        }
     }
     return PJ_FALSE;
 }
@@ -1806,24 +1884,12 @@ static pj_status_t match_offer(pj_pool_t *pool,
     }
     
     /* Remove unwanted local formats. */
-    for (i=pt_answer_count; i<answer->desc.fmt_count; ++i) {
-        pjmedia_sdp_attr *a;
+    while (answer->desc.fmt_count > pt_answer_count)
+        remove_fmt(answer, answer->desc.fmt_count - 1);
 
-        /* Remove rtpmap for this format */
-        a = pjmedia_sdp_media_find_attr2(answer, "rtpmap", 
-                                         &answer->desc.fmt[i]);
-        if (a) {
-            pjmedia_sdp_media_remove_attr(answer, a);
-        }
-
-        /* Remove fmtp for this format */
-        a = pjmedia_sdp_media_find_attr2(answer, "fmtp", 
-                                         &answer->desc.fmt[i]);
-        if (a) {
-            pjmedia_sdp_media_remove_attr(answer, a);
-        }
-    }
-    answer->desc.fmt_count = pt_answer_count;
+    /* Answer only the matched codec on each PT. */
+    for (i = 0; i < answer->desc.fmt_count; ++i)
+        remove_other_codecs(answer, &answer->desc.fmt[i]);
 
 #if PJMEDIA_SDP_NEG_ANSWER_SYMMETRIC_PT
     apply_answer_symmetric_pt(pool, answer, pt_answer_count,
@@ -1992,10 +2058,15 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
         }
     }
 
-    /* Since SDP has been validated and the number of codecs with dynamic
-     * PTs won't exceed the available slots, this should never happen.
+    /* Only a media with more rtpmaps than dynamic PT numbers, e.g. with
+     * different codecs on one PT, can take all of them. Keep the PT.
      */
-    pj_assert(result != -1);
+    if (result == -1) {
+        PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s, "
+                              "no PT number left", (int)codec->slen,
+                              codec->ptr));
+        return 0;
+    }
 
     if ((*pt_to_codec)[result] != -1) {
         PJ_LOG(3, (THIS_FILE, "Unable to assign PT number for codec %.*s "
@@ -2005,6 +2076,23 @@ static int find_new_pt(const pt_to_codec_map *pt_to_codec,
     }
 
     return START_DYNAMIC_PT + result;
+}
+
+/* Check whether an rtpmap attribute maps the same codec as a parsed one. */
+static pj_bool_t rtpmap_same_codec(const pjmedia_sdp_attr *attr,
+                                   const pjmedia_sdp_rtpmap *rtpmap)
+{
+    pjmedia_sdp_rtpmap r;
+    unsigned ch1, ch2;
+
+    if (pjmedia_sdp_attr_get_rtpmap(attr, &r) != PJ_SUCCESS)
+        return PJ_FALSE;
+
+    ch1 = r.param.slen ? (unsigned)pj_strtoul(&r.param) : 1;
+    ch2 = rtpmap->param.slen ? (unsigned)pj_strtoul(&rtpmap->param) : 1;
+
+    return pj_stricmp(&r.enc_name, &rtpmap->enc_name) == 0 &&
+           r.clock_rate == rtpmap->clock_rate && ch1 == ch2;
 }
 
 /*
@@ -2025,6 +2113,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         pj_str_t *dyn_codecs;
         pj_bool_t pt_used[DYNAMIC_PT_SIZE];
         pj_int8_t pt_change[DYNAMIC_PT_SIZE];
+        pjmedia_sdp_attr *pt_rtpmap[DYNAMIC_PT_SIZE];
         pjmedia_sdp_media *sdp_m = sess->media[i];
 
         if (sdp_m->desc.port == 0) {
@@ -2055,12 +2144,14 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
         /* Initialize arrays to keep track of:
          * - which PT numbers have been used, to avoid duplicates
          * - the change of PT numbers
+         * - the last rtpmap handled for each PT number
          */
         pj_bzero(pt_used, PJ_ARRAY_SIZE(pt_used) * sizeof(pj_bool_t));
         pj_bzero(pt_change, PJ_ARRAY_SIZE(pt_change));
+        pj_bzero(pt_rtpmap, sizeof(pt_rtpmap));
 
         for (j = 0; j < sdp_m->attr_count; ++j) {
-            const pjmedia_sdp_attr *attr;
+            pjmedia_sdp_attr *attr;
             pjmedia_sdp_rtpmap rtpmap;
             unsigned pt;
             pjmedia_codec_id codec_id;
@@ -2119,6 +2210,20 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
                 continue;
             }
 
+            /* A duplicate rtpmap, i.e. the same codec as the last one on
+             * this PT, follows it, like fmtp does, instead of taking
+             * another PT number, so the PT numbers can't run out.
+             */
+            if (pt_change[pt - START_DYNAMIC_PT] != 0 &&
+                rtpmap_same_codec(pt_rtpmap[pt - START_DYNAMIC_PT], &rtpmap))
+            {
+                new_pt = pt_change[pt - START_DYNAMIC_PT];
+                if (new_pt != (pj_int8_t)pt) {
+                    rewrite_pt2(pool, (pj_str_t *)&attr->value, new_pt);
+                }
+                continue;
+            }
+
             pt_to_codec = neg->pt_to_codec[i][pt - START_DYNAMIC_PT];
             if (codec_idx != UNKNOWN_CODEC)
                 codec_to_pt = neg->codec_to_pt[i][codec_idx];
@@ -2163,8 +2268,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             }
 
             if (new_pt != 0 && new_pt != (pj_int8_t)pt) {
-                rewrite_pt2(pool, (pj_str_t *)&attr->value,
-                            pt, new_pt);
+                rewrite_pt2(pool, (pj_str_t *)&attr->value, new_pt);
             } else {
                 new_pt = (pj_int8_t)pt;
             }
@@ -2174,6 +2278,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
              */
             pt_used[new_pt - START_DYNAMIC_PT] = PJ_TRUE;
             pt_change[pt - START_DYNAMIC_PT] = new_pt;
+            pt_rtpmap[pt - START_DYNAMIC_PT] = attr;
 
             /* Update the mapping. */
             neg->pt_to_codec[i][new_pt - START_DYNAMIC_PT] = codec_idx;
@@ -2290,7 +2395,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             /* Only the fmtp's own PT needs rewriting. */
             if (new_pt == pt)
                 continue;
-            rewrite_pt2(pool, (pj_str_t *)&attr->value, pt, new_pt);
+            rewrite_pt2(pool, (pj_str_t *)&attr->value, new_pt);
         }
 
         /* Modify format list */
@@ -2306,8 +2411,7 @@ static pj_status_t assign_pt_and_update_map(pj_pool_t *pool,
             if (new_pt == 0 || new_pt == pt)
                 continue;
 
-            rewrite_pt2(pool, &sdp_m->desc.fmt[j],
-                        pt, new_pt);
+            rewrite_pt2(pool, &sdp_m->desc.fmt[j], new_pt);
         }
     }
 

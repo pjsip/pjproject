@@ -258,7 +258,13 @@ PJ_DECL(pjsip_msg *) pjsip_parse_rdata( char *buf, pj_size_t size,
  * @param msg_size      [out] If message is valid, this parameter will contain
  *                      the size of the SIP message (including body, if any).
  *
- * @return              PJ_SUCCESS if a message is found, or an error code.
+ * @return              PJ_SUCCESS if a message is found, or an error code:
+ *                      - PJSIP_EPARTIALMSG if the message is incomplete.
+ *                      - PJSIP_EMISSINGHDR if it has no Content-Length.
+ *                      - PJSIP_EINVALIDHDR if its Content-Length is invalid
+ *                        or has conflicting values.
+ *                      With the last two, the end of the message is unknown,
+ *                      so the data that follows must not be parsed.
  */
 PJ_DECL(pj_status_t) pjsip_find_msg(const char *buf, 
                                     pj_size_t size, 

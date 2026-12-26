@@ -20,6 +20,12 @@ export _CFLAGS 	:= $(CC_CFLAGS) $(OS_CFLAGS) $(HOST_CFLAGS) $(M_CFLAGS) \
 		   $(CFLAGS) $(CC_INC)../.. $(CC_INC)../../g7221/common \
 		   $(CC_INC)../../g7221/common/stl-files \
 		   $(CC_INC)../../../pjlib/include
+# The fixed-point basic ops shift negative values by design; UBSan's shift
+# check stays on for the rest of the tree.
+ifneq ($(strip $(foreach f,$(filter -fsanitize=%,$(_CFLAGS)),\
+		$(findstring undefined,$(f))$(findstring shift,$(f)))),)
+_CFLAGS += -fno-sanitize=shift
+endif
 export _CXXFLAGS:= $(_CFLAGS) $(CC_CXXFLAGS) $(OS_CXXFLAGS) $(M_CXXFLAGS) \
 		   $(HOST_CXXFLAGS) $(CXXFLAGS)
 export _LDFLAGS := $(CC_LDFLAGS) $(OS_LDFLAGS) $(M_LDFLAGS) $(HOST_LDFLAGS) \

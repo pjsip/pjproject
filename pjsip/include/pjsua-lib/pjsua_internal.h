@@ -240,6 +240,9 @@ struct pjsua_call
         pjmedia_sdp_session *rem_sdp;/**< Remote SDP.                       */
         pj_pool_t           *pool_prov;/**< Provisional pool.               */
         pj_bool_t            med_ch_deinit;/**< Media channel de-init-ed?   */
+        pjsip_dialog        *replaced_dlg; /**< Dialog to be replaced by this
+                                             incoming call. Its group lock
+                                             is referenced while set.      */
         union {
             struct {
                 pjsua_msg_data  *msg_data;/**< Headers for outgoing INVITE. */
@@ -249,7 +252,6 @@ struct pjsua_call
             struct {            
                 call_answer      answers;/**< A list of call answers.       */
                 pj_bool_t        hangup;/**< Call is hangup?                */
-                pjsip_dialog    *replaced_dlg; /**< Replaced dialog.        */
             } inc_call;
         } call_var;
     } async_call;                      /**< Temporary storage for async
@@ -1232,6 +1234,8 @@ void pjsua_call_owner_scope_end(pjsua_call_owner_scope *scope);
  * unless the library is being destroyed. Used by pjsua2 when a Call is
  * deleted. Returns PJ_ETIMEDOUT if the call or the library is busy, the
  * hangup is then retried later, until the library is being destroyed.
+ * Other calls that still refer to owner, e.g. one that replaces this call,
+ * no longer do, and are not hung up.
  */
 pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner);
 

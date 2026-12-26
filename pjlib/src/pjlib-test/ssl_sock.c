@@ -3681,7 +3681,8 @@ on_return:
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
 
 /* On iOS, the Darwin and Apple backends verify a server name that is set,
- * whatever verify_server_name, and report a mismatch as a trust failure.
+ * whatever verify_server_name. Darwin reports a mismatch only as a trust
+ * failure, not as PJ_SSL_CERT_EIDENTITY_NOT_MATCH.
  */
 #if ((PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_DARWIN) || \
      (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)) && \
@@ -3690,6 +3691,11 @@ on_return:
 #   define BACKEND_VERIFIES_NAME    TARGET_OS_IPHONE
 #else
 #   define BACKEND_VERIFIES_NAME    0
+#endif
+#if BACKEND_VERIFIES_NAME && (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_DARWIN)
+#   define BACKEND_HIDES_MISMATCH   1
+#else
+#   define BACKEND_HIDES_MISMATCH   0
 #endif
 
 struct name_state
@@ -3895,6 +3901,166 @@ on_return:
 
     return (status == PJ_SUCCESS) ? 0 : -1;
 }
+
+/* Connect, without verify_peer, to a server whose certificate the client
+ * does not trust, as its CA is another certificate. The verification
+ * status must report that, not another failure. The Darwin backend cannot
+ * tell this from other failures.
+ */
+#if PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_DARWIN
+static int untrusted_server_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_timer_heap_t *timer = NULL;
+    pj_ssl_sock_t *ssock_serv = NULL;
+    pj_ssl_sock_t *ssock_cli = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_ssl_cert_t *cert = NULL;
+#if PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE
+    pj_str_t other_ca_file = pj_str(CERT_CLI_DER_FILE);
+#else
+    pj_str_t other_ca_file = pj_str(CERT_CLI_FILE);
+#endif
+    pj_str_t ca_file = pj_str(CERT_CA_FILE);
+    pj_str_t cert_file = pj_str(CERT_FILE);
+    pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+    pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+    pj_str_t null_str = pj_str("");
+    struct name_state state_serv, state_cli;
+    pj_sockaddr bind_addr, listen_addr;
+    pj_str_t tmp_st;
+    unsigned loop;
+    pj_status_t status;
+
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
+    /* We store private key in Keychain. */
+    privkey_file = null_str;
+    privkey_pass = null_str;
+#endif
+
+    pj_bzero(&state_serv, sizeof(state_serv));
+    pj_bzero(&state_cli, sizeof(state_cli));
+
+    pool = pj_pool_create(mem, "ssl_untrust", 512, 512, NULL);
+    status = pj_ioqueue_create(pool, 8, &ioqueue);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+    status = pj_timer_heap_create(pool, 8, &timer);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &name_on_accept;
+    param.cb.on_connect_complete = &name_on_connect;
+    param.ioqueue = ioqueue;
+    param.timer_heap = timer;
+
+    /* === SERVER === */
+    param.user_data = &state_serv;
+    status = pj_ssl_sock_create(pool, &param, &ssock_serv);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pj_ssl_cert_load_from_files(pool, &ca_file, &cert_file,
+                                         &privkey_file, &privkey_pass, &cert);
+    if (status == PJ_SUCCESS)
+        status = pj_ssl_sock_set_certificate(ssock_serv, pool, cert);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    pj_sockaddr_init(PJ_AF_INET, &listen_addr,
+                     pj_strset2(&tmp_st, "127.0.0.1"), 0);
+    status = pj_ssl_sock_start_accept(ssock_serv, pool, &listen_addr,
+                                      pj_sockaddr_get_len(&listen_addr));
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    pj_ssl_sock_get_info(ssock_serv, &info);
+    pj_sockaddr_cp(&listen_addr, &info.local_addr);
+
+    /* === CLIENT: trusts another certificate only === */
+    param.user_data = &state_cli;
+    param.server_name = pj_str("pjsip.lab");
+    param.verify_peer = PJ_FALSE;
+    status = pj_ssl_sock_create(pool, &param, &ssock_cli);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pj_ssl_cert_load_from_files(pool, &other_ca_file, &null_str,
+                                         &null_str, &null_str, &cert);
+    if (status == PJ_SUCCESS)
+        status = pj_ssl_sock_set_certificate(ssock_cli, pool, cert);
+    if (status != PJ_SUCCESS) {
+        pj_ssl_sock_close(ssock_cli);
+        goto on_return;
+    }
+
+    pj_sockaddr_init(PJ_AF_INET, &bind_addr,
+                     pj_strset2(&tmp_st, "127.0.0.1"), 0);
+    status = pj_ssl_sock_start_connect(ssock_cli, pool, &bind_addr,
+                                       &listen_addr,
+                                       pj_sockaddr_get_len(&listen_addr));
+    if (status == PJ_SUCCESS) {
+        name_on_connect(ssock_cli, PJ_SUCCESS);
+    } else if (status != PJ_EPENDING) {
+        pj_ssl_sock_close(ssock_cli);
+        goto on_return;
+    }
+
+    loop = 0;
+    while ((!state_cli.done || !state_serv.done) && loop++ < 1000) {
+        pj_time_val delay = {0, 100};
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_timer_heap_poll(timer, NULL);
+    }
+
+    pj_ssl_sock_close(ssock_cli);
+    if (!state_cli.done || !state_serv.done) {
+        status = PJ_ETIMEDOUT;
+        goto on_return;
+    }
+
+    /* The Mbed TLS backend fails the handshake whenever a CA is set, so
+     * check only the verification status.
+     */
+    status = PJ_SUCCESS;
+    if ((state_cli.verify_status & (PJ_SSL_CERT_EUNTRUSTED |
+                                    PJ_SSL_CERT_EISSUER_NOT_FOUND)) == 0 ||
+        (state_cli.verify_status & PJ_SSL_CERT_EVALIDITY_PERIOD))
+    {
+        PJ_LOG(1, ("", "...ERROR: untrusted server certificate reported "
+                   "with verify status 0x%x", state_cli.verify_status));
+        status = PJ_EBUG;
+    }
+
+on_return:
+    if (state_serv.accepted)
+        pj_ssl_sock_close(state_serv.accepted);
+    if (ssock_serv)
+        pj_ssl_sock_close(ssock_serv);
+
+    /* Let the delayed close of the sockets run */
+    if (ioqueue && timer) {
+        pj_time_val delay = {0, 500};
+        loop = 0;
+        while (pj_ioqueue_poll(ioqueue, &delay) > 0 && loop++ < 100)
+            ;
+        pj_timer_heap_poll(timer, NULL);
+    }
+
+    if (status != PJ_SUCCESS)
+        app_perror("...ERROR untrusted_server_test()", status);
+    if (timer)
+        pj_timer_heap_destroy(timer);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+
+    return (status == PJ_SUCCESS) ? 0 : -1;
+}
+#endif  /* PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_DARWIN */
 #endif  /* PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL */
 
 
@@ -4115,7 +4281,8 @@ int ssl_sock_test(void)
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
     PJ_LOG(3,("", "..server name verification test"));
     ret = server_name_test("other.pjsip.lab", PJ_FALSE, PJ_TRUE,
-                           !BACKEND_VERIFIES_NAME, PJ_FALSE);
+                           !BACKEND_VERIFIES_NAME,
+                           BACKEND_VERIFIES_NAME && !BACKEND_HIDES_MISMATCH);
     if (ret == 0)
         ret = server_name_test("pjsip.lab", PJ_TRUE, PJ_TRUE,
                                PJ_TRUE, PJ_FALSE);
@@ -4124,10 +4291,18 @@ int ssl_sock_test(void)
                                PJ_TRUE, PJ_FALSE);
     if (ret == 0)
         ret = server_name_test("other.pjsip.lab", PJ_TRUE, PJ_TRUE,
-                               PJ_FALSE, !BACKEND_VERIFIES_NAME);
+                               PJ_FALSE, !BACKEND_HIDES_MISMATCH);
     if (ret == 0)
         ret = server_name_test("other.pjsip.lab", PJ_TRUE, PJ_FALSE,
-                               PJ_TRUE, !BACKEND_VERIFIES_NAME);
+                               PJ_TRUE, !BACKEND_HIDES_MISMATCH);
+    if (ret != 0)
+        return ret;
+#endif
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL) && \
+    (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_DARWIN)
+    PJ_LOG(3,("", "..untrusted server certificate test"));
+    ret = untrusted_server_test();
     if (ret != 0)
         return ret;
 #endif
