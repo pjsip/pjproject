@@ -712,17 +712,7 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_create(
         ws_param.user_data = aip;
         ws_param.grp_lock = aip->lock;
 
-        /* Copy ssl_param into our pool so the caller's stack/temp
-         * allocation doesn't become a dangling pointer.
-         */
-        if (param->ssl_param) {
-            pj_ssl_sock_param *ssl_copy;
-
-            ssl_copy = PJ_POOL_ALLOC_T(own_pool, pj_ssl_sock_param);
-            pj_memcpy(ssl_copy, param->ssl_param,
-                       sizeof(pj_ssl_sock_param));
-            ws_param.ssl_param = ssl_copy;
-        }
+        ws_param.ssl_param = param->ssl_param;
 
         status = pj_websock_create(own_pool, &ws_param, &aip->ws);
         if (status != PJ_SUCCESS) {

@@ -21,6 +21,7 @@
 #include <pjmedia/event.h>
 #include <pjmedia/rtcp_fb.h>
 #include <pj/assert.h>
+#include <pj/limits.h>
 #include <pj/log.h>
 #include <pj/os.h>
 #include <pj/sock.h>
@@ -417,12 +418,15 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
 
         /* Update loss period stat */
         if (count > 0) {
-            unsigned period;
+            pj_uint64_t period;
 
             TRACE_((sess->name, "%d packet(s) lost", count));
-            period = count * sess->dec_pkt_size * 1000 / sess->clock_rate;
+            period = (pj_uint64_t)count * sess->dec_pkt_size * 1000 /
+                     sess->clock_rate;
             period *= 1000;
-            pj_math_stat_update(&sess->stat.rx.loss_period, period);
+            if (period > PJ_MAXINT32)
+                period = PJ_MAXINT32;
+            pj_math_stat_update(&sess->stat.rx.loss_period, (int)period);
         }
     }
 
@@ -460,7 +464,7 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
             sess->stat.rx.jitter.min = (unsigned)-1;
         } else {
             pj_int32_t d;
-            pj_uint32_t jitter;
+            pj_uint64_t jitter;
 
             /* The transits wrap with the 32-bit timestamps, so subtract
              * modulo 2^32.
@@ -482,42 +486,53 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
                 jitter = jitter * 1000 / sess->clock_rate;
                 jitter *= 1000;
             }
-            pj_math_stat_update(&sess->stat.rx.jitter, jitter);
+            if (jitter > PJ_MAXINT32)
+                jitter = PJ_MAXINT32;
+            pj_math_stat_update(&sess->stat.rx.jitter, (int)jitter);
 
 
 #if defined(PJMEDIA_RTCP_STAT_HAS_RAW_JITTER) && PJMEDIA_RTCP_STAT_HAS_RAW_JITTER!=0
             {
-                pj_uint32_t raw_jitter;
+                pj_uint64_t raw_jitter;
 
                 /* Convert raw jitter unit from samples to usec */
                 if (d < 4294)
-                    raw_jitter = d * 1000000 / sess->clock_rate;
+                    raw_jitter = (pj_uint64_t)d * 1000000 / sess->clock_rate;
                 else {
-                    raw_jitter = d * 1000 / sess->clock_rate;
+                    raw_jitter = (pj_uint64_t)d * 1000 / sess->clock_rate;
                     raw_jitter *= 1000;
                 }
-                
+                if (raw_jitter > PJ_MAXINT32)
+                    raw_jitter = PJ_MAXINT32;
+
                 /* Update jitter stat */
-                pj_math_stat_update(&sess->stat.rx_raw_jitter, raw_jitter);
+                pj_math_stat_update(&sess->stat.rx_raw_jitter,
+                                    (int)raw_jitter);
             }
 #endif
 
 
 #if defined(PJMEDIA_RTCP_STAT_HAS_IPDV) && PJMEDIA_RTCP_STAT_HAS_IPDV!=0
             {
-                pj_int32_t ipdv;
+                pj_int32_t ipdv_samp;
+                pj_int64_t ipdv;
 
-                ipdv = transit - sess->transit;
+                ipdv_samp = (pj_int32_t)((pj_uint32_t)transit -
+                                         (pj_uint32_t)sess->transit);
                 /* Convert IPDV unit from samples to usec */
-                if (ipdv > -2147 && ipdv < 2147)
-                    ipdv = ipdv * 1000000 / (int)sess->clock_rate;
+                if (ipdv_samp > -2147 && ipdv_samp < 2147)
+                    ipdv = (pj_int64_t)ipdv_samp * 1000000 / sess->clock_rate;
                 else {
-                    ipdv = ipdv * 1000 / (int)sess->clock_rate;
+                    ipdv = (pj_int64_t)ipdv_samp * 1000 / sess->clock_rate;
                     ipdv *= 1000;
                 }
-                
+                if (ipdv > PJ_MAXINT32)
+                    ipdv = PJ_MAXINT32;
+                else if (ipdv < (pj_int32_t)PJ_MININT32)
+                    ipdv = (pj_int32_t)PJ_MININT32;
+
                 /* Update jitter stat */
-                pj_math_stat_update(&sess->stat.rx_ipdv, ipdv);
+                pj_math_stat_update(&sess->stat.rx_ipdv, (int)ipdv);
             }
 #endif
 
@@ -577,7 +592,8 @@ static void parse_rtcp_report( pjmedia_rtcp_session *sess,
     pjmedia_rtcp_common *common = (pjmedia_rtcp_common*) pkt;
     const pjmedia_rtcp_rr *rr = NULL;
     const pjmedia_rtcp_sr *sr = NULL;
-    pj_uint32_t last_loss, jitter_samp, jitter;
+    pj_uint32_t last_loss, jitter_samp;
+    pj_uint64_t jitter;
     pj_int32_t tx_loss;
 
     /* Parse RTCP */
@@ -660,31 +676,40 @@ static void parse_rtcp_report( pjmedia_rtcp_session *sess,
      * best estimation.
      */
     if (sess->stat.tx.loss > last_loss) {
-        unsigned period;
+        pj_uint64_t period;
 
-        /* Loss period in msec */
-        period = (sess->stat.tx.loss - last_loss) * sess->pkt_size *
-                 1000 / sess->clock_rate;
+        /* Loss period in msec. The loss count is whatever the peer reported,
+         * so keep the products in 64 bit: in 32 bit they wrap, and a bigger
+         * loss then yields a shorter period.
+         */
+        period = (pj_uint64_t)(sess->stat.tx.loss - last_loss) *
+                 sess->pkt_size * 1000 / sess->clock_rate;
 
         /* Loss period in usec */
         period *= 1000;
+        if (period > PJ_MAXINT32)
+            period = PJ_MAXINT32;
 
         /* Update loss period stat */
-        pj_math_stat_update(&sess->stat.tx.loss_period, period);
+        pj_math_stat_update(&sess->stat.tx.loss_period, (int)period);
     }
 
     /* Get jitter value in usec */
     jitter_samp = pj_ntohl(rr->jitter);
-    /* Calculate jitter in usec, avoiding overflows */
+    /* Calculate jitter in usec. The peer reports the jitter in a 32-bit
+     * field, so keep the products in 64 bit and saturate.
+     */
     if (jitter_samp <= 4294)
-        jitter = jitter_samp * 1000000 / sess->clock_rate;
+        jitter = (pj_uint64_t)jitter_samp * 1000000 / sess->clock_rate;
     else {
-        jitter = jitter_samp * 1000 / sess->clock_rate;
+        jitter = (pj_uint64_t)jitter_samp * 1000 / sess->clock_rate;
         jitter *= 1000;
     }
+    if (jitter > PJ_MAXINT32)
+        jitter = PJ_MAXINT32;
 
     /* Update jitter statistics */
-    pj_math_stat_update(&sess->stat.tx.jitter, jitter);
+    pj_math_stat_update(&sess->stat.tx.jitter, (int)jitter);
 
     /* Can only calculate if LSR and DLSR is present in RR */
     if (rr->lsr && rr->dlsr) {

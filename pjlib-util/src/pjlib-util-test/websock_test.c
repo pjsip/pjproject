@@ -662,6 +662,111 @@ static void teardown_test_state(test_state_t *st)
 }
 
 
+/* ======== Test: SSL parameters copied at create ======== */
+/* pj_websock_create() used to keep the caller's pj_ssl_sock_param, which
+ * pj_websock_connect() only reads when it builds the SSL socket. The
+ * negotiation timeout set below is the marker: it can only reach the SSL
+ * socket from a copy the WebSocket owns, since the caller's parameters are
+ * wiped right after create. Without the copy the handshake against a
+ * listening but silent socket never times out.
+ */
+static int test_ssl_param_copied(void)
+{
+#if PJ_HAS_SSL_SOCK
+    test_state_t st;
+    pj_pool_t *tmp_pool;
+    pj_ssl_sock_param *ssl_param;
+    pj_websock_param param;
+    pj_sock_t lsock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in laddr;
+    int addr_len;
+    pj_str_t url;
+    char url_buf[64];
+    pj_status_t status;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_ssl_param_copied"));
+
+    pj_bzero(&st, sizeof(st));
+    st.pool = pj_pool_create(mem, "wsslp", 4096, 1024, NULL);
+    PJ_TEST_NOT_NULL(st.pool, NULL, return -700);
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(st.pool, 4, &st.ioq), NULL,
+                    { rc = -710; goto on_return; });
+    PJ_TEST_SUCCESS(pj_timer_heap_create(st.pool, 4, &st.timer), NULL,
+                    { rc = -720; goto on_return; });
+
+    /* A socket that accepts the connection but never speaks TLS, so only
+     * the negotiation timeout can end the handshake.
+     */
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                   &lsock), NULL,
+                    { rc = -730; goto on_return; });
+    pj_sockaddr_in_init(&laddr, NULL, 0);
+    PJ_TEST_SUCCESS(pj_sock_bind(lsock, &laddr, sizeof(laddr)), NULL,
+                    { rc = -740; goto on_return; });
+    addr_len = sizeof(laddr);
+    PJ_TEST_SUCCESS(pj_sock_getsockname(lsock, &laddr, &addr_len), NULL,
+                    { rc = -750; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_listen(lsock, 4), NULL,
+                    { rc = -760; goto on_return; });
+
+    /* The caller's parameters, as an application would have them: a
+     * temporary that it drops once the WebSocket is created.
+     */
+    tmp_pool = pj_pool_create(mem, "wssslp", 1024, 512, NULL);
+    PJ_TEST_NOT_NULL(tmp_pool, NULL, { rc = -770; goto on_return; });
+    ssl_param = PJ_POOL_ALLOC_T(tmp_pool, pj_ssl_sock_param);
+    pj_ssl_sock_param_default(ssl_param);
+    ssl_param->timeout.sec = 0;
+    ssl_param->timeout.msec = 200;
+
+    pj_websock_param_default(&param);
+    param.ioqueue = st.ioq;
+    param.timer_heap = st.timer;
+    param.ping_interval = 0;
+    param.cb.on_connect = &on_connect;
+    param.cb.on_close = &on_close;
+    param.user_data = &st;
+    param.ssl_param = ssl_param;
+
+    PJ_TEST_SUCCESS(pj_websock_create(st.pool, &param, &st.ws), NULL,
+                    { pj_pool_release(tmp_pool); rc = -780;
+                      goto on_return; });
+
+    pj_bzero(ssl_param, sizeof(*ssl_param));
+    pj_pool_release(tmp_pool);
+
+    pj_ansi_snprintf(url_buf, sizeof(url_buf), "wss://127.0.0.1:%d/",
+                     pj_ntohs(laddr.sin_port));
+    url = pj_str(url_buf);
+
+    status = pj_websock_connect(st.ws, &url, NULL);
+    PJ_TEST_SUCCESS(status, NULL, { rc = -790; goto on_return; });
+
+    /* Generous margin over the 200ms timeout for a slow CI runner */
+    for (i = 0; i < 50 && st.connect_err_cnt == 0; ++i)
+        poll_events(&st, 100);
+
+    PJ_TEST_TRUE(st.connect_err_cnt > 0,
+                 "SSL negotiation timeout did not fire, the WebSocket "
+                 "did not keep the SSL parameters",
+                 { rc = -800; goto on_return; });
+
+on_return:
+    if (lsock != PJ_INVALID_SOCKET)
+        pj_sock_close(lsock);
+    teardown_test_state(&st);
+    return rc;
+#else
+    PJ_LOG(3, (THIS_FILE, "  test_ssl_param_copied SKIPPED "
+               "(no SSL support)"));
+    return 0;
+#endif
+}
+
+
 /* ======== Test: Text echo (simulates JSON control messages) ======== */
 static int test_text_echo(void)
 {
@@ -1384,6 +1489,9 @@ int websock_test(void)
                     return -10);
 
     rc = test_create_destroy();
+    if (rc) goto on_return;
+
+    rc = test_ssl_param_copied();
     if (rc) goto on_return;
 
     rc = test_text_echo();

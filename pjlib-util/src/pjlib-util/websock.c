@@ -1248,7 +1248,15 @@ PJ_DEF(pj_status_t) pj_websock_create(pj_pool_t *pool,
     ws->timer_heap = param->timer_heap;
     ws->max_rx_msg_size = param->max_rx_msg_size;
     ws->ping_interval = param->ping_interval;
-    ws->ssl_param = param->ssl_param;
+
+    /* Copy the SSL parameters into our own pool: they are read on every
+     * connect, while the caller's are typically a temporary filled by
+     * pj_ssl_sock_param_default().
+     */
+    if (param->ssl_param) {
+        ws->ssl_param = PJ_POOL_ALLOC_T(ws->pool, pj_ssl_sock_param);
+        pj_ssl_sock_param_copy(ws->pool, ws->ssl_param, param->ssl_param);
+    }
 
     /* Allocate buffers */
     ws->rx_buf_size = PJ_WEBSOCK_RX_BUF_SIZE;
