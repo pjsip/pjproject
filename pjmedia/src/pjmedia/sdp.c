@@ -293,7 +293,6 @@ PJ_DEF(pj_status_t) pjmedia_sdp_attr_get_rtpmap( const pjmedia_sdp_attr *attr,
     pj_str_t token;
     pj_uint32_t uval;
     pj_status_t status = -1;
-    char term = 0;
     PJ_USE_EXCEPTION;
 
     PJ_ASSERT_RETURN(pj_strcmp2(&attr->name, "rtpmap")==0, PJ_EINVALIDOP);
@@ -303,23 +302,10 @@ PJ_DEF(pj_status_t) pjmedia_sdp_attr_get_rtpmap( const pjmedia_sdp_attr *attr,
 
     init_sdp_parser();
 
-    /* Check if input is null terminated, and null terminate if
-     * necessary. Unfortunately this may crash the application if
-     * attribute was allocated from a read-only memory location.
-     * But this shouldn't happen as attribute's value normally is
-     * null terminated.
-     */
-    if (attr->value.ptr[attr->value.slen] != 0 &&
-        attr->value.ptr[attr->value.slen] != '\r' &&
-        attr->value.ptr[attr->value.slen] != '\n')
-    {
-        pj_assert(!"Shouldn't happen");
-        term = attr->value.ptr[attr->value.slen];
-        attr->value.ptr[attr->value.slen] = '\0';
-    }
-
-    /* The buffer passed to the scanner is not guaranteed to be NULL
-     * terminated, but should be safe. See ticket #2063.
+    /* The value is a length-bounded slice of the parsed buffer and the
+     * byte at value.ptr[value.slen] is not owned by this attribute, so
+     * it must not be terminated in place. The scanner treats the end of
+     * the value as EOF (ticket #2063).
      */    
     pj_scan_init(&scanner, (char*)attr->value.ptr, attr->value.slen,
                  PJ_SCAN_AUTOSKIP_WS, &on_scanner_error);
@@ -356,7 +342,7 @@ PJ_DEF(pj_status_t) pjmedia_sdp_attr_get_rtpmap( const pjmedia_sdp_attr *attr,
         rtpmap->clock_rate = uval;
 
         /* Expecting either '/' or EOF */
-        if (*scanner.curptr == '/') {
+        if (!pj_scan_is_eof(&scanner) && *scanner.curptr == '/') {
             /* Skip the '/' */
             pj_scan_get_char(&scanner);
             pj_scan_get(&scanner, &cs_token, &rtpmap->param);
@@ -374,9 +360,6 @@ PJ_DEF(pj_status_t) pjmedia_sdp_attr_get_rtpmap( const pjmedia_sdp_attr *attr,
 
 on_return:
     pj_scan_fini(&scanner);
-    if (term) {
-        attr->value.ptr[attr->value.slen] = term;
-    }
     return status;
 }
 
