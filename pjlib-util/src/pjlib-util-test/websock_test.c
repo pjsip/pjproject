@@ -55,6 +55,12 @@ static struct echo_server_t
     pj_bool_t       send_masked;  /* Send masked frames (protocol violation) */
     pj_bool_t       echo_extra;   /* Follow an echo with a short frame */
     pj_bool_t       split_echo;   /* With echo_extra, split the echo */
+    const pj_uint8_t *raw_reply;  /* Reply to a data frame with these bytes
+                                   * instead of the echo, in raw_part_cnt
+                                   * parts of raw_part_len bytes each */
+    const pj_size_t *raw_part_len;
+    unsigned        raw_part_cnt;
+    volatile pj_bool_t raw_done;  /* The raw reply has been sent */
     pj_uint8_t     *buf;          /* The thread's buffers, too big for its
                                    * stack on a small target: 3 x
                                    * SERVER_BUF_SIZE */
@@ -315,6 +321,18 @@ static int server_thread(void *p)
                                                   frame_payload, plen);
                     slen = (pj_ssize_t)out_len;
                     pj_sock_send(csock, out_buf, &slen, 0);
+                } else if (srv->raw_part_cnt) {
+                    const pj_uint8_t *rp = srv->raw_reply;
+                    unsigned i;
+
+                    /* Pause after each part so it arrives in its own read */
+                    for (i = 0; i < srv->raw_part_cnt; ++i) {
+                        slen = (pj_ssize_t)srv->raw_part_len[i];
+                        pj_sock_send(csock, rp, &slen, 0);
+                        rp += srv->raw_part_len[i];
+                        pj_thread_sleep(50);
+                    }
+                    srv->raw_done = PJ_TRUE;
                 } else {
                     pj_size_t split = 0;
 
@@ -522,6 +540,26 @@ static unsigned count_events(test_state_t *st, unsigned timeout_ms)
     return count;
 }
 
+/* Pool factory policy that counts the bytes of the blocks it allocates */
+static pj_pool_factory_policy count_policy;
+static pj_ssize_t count_bytes;
+
+static void *count_block_alloc(pj_pool_factory *factory, pj_size_t size)
+{
+    void *p = pj_pool_factory_default_policy.block_alloc(factory, size);
+
+    if (p)
+        count_bytes += (pj_ssize_t)size;
+    return p;
+}
+
+static void count_block_free(pj_pool_factory *factory, void *blk,
+                             pj_size_t size)
+{
+    count_bytes -= (pj_ssize_t)size;
+    pj_pool_factory_default_policy.block_free(factory, blk, size);
+}
+
 /* ======== Callbacks ======== */
 
 static void on_connect(pj_websock *ws, pj_status_t status)
@@ -626,7 +664,11 @@ static int test_create_destroy(void)
 
 
 /* ======== Helper: setup client test state ======== */
-static pj_status_t setup_test_state(test_state_t *st)
+/* ws_pool: the WebSocket's pool is created from its factory, NULL for
+ * st->pool's. max_rx_msg_size: 0 for the default.
+ */
+static pj_status_t setup_test_state_ex(test_state_t *st, pj_pool_t *ws_pool,
+                                       pj_size_t max_rx_msg_size)
 {
     pj_websock_param param;
     pj_status_t status;
@@ -652,8 +694,15 @@ static pj_status_t setup_test_state(test_state_t *st)
     param.cb.on_rx_msg = &on_rx_msg;
     param.cb.on_close = &on_close;
     param.user_data = st;
+    if (max_rx_msg_size)
+        param.max_rx_msg_size = max_rx_msg_size;
 
-    return pj_websock_create(st->pool, &param, &st->ws);
+    return pj_websock_create(ws_pool ? ws_pool : st->pool, &param, &st->ws);
+}
+
+static pj_status_t setup_test_state(test_state_t *st)
+{
+    return setup_test_state_ex(st, NULL, 0);
 }
 
 static void teardown_test_state(test_state_t *st)
@@ -1486,6 +1535,205 @@ static int test_destroy_in_rx_cb(pj_bool_t split)
 }
 
 
+/* ======== Helpers for the raw server reply tests ======== */
+static int connect_test_ws(test_state_t *st, const char *path)
+{
+    pj_str_t url;
+    char url_buf[64];
+    pj_status_t status;
+
+    pj_ansi_snprintf(url_buf, sizeof(url_buf), "ws://127.0.0.1:%d/%s",
+                     g_server.port, path);
+    status = pj_websock_connect(st->ws, pj_cstr(&url, url_buf), NULL);
+    if (status != PJ_SUCCESS && status != PJ_EPENDING)
+        return -1;
+
+    poll_events_ex(st, 2000, PJ_TRUE);
+    return st->connected ? 0 : -2;
+}
+
+/* Make the server reply to a message with raw, sent in part_cnt parts, and
+ * poll until it has been sent and processed.
+ */
+static void send_raw_reply(test_state_t *st, const pj_uint8_t *raw,
+                           const pj_size_t *part_len, unsigned part_cnt)
+{
+    unsigned i;
+
+    g_server.raw_reply = raw;
+    g_server.raw_part_len = part_len;
+    g_server.raw_done = PJ_FALSE;
+    g_server.raw_part_cnt = part_cnt;
+
+    if (pj_websock_send(st->ws, PJ_WEBSOCK_OP_TEXT, "go", 2) == PJ_SUCCESS) {
+        for (i = 0; i < 500 && !g_server.raw_done; ++i)
+            poll_events(st, 10);
+        poll_events(st, 200);
+    }
+
+    g_server.raw_part_cnt = 0;
+}
+
+
+/* ======== Test: frames over max_rx_msg_size don't leak buffers ======== */
+/* Discarding a frame over max_rx_msg_size used to drop the partial-frame
+ * buffer, so the next frame spanning two reads allocated another one from
+ * the WebSocket's pool. Alternate the two: the short frames must arrive
+ * intact and the pool must not grow by a buffer each time.
+ */
+#define OVS_MAX_MSG     4096
+#define OVS_ROUNDS      5
+#define OVS_SHORT_LEN   100
+#define OVS_LONG_LEN    (OVS_MAX_MSG + 1000)
+
+static int test_oversized_frame(void)
+{
+    test_state_t st;
+    pj_caching_pool cp;
+    pj_pool_t *ws_pool;
+    pj_uint8_t *raw, *payload;
+    pj_size_t part_len[OVS_ROUNDS * 4];
+    pj_size_t raw_len = 0;
+    pj_ssize_t mem_before;
+    unsigned i, j;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_oversized_frame"));
+
+    count_policy = pj_pool_factory_default_policy;
+    count_policy.block_alloc = &count_block_alloc;
+    count_policy.block_free = &count_block_free;
+    count_bytes = 0;
+    pj_caching_pool_init(&cp, &count_policy, 0);
+
+    ws_pool = pj_pool_create(&cp.factory, "wsovs", 256, 256, NULL);
+    PJ_TEST_NOT_NULL(ws_pool, NULL, {
+        pj_caching_pool_destroy(&cp); return -800;
+    });
+    PJ_TEST_SUCCESS(setup_test_state_ex(&st, ws_pool, OVS_MAX_MSG), NULL,
+                    { rc = -810; goto on_return; });
+    PJ_TEST_EQ(connect_test_ws(&st, "oversized"), 0,
+               "WebSocket connect failed", { rc = -820; goto on_return; });
+
+    /* Each round: a short frame, then one over max_rx_msg_size, each sent
+     * in two parts.
+     */
+    payload = (pj_uint8_t*)pj_pool_alloc(st.pool, OVS_LONG_LEN);
+    raw = (pj_uint8_t*)pj_pool_alloc(st.pool,
+                                     OVS_ROUNDS * (OVS_LONG_LEN + 20));
+    for (i = 0; i < OVS_ROUNDS; ++i) {
+        pj_size_t len;
+
+        pj_memset(payload, 'a' + i, OVS_SHORT_LEN);
+        len = server_encode_frame(raw + raw_len, PJ_WEBSOCK_OP_BIN,
+                                  payload, OVS_SHORT_LEN);
+        part_len[i * 4] = len - OVS_SHORT_LEN / 2;
+        part_len[i * 4 + 1] = OVS_SHORT_LEN / 2;
+        raw_len += len;
+
+        pj_memset(payload, 'x', OVS_LONG_LEN);
+        len = server_encode_frame(raw + raw_len, PJ_WEBSOCK_OP_BIN,
+                                  payload, OVS_LONG_LEN);
+        part_len[i * 4 + 2] = len - OVS_MAX_MSG;
+        part_len[i * 4 + 3] = OVS_MAX_MSG;
+        raw_len += len;
+    }
+
+    mem_before = count_bytes;
+    send_raw_reply(&st, raw, part_len, OVS_ROUNDS * 4);
+
+    PJ_TEST_EQ(st.rx_count, OVS_ROUNDS, "Short frames not all delivered",
+               { rc = -830; goto on_return; });
+    for (i = 0; i < OVS_ROUNDS; ++i) {
+        PJ_TEST_EQ(st.rx_len[i], OVS_SHORT_LEN, NULL,
+                   { rc = -840; goto on_return; });
+        for (j = 0; j < OVS_SHORT_LEN; ++j) {
+            PJ_TEST_EQ(st.rx_data[i][j], 'a' + i, "Corrupted short frame",
+                       { rc = -850; goto on_return; });
+        }
+    }
+    /* One partial-frame buffer, not one per round */
+    PJ_TEST_LT(count_bytes - mem_before, 2 * OVS_MAX_MSG,
+               "WebSocket pool grew by a buffer per oversized frame",
+               { rc = -860; goto on_return; });
+
+on_return:
+    teardown_test_state(&st);
+    pj_pool_release(ws_pool);
+    pj_caching_pool_destroy(&cp);
+    return rc;
+}
+
+
+/* ======== Test: frame length over what the client can represent ======== */
+/* parse_frame_header() rejected a 64-bit length with any of the upper 32
+ * bits set as if the header were incomplete, so the bytes stayed in the
+ * read buffer and the connection stalled. It must fail with code 1009.
+ */
+static int test_unsupported_length(void)
+{
+    static const pj_uint8_t raw[] = { 0x82, 0x7F, 0, 0, 0, 1, 0, 0, 0, 0 };
+    pj_size_t part_len = sizeof(raw);
+    test_state_t st;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_unsupported_length"));
+
+    PJ_TEST_SUCCESS(setup_test_state(&st), NULL,
+                    { rc = -900; goto on_return; });
+    PJ_TEST_EQ(connect_test_ws(&st, "length"), 0,
+               "WebSocket connect failed", { rc = -910; goto on_return; });
+
+    send_raw_reply(&st, raw, &part_len, 1);
+
+    PJ_TEST_TRUE(st.closed, "Connection was not failed",
+                 { rc = -920; goto on_return; });
+    PJ_TEST_EQ(st.close_code, 1009, NULL, { rc = -930; goto on_return; });
+    PJ_TEST_EQ(st.rx_count, 0, NULL, { rc = -940; goto on_return; });
+
+on_return:
+    teardown_test_state(&st);
+    return rc;
+}
+
+
+/* ======== Test: max_rx_msg_size applies to a message in one frame ======= */
+static int test_max_msg_size(void)
+{
+    enum { MAX_MSG = 1024, LONG_LEN = 2000 };
+    test_state_t st;
+    pj_uint8_t *raw, *payload;
+    pj_size_t part_len;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_max_msg_size"));
+
+    PJ_TEST_SUCCESS(setup_test_state_ex(&st, NULL, MAX_MSG), NULL,
+                    { rc = -1000; goto on_return; });
+    PJ_TEST_EQ(connect_test_ws(&st, "maxmsg"), 0,
+               "WebSocket connect failed", { rc = -1010; goto on_return; });
+
+    /* A frame over max_rx_msg_size, then a short one, in one read */
+    payload = (pj_uint8_t*)pj_pool_alloc(st.pool, LONG_LEN);
+    pj_memset(payload, 'x', LONG_LEN);
+    raw = (pj_uint8_t*)pj_pool_alloc(st.pool, LONG_LEN + 20);
+    part_len = server_encode_frame(raw, PJ_WEBSOCK_OP_TEXT, payload,
+                                   LONG_LEN);
+    part_len += server_encode_frame(raw + part_len, PJ_WEBSOCK_OP_TEXT,
+                                    (const pj_uint8_t*)"ok", 2);
+
+    send_raw_reply(&st, raw, &part_len, 1);
+
+    PJ_TEST_EQ(st.rx_count, 1, "Message over max_rx_msg_size delivered",
+               { rc = -1020; goto on_return; });
+    PJ_TEST_EQ(st.rx_len[0], 2, NULL, { rc = -1030; goto on_return; });
+
+on_return:
+    teardown_test_state(&st);
+    return rc;
+}
+
+
 /* ======== Test: destroy while another thread is connecting ======== */
 typedef struct connect_thread_t
 {
@@ -1626,6 +1874,15 @@ int websock_test(void)
     if (rc) goto on_return;
 
     rc = test_destroy_in_rx_cb(PJ_TRUE);
+    if (rc) goto on_return;
+
+    rc = test_oversized_frame();
+    if (rc) goto on_return;
+
+    rc = test_unsupported_length();
+    if (rc) goto on_return;
+
+    rc = test_max_msg_size();
     if (rc) goto on_return;
 
     rc = test_destroy_while_connecting();
