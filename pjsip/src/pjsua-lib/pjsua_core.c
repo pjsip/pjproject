@@ -730,14 +730,13 @@ static pj_bool_t mod_pjsua_on_rx_request(pjsip_rx_data *rdata)
     }
 #endif
 
-    PJSUA_LOCK();
-
+    /* Without the PJSUA lock: pjsua_call_on_incoming() takes it once it has
+     * checked the Replaces header, which locks the replaced dialog.
+     */
     if (rdata->msg_info.msg->line.req.method.id == PJSIP_INVITE_METHOD) {
 
         processed = pjsua_call_on_incoming(rdata);
     }
-
-    PJSUA_UNLOCK();
 
     return processed;
 }
