@@ -89,6 +89,7 @@ struct pj_websock
 
     /* Partial frame accumulation (frame payload spans multiple reads) */
     pj_bool_t               rx_partial;
+    pj_bool_t               rx_partial_discard;
     pj_websock_opcode       rx_partial_op;
     pj_bool_t               rx_partial_fin;
     pj_size_t               rx_partial_total;
@@ -228,7 +229,8 @@ static pj_size_t encode_frame(pj_uint8_t *buf, pj_websock_opcode opcode,
 /*
  * Parse WebSocket frame header only (2-14 bytes). Does not require the full
  * payload to be present. Returns header size (bytes consumed for header +
- * mask), or 0 if insufficient data for the header itself.
+ * mask), 0 if insufficient data for the header itself, or (pj_size_t)-1 if
+ * the header is invalid/too large to represent.
  */
 static pj_size_t parse_frame_header(const pj_uint8_t *data, pj_size_t len,
                                     pj_bool_t *fin,
@@ -269,9 +271,9 @@ static pj_size_t parse_frame_header(const pj_uint8_t *data, pj_size_t len,
              ((pj_uint32_t)data[8] << 8) |
              (pj_uint32_t)data[9];
         /* Reject frames with upper 32 bits set (>4GB) */
-        if (hi != 0) return 0;
+        if (hi != 0) return (pj_size_t)-1;
         /* On 32-bit platforms, lo could still overflow pj_size_t */
-        if (sizeof(pj_size_t) < 8 && lo > 0x7FFFFFFFU) return 0;
+        if (sizeof(pj_size_t) < 8 && lo > 0x7FFFFFFFU) return (pj_size_t)-1;
         plen = (pj_size_t)lo;
         pos = 10;
     }
@@ -303,7 +305,7 @@ static pj_size_t decode_frame_header(const pj_uint8_t *data, pj_size_t len,
 
     hdr_len = parse_frame_header(data, len, fin, opcode, &has_mask,
                                  mask, payload_len);
-    if (hdr_len == 0)
+    if (hdr_len == 0 || hdr_len == (pj_size_t)-1)
         return 0;
 
     /* Need full payload in buffer */
@@ -901,6 +903,11 @@ static pj_bool_t handle_frame(pj_websock *ws, pj_bool_t fin,
 
     case PJ_WEBSOCK_OP_TEXT:
     case PJ_WEBSOCK_OP_BIN:
+        if (payload_len > ws->frag_buf_size) {
+            PJ_LOG(2, (THIS_FILE, "Message too large, dropping"));
+            ws->frag_len = 0;
+            break;
+        }
         if (fin && ws->frag_len == 0) {
             /* Complete message in single frame */
             if (ws->cb.on_rx_msg)
@@ -976,7 +983,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
         pj_size_t needed = ws->rx_partial_total - ws->rx_partial_got;
         pj_size_t copy = (len < needed) ? len : needed;
 
-        if (ws->rx_partial_buf) {
+        if (!ws->rx_partial_discard) {
             /* Accumulating: copy payload into buffer */
             pj_memcpy(ws->rx_partial_buf + ws->rx_partial_got, data, copy);
         }
@@ -994,7 +1001,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
         /* Frame complete (or fully discarded) */
         ws->rx_partial = PJ_FALSE;
 
-        if (ws->rx_partial_buf) {
+        if (!ws->rx_partial_discard) {
             /* Note: server->client frames are not masked per RFC 6455 */
             if (!handle_frame(ws, ws->rx_partial_fin, ws->rx_partial_op,
                               ws->rx_partial_buf, ws->rx_partial_total))
@@ -1005,6 +1012,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
             PJ_LOG(5, (THIS_FILE, "Discarded oversized frame (%lu bytes)",
                        (unsigned long)ws->rx_partial_total));
         }
+        ws->rx_partial_discard = PJ_FALSE;
     }
 
     while (len > 0) {
@@ -1051,6 +1059,25 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
 
             hdr_len = parse_frame_header(data, len, &fin, &opcode,
                                          &has_mask, mask, &payload_len);
+            if (hdr_len == (pj_size_t)-1) {
+                pj_str_t reason;
+
+                reason.ptr = (char*)"frame too large";
+                reason.slen = 15;
+                PJ_LOG(2, (THIS_FILE,
+                           "Received frame with unsupported 64-bit length; "
+                           "failing connection"));
+
+                pj_grp_lock_acquire(ws->grp_lock);
+                if (ws->state == PJ_WEBSOCK_STATE_OPEN)
+                    send_close_frame(ws, 1009 /* message too big */, &reason);
+                ws->state = PJ_WEBSOCK_STATE_CLOSED;
+                pj_grp_lock_release(ws->grp_lock);
+
+                if (!ws->destroying && ws->cb.on_close)
+                    ws->cb.on_close(ws, 1009, &reason);
+                return;
+            }
             if (hdr_len == 0 || hdr_len >= len) {
                 /* Incomplete header, keep remainder */
                 *remainder = len;
@@ -1071,11 +1098,11 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
                  * now, skip the rest in subsequent reads.
                  */
                 ws->rx_partial = PJ_TRUE;
+                ws->rx_partial_discard = PJ_TRUE;
                 ws->rx_partial_op = opcode;
                 ws->rx_partial_fin = fin;
                 ws->rx_partial_total = payload_len;
                 ws->rx_partial_got = avail_discard;
-                ws->rx_partial_buf = NULL; /* NULL = discard mode */
                 return;
             }
 
@@ -1097,6 +1124,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
             pj_memcpy(ws->rx_partial_buf, data + hdr_len, avail);
 
             ws->rx_partial = PJ_TRUE;
+            ws->rx_partial_discard = PJ_FALSE;
             ws->rx_partial_op = opcode;
             ws->rx_partial_fin = fin;
             ws->rx_partial_total = payload_len;
@@ -1325,6 +1353,7 @@ static pj_status_t start_connect(pj_websock *ws,
 
     ws->state = PJ_WEBSOCK_STATE_CONNECTING;
     ws->rx_partial = PJ_FALSE;
+    ws->rx_partial_discard = PJ_FALSE;
     ws->handshake_done = PJ_FALSE;
     ws->frag_len = 0;
     ws->send_pending = PJ_FALSE;
