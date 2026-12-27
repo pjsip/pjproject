@@ -2852,6 +2852,17 @@ static int cert_verify_name_test(void)
           PJ_ENOTFOUND },
         { "", "", "", CN, PJ_ENOTFOUND },
         { "", "", "example.com", CN, PJ_ENOTFOUND },
+
+        /* The combination the SIP TLS transport uses (RFC 5922) */
+        { "x", "U:sip:example.com", "example.com", URI|CN|NOWC, PJ_SUCCESS },
+        { "x", "I:192.0.2.1", "192.0.2.1", URI|CN|NOWC, PJ_SUCCESS },
+        { "x", "D:*.example.com", "a.example.com", URI|CN|NOWC,
+          PJ_ENOTFOUND },
+        { "x", "D:192.0.2.1", "192.0.2.1", URI|CN|NOWC, PJ_ENOTFOUND },
+        { "example.com", "E:admin@example.com", "example.com", URI|CN|NOWC,
+          PJ_ENOTFOUND },
+        { "example.com", "U:http://example.com", "example.com", URI|CN|NOWC,
+          PJ_ENOTFOUND },
     };
     pj_pool_t *pool;
     unsigned i;
