@@ -969,6 +969,24 @@ static pj_bool_t handle_frame(pj_websock *ws, pj_bool_t fin,
     return ws->destroying ? PJ_FALSE : PJ_TRUE;
 }
 
+/* Fail the connection: send Close if still open, then report it. */
+static void fail_connection(pj_websock *ws, pj_uint16_t code,
+                            const char *reason_str)
+{
+    pj_str_t reason;
+
+    pj_cstr(&reason, reason_str);
+
+    pj_grp_lock_acquire(ws->grp_lock);
+    if (ws->state == PJ_WEBSOCK_STATE_OPEN)
+        send_close_frame(ws, code, &reason);
+    ws->state = PJ_WEBSOCK_STATE_CLOSED;
+    pj_grp_lock_release(ws->grp_lock);
+
+    if (!ws->destroying && ws->cb.on_close)
+        ws->cb.on_close(ws, code, &reason);
+}
+
 static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
                              pj_size_t len, pj_size_t *remainder)
 {
@@ -1028,21 +1046,9 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
          * is a protocol error. Check as soon as that byte is available.
          */
         if (len >= 2 && (data[1] & 0x80)) {
-            pj_str_t reason;
-
-            reason.ptr = (char*)"masked frame";
-            reason.slen = 12;
             PJ_LOG(3, (THIS_FILE,
                        "Received masked frame from server; failing connection"));
-
-            pj_grp_lock_acquire(ws->grp_lock);
-            if (ws->state == PJ_WEBSOCK_STATE_OPEN)
-                send_close_frame(ws, 1002 /* protocol error */, &reason);
-            ws->state = PJ_WEBSOCK_STATE_CLOSED;
-            pj_grp_lock_release(ws->grp_lock);
-
-            if (!ws->destroying && ws->cb.on_close)
-                ws->cb.on_close(ws, 1002, &reason);
+            fail_connection(ws, 1002 /* protocol error */, "masked frame");
             return;
         }
 
@@ -1060,22 +1066,11 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
             hdr_len = parse_frame_header(data, len, &fin, &opcode,
                                          &has_mask, mask, &payload_len);
             if (hdr_len == (pj_size_t)-1) {
-                pj_str_t reason;
-
-                reason.ptr = (char*)"frame too large";
-                reason.slen = 15;
                 PJ_LOG(2, (THIS_FILE,
                            "Received frame with unsupported 64-bit length; "
                            "failing connection"));
-
-                pj_grp_lock_acquire(ws->grp_lock);
-                if (ws->state == PJ_WEBSOCK_STATE_OPEN)
-                    send_close_frame(ws, 1009 /* message too big */, &reason);
-                ws->state = PJ_WEBSOCK_STATE_CLOSED;
-                pj_grp_lock_release(ws->grp_lock);
-
-                if (!ws->destroying && ws->cb.on_close)
-                    ws->cb.on_close(ws, 1009, &reason);
+                fail_connection(ws, 1009 /* message too big */,
+                                "frame too large");
                 return;
             }
             if (hdr_len == 0 || hdr_len >= len) {

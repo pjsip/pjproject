@@ -169,7 +169,7 @@ typedef struct pj_websock_param
 
     /**
      * Specify the maximum receive message size in bytes. Incoming messages
-     * larger than this will cause a protocol error.
+     * larger than this are dropped.
      *
      * Default value is PJ_WEBSOCK_MAX_RX_MSG_SIZE (256 KB).
      */
