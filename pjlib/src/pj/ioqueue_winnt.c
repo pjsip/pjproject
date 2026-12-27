@@ -106,6 +106,12 @@ typedef struct ioqueue_accept_rec
     void                   *local;
     char                    accept_buf[2 * ACCEPT_ADDR_LEN];
 } ioqueue_accept_rec;
+
+/* Type of pj_ioqueue_callback.on_accept_complete */
+typedef void accept_callback(pj_ioqueue_key_t *key,
+                             pj_ioqueue_op_key_t *op_key,
+                             pj_sock_t sock,
+                             pj_status_t status);
 #endif
 
 /*
@@ -279,6 +285,37 @@ static void ioqueue_on_accept_complete(pj_ioqueue_key_t *key,
     if (accept_overlapped->newsock_ptr)
         *accept_overlapped->newsock_ptr = accept_overlapped->newsock;
     accept_overlapped->operation = 0;
+}
+
+/* Create the socket for an accept and submit it. Must be called with the key
+ * locked. If it succeeds, op must not be used after unlocking the key.
+ */
+static pj_status_t submit_accept(pj_ioqueue_key_t *key, struct pending_op *op)
+{
+    ioqueue_accept_rec *accept_rec = &op->pending_key.accept;
+    DWORD bytesReceived;
+    pj_status_t status;
+
+    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                            &accept_rec->newsock);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    accept_rec->operation = PJ_IOQUEUE_OP_ACCEPT;
+    pj_bzero(&accept_rec->overlapped, sizeof(accept_rec->overlapped));
+
+    /* A completion is also queued when AcceptEx() succeeds immediately, so
+     * the pending op must not be released then.
+     */
+    if (!AcceptEx((SOCKET)key->hnd, (SOCKET)accept_rec->newsock,
+                  accept_rec->accept_buf, 0, ACCEPT_ADDR_LEN, ACCEPT_ADDR_LEN,
+                  &bytesReceived, &accept_rec->overlapped))
+    {
+        DWORD dwStatus = WSAGetLastError();
+        if (dwStatus != WSA_IO_PENDING)
+            return PJ_STATUS_FROM_OS(dwStatus);
+    }
+    return PJ_SUCCESS;
 }
 
 static void erase_connecting_socket( pj_ioqueue_t *ioqueue, unsigned pos)
@@ -834,6 +871,18 @@ static void release_pending_op(pj_ioqueue_key_t *key, struct pending_op *op)
 
     pj_assert(key && op);
     pj_ioqueue_lock_key(key);
+
+#if PJ_HAS_TCP
+    /* Close the socket of an accept that has not been reported */
+    if (op->pending_key.generic.operation == PJ_IOQUEUE_OP_ACCEPT) {
+        if (op->pending_key.accept.newsock != PJ_INVALID_SOCKET) {
+            closesocket(op->pending_key.accept.newsock);
+            op->pending_key.accept.newsock = PJ_INVALID_SOCKET;
+        }
+        op->pending_key.generic.operation = PJ_IOQUEUE_OP_NONE;
+    }
+#endif
+
     pj_list_erase(op);
     pj_list_push_back(&key->free_pending_list, op);
     decrement_counter(key);
@@ -845,10 +894,25 @@ static void release_pending_op(pj_ioqueue_key_t *key, struct pending_op *op)
 
 static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
 {
-    /* Cancel any outstanding op */
-    BOOL rc = fnCancelIoEx(key->hnd, NULL);
+#if PJ_HAS_TCP
+    struct pending_op *accept_op;
+#endif
+    BOOL rc;
 
     pj_ioqueue_lock_key(key);
+
+#if PJ_HAS_TCP
+    /* Detach the pending accepts from the app, see finish_accept() */
+    for (accept_op = key->pending_list.next; accept_op != &key->pending_list;
+         accept_op = accept_op->next)
+    {
+        if (accept_op->pending_key.generic.operation == PJ_IOQUEUE_OP_ACCEPT)
+            accept_op->app_op_key = NULL;
+    }
+#endif
+
+    /* Cancel any outstanding op */
+    rc = fnCancelIoEx(key->hnd, NULL);
 
 #if PJ_IOQUEUE_CALLBACK_NO_LOCK
     /* Clear any pending read callbacks */
@@ -1059,6 +1123,68 @@ static unsigned ioqueue_dispatch_write_event_no_lock(pj_ioqueue_key_t* h,
 }
 #endif
 
+#if PJ_HAS_TCP
+/* Store the result of an accept for the app and get the callback. If only the
+ * peer has reset the connection, submit the accept again, as this is not an
+ * error of the listening socket.
+ * There must be no callback if this returns PJ_EPENDING (submitted again, op
+ * must not be used any more) or PJ_ECANCELLED (key unregistered or cleared).
+ */
+static pj_status_t finish_accept(pj_ioqueue_key_t *key, struct pending_op *op,
+                                 pj_sock_t *newsock, accept_callback **cb)
+{
+    enum { MAX_TRY = 10 };
+    ioqueue_accept_rec *accept_rec = &op->pending_key.accept;
+    pj_status_t status = PJ_SUCCESS;
+    DWORD bytes;
+
+    pj_ioqueue_lock_key(key);
+
+    /* The app may have reused the op key or released its memory */
+    if (key->closing || !op->app_op_key) {
+        pj_ioqueue_unlock_key(key);
+        return PJ_ECANCELLED;
+    }
+
+    /* Do not rely on the result of GetQueuedCompletionStatus(), it is always
+     * TRUE for a packet posted by pj_ioqueue_post_completion().
+     */
+    if (!GetOverlappedResult(key->hnd, &accept_rec->overlapped, &bytes, FALSE))
+        status = PJ_RETURN_OS_ERROR(GetLastError());
+
+    if (status == PJ_STATUS_FROM_OS(ERROR_NETNAME_DELETED) ||
+        status == PJ_STATUS_FROM_OS(WSAECONNRESET))
+    {
+        unsigned i = 0;
+
+        do {
+            closesocket(accept_rec->newsock);
+            status = submit_accept(key, op);
+        } while (status == PJ_STATUS_FROM_OS(WSAECONNRESET) && ++i < MAX_TRY);
+
+        if (status == PJ_SUCCESS) {
+            pj_ioqueue_unlock_key(key);
+            return PJ_EPENDING;
+        }
+    }
+
+    OPKEY_OPERATION(op->app_op_key) = 0;
+    if (status == PJ_SUCCESS) {
+        ioqueue_on_accept_complete(key, accept_rec);
+        *newsock = accept_rec->newsock;
+        accept_rec->newsock = PJ_INVALID_SOCKET;
+    } else {
+        *newsock = PJ_INVALID_SOCKET;
+        if (accept_rec->newsock_ptr)
+            *accept_rec->newsock_ptr = PJ_INVALID_SOCKET;
+    }
+    *cb = key->cb.on_accept_complete;
+
+    pj_ioqueue_unlock_key(key);
+    return status;
+}
+#endif
+
 /*
  * Poll the I/O Completion Port, execute callback, 
  * and return the key and bytes transferred of the last operation.
@@ -1093,6 +1219,11 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
     if (pOv) {
         pj_bool_t has_lock;
         pj_ioqueue_operation_e operation = pOv->operation;
+#if PJ_HAS_TCP
+        accept_callback *on_accept_complete = NULL;
+        pj_sock_t newsock = PJ_INVALID_SOCKET;
+        pj_status_t accept_status;
+#endif
 
         /* Event was dequeued for either successfull or failed I/O */
         key = (pj_ioqueue_key_t*)dwKey;
@@ -1292,25 +1423,12 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
             break;
 #if PJ_HAS_TCP
         case PJ_IOQUEUE_OP_ACCEPT:
-            /* special case for accept. */
-            OPKEY_OPERATION(op_key) = 0;
-            ioqueue_on_accept_complete(key, (ioqueue_accept_rec*)pOv);
-            if (key->cb.on_accept_complete) {
-                ioqueue_accept_rec *accept_rec = (ioqueue_accept_rec*)pOv;
-                pj_status_t status = PJ_SUCCESS;
-                pj_sock_t newsock;
-
-                newsock = accept_rec->newsock;
-                accept_rec->newsock = PJ_INVALID_SOCKET;
-
-                if (newsock == PJ_INVALID_SOCKET) {
-                    int dwError = WSAGetLastError();
-                    if (dwError == 0) dwError = OSERR_ENOTCONN;
-                    status = PJ_RETURN_OS_ERROR(dwError);
-                }
-
-                key->cb.on_accept_complete(key, op_key, newsock, status);
-            }
+            accept_status = finish_accept(key, op, &newsock,
+                                          &on_accept_complete);
+            if (accept_status == PJ_EPENDING)
+                op = NULL;
+            else if (accept_status != PJ_ECANCELLED && on_accept_complete)
+                (*on_accept_complete)(key, op_key, newsock, accept_status);
             break;
         case PJ_IOQUEUE_OP_CONNECT:
 #endif
@@ -1322,7 +1440,8 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
         if (has_lock)
             pj_ioqueue_unlock_key(key);
 
-        release_pending_op(key, op);
+        if (op)
+            release_pending_op(key, op);
 
 #if PJ_IOQUEUE_CALLBACK_NO_LOCK
         if (operation == PJ_IOQUEUE_OP_READ ||
@@ -1786,8 +1905,6 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
                                        pj_sockaddr_t *remote,
                                        int *addrlen)
 {
-    BOOL rc;
-    DWORD bytesReceived;
     pj_status_t status;
     union operation_key *op_key_rec;
     SOCKET sock;
@@ -1840,45 +1957,29 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
      * No connection is immediately available.
      * Must schedule an asynchronous operation.
      */
+    pj_ioqueue_lock_key(key);
     op = alloc_pending_op(key, op_key, NULL, 0);
-    if (!op)
+    if (!op) {
+        pj_ioqueue_unlock_key(key);
         return PJ_ENOMEM;
+    }
 
     op_key_rec = &op->pending_key;
 
-    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, 
-                            &op_key_rec->accept.newsock);
-    if (status != PJ_SUCCESS) {
-        release_pending_op(key, op);
-        return status;
-    }
-
     OPKEY_OPERATION(op_key) = PJ_IOQUEUE_OP_ACCEPT;
-    op_key_rec->accept.operation = PJ_IOQUEUE_OP_ACCEPT;
     op_key_rec->accept.addrlen = addrlen;
     op_key_rec->accept.local = local;
     op_key_rec->accept.remote = remote;
     op_key_rec->accept.newsock_ptr = new_sock;
-    pj_bzero( &op_key_rec->accept.overlapped, 
-              sizeof(op_key_rec->accept.overlapped));
 
-    rc = AcceptEx( (SOCKET)key->hnd, (SOCKET)op_key_rec->accept.newsock,
-                   op_key_rec->accept.accept_buf,
-                   0, ACCEPT_ADDR_LEN, ACCEPT_ADDR_LEN,
-                   &bytesReceived,
-                   &op_key_rec->accept.overlapped );
-
-    if (rc == TRUE) {
-        ioqueue_on_accept_complete(key, &op_key_rec->accept);
+    status = submit_accept(key, op);
+    if (status != PJ_SUCCESS) {
+        OPKEY_OPERATION(op_key) = 0;
         release_pending_op(key, op);
-        return PJ_SUCCESS;
-    } else {
-        DWORD dwStatus = WSAGetLastError();
-        if (dwStatus!=WSA_IO_PENDING) {
-            release_pending_op(key, op);
-            return PJ_STATUS_FROM_OS(dwStatus);
-        }
+        pj_ioqueue_unlock_key(key);
+        return status;
     }
+    pj_ioqueue_unlock_key(key);
 
     /* Asynchronous Accept() has been submitted. */
     return PJ_EPENDING;
