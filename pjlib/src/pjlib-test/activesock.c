@@ -844,6 +844,11 @@ static int activesock_close_accept_race_test(void)
         PJ_LOG(3, (THIS_FILE, "...skipped with IOCP"));
         return 0;
     }
+    if (!PJTEST_TIME_PASSES_WHEN_BUSY) {
+        /* The wait below would never end */
+        PJ_LOG(3, (THIS_FILE, "...skipped, the clock stops while busy"));
+        return 0;
+    }
 
     pj_activesock_cfg_default(&cfg);
     cfg.whole_data = PJ_FALSE;
