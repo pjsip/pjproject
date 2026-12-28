@@ -137,6 +137,8 @@ typedef struct dtls_srtp
                                             /* Fingerprint verif. status    */
     pj_sockaddr          rem_addr;          /* Remote address (from SDP/RTP)*/
     pj_sockaddr          rem_rtcp;          /* Remote RTCP address (SDP)    */
+    pj_sockaddr          sdp_rem_addr;      /* Remote addr (SDP/nego param) */
+    pj_sockaddr          sdp_rem_rtcp;      /* Remote RTCP (SDP/nego param) */
     pj_bool_t            pending_start;     /* media_start() invoked but DTLS
                                                nego not done yet, so start
                                                the SRTP once the nego done  */
@@ -1450,6 +1452,62 @@ static pj_status_t dtls_on_recv(pjmedia_transport *tp, unsigned idx,
 
         pjmedia_transport_get_info(ds->srtp->member_tp, &info);
 
+#if defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) && \
+            PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==1
+        /* A ClientHello that would start our server-side handshake must
+         * come from the remote address in the SDP. Check it before the
+         * source is latched below. When ICE is used, the source address
+         * is checked by the ICE session.
+         */
+        if (!ds->nego_started[idx] &&
+            (ds->setup == DTLS_SETUP_ACTPASS ||
+             ds->setup == DTLS_SETUP_PASSIVE ||
+             ds->setup == DTLS_SETUP_UNKNOWN))
+        {
+            const pj_sockaddr *src_addr, *sdp_addr;
+
+            /* Delay the handshake until the remote SDP is processed */
+            if (!ds->rem_fingerprint.slen) {
+                PJ_LOG(4, (ds->base.name, "DTLS-SRTP %s delaying the "
+                          "handshake until remote address is ready",
+                          CHANNEL_TO_STRING(idx)));
+                DTLS_UNLOCK(ds);
+                return PJ_SUCCESS;
+            }
+
+            if (idx == RTP_CHANNEL) {
+                src_addr = &info.src_rtp_name;
+                sdp_addr = &ds->sdp_rem_addr;
+            } else {
+                src_addr = &info.src_rtcp_name;
+                sdp_addr = &ds->sdp_rem_rtcp;
+            }
+
+            if (!pj_sockaddr_has_addr(src_addr) ||
+                pj_sockaddr_cmp(src_addr, sdp_addr) != 0)
+            {
+                char psrc_addr[PJ_INET6_ADDRSTRLEN+10] = "unknown";
+
+                if (pj_sockaddr_has_addr(src_addr)) {
+                    pj_sockaddr_print(src_addr, psrc_addr,
+                                      sizeof(psrc_addr), 3);
+                }
+                PJ_LOG(4, (ds->base.name, "DTLS-SRTP %s ignoring %lu bytes, "
+                           "from unrecognized src addr %s",
+                           CHANNEL_TO_STRING(idx), (unsigned long)size,
+                           psrc_addr));
+                DTLS_UNLOCK(ds);
+                return PJ_SUCCESS;
+            }
+
+            /* Earlier packets were ignored before reaching the latching
+             * below, so the member transport may still be attached to a
+             * placeholder address.
+             */
+            reattach_tp = PJ_TRUE;
+        }
+#endif
+
         if (idx == RTP_CHANNEL &&
             pj_sockaddr_has_addr(&info.src_rtp_name) &&
             pj_sockaddr_cmp(&ds->rem_addr, &info.src_rtp_name))
@@ -1532,50 +1590,6 @@ static pj_status_t dtls_on_recv(pjmedia_transport *tp, unsigned idx,
             return PJ_SUCCESS;
         }
 
-#if defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) && \
-            PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==1
-
-        if (!ds->use_ice) {
-            pjmedia_transport_info info;
-            pj_sockaddr *src_addr;
-            pj_sockaddr *rem_addr;
-
-            /* Check the source address with the specified remote address from
-             * the SDP. At this point, if the remote address information
-             * is not available yet (e.g.: remote SDP has not been received),
-             * delay the handshake.
-             * Note: when ICE is used, the source address checking will be
-             * done in ICE session.
-             */
-            if (!ds->rem_fingerprint.slen) {
-                PJ_LOG(4, (ds->base.name, "DTLS-SRTP %s delaying the handshake "
-                          "until remote address is ready",
-                          CHANNEL_TO_STRING(idx)));
-                DTLS_UNLOCK(ds);
-                return PJ_SUCCESS;
-            }
-            pjmedia_transport_get_info(ds->srtp->member_tp, &info);
-            if (idx == RTP_CHANNEL) {
-                rem_addr = &ds->rem_addr;
-                src_addr = &info.src_rtp_name;
-            } else {
-                rem_addr = &ds->rem_rtcp;
-                src_addr = &info.src_rtcp_name;
-            }
-
-            if (pj_sockaddr_cmp(src_addr, rem_addr) != 0) {
-                char psrc_addr[PJ_INET6_ADDRSTRLEN] = {0};
-
-                pj_sockaddr_print(src_addr, psrc_addr, sizeof(psrc_addr), 3);
-                PJ_LOG(4, (ds->base.name, "DTLS-SRTP %s ignoring %lu bytes, "
-                    "from unrecognized src addr %s", CHANNEL_TO_STRING(idx),
-                    (unsigned long)size, psrc_addr));
-
-                DTLS_UNLOCK(ds);
-                return PJ_SUCCESS;
-            }
-        }
-#endif
         ds->setup = DTLS_SETUP_PASSIVE;
         status = ssl_handshake_channel(ds, idx);
         if (status != PJ_SUCCESS) {
@@ -1865,6 +1879,8 @@ static pj_status_t dtls_encode_sdp( pjmedia_transport *tp,
         if (sdp_remote) {
             get_rem_addrs(ds, sdp_remote, media_index, &ds->rem_addr,
                           &ds->rem_rtcp, NULL);
+            ds->sdp_rem_addr = ds->rem_addr;
+            ds->sdp_rem_rtcp = ds->rem_rtcp;
         }
 
         if (pj_sockaddr_has_addr(&ds->rem_addr)) {
@@ -2012,6 +2028,8 @@ static pj_status_t dtls_media_start( pjmedia_transport *tp,
         /* Update remote RTP & RTCP addresses */
         get_rem_addrs(ds, sdp_remote, media_index, &ds->rem_addr,
                       &ds->rem_rtcp, NULL);
+        ds->sdp_rem_addr = ds->rem_addr;
+        ds->sdp_rem_rtcp = ds->rem_rtcp;
     }
 
     /* Verify remote fingerprint for each completed DTLS nego, including
@@ -2271,6 +2289,8 @@ PJ_DEF(pj_status_t) pjmedia_transport_srtp_dtls_start_nego(
     ds->rem_fprint_status[RTCP_CHANNEL] = PJ_EPENDING;
     ds->rem_addr = param->rem_addr;
     ds->rem_rtcp = param->rem_rtcp;
+    ds->sdp_rem_addr = param->rem_addr;
+    ds->sdp_rem_rtcp = param->rem_rtcp;
     ds->setup = param->is_role_active? DTLS_SETUP_ACTIVE:DTLS_SETUP_PASSIVE;
 
     /* Pending start SRTP */
