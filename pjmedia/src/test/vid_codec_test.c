@@ -693,6 +693,56 @@ static int vpx_max_fs_test(void)
     return 0;
 }
 
+/* The encoding size that pjmedia_vid_codec_vpx_apply_fmtp() scales down
+ * for the remote's "max-fs" must stay even, as I420 needs.
+ */
+static int vpx_max_fs_size_test(void)
+{
+    static const pjmedia_rect_size sizes[] = {
+        {720, 480}, {1280, 720}, {1920, 1080}, {352, 288}, {1280, 2}
+    };
+    unsigned i, max_fs;
+
+    PJ_LOG(3, (THIS_FILE, "  VPX max-fs size test"));
+
+    for (i = 0; i < PJ_ARRAY_SIZE(sizes); ++i) {
+        for (max_fs = 1; max_fs <= 400; ++max_fs) {
+            unsigned max_res = pj_isqrt(max_fs * 8) * 16;
+            pjmedia_vid_codec_param param;
+            pjmedia_rect_size *size;
+            char val[16];
+
+            pj_bzero(&param, sizeof(param));
+            param.dir = PJMEDIA_DIR_ENCODING;
+            pjmedia_format_init_video(&param.enc_fmt, PJMEDIA_FORMAT_VP8,
+                                      sizes[i].w, sizes[i].h, 30, 1);
+            pj_ansi_snprintf(val, sizeof(val), "%u", max_fs);
+            param.enc_fmtp.cnt = 1;
+            param.enc_fmtp.param[0].name = pj_str("max-fs");
+            param.enc_fmtp.param[0].val = pj_str(val);
+
+            if (pjmedia_vid_codec_vpx_apply_fmtp(&param) != PJ_SUCCESS)
+                return -680;
+
+            size = &param.enc_fmt.det.vid.size;
+            if ((size->w & 1) || (size->h & 1) || size->w < 2 || size->h < 2)
+            {
+                PJ_LOG(3, (THIS_FILE, "  %ux%u, max-fs %u: %ux%u",
+                           sizes[i].w, sizes[i].h, max_fs, size->w,
+                           size->h));
+                return -690;
+            }
+            if ((size->w != sizes[i].w || size->h != sizes[i].h) &&
+                (size->w > PJ_MAX(max_res, 2) || size->h > PJ_MAX(max_res, 2)))
+            {
+                return -700;
+            }
+        }
+    }
+
+    return 0;
+}
+
 #if PJMEDIA_HAS_VPX_CODEC && PJMEDIA_HAS_VPX_CODEC_VP8
 typedef struct vp8_loss_test_data
 {
@@ -1288,6 +1338,10 @@ int vid_codec_test(void)
         goto on_return;
 
     rc = vpx_max_fs_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = vpx_max_fs_size_test();
     if (rc != 0)
         goto on_return;
 
