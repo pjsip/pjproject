@@ -901,6 +901,18 @@ static pj_status_t create_filter_graph(pjmedia_dir dir,
     hr = IFilterGraph_ConnectDirect(graph->filter_graph, srcpin, sinkpin,
                                     mediatype);
     if (SUCCEEDED(hr)) {
+        if (dir == PJMEDIA_DIR_CAPTURE) {
+            /* With no reference clock, the null renderer passes each sample
+             * on as it arrives instead of waiting for its presentation time.
+             */
+            HRESULT hr2 = IMediaFilter_SetSyncSource(graph->media_filter,
+                                                     NULL);
+            if (FAILED(hr2)) {
+                PJ_LOG(3,(THIS_FILE, "Failed to clear the capture graph's "
+                          "reference clock (hr=0x%lx)", (unsigned long)hr2));
+            }
+        }
+
         if (use_def_size || use_def_fps) {
             pjmedia_format_init_video(&strm->param.fmt, strm->param.fmt.id,
                                       video_info->bmiHeader.biWidth,
