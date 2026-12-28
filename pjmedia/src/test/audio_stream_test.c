@@ -32,7 +32,8 @@
  * A stream is created from SDP with a long remote ptime, and one frame is
  * sent. The stream must cap the packet so the encoded audio fits the
  * MTU-limited encoding buffer, instead of failing (or asserting) in the
- * encoder.
+ * encoder. This also holds when the codec changes its frame time on open,
+ * as iLBC does when the local and remote modes differ.
  */
 
 /* Encoded size of a 10 ms frame of the 64 kbit/s codecs below */
@@ -42,8 +43,19 @@
 #define DUR_FRAMES      PJ_MAX(PJMEDIA_MAX_FRAME_DURATION_MS / 10, 1)
 #define MAX_FRAMES      PJ_MIN(MTU_FRAMES, DUR_FRAMES)
 
+/* iLBC mode 30 frames are 50 bytes, but the MTU cap counts 57 bytes, i.e.
+ * 30 ms at the max_bps of 15200
+ */
+#define ILBC_FRAME_BYTES    50
+#define ILBC_MTU_FRAMES     ((PJMEDIA_MAX_MTU - \
+                              PJMEDIA_STREAM_RESV_PAYLOAD_LEN - \
+                              sizeof(pjmedia_rtp_hdr)) / 57)
+#define ILBC_DUR_FRAMES     PJ_MAX(PJMEDIA_MAX_FRAME_DURATION_MS / 30, 1)
+#define ILBC_MAX_FRAMES     PJ_MIN(ILBC_MTU_FRAMES, ILBC_DUR_FRAMES)
+
 static int run_test(pjmedia_endpt *endpt, unsigned pt, const char *rtpmap,
-                    unsigned ptime, unsigned exp_frames)
+                    const char *local_attr, const char *remote_attr,
+                    unsigned ptime, unsigned exp_bytes)
 {
     char local_sdp[256], remote_sdp[256], title[80];
     pj_pool_t *pool;
@@ -70,8 +82,9 @@ static int run_test(pjmedia_endpt *endpt, unsigned pt, const char *rtpmap,
                            "c=IN IP4 127.0.0.1\r\n"
                            "t=0 0\r\n"
                            "m=audio 4000 RTP/AVP %u\r\n"
-                           "a=rtpmap:%u %s\r\n",
-                           pt, pt, rtpmap);
+                           "a=rtpmap:%u %s\r\n"
+                           "%s",
+                           pt, pt, rtpmap, local_attr);
     PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, local_sdp, len, &lsdp),
                     title, {rc = -20; goto on_return;});
 
@@ -83,8 +96,9 @@ static int run_test(pjmedia_endpt *endpt, unsigned pt, const char *rtpmap,
                            "t=0 0\r\n"
                            "m=audio 4002 RTP/AVP %u\r\n"
                            "a=rtpmap:%u %s\r\n"
+                           "%s"
                            "a=ptime:%u\r\n",
-                           pt, pt, rtpmap, ptime);
+                           pt, pt, rtpmap, remote_attr, ptime);
     PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, remote_sdp, len, &rsdp),
                     title, {rc = -30; goto on_return;});
 
@@ -117,7 +131,7 @@ static int run_test(pjmedia_endpt *endpt, unsigned pt, const char *rtpmap,
     PJ_TEST_SUCCESS(pjmedia_stream_get_stat(stream, &stat), title,
                     {rc = -110; goto on_return;});
     PJ_TEST_EQ(stat.tx.pkt, 1, title, {rc = -120; goto on_return;});
-    PJ_TEST_EQ(stat.tx.bytes, exp_frames * FRAME_BYTES, title,
+    PJ_TEST_EQ(stat.tx.bytes, exp_bytes, title,
                {rc = -130; goto on_return;});
 
 on_return:
@@ -1225,18 +1239,32 @@ int audio_stream_test(void)
 
     for (i = 0; i < PJ_ARRAY_SIZE(ptimes); ++i) {
 #if PJMEDIA_HAS_G711_CODEC
-        status = run_test(endpt, 0, "PCMU/8000", ptimes[i].ptime,
-                          PJ_MIN(ptimes[i].frames, MAX_FRAMES));
+        status = run_test(endpt, 0, "PCMU/8000", "", "", ptimes[i].ptime,
+                          PJ_MIN(ptimes[i].frames, MAX_FRAMES) * FRAME_BYTES);
         if (status != 0 && rc == 0)
             rc = status;
 #endif
 #if PJMEDIA_HAS_G722_CODEC
-        status = run_test(endpt, 9, "G722/8000", ptimes[i].ptime,
-                          PJ_MIN(ptimes[i].frames, MAX_FRAMES));
+        status = run_test(endpt, 9, "G722/8000", "", "", ptimes[i].ptime,
+                          PJ_MIN(ptimes[i].frames, MAX_FRAMES) * FRAME_BYTES);
         if (status != 0 && rc == 0)
             rc = status;
 #endif
     }
+
+#if PJMEDIA_HAS_ILBC_CODEC
+    /* The 10 frames of 20 ms become 30 ms frames on codec open */
+    status = pjmedia_codec_ilbc_init(endpt, 20);
+    PJ_TEST_SUCCESS(status, NULL, if (rc == 0) rc = -7);
+    if (status == PJ_SUCCESS) {
+        status = run_test(endpt, 97, "iLBC/8000", "a=fmtp:97 mode=20\r\n",
+                          "a=fmtp:97 mode=30\r\n", 200,
+                          PJ_MIN(10, ILBC_MAX_FRAMES) * ILBC_FRAME_BYTES);
+        if (status != 0 && rc == 0)
+            rc = status;
+        pjmedia_codec_ilbc_deinit();
+    }
+#endif
 
 #if PJMEDIA_HAS_G711_CODEC
     status = restart_pkt_test(endpt);
