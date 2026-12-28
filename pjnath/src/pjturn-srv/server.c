@@ -652,9 +652,10 @@ PJ_DEF(void) pj_turn_srv_on_rx_pkt(pj_turn_srv *srv,
         }
 
         /* Special handling for Binding Request. We won't give it to the
-         * STUN session since this request is not authenticated.
+         * STUN session since this request is not authenticated. Check both
+         * bytes of the message type: 0x0101 is a Binding response.
          */
-        if (pkt->pkt[1] == 1) {
+        if (pkt->pkt[0] == 0 && pkt->pkt[1] == 1) {
             handle_binding_request(pkt, options);
             return;
         }
