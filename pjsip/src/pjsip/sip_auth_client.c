@@ -1674,8 +1674,8 @@ static pj_status_t process_auth( pj_pool_t *req_pool,
     }
 
     /* Find credential to be used for the challenge. Do this before removing
-     * any sent header: with several challenges for one realm, that header
-     * may be the answer to another challenge, just added.
+     * any sent header: a challenge that we can't answer must not remove it,
+     * another challenge for the realm may need it to detect a stale nonce.
      */
     cred = auth_find_cred( sess, &hchal->challenge.common.realm,
                            &hchal->scheme, challenge_algorithm_type);
@@ -1755,6 +1755,38 @@ static pj_status_t process_auth( pj_pool_t *req_pool,
 }
 
 
+#if !defined(PJSIP_AUTH_ALLOW_MULTIPLE_AUTH_HEADER) || \
+    PJSIP_AUTH_ALLOW_MULTIPLE_AUTH_HEADER==0
+/* Check if one of the headers from first_new on answers the realm of the
+ * challenge.
+ */
+static pj_bool_t is_answered(const pjsip_msg *msg,
+                             const pjsip_hdr *first_new,
+                             const pjsip_www_authenticate_hdr *hchal)
+{
+    pjsip_hdr_e htype;
+    const pjsip_hdr *hdr;
+
+    htype = (hchal->type == PJSIP_H_WWW_AUTHENTICATE)?
+            PJSIP_H_AUTHORIZATION : PJSIP_H_PROXY_AUTHORIZATION;
+
+    for (hdr=first_new; hdr && hdr!=&msg->hdr; hdr=hdr->next) {
+        const pjsip_authorization_hdr *hauth;
+
+        hauth = (const pjsip_authorization_hdr*)hdr;
+        if (hdr->type == htype &&
+            pj_stricmp(&hauth->credential.common.realm,
+                       &hchal->challenge.common.realm) == 0)
+        {
+            return PJ_TRUE;
+        }
+    }
+
+    return PJ_FALSE;
+}
+#endif
+
+
 static pj_status_t reinit_req_impl(pjsip_auth_clt_sess *sess,
                                    const pjsip_rx_data *rdata,
                                    pjsip_tx_data *old_request,
@@ -1762,6 +1794,7 @@ static pj_status_t reinit_req_impl(pjsip_auth_clt_sess *sess,
 {
     pjsip_tx_data *tdata;
     const pjsip_hdr *hdr;
+    const pjsip_hdr *first_new = NULL;
     unsigned chal_cnt, auth_cnt;
     pjsip_via_hdr *via;
     pj_status_t status;
@@ -1815,6 +1848,17 @@ static pj_status_t reinit_req_impl(pjsip_auth_clt_sess *sess,
             continue;
         }
 
+#if !defined(PJSIP_AUTH_ALLOW_MULTIPLE_AUTH_HEADER) || \
+    PJSIP_AUTH_ALLOW_MULTIPLE_AUTH_HEADER==0
+        /* Challenges are listed in the server's order of preference, so keep
+         * the answer to the first one we could answer (RFC 8760 section 2.4).
+         */
+        if (is_answered(tdata->msg, first_new, hchal)) {
+            hdr = hdr->next;
+            continue;
+        }
+#endif
+
         /* Find authentication session for this realm, create a new one
          * if not present.
          */
@@ -1862,6 +1906,8 @@ static pj_status_t reinit_req_impl(pjsip_auth_clt_sess *sess,
 
         /* Add to the message. */
         pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)hauth);
+        if (!first_new)
+            first_new = (const pjsip_hdr*)hauth;
 
         /* Process next header. */
         hdr = hdr->next;
