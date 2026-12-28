@@ -311,6 +311,11 @@ if((IOS OR ANDROID) AND (PJ_BUILD_SWIG_CSHARP OR PJ_BUILD_SWIG_JAVA)
     "Android) has to hold the pjproject libraries. Set BUILD_SHARED_LIBS=OFF, "
     "or turn off the bindings (PJ_BUILD_SWIG_CSHARP, PJ_BUILD_SWIG_JAVA).")
 endif()
+if(PJ_BUILD_PJSUA_ANDROID AND NOT PJ_WITH_CXX)
+  message(FATAL_ERROR
+    "PJ_BUILD_PJSUA_ANDROID needs C++: libpjsua.so has the sample's C++ "
+    "callback code and SWIG wrapper. Set PJ_WITH_CXX=ON.")
+endif()
 if(PJ_BUILD_PJSUA_ANDROID AND BUILD_SHARED_LIBS)
   message(FATAL_ERROR
     "PJ_BUILD_PJSUA_ANDROID needs static libraries: libpjsua.so has to hold "
