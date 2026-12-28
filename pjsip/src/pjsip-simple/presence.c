@@ -396,8 +396,12 @@ PJ_DEF(pj_status_t) pjsip_pres_get_status( pjsip_evsub *sub,
     pres = (pjsip_pres*) pjsip_evsub_get_mod_data(sub, mod_presence.id);
     PJ_ASSERT_RETURN(pres!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
 
-    /* The mutex goes with the status pools when the subscription ends */
-    PJ_ASSERT_RETURN(pres->mutex!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
+    /* A server subscription has no mutex and parses no NOTIFY */
+    if (pres->mutex == NULL) {
+        PJ_ASSERT_RETURN(pres->status_pool!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
+        pj_memcpy(status, &pres->status, sizeof(pjsip_pres_status));
+        return PJ_SUCCESS;
+    }
 
     pj_mutex_lock(pres->mutex);
 
