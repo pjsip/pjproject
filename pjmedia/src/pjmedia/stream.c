@@ -1885,6 +1885,43 @@ static pj_status_t stream_event_cb(pjmedia_event *event,
 }
 
 
+/* The encoding buffer holds PJMEDIA_MAX_FRAME_DURATION_MS of audio, but
+ * no more than the MTU allows, so cap the packet duration (e.g. requested
+ * by remote's ptime) to both.
+ */
+static void cap_frm_per_pkt(pjmedia_stream *stream, const char *name)
+{
+    unsigned max_frm_per_pkt;
+
+    max_frm_per_pkt = PJMEDIA_MAX_FRAME_DURATION_MS *
+                      stream->codec_param.info.frm_ptime_denum /
+                      stream->codec_param.info.frm_ptime;
+    if (stream->codec_param.info.max_bps) {
+        pj_uint64_t max_frm_by_mtu;
+
+        /* Keep in sync with the buffer size limit in create_channel() */
+        max_frm_by_mtu = (pj_uint64_t)(PJMEDIA_MAX_MTU -
+                                       PJMEDIA_STREAM_RESV_PAYLOAD_LEN -
+                                       sizeof(pjmedia_rtp_hdr)) * 8000 *
+                         stream->codec_param.info.frm_ptime_denum /
+                         ((pj_uint64_t)stream->codec_param.info.max_bps *
+                          stream->codec_param.info.frm_ptime);
+        if (max_frm_by_mtu < max_frm_per_pkt)
+            max_frm_per_pkt = (unsigned)max_frm_by_mtu;
+    }
+    if (max_frm_per_pkt < 1)
+        max_frm_per_pkt = 1;
+
+    if (stream->codec_param.setting.frm_per_pkt > max_frm_per_pkt) {
+        PJ_LOG(4,(name, "Frames per packet %d exceeds the encoding buffer, "
+                        "capped to %u",
+                        stream->codec_param.setting.frm_per_pkt,
+                        max_frm_per_pkt));
+        stream->codec_param.setting.frm_per_pkt = (pj_uint8_t)max_frm_per_pkt;
+    }
+}
+
+
 /*
  * Create media stream.
  */
@@ -2038,41 +2075,7 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
         goto err_cleanup;
     }
 
-    /* The encoding buffer holds PJMEDIA_MAX_FRAME_DURATION_MS of audio, but
-     * no more than the MTU allows, so cap the packet duration (e.g.
-     * requested by remote's ptime) to both.
-     */
-    {
-        unsigned max_frm_per_pkt;
-
-        max_frm_per_pkt = PJMEDIA_MAX_FRAME_DURATION_MS *
-                          stream->codec_param.info.frm_ptime_denum /
-                          stream->codec_param.info.frm_ptime;
-        if (stream->codec_param.info.max_bps) {
-            pj_uint64_t max_frm_by_mtu;
-
-            /* Keep in sync with the buffer size limit in create_channel() */
-            max_frm_by_mtu = (pj_uint64_t)(PJMEDIA_MAX_MTU -
-                                           PJMEDIA_STREAM_RESV_PAYLOAD_LEN -
-                                           sizeof(pjmedia_rtp_hdr)) * 8000 *
-                             stream->codec_param.info.frm_ptime_denum /
-                             ((pj_uint64_t)stream->codec_param.info.max_bps *
-                              stream->codec_param.info.frm_ptime);
-            if (max_frm_by_mtu < max_frm_per_pkt)
-                max_frm_per_pkt = (unsigned)max_frm_by_mtu;
-        }
-        if (max_frm_per_pkt < 1)
-            max_frm_per_pkt = 1;
-
-        if (stream->codec_param.setting.frm_per_pkt > max_frm_per_pkt) {
-            PJ_LOG(4,(name.ptr, "Frames per packet %d exceeds the encoding "
-                                "buffer, capped to %u",
-                                stream->codec_param.setting.frm_per_pkt,
-                                max_frm_per_pkt));
-            stream->codec_param.setting.frm_per_pkt =
-                                                (pj_uint8_t)max_frm_per_pkt;
-        }
-    }
+    cap_frm_per_pkt(stream, name.ptr);
 
     if (stream->codec_param.info.enc_ptime_denum < 1)
         stream->codec_param.info.enc_ptime_denum = 1;
@@ -2103,6 +2106,9 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
     status = pjmedia_codec_open(stream->codec, &stream->codec_param);
     if (status != PJ_SUCCESS)
         goto err_cleanup;
+
+    /* The codec may have changed its frame time, e.g. iLBC */
+    cap_frm_per_pkt(stream, name.ptr);
 
     /* Set additional info and callbacks. */
     stream->dec_ptime = stream->codec_param.info.frm_ptime;
