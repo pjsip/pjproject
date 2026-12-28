@@ -1608,12 +1608,12 @@ static int test_oversized_frame(void)
 
     ws_pool = pj_pool_create(&cp.factory, "wsovs", 256, 256, NULL);
     PJ_TEST_NOT_NULL(ws_pool, NULL, {
-        pj_caching_pool_destroy(&cp); return -800;
+        pj_caching_pool_destroy(&cp); return -1600;
     });
     PJ_TEST_SUCCESS(setup_test_state_ex(&st, ws_pool, OVS_MAX_MSG), NULL,
-                    { rc = -810; goto on_return; });
+                    { rc = -1610; goto on_return; });
     PJ_TEST_EQ(connect_test_ws(&st, "oversized"), 0,
-               "WebSocket connect failed", { rc = -820; goto on_return; });
+               "WebSocket connect failed", { rc = -1620; goto on_return; });
 
     /* Each round: a short frame, then one over max_rx_msg_size, each sent
      * in two parts.
@@ -1643,19 +1643,19 @@ static int test_oversized_frame(void)
     send_raw_reply(&st, raw, part_len, OVS_ROUNDS * 4);
 
     PJ_TEST_EQ(st.rx_count, OVS_ROUNDS, "Short frames not all delivered",
-               { rc = -830; goto on_return; });
+               { rc = -1630; goto on_return; });
     for (i = 0; i < OVS_ROUNDS; ++i) {
         PJ_TEST_EQ(st.rx_len[i], OVS_SHORT_LEN, NULL,
-                   { rc = -840; goto on_return; });
+                   { rc = -1640; goto on_return; });
         for (j = 0; j < OVS_SHORT_LEN; ++j) {
             PJ_TEST_EQ(st.rx_data[i][j], 'a' + i, "Corrupted short frame",
-                       { rc = -850; goto on_return; });
+                       { rc = -1650; goto on_return; });
         }
     }
     /* One partial-frame buffer, not one per round */
     PJ_TEST_LT(count_bytes - mem_before, 2 * OVS_MAX_MSG,
                "WebSocket pool grew by a buffer per oversized frame",
-               { rc = -860; goto on_return; });
+               { rc = -1660; goto on_return; });
 
 on_return:
     teardown_test_state(&st);
@@ -1680,16 +1680,16 @@ static int test_unsupported_length(void)
     PJ_LOG(3, (THIS_FILE, "  test_unsupported_length"));
 
     PJ_TEST_SUCCESS(setup_test_state(&st), NULL,
-                    { rc = -900; goto on_return; });
+                    { rc = -1700; goto on_return; });
     PJ_TEST_EQ(connect_test_ws(&st, "length"), 0,
-               "WebSocket connect failed", { rc = -910; goto on_return; });
+               "WebSocket connect failed", { rc = -1710; goto on_return; });
 
     send_raw_reply(&st, raw, &part_len, 1);
 
     PJ_TEST_TRUE(st.closed, "Connection was not failed",
-                 { rc = -920; goto on_return; });
-    PJ_TEST_EQ(st.close_code, 1009, NULL, { rc = -930; goto on_return; });
-    PJ_TEST_EQ(st.rx_count, 0, NULL, { rc = -940; goto on_return; });
+                 { rc = -1720; goto on_return; });
+    PJ_TEST_EQ(st.close_code, 1009, NULL, { rc = -1730; goto on_return; });
+    PJ_TEST_EQ(st.rx_count, 0, NULL, { rc = -1740; goto on_return; });
 
 on_return:
     teardown_test_state(&st);
@@ -1709,9 +1709,9 @@ static int test_max_msg_size(void)
     PJ_LOG(3, (THIS_FILE, "  test_max_msg_size"));
 
     PJ_TEST_SUCCESS(setup_test_state_ex(&st, NULL, MAX_MSG), NULL,
-                    { rc = -1000; goto on_return; });
+                    { rc = -1800; goto on_return; });
     PJ_TEST_EQ(connect_test_ws(&st, "maxmsg"), 0,
-               "WebSocket connect failed", { rc = -1010; goto on_return; });
+               "WebSocket connect failed", { rc = -1810; goto on_return; });
 
     /* A frame over max_rx_msg_size, then a short one, in one read */
     payload = (pj_uint8_t*)pj_pool_alloc(st.pool, LONG_LEN);
@@ -1725,8 +1725,8 @@ static int test_max_msg_size(void)
     send_raw_reply(&st, raw, &part_len, 1);
 
     PJ_TEST_EQ(st.rx_count, 1, "Message over max_rx_msg_size delivered",
-               { rc = -1020; goto on_return; });
-    PJ_TEST_EQ(st.rx_len[0], 2, NULL, { rc = -1030; goto on_return; });
+               { rc = -1820; goto on_return; });
+    PJ_TEST_EQ(st.rx_len[0], 2, NULL, { rc = -1830; goto on_return; });
 
 on_return:
     teardown_test_state(&st);
