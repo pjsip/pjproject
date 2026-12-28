@@ -1336,12 +1336,20 @@ static pj_status_t start_srtp(transport_srtp *srtp)
     if (srtp_crypto_empty(&srtp->srtp_ctx.tx_policy_neg) ||
         srtp_crypto_empty(&srtp->srtp_ctx.rx_policy_neg))
     {
-        srtp->bypass_srtp = PJ_TRUE;
-        srtp->peer_use = PJMEDIA_SRTP_DISABLED;
         if (srtp->session_inited) {
             pjmedia_transport_srtp_stop(&srtp->base);
         }
 
+        /* Never fall back to plain RTP when SRTP is mandatory */
+        if (srtp->setting.use == PJMEDIA_SRTP_MANDATORY) {
+            srtp->bypass_srtp = PJ_FALSE;
+            PJ_LOG(4, (srtp->pool->obj_name, "SRTP is mandatory but no "
+                       "SRTP crypto has been negotiated"));
+            return PJMEDIA_SRTP_ESDPREQCRYPTO;
+        }
+
+        srtp->bypass_srtp = PJ_TRUE;
+        srtp->peer_use = PJMEDIA_SRTP_DISABLED;
         PJ_LOG(4, (srtp->pool->obj_name, "SRTP not active"));
         return PJ_SUCCESS;
     }

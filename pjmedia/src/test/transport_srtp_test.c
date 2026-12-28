@@ -816,6 +816,115 @@ static int scenario_retry_keeps_setting(pj_pool_t *pool, pjmedia_endpt *endpt)
 }
 
 
+#if defined(PJMEDIA_SRTP_HAS_SDES) && (PJMEDIA_SRTP_HAS_SDES != 0)
+
+static void sdes_on_rx_rtp(void *user_data, void *pkt, pj_ssize_t size)
+{
+    PJ_UNUSED_ARG(pkt);
+    PJ_UNUSED_ARG(size);
+    ++*(unsigned*)user_data;
+}
+
+/* SDES offerer with SRTP mandatory. An answer key that decodes to zero
+ * bytes must be rejected, and no RTP may be sent in plain text. With a
+ * valid key the same flow must start SRTP.
+ */
+static int scenario_sdes_answer_key(pj_pool_t *pool, pjmedia_endpt *endpt,
+                                    pj_bool_t valid_key)
+{
+    static const char *offer_str =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\n";
+    enum { ANSWER_LEN = 256 };
+    loopback_tp *a, *b;
+    pjmedia_transport *tp = NULL;
+    pjmedia_srtp_setting opt;
+    pjmedia_transport_attach_param att;
+    pjmedia_sdp_session *offer, *answer;
+    char *answer_str;
+    pj_uint8_t rtp[20];
+    unsigned rx_cnt = 0;
+    int len;
+    pj_status_t status;
+    int rc = 0;
+
+    a = PJ_POOL_ZALLOC_T(pool, loopback_tp);
+    b = PJ_POOL_ZALLOC_T(pool, loopback_tp);
+    loopback_init(a, "sdesA", b);
+    loopback_init(b, "sdesB", a);
+
+    pj_bzero(&att, sizeof(att));
+    att.user_data = &rx_cnt;
+    att.rtp_cb = &sdes_on_rx_rtp;
+    pjmedia_transport_attach2(&b->base, &att);
+
+    pjmedia_srtp_setting_default(&opt);
+    opt.use = PJMEDIA_SRTP_MANDATORY;
+    opt.keying_count = 1;
+    opt.keying[0] = PJMEDIA_SRTP_KEYING_SDES;
+    opt.crypto_count = 1;
+    make_crypto(&opt.crypto[0], test_key_ab);
+
+    status = pjmedia_transport_srtp_create(endpt, &a->base, &opt, &tp);
+    CHECK(status == PJ_SUCCESS, "SDES transport created");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    answer_str = (char*)pj_pool_alloc(pool, ANSWER_LEN);
+    len = pj_ansi_snprintf(answer_str, ANSWER_LEN,
+                           "v=0\r\n"
+                           "o=- 2 2 IN IP4 127.0.0.1\r\n"
+                           "s=-\r\n"
+                           "c=IN IP4 127.0.0.1\r\n"
+                           "t=0 0\r\n"
+                           "m=audio 4002 RTP/SAVP 0\r\n"
+                           "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:%s\r\n",
+                           valid_key ?
+                               "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMy" :
+                               "=");
+
+    status = pjmedia_sdp_parse(pool, (char*)offer_str,
+                               pj_ansi_strlen(offer_str), &offer);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_sdp_parse(pool, answer_str, len, &answer);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_create(tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(tp, pool, offer, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "SDES offer created");
+    if (status != PJ_SUCCESS) {
+        pjmedia_transport_close(tp);
+        return 1;
+    }
+
+    status = pjmedia_transport_media_start(tp, pool, offer, answer, 0);
+    if (valid_key) {
+        CHECK(status == PJ_SUCCESS, "answer with a valid key accepted");
+    } else {
+        CHECK(status != PJ_SUCCESS, "answer with an empty key rejected");
+    }
+
+    pj_bzero(rtp, sizeof(rtp));
+    rtp[0] = 0x80;
+    rtp[11] = 1;
+    pjmedia_transport_send_rtp(tp, rtp, sizeof(rtp));
+    if (valid_key) {
+        CHECK(rx_cnt == 1, "SRTP packet sent");
+    } else {
+        CHECK(rx_cnt == 0, "no plain RTP sent");
+    }
+
+    pjmedia_transport_close(tp);
+    return rc;
+}
+
+#endif  /* PJMEDIA_SRTP_HAS_SDES */
+
+
 #if defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
 
@@ -1418,6 +1527,10 @@ int transport_srtp_test(void)
     rc |= scenario_winner_writeback(pool, endpt);
     rc |= scenario_other_ssrc_first(pool, endpt);
     rc |= scenario_retry_keeps_setting(pool, endpt);
+#if defined(PJMEDIA_SRTP_HAS_SDES) && (PJMEDIA_SRTP_HAS_SDES != 0)
+    rc |= scenario_sdes_answer_key(pool, endpt, PJ_TRUE);
+    rc |= scenario_sdes_answer_key(pool, endpt, PJ_FALSE);
+#endif
 #if defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
 #if !defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) || \
