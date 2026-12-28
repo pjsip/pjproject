@@ -18,6 +18,8 @@
  */
 #include "ssl_sock_test.h"
 
+#define THIS_FILE                   "ssl_sock.c"
+
 /* Test direct certificate loading.
  * For OpenSSL backend only and TEST_LOAD_FROM_FILES must be 1.
  */
@@ -3675,6 +3677,109 @@ on_return:
 #endif  /* TEST_CERT_BUFFER */
 
 
+static pj_bool_t accept_close_on_accept(pj_ssl_sock_t *ssock,
+                                        pj_ssl_sock_t *newsock,
+                                        const pj_sockaddr_t *src_addr,
+                                        int src_addr_len,
+                                        pj_status_t accept_status)
+{
+    unsigned *closed_cnt = (unsigned*)pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    if (accept_status == PJ_SUCCESS) {
+        pj_ssl_sock_close(newsock);
+        ++*closed_cnt;
+    }
+    return PJ_FALSE;
+}
+
+/* Close an accepted socket in the accept callback. Without a group lock in
+ * the listener, this destroys the socket immediately.
+ */
+static int close_in_accept_test(pj_bool_t with_grp_lock)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *serv = NULL, *cli = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_sockaddr addr, listen_addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    unsigned i, closed_cnt = 0;
+    pj_status_t status;
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "sslaccclose", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -900);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -901; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &accept_close_on_accept;
+    param.ioqueue = ioqueue;
+    param.user_data = &closed_cnt;
+    if (with_grp_lock) {
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &param.grp_lock),
+                        NULL, { rc = -902; goto on_return; });
+    }
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -903; goto on_return; });
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
+    /* Without a certificate, Schannel uses a self-signed one */
+    {
+        pj_str_t ca_file = pj_str(CERT_CA_FILE);
+        pj_str_t cert_file = pj_str(CERT_FILE);
+        pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+        pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+        pj_ssl_cert_t *cert = NULL;
+
+        PJ_TEST_SUCCESS(pj_ssl_cert_load_from_files(pool, &ca_file,
+                                                    &cert_file,
+                                                    &privkey_file,
+                                                    &privkey_pass, &cert),
+                        NULL, { rc = -904; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ssl_sock_set_certificate(serv, pool, cert), NULL,
+                        { rc = -905; goto on_return; });
+    }
+#endif
+
+    status = pj_ssl_sock_start_accept(serv, pool, &addr,
+                                      pj_sockaddr_get_len(&addr));
+    PJ_TEST_SUCCESS(status, NULL, { rc = -906; goto on_return; });
+    pj_ssl_sock_get_info(serv, &info);
+    pj_sockaddr_cp(&listen_addr, &info.local_addr);
+
+    param.cb.on_accept_complete2 = NULL;
+    param.grp_lock = NULL;
+    param.user_data = NULL;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &cli), NULL,
+                    { rc = -907; goto on_return; });
+    status = pj_ssl_sock_start_connect(cli, pool, &addr, &listen_addr,
+                                       pj_sockaddr_get_len(&addr));
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -908; goto on_return; });
+
+    for (i = 0; i < 1000 && closed_cnt == 0; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(ioqueue, &delay);
+    }
+    PJ_TEST_EQ(closed_cnt, 1, NULL, rc = -909);
+
+on_return:
+    if (cli)
+        pj_ssl_sock_close(cli);
+    if (serv)
+        pj_ssl_sock_close(serv);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -3915,6 +4020,13 @@ int ssl_sock_test(void)
     PJ_LOG(3,("", "..server non-SSL (handshake timeout 5 secs)"));
     ret = server_non_ssl(5000);
     if (ret != PJ_ETIMEDOUT)
+        return ret;
+
+    PJ_LOG(3,("", "..close in accept callback test"));
+    ret = close_in_accept_test(PJ_FALSE);
+    if (ret == 0)
+        ret = close_in_accept_test(PJ_TRUE);
+    if (ret != 0)
         return ret;
 
     return 0;

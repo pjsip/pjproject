@@ -338,6 +338,8 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
 
     /* Accepting */
     if (ssock->is_server) {
+        pj_ssl_sock_t *parent;
+        pj_grp_lock_t *parent_grp_lock = ssock->parent->param.grp_lock;
         pj_bool_t ret = PJ_TRUE;
 
         if (status != PJ_SUCCESS) {
@@ -416,25 +418,29 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             return PJ_FALSE;
         }
 
+        /* Reset parent, as we don't need it anymore. Do it before the
+         * callback, which may close the new socket: without a group lock,
+         * that destroys it immediately.
+         */
+        parent = ssock->parent;
+        if (parent_grp_lock)
+            ssock->parent = NULL;
+
         /* Notify application the newly accepted SSL socket */
         if (ssock->param.cb.on_accept_complete2) {
-            ret = (*ssock->param.cb.on_accept_complete2) 
-                    (ssock->parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr, 
-                    pj_sockaddr_get_len((pj_sockaddr_t*)&ssock->rem_addr), 
+            ret = (*ssock->param.cb.on_accept_complete2)
+                    (parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr,
+                    pj_sockaddr_get_len((pj_sockaddr_t*)&ssock->rem_addr),
                     status);
         } else if (ssock->param.cb.on_accept_complete) {
             ret = (*ssock->param.cb.on_accept_complete)
-                      (ssock->parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr,
+                      (parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr,
                        pj_sockaddr_get_len((pj_sockaddr_t*)&ssock->rem_addr));
         }
 
-        /* Decrement ref count of parent and reset parent (we don't need it
-         * anymore, right?).
-         */
-        if (ssock->parent->param.grp_lock) {
-            pj_grp_lock_dec_ref(ssock->parent->param.grp_lock);
-            ssock->parent = NULL;
-        }
+        /* Decrement ref count of parent */
+        if (parent_grp_lock)
+            pj_grp_lock_dec_ref(parent_grp_lock);
 
         if (ret == PJ_FALSE)
             return PJ_FALSE;
@@ -442,7 +448,7 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
 
     /* Connecting */
     else {
-        /* On failure, reset SSL socket state first, as app may try to 
+        /* On failure, reset SSL socket state first, as app may try to
          * reconnect in the callback.
          */
         if (status != PJ_SUCCESS) {
@@ -1968,8 +1974,12 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_read2 (pj_ssl_sock_t *ssock,
     for (i=0; i<ssock->param.async_cnt; ++i) {
         if (ssock->asock_rbuf[i]) {
             pj_size_t remainder = 0;
-            ssock_on_data_read(ssock, ssock->asock_rbuf[i], 0,
-                               PJ_SUCCESS, &remainder);
+            /* The socket may have been destroyed in the callback */
+            if (!ssock_on_data_read(ssock, ssock->asock_rbuf[i], 0,
+                                    PJ_SUCCESS, &remainder))
+            {
+                break;
+            }
         }
     }
 
