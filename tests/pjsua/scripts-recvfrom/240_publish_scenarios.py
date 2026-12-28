@@ -16,28 +16,35 @@ req1 = sip.RecvfromTransaction("Initial REGISTER", 200,
 				resp_hdr=["Expires: 1800"]
 			  	)
 
-# First PUBLISH, reply with 412
-req2 = sip.RecvfromTransaction("Initial PUBLISH, will be replied with 412", 412,
+# First PUBLISH, accept it with a short expiration
+req2 = sip.RecvfromTransaction("Initial PUBLISH, will be replied with 200", 200,
 				include=["PUBLISH sip"], 
+				exclude=["Expires:", "SIP-If-Match:"],
+				resp_hdr=["Expires: 10", "SIP-ETag: dx200xyz"]
+			  	)
+
+# PUBLISH refresh, reply with 412: the publication is unknown to the server
+req3 = sip.RecvfromTransaction("PUBLISH refresh, will be replied with 412", 412,
+				include=["PUBLISH sip", "SIP-If-Match: dx200xyz"], 
 				exclude=["Expires:"]
 			  	)
 
-# Second PUBLISH
-req3 = sip.RecvfromTransaction("Second PUBLISH, will be replied with 200", 200,
+# New PUBLISH, without SIP-If-Match
+req4 = sip.RecvfromTransaction("New PUBLISH, will be replied with 200", 200,
 				include=["PUBLISH sip"], 
-				exclude=["Expires:"],
-				resp_hdr=["Expires: 60", "SIP-ETag: dx200xyz"]
+				exclude=["Expires:", "SIP-If-Match:"],
+				resp_hdr=["Expires: 60", "SIP-ETag: dx200abc"]
 			  	)
 
 # PUBLISH refresh, respond with 408
-req4 = sip.RecvfromTransaction("PUBLISH refresh, will be replied with 408", 408,
+req5 = sip.RecvfromTransaction("PUBLISH refresh, will be replied with 408", 408,
 				include=["PUBLISH sip", "SIP-If-Match: dx200xyz"], 
 				exclude=["Expires:"],
 				resp_hdr=["Expires: 60", "SIP-ETag: dx200xyz"]
 			  	)
 
 # After 5 minutes, pjsua should retry again
-req5 = sip.RecvfromTransaction("PUBLISH retry", 200,
+req6 = sip.RecvfromTransaction("PUBLISH retry", 200,
 				include=["PUBLISH sip"], 
 				exclude=["Expires:", "SIP-If-Match:"],
 				resp_hdr=["Expires: 60", "SIP-ETag: abc"]
@@ -46,5 +53,5 @@ req5 = sip.RecvfromTransaction("PUBLISH retry", 200,
 
 
 recvfrom_cfg = sip.RecvfromCfg("PUBLISH scenarios",
-			       pjsua, [req1, req2, req3])
+			       pjsua, [req1, req2, req3, req4])
 
