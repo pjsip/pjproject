@@ -810,6 +810,30 @@ static pj_bool_t turn_on_data_read(test_server *test_srv,
 #endif
         }
 
+        /* Announce a ChannelData larger than the client's read buffer. */
+        if (test_srv->turn_oversized_on_data) {
+            pj_turn_tp_type tp_type = get_turn_tp_type(test_srv->flags);
+            pj_uint8_t *buf = test_srv->oversized_buf;
+            pj_ssize_t buf_len = 4;
+
+            test_srv->turn_oversized_on_data = PJ_FALSE;
+
+            buf[0] = 0x40; buf[1] = 0x00;
+            buf[2] = (pj_uint8_t)(PJ_TURN_MAX_PKT_LEN >> 8);
+            buf[3] = (pj_uint8_t)(PJ_TURN_MAX_PKT_LEN & 0xFF);
+
+            if (tp_type == PJ_TURN_TP_TCP) {
+                pj_activesock_send(test_srv->cl_turn_sock,
+                                   &test_srv->send_key2, buf, &buf_len, 0);
+            }
+#if USE_TLS
+            else if (tp_type == PJ_TURN_TP_TLS) {
+                pj_ssl_sock_send(test_srv->ssl_cl_sock,
+                                 &test_srv->send_key2, buf, &buf_len, 0);
+            }
+#endif
+        }
+
         /* Done */
         goto on_return;
     }

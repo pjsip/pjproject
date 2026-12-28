@@ -1077,6 +1077,137 @@ static int chdata_split_pad_test(pj_stun_config *stun_cfg,
 
 /////////////////////////////////////////////////////////////////////
 
+/* A ChannelData whose framed length is larger than the read buffer can never
+ * arrive in full, so holding its fragment back would fill the buffer up and
+ * stall the connection for good. The session must give up on it with
+ * PJ_ETOOBIG instead of waiting.
+ */
+static int chdata_oversized_test(pj_stun_config *stun_cfg,
+                                 pj_bool_t use_ipv6,
+                                 pj_turn_tp_type tp_type)
+{
+    struct test_session_cfg test_cfg =
+    {
+        {   /* Client cfg */
+            PJ_FALSE,       /* DNS SRV */
+            0xFFFF          /* Destroy on state */
+        },
+        {   /* Server cfg */
+            0xFFFFFFFF,     /* flags */
+            PJ_TRUE,        /* respond to allocate  */
+            PJ_TRUE         /* respond to refresh   */
+        }
+    };
+    enum { TIMEOUT = 60 };
+    pjlib_state pjlib_state;
+    pj_turn_session_info info;
+    struct test_session *sess;
+    struct test_result result;
+    pj_sockaddr peer_addr;
+    pj_time_val tstart;
+    int rc;
+
+    PJ_LOG(3,("", "  ChannelData oversized test (%s) (%s)",
+              use_ipv6?"IPv6":"IPv4",
+              (tp_type==PJ_TURN_TP_TCP)?"TCP":"TLS"));
+
+    set_server_flag(&test_cfg, use_ipv6, tp_type);
+    capture_pjlib_state(stun_cfg, &pjlib_state);
+
+    rc = create_test_session(stun_cfg, &test_cfg, &sess);
+    if (rc != 0)
+        return rc;
+
+    /* Wait until state is READY */
+    pj_bzero(&info, sizeof(info));
+    pj_gettimeofday(&tstart);
+    while (sess->turn_sock) {
+        pj_time_val now;
+
+        poll_events(stun_cfg, 10, PJ_FALSE);
+        if (sess->turn_sock == NULL)
+            break;
+
+        if (pj_turn_sock_get_info(sess->turn_sock, &info) != PJ_SUCCESS)
+            break;
+
+        if (info.state >= PJ_TURN_STATE_READY)
+            break;
+
+        pj_gettimeofday(&now);
+        if (now.sec - tstart.sec > TIMEOUT)
+            break;
+    }
+
+    if (info.state != PJ_TURN_STATE_READY) {
+        PJ_LOG(3,("", "    error: state is not READY"));
+        destroy_session(sess);
+        return -600;
+    }
+
+    pj_sockaddr_init(GET_AF(use_ipv6), &peer_addr, NULL, 1234);
+    if (use_ipv6)
+        peer_addr.ipv6.sin6_addr.s6_addr[15] = 1;
+    else
+        peer_addr.ipv4.sin_addr.s_addr = pj_htonl(0x7f000001);
+
+    rc = pj_turn_sock_set_perm(sess->turn_sock, 1, &peer_addr, 0);
+    if (rc != PJ_SUCCESS) {
+        PJ_LOG(3,("", "    error: unable to set permission"));
+        destroy_session(sess);
+        return -605;
+    }
+    poll_events(stun_cfg, 1000, PJ_FALSE);
+
+    rc = pj_turn_sock_bind_channel(sess->turn_sock, &peer_addr,
+                                   pj_sockaddr_get_len(&peer_addr));
+    if (rc != PJ_SUCCESS) {
+        PJ_LOG(3,("", "    error: unable to bind channel"));
+        destroy_session(sess);
+        return -610;
+    }
+    poll_events(stun_cfg, 1000, PJ_FALSE);
+
+    /* The ChannelData we relay is the server's cue to announce one that is
+     * too large for us to ever receive.
+     */
+    sess->test_srv->turn_oversized_on_data = PJ_TRUE;
+
+    pj_turn_sock_sendto(sess->turn_sock, (const pj_uint8_t*)"ping", 4,
+                        &peer_addr, pj_sockaddr_get_len(&peer_addr));
+    poll_events(stun_cfg, 2000, PJ_FALSE);
+
+    if (sess->turn_sock)
+        pj_turn_sock_destroy(sess->turn_sock);
+    poll_events(stun_cfg, 2000, PJ_FALSE);
+    sess->turn_sock = NULL;
+    pj_memcpy(&result, &sess->result, sizeof(result));
+    destroy_session(sess);
+
+    if ((result.state_called & (1<<PJ_TURN_STATE_DESTROYING)) == 0) {
+        PJ_LOG(3,("", "    error: PJ_TURN_STATE_DESTROYING is not called"));
+        return -620;
+    }
+
+    if (result.last_status != PJ_ETOOBIG) {
+        PJ_PERROR(3,("", result.last_status,
+                     "    error: expected PJ_ETOOBIG, last status is"));
+        return -630;
+    }
+
+    poll_events(stun_cfg, 500, PJ_FALSE);
+    rc = check_pjlib_state(stun_cfg, &pjlib_state);
+    if (rc != 0) {
+        PJ_LOG(3,("", "    error: memory/timer-heap leak detected"));
+        return rc;
+    }
+
+    return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////
+
 /* Verify that destroying the socket from on_rx_data() stops any further data
  * from being reported to the application. Destroying an allocated session is
  * graceful, so turn_sock->sess stays set and packets keep being parsed until
@@ -1530,6 +1661,10 @@ int turn_sock_test(void *p)
             goto on_return;
 
         rc = chdata_split_pad_test(&app_sess.stun_cfg, USE_IPV6, tp_type);
+        if (rc != 0)
+            goto on_return;
+
+        rc = chdata_oversized_test(&app_sess.stun_cfg, USE_IPV6, tp_type);
         if (rc != 0)
             goto on_return;
 

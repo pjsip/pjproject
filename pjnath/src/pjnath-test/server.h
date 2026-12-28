@@ -129,6 +129,14 @@ struct test_server
     unsigned             turn_split_pad_step;
     pj_uint8_t           pad_buf[11];
 
+    /* Send a ChannelData header that declares more bytes than a client can
+     * buffer, in reply to a ChannelData relayed from the client. No read can
+     * ever hold the whole message, so the client has to give up on it rather
+     * than wait for the rest. See turn_sock_test.c chdata_oversized_test().
+     */
+    pj_bool_t            turn_oversized_on_data;
+    pj_uint8_t           oversized_buf[4];
+
     /* RFC 6062 Connect/ConnectionBind, see conn_bind_test() */
     pj_bool_t            turn_respond_connect;
     pj_bool_t            turn_accept_conn_bind;

@@ -925,10 +925,16 @@ static pj_uint16_t GETVAL16H(const pj_uint8_t *buf, unsigned pos)
 
 /* Quick check to determine if there is enough packet to process in the
  * incoming buffer. Return the packet length, or zero if there's no packet.
+ * On a stream transport *too_big is set instead if the framed length is
+ * larger than the read buffer, as such a message can never be completed.
  */
-static unsigned has_packet(pj_turn_sock *turn_sock, const void *buf, pj_size_t bufsize)
+static unsigned has_packet(pj_turn_sock *turn_sock, const void *buf,
+                           pj_size_t bufsize, pj_bool_t *too_big)
 {
     pj_bool_t is_stun;
+    pj_size_t pkt_len;
+
+    *too_big = PJ_FALSE;
 
     if (turn_sock->conn_type == PJ_TURN_TP_UDP)
         return (unsigned)bufsize;
@@ -946,8 +952,8 @@ static unsigned has_packet(pj_turn_sock *turn_sock, const void *buf, pj_size_t b
               ((GETVAL16H((const pj_uint8_t*)buf, 2) & 0x03)==0);
 
     if (is_stun) {
-        pj_size_t msg_len = GETVAL16H((const pj_uint8_t*)buf, 2);
-        return (unsigned)((msg_len+20 <= bufsize) ? msg_len+20 : 0);
+        pkt_len = GETVAL16H((const pj_uint8_t*)buf, 2) +
+                  sizeof(pj_stun_msg_hdr);
     } else {
         /* This must be ChannelData. Over a stream transport it is padded to
          * a multiple of four bytes and the padding is not counted in the
@@ -955,15 +961,24 @@ static unsigned has_packet(pj_turn_sock *turn_sock, const void *buf, pj_size_t b
          * it can be processed (RFC 5766 section 11.5).
          */
         pj_turn_channel_data cd;
-        pj_size_t total_len;
 
         /* Decode ChannelData packet */
         pj_memcpy(&cd, buf, sizeof(pj_turn_channel_data));
         cd.length = pj_ntohs(cd.length);
 
-        total_len = (cd.length + sizeof(cd) + 3) & (~3);
-        return (unsigned)((bufsize >= total_len) ? total_len : 0);
+        pkt_len = (cd.length + sizeof(cd) + 3) & (~3);
     }
+
+    /* A message that does not fit in the read buffer will never be complete,
+     * so holding the fragment back would only fill the buffer up and stall
+     * the connection for good. Let the caller give up on it instead.
+     */
+    if (pkt_len > turn_sock->setting.max_pkt_size) {
+        *too_big = PJ_TRUE;
+        return 0;
+    }
+
+    return (unsigned)((bufsize >= pkt_len)? pkt_len : 0);
 }
 
 /*
@@ -984,6 +999,7 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
          * "packet" in the buffer (required for stream-oriented transports)
          */
         unsigned pkt_len;
+        pj_bool_t too_big = PJ_FALSE;
 
         //PJ_LOG(5,(turn_sock->pool->obj_name, 
         //        "Incoming data, %lu bytes total buffer", size));
@@ -1001,7 +1017,7 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
          * does not prevent this.
          */
         while (turn_sock->sess &&
-               (pkt_len=has_packet(turn_sock, data, size)) != 0)
+               (pkt_len=has_packet(turn_sock, data, size, &too_big)) != 0)
         {
             pj_size_t parsed_len;
             //const pj_uint8_t *pkt = (const pj_uint8_t*)data;
@@ -1036,8 +1052,18 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
         }
 
         /* Nothing will ever consume the leftover once the session is gone */
-        if (!turn_sock->sess)
+        if (!turn_sock->sess) {
             *remainder = 0;
+        } else if (too_big) {
+            /* The buffer is too small to ever hold this message, so there is
+             * no way to get back in step with the sender on a stream.
+             */
+            *remainder = 0;
+            sess_fail(turn_sock, "Incoming packet is larger than the read "
+                                 "buffer", PJ_ETOOBIG);
+            ret = PJ_FALSE;
+            goto on_return;
+        }
     } else if (status != PJ_SUCCESS) {
         if (turn_sock->conn_type == PJ_TURN_TP_UDP)
             sess_fail(turn_sock, "UDP connection closed", status);
