@@ -39,7 +39,7 @@ void readIntVector( ContainerNode &node,
     ContainerNode array_node = node.readArray(array_name);
     v.resize(0);
     while (array_node.hasUnread()) {
-        v.push_back((int)array_node.readNumber());
+        v.push_back(array_node.readInt());
     }
 }
 

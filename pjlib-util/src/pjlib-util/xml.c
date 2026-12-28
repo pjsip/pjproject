@@ -348,7 +348,10 @@ PJ_DEF(int) pj_xml_print(const pj_xml_node *node, char *buf, pj_size_t len,
         prolog_len = (int)prolog.slen;
     }
 
-    printed = xml_print_node(node, 0, buf+prolog_len, len-prolog_len) + prolog_len;
+    printed = xml_print_node(node, 0, buf+prolog_len, len-prolog_len);
+    if (printed < 0)
+        return -1;
+    printed += prolog_len;
     if (printed > 0 && len-printed >= 1) {
         buf[printed++] = '\n';
     }

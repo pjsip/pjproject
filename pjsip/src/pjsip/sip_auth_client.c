@@ -675,7 +675,7 @@ static pj_status_t respond_digest( pj_pool_t *pool,
          */
         cred->qop = pjsip_AUTH_STR;
         cred->nc.ptr = (char*) pj_pool_alloc(pool, 16);
-        cred->nc.slen = pj_ansi_snprintf(cred->nc.ptr, 16, "%08u", nc);
+        cred->nc.slen = pj_ansi_snprintf(cred->nc.ptr, 16, "%08x", nc);
 
         if (cnonce && cnonce->slen) {
             pj_strdup(pool, &cred->cnonce, cnonce);

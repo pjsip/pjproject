@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -256,10 +256,14 @@ static void generate_single_tone(struct gen_state *state,
 
     } else if (channel_count == 2) {
 
+        /* The number of samples may be odd, as the frame time is rounded */
         while (buf < end) {
             GEN_SAMP(*buf, state->tone1);
-            *(buf+1) = *buf;
-            buf += 2;
+            ++buf;
+            if (buf < end) {
+                *buf = *(buf-1);
+                ++buf;
+            }
         }
     }
 }
@@ -300,7 +304,8 @@ static void generate_dual_tone(struct gen_state *state,
             val = (val + val2) >> 1;
 
             *buf++ = (short)val;
-            *buf++ = (short)val;
+            if (buf < end)
+                *buf++ = (short)val;
         }
     }
 }
@@ -721,12 +726,15 @@ static pj_status_t tonegen_get_frame(pjmedia_port *port,
             required -= cnt;
 
             if (dig->flags & PJMEDIA_TONE_ENABLE_FADE) {
-                unsigned length = cnt / channels;
+                unsigned length;
+
+                /* A short tone may start and end in the same chunk */
                 if (tonegen->dig_samples == cnt) {
-                    length = PJ_MIN(length, tonegen->fade_in_len);
+                    length = PJ_MIN(cnt / channels, tonegen->fade_in_len);
                     fade_tone(dst - cnt, length, channels, PJ_TRUE);
-                } else if (tonegen->dig_samples == on_samp) {
-                    length = PJ_MIN(length, tonegen->fade_out_len);
+                }
+                if (tonegen->dig_samples == on_samp) {
+                    length = PJ_MIN(cnt / channels, tonegen->fade_out_len);
                     fade_tone(dst - length * channels, length, channels,
                               PJ_FALSE);
                 }
