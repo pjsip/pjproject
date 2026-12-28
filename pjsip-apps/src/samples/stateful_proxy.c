@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -450,7 +450,11 @@ static void tu_on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
         }
 
         /* Forward response with the UAS transaction */
-        pjsip_tsx_send_msg(uac_data->uas_tsx, tdata);
+        status = pjsip_tsx_send_msg(uac_data->uas_tsx, tdata);
+        if (status != PJ_SUCCESS) {
+            app_perror("Error forwarding response", status);
+            pjsip_tx_data_dec_ref(tdata);
+        }
 
     }
 
@@ -487,7 +491,11 @@ static void tu_on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
                 pjsip_tx_data_add_ref(tdata);
                 pjsip_tx_data_invalidate_msg(tdata);
 
-                pjsip_tsx_send_msg(uas_tsx, tdata);
+                status = pjsip_tsx_send_msg(uas_tsx, tdata);
+                if (status != PJ_SUCCESS) {
+                    app_perror("Error sending 408 response", status);
+                    pjsip_tx_data_dec_ref(tdata);
+                }
 
             } else {
                 /* For non-INVITE, just destroy the UAS transaction */

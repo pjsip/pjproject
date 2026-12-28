@@ -274,7 +274,8 @@ static void dlg_tr_send_response_timer(pj_timer_heap_t *timer_heap,
         return;
     }
 
-    pjsip_tsx_send_msg(tsx, r->tdata);
+    if (pjsip_tsx_send_msg(tsx, r->tdata) != PJ_SUCCESS)
+        pjsip_tx_data_dec_ref(r->tdata);
     pj_grp_lock_release(tsx->grp_lock);
 }
 

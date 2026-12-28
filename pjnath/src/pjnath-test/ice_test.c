@@ -3588,7 +3588,7 @@ int ice_use_cand_role_test(void)
     for (i=0; i<2 && rc==0; ++i) {
         rc = ucrole_run(i);
         if (rc)
-            rc = rc*10 - (int)i;
+            PJ_LOG(1,(THIS_FILE, INDENT "err: scenario %u failed", i));
     }
 
     pj_log_pop_indent();

@@ -396,23 +396,24 @@ PJ_DEF(pj_status_t) pjsip_pres_get_status( pjsip_evsub *sub,
     pres = (pjsip_pres*) pjsip_evsub_get_mod_data(sub, mod_presence.id);
     PJ_ASSERT_RETURN(pres!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
 
-    if (pres->mutex)
-        pj_mutex_lock(pres->mutex);
+    /* The mutex goes with the status pools when the subscription ends */
+    PJ_ASSERT_RETURN(pres->mutex!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
+
+    pj_mutex_lock(pres->mutex);
 
     if (pres->is_ts_valid) {
         PJ_ASSERT_ON_FAIL(pres->tmp_pool!=NULL,
-                          {if (pres->mutex) pj_mutex_unlock(pres->mutex);
+                          {pj_mutex_unlock(pres->mutex);
                            return PJSIP_SIMPLE_ENOPRESENCE;});
         pj_memcpy(status, &pres->tmp_status, sizeof(pjsip_pres_status));
     } else {
         PJ_ASSERT_ON_FAIL(pres->status_pool!=NULL,
-                          {if (pres->mutex) pj_mutex_unlock(pres->mutex);
+                          {pj_mutex_unlock(pres->mutex);
                            return PJSIP_SIMPLE_ENOPRESENCE;});
         pj_memcpy(status, &pres->status, sizeof(pjsip_pres_status));
     }
 
-    if (pres->mutex)
-        pj_mutex_unlock(pres->mutex);
+    pj_mutex_unlock(pres->mutex);
 
     return PJ_SUCCESS;
 }
@@ -796,7 +797,9 @@ static pj_status_t pres_process_rx_notify( pjsip_pres *pres,
     /* If application calls pres_get_status(), redirect the call to
      * retrieve the temporary status.
      */
+    pj_mutex_lock(pres->mutex);
     pres->is_ts_valid = (status == PJ_SUCCESS? PJ_TRUE: PJ_FALSE);
+    pj_mutex_unlock(pres->mutex);
 
     if (status != PJ_SUCCESS) {
         /* Unsupported or bad Content-Type */

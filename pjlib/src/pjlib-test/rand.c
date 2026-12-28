@@ -87,9 +87,9 @@ static int rand_func_test(pj_status_t (*rand_func)(void*, pj_size_t))
     PJ_TEST_SUCCESS(rand_func(b, sizeof(b)), NULL, return -21);
     PJ_TEST_TRUE(pj_memcmp(a, b, sizeof(a)) != 0, "identical outputs",
                  return -22);
-    for (i=0; i<sizeof(a) && a[i]==0; ++i)
-        ;
-    PJ_TEST_TRUE(i < sizeof(a), "all-zero output", return -23);
+    for (i=0, k=0; i<sizeof(a); ++i)
+        k |= a[i];
+    PJ_TEST_TRUE(k != 0, "all-zero output", return -23);
 
     PJ_TEST_NOT_NULL((pool=pj_pool_create(mem, "csrand", 2*CSRAND_MAX+256,
                                           0, NULL)),
@@ -156,10 +156,12 @@ int csrand_test(void)
 {
     int rc = rand_func_test(&pj_csrand_bytes);
 
-    if (rc == 0) {
+    if (rc != 0) {
+        PJ_LOG(1,(THIS_FILE, "  pj_csrand_bytes() test failed"));
+    } else {
         rc = rand_func_test(&pj_rand_bytes);
         if (rc != 0)
-            rc -= 100;
+            PJ_LOG(1,(THIS_FILE, "  pj_rand_bytes() test failed"));
     }
     return rc;
 }
