@@ -646,6 +646,13 @@ static pj_status_t ssl_create(dtls_srtp *ds, unsigned idx)
             }
 
         }
+        /* None of the configured suites has a DTLS-SRTP profile */
+        if (p == buf) {
+            PJ_PERROR(4,(ds->base.name, PJMEDIA_SRTP_DTLS_ENOPROFILE,
+                         "Error setting crypto"));
+            SSL_CTX_free(ctx);
+            return PJMEDIA_SRTP_DTLS_ENOPROFILE;
+        }
         rc = SSL_CTX_set_tlsext_use_srtp(ctx, buf+1);
         PJ_LOG(4,(ds->base.name, "Setting crypto [%s], errcode=%d", buf, rc));
         if (rc != 0) {
