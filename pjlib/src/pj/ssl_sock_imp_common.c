@@ -453,7 +453,8 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
          * that destroys it immediately.
          */
         parent = ssock->parent;
-        ssock->parent = NULL;
+        if (parent_grp_lock)
+            ssock->parent = NULL;
 
         /* Notify application the newly accepted SSL socket */
         if (ssock->param.cb.on_accept_complete2) {
