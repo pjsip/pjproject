@@ -1028,6 +1028,113 @@ static int uri_cmp_test(void)
 }
 
 
+/* URIs with a CR or LF that is decoded, or between the brackets of an IPv6
+ * host. They must not be printed as is, as they would break the line of the
+ * header or the request line.
+ */
+static struct uri_crlf_test
+{
+    const char *uri;
+    pj_bool_t   parsed;             /* Expected to be parsed */
+    const char *printed;            /* Expected in PJSIP_URI_IN_OTHER */
+} uri_crlf_test_array[] =
+{
+    { "sip:user@example.com;user=phone%0D%0AX-Foo:%201", PJ_TRUE,
+      "sip:user@example.com;user=phone%0d%0aX-Foo:%201" },
+    { "sip:user@example.com;x=%22abc%0D%0AX-Foo:%201%22", PJ_TRUE,
+      "sip:user@example.com;x=%22abc%0d%0aX-Foo:%201%22" },
+    { "sip:user@example.com;x=%22abc%00%22", PJ_TRUE, NULL },
+    { "sip:user@example.com;maddr=::1%0D%0AX-Foo:%201", PJ_TRUE,
+      "sip:user@example.com;maddr=[::1%0d%0aX-Foo:%201]" },
+    { "sip:user@example.com;maddr=[::1%0D%0AX-Foo:%201]", PJ_TRUE, NULL },
+    { "sip:user@example.com?X-Hdr=%22abc%0D%0AX-Foo:%201%22", PJ_TRUE,
+      NULL },
+    { "sip:user@[::1\r\nX-Foo: 1]", PJ_FALSE, NULL },
+    { "sip:user@[::1\n]", PJ_FALSE, NULL },
+    { "sip:user@example.com;x=%22abc%3E", PJ_TRUE,
+      "sip:user@example.com;x=%22abc%3e" },
+    { "sip:user@example.com;x=%22a%22%3E%22", PJ_TRUE,
+      "sip:user@example.com;x=%22a%22%3e%22" },
+    /* Printed as is */
+    { "sip:user@example.com;x=\"abc\"", PJ_TRUE,
+      "sip:user@example.com;x=\"abc\"" },
+    { "sip:user@example.com;x=\"a\\\"b\"", PJ_TRUE,
+      "sip:user@example.com;x=\"a\\\"b\"" },
+    { "sip:user@example.com;maddr=::1", PJ_TRUE,
+      "sip:user@example.com;maddr=[::1]" },
+};
+
+
+static int uri_crlf_test(void)
+{
+    const pjsip_uri_context_e contexts[] =
+    {
+        PJSIP_URI_IN_REQ_URI, PJSIP_URI_IN_FROMTO_HDR,
+        PJSIP_URI_IN_CONTACT_HDR, PJSIP_URI_IN_ROUTING_HDR,
+        PJSIP_URI_IN_OTHER
+    };
+    unsigned i, j;
+    pj_pool_t *pool;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  CR/LF test"));
+
+    pool = pjsip_endpt_create_pool(endpt, "", POOL_SIZE, POOL_SIZE);
+    if (!pool)
+        return -90;
+
+    for (i=0; i<PJ_ARRAY_SIZE(uri_crlf_test_array) && rc==0; ++i) {
+        const struct uri_crlf_test *t = &uri_crlf_test_array[i];
+        pj_size_t len = pj_ansi_strlen(t->uri);
+        char *buf = (char*) pj_pool_alloc(pool, len+1);
+        char *printed = (char*) pj_pool_alloc(pool, PJSIP_MAX_URL_SIZE);
+        pjsip_uri *uri;
+
+        pj_memcpy(buf, t->uri, len+1);
+        uri = pjsip_parse_uri(pool, buf, len, 0);
+        if ((uri != NULL) != t->parsed) {
+            PJ_LOG(3,(THIS_FILE, "   uri %u: %s", i,
+                      (uri ? "parsed" : "not parsed")));
+            rc = -91;
+            break;
+        }
+        if (!uri)
+            continue;
+
+        for (j=0; j<PJ_ARRAY_SIZE(contexts); ++j) {
+            int plen = pjsip_uri_print(contexts[j], uri, printed,
+                                       PJSIP_MAX_URL_SIZE);
+            if (plen < 1) {
+                PJ_LOG(3,(THIS_FILE, "   uri %u: print error", i));
+                rc = -92;
+                break;
+            }
+            if (pj_memchr(printed, '\r', plen) ||
+                pj_memchr(printed, '\n', plen) ||
+                pj_memchr(printed, '\0', plen))
+            {
+                PJ_LOG(3,(THIS_FILE, "   uri %u: CR, LF or NUL printed in "
+                          "context %d", i, contexts[j]));
+                rc = -93;
+                break;
+            }
+            if (contexts[j] == PJSIP_URI_IN_OTHER && t->printed &&
+                (plen != (int)pj_ansi_strlen(t->printed) ||
+                 pj_memcmp(printed, t->printed, plen) != 0))
+            {
+                PJ_LOG(3,(THIS_FILE, "   uri %u: printed '%.*s', expected "
+                          "'%s'", i, plen, printed, t->printed));
+                rc = -94;
+                break;
+            }
+        }
+    }
+
+    pjsip_endpt_release_pool(endpt, pool);
+    return rc;
+}
+
+
 #if INCLUDE_BENCHMARKS
 static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
 {
@@ -1146,6 +1253,10 @@ int uri_test(void)
         return status;
 
     status = uri_cmp_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = uri_crlf_test();
     if (status != PJ_SUCCESS)
         return status;
 

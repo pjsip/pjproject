@@ -866,8 +866,11 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_apply_fmtp(
                                   vfd->size.w: vfd->size.h;
                 float scale = (float)max_res/larger;
 
-                vfd->size.w = (int)(scale * vfd->size.w);
-                vfd->size.h = (int)(scale * vfd->size.h);
+                /* Keep the size even, as I420 needs */
+                vfd->size.w = PJ_MAX((unsigned)(scale * vfd->size.w) & ~1U,
+                                     2);
+                vfd->size.h = PJ_MAX((unsigned)(scale * vfd->size.h) & ~1U,
+                                     2);
             }
         }
     }

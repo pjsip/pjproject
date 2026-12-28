@@ -17,6 +17,7 @@
  */
 
 #include <pjsua2/endpoint.hpp>
+#include <pjsua2/json.hpp>
 #include <iostream>
 #include "instant_messaging.hpp"
 #include "auth_challenge.hpp"
@@ -24,9 +25,80 @@
 
 using namespace pj;
 
+#define THIS_FILE "main.cpp"
+
 void audioMediaPortTest();
 void callReplaceRejectReasonTest();
 void callTransferCustomCallIdTest();
+
+/* The default conference thread priority must survive a save and reload */
+static void configPersistenceTest()
+{
+    const string saved[] = {
+        "",
+        /* Written by older versions, on first and later saves */
+        "2147483648.000000",
+        "-2147483648"
+    };
+    Endpoint ep;
+
+    ep.libCreate();
+
+    for (unsigned i = 0; i < PJ_ARRAY_SIZE(saved); ++i) {
+        EpConfig out, in;
+        JsonDocument wdoc, rdoc;
+        string str;
+
+        out.medConfig.confThreadPrio = PJMEDIA_CONF_THREAD_PRIO_MAX;
+        wdoc.writeObject(out);
+        str = wdoc.saveString();
+
+        if (!saved[i].empty()) {
+            const string key = "\"confThreadPrio\":";
+            size_t pos = str.find(key), end;
+
+            if (pos == string::npos)
+                PJSUA2_RAISE_ERROR(PJ_ENOTFOUND);
+            pos += key.size();
+            end = str.find_first_of(",}\r\n", pos);
+            str.replace(pos, end - pos, " " + saved[i]);
+        }
+
+        in.medConfig.confThreadPrio = 0;
+        rdoc.loadString(str);
+        rdoc.readObject(in);
+        if (in.medConfig.confThreadPrio != PJMEDIA_CONF_THREAD_PRIO_MAX) {
+            std::cout << "confThreadPrio reloaded as "
+                      << in.medConfig.confThreadPrio << std::endl;
+            PJSUA2_RAISE_ERROR(PJ_EBUG);
+        }
+    }
+
+    /* Unsigned values above PJ_MAXINT32. The largest one is rounded up when
+     * saved. With a 32 bit long, pj_strtof() can't parse above 0x80000000.
+     */
+    {
+        EpConfig out, in;
+        JsonDocument wdoc, rdoc;
+        const bool long64 = sizeof(long) > 4;
+        const unsigned big = long64 ? 3000000000U : 0x80000000U;
+        const unsigned max = long64 ? 0xFFFFFFFFU : 0x80000000U;
+
+        out.medConfig.ecOptions = big;
+        out.medConfig.ecTailLen = max;
+        wdoc.writeObject(out);
+        rdoc.loadString(wdoc.saveString());
+        rdoc.readObject(in);
+        if (in.medConfig.ecOptions != big || in.medConfig.ecTailLen != max) {
+            std::cout << "Unsigned values reloaded as "
+                      << in.medConfig.ecOptions << " and "
+                      << in.medConfig.ecTailLen << std::endl;
+            PJSUA2_RAISE_ERROR(PJ_EBUG);
+        }
+    }
+
+    ep.libDestroy();
+}
 
 int main()
 {
@@ -37,6 +109,7 @@ int main()
 #endif
 
     try {
+        configPersistenceTest();
         audioMediaPortTest();
         callReplaceRejectReasonTest();
         callTransferCustomCallIdTest();

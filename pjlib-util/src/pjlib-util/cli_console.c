@@ -437,7 +437,8 @@ static int readline_thread(void * p)
         char *recv_buf = fe->input.buf;
         pj_bool_t is_valid = PJ_TRUE;
 
-        if (fgets(recv_buf, fe->input.maxlen, stdin) == NULL) {
+        /* Leave room for the '\n' appended below. */
+        if (fgets(recv_buf, fe->input.maxlen - 1, stdin) == NULL) {
             /*
              * Be friendly to users who redirect commands into
              * program, when file ends, resume with kbd.
@@ -452,11 +453,8 @@ static int readline_thread(void * p)
             if (1) {
 #endif
                 puts("Cannot switch back to console from file redirection");
-                if (fe->cfg.quit_command.slen) {
-                    pj_memcpy(recv_buf, fe->cfg.quit_command.ptr,
-                              fe->input.maxlen);
-                }
-                recv_buf[fe->cfg.quit_command.slen] = '\0';
+                pj_ansi_strxcpy2(recv_buf, &fe->cfg.quit_command,
+                                 fe->input.maxlen - 1);
             } else {
                 puts("Switched back to console from file redirection");
                 continue;

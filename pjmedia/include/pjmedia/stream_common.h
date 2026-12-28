@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -134,6 +134,12 @@ typedef struct pjmedia_stream_common
     pj_sockaddr              rtp_src_addr;     /**< Actual packet src addr.    */
     unsigned                 rtp_src_cnt;      /**< How many pkt from
                                                     this addr.              */
+    pj_uint32_t              rem_rtp_ssrc;     /**< SSRC of the last packet
+                                                    from rem_rtp_addr.      */
+    pj_timestamp             rtp_src_ts;       /**< When packets from other
+                                                    addresses started
+                                                    coming, with none from
+                                                    rem_rtp_addr since.     */
 
 #if defined(PJMEDIA_STREAM_TRACE_JB) && PJMEDIA_STREAM_TRACE_JB != 0
     pj_oshandle_t            trace_jb_fd;      /**< Jitter tracing file handle.*/

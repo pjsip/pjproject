@@ -229,9 +229,9 @@ static pj_ssize_t tel_uri_print( pjsip_uri_context_e context,
 PJ_DEF(int) pjsip_tel_nb_cmp(const pj_str_t *number1, const pj_str_t *number2)
 {
     const char *s1 = number1->ptr,
-               *e1 = number1->ptr + number1->slen,
+               *e1 = number1->slen ? s1 + number1->slen : s1,
                *s2 = number2->ptr,
-               *e2 = number2->ptr + number2->slen;
+               *e2 = number2->slen ? s2 + number2->slen : s2;
 
     /* Compare each number, ignoreing visual separators. */
     while (s1!=e1 && s2!=e2) {

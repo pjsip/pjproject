@@ -1058,6 +1058,64 @@ static int simple_test(void)
 
 
 ////////////////////////////////////////////////////////////////////////////
+/* Names that are empty or too long must be refused without asserting */
+
+static void long_name_cb(void *user_data,
+                         pj_status_t status,
+                         pj_dns_parsed_packet *resp)
+{
+    PJ_UNUSED_ARG(status);
+    PJ_UNUSED_ARG(resp);
+    ++*(int*)user_data;
+}
+
+static void long_name_srv_cb(void *user_data,
+                             pj_status_t status,
+                             const pj_dns_srv_record *rec)
+{
+    PJ_UNUSED_ARG(status);
+    PJ_UNUSED_ARG(rec);
+    ++*(int*)user_data;
+}
+
+static int dns_long_name_test(void)
+{
+    char buf[300];
+    pj_str_t name;
+    pj_str_t res_name = pj_str("_sip._udp.");
+    int cb_cnt = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  empty and too long name test"));
+
+    pj_memset(buf, 'a', sizeof(buf));
+    pj_strset(&name, buf, sizeof(buf));
+
+    PJ_TEST_EQ(pj_dns_resolver_start_query(resolver, &name, PJ_DNS_TYPE_A,
+                                           0, &long_name_cb, &cb_cnt, NULL),
+               PJ_ENAMETOOLONG, NULL, return -350);
+
+    PJ_TEST_EQ(pj_dns_srv_resolve(&name, &res_name, 5060, pool, resolver, 0,
+                                  &cb_cnt, &long_name_srv_cb, NULL),
+               PJ_ENAMETOOLONG, NULL, return -352);
+
+    /* Short enough for a DNS A query, too long with the SRV prefix */
+    name.slen = PJ_MAX_HOSTNAME - 4;
+    PJ_TEST_EQ(pj_dns_srv_resolve(&name, &res_name, 5060, pool, resolver, 0,
+                                  &cb_cnt, &long_name_srv_cb, NULL),
+               PJ_ENAMETOOLONG, NULL, return -354);
+
+    name.slen = 0;
+    PJ_TEST_EQ(pj_dns_resolver_start_query(resolver, &name, PJ_DNS_TYPE_A,
+                                           0, &long_name_cb, &cb_cnt, NULL),
+               PJ_EINVAL, NULL, return -356);
+
+    PJ_TEST_EQ(cb_cnt, 0, NULL, return -358);
+
+    return 0;
+}
+
+
+////////////////////////////////////////////////////////////////////////////
 /* DNS nameserver fail-over test */
 
 static void dns_callback_1b(void *user_data,
@@ -6983,6 +7041,11 @@ int resolver_test(void)
 
     PJ_LOG(3,(THIS_FILE, "simple_test"));
     rc = simple_test();
+    if (rc != 0)
+        goto on_error;
+
+    PJ_LOG(3,(THIS_FILE, "dns_long_name_test"));
+    rc = dns_long_name_test();
     if (rc != 0)
         goto on_error;
 

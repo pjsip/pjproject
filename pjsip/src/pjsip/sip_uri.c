@@ -99,6 +99,32 @@ PJ_DEF(void) pjsip_param_shallow_clone( pj_pool_t *pool,
     }
 }
 
+/* Check if the string is one quoted string with no CR, LF or NUL, which
+ * can be printed as is.
+ */
+static pj_bool_t is_quoted_string(const pj_str_t *s)
+{
+    pj_ssize_t i;
+
+    if (s->slen < 2 || s->ptr[0] != '"' || s->ptr[s->slen-1] != '"')
+        return PJ_FALSE;
+
+    for (i = 1; i < s->slen-1; ++i) {
+        char c = s->ptr[i];
+
+        if (c == '\\') {
+            if (i+1 >= s->slen-1)
+                return PJ_FALSE;
+            c = s->ptr[++i];
+        } else if (c == '"') {
+            return PJ_FALSE;
+        }
+        if (c == '\r' || c == '\n' || c == '\0')
+            return PJ_FALSE;
+    }
+    return PJ_TRUE;
+}
+
 PJ_DEF(pj_ssize_t) pjsip_param_print_on( const pjsip_param *param_list,
                                          char *buf, pj_size_t size,
                                          const pj_cis_t *pname_spec,
@@ -124,7 +150,10 @@ PJ_DEF(pj_ssize_t) pjsip_param_print_on( const pjsip_param *param_list,
         copy_advance_escape(buf, p->name, (*pname_spec));
         if (p->value.slen) {
             copy_advance_char_check(buf, '=');
-            if (*p->value.ptr == '"')
+            /* A quoted value is printed as is, but a decoded value may
+             * have quotes too.
+             */
+            if (*p->value.ptr == '"' && is_quoted_string(&p->value))
                 copy_advance(buf, p->value);
             else
                 copy_advance_escape(buf, p->value, (*pvalue_spec));
@@ -318,7 +347,8 @@ static pj_ssize_t pjsip_url_print(  pjsip_uri_context_e context,
     }
 
     /* User param is allowed in all contexes */
-    copy_advance_pair_check(buf, ";user=", 6, url->user_param);
+    copy_advance_pair_escape(buf, ";user=", 6, url->user_param,
+                             pc->pjsip_PARAM_CHAR_SPEC);
 
     /* Method param is only allowed in external/other context. */
     if (context == PJSIP_URI_IN_OTHER) {
@@ -345,10 +375,13 @@ static pj_ssize_t pjsip_url_print(  pjsip_uri_context_e context,
 
     /* maddr param is not allowed in From and To header. */
     if (context != PJSIP_URI_IN_FROMTO_HDR && url->maddr_param.slen) {
-        /* Detect IPv6 IP address */
-        if (pj_memchr(url->maddr_param.ptr, ':', url->maddr_param.slen)) {
-            copy_advance_pair_quote_cond(buf, ";maddr=", 7, url->maddr_param,
-                                         '[', ']');
+        /* Detect IPv6 IP address without the brackets */
+        if (pj_memchr(url->maddr_param.ptr, ':', url->maddr_param.slen) &&
+            *url->maddr_param.ptr != '[')
+        {
+            copy_advance_pair_escape(buf, ";maddr=[", 8, url->maddr_param,
+                                     pc->pjsip_PARAM_CHAR_SPEC);
+            copy_advance_char_check(buf, ']');
         } else {
             copy_advance_pair_escape(buf, ";maddr=", 7, url->maddr_param,
                                      pc->pjsip_PARAM_CHAR_SPEC);

@@ -454,6 +454,14 @@ int test_main(int argc, char *argv[])
     PJ_TEST_SUCCESS(rc=ut_app_init1(&test_app.ut_app, &caching_pool.factory), 
                     NULL, goto on_return);
 
+#if INCLUDE_LOOP_TEST
+    /* Exclusive, as it counts the transports, and first, as the loop
+     * transports of other tests stay for a while after the test.
+     */
+    UT_ADD_TEST(&test_app.ut_app, transport_count_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_FIRST);
+#endif
+
 #if INCLUDE_URI_TEST
     UT_ADD_TEST(&test_app.ut_app, uri_test, 0);
 #endif
@@ -577,6 +585,9 @@ int test_main(int argc, char *argv[])
     /* Exclusive, as it polls the endpoint and floods its transport */
     UT_ADD_TEST(&test_app.ut_app, transport_udp_restart_test,
                 PJ_TEST_EXCLUSIVE);
+    /* Replaces the transport state callback and shuts down all transports */
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_shutdown_cb_test,
+                PJ_TEST_EXCLUSIVE | PJ_TEST_KEEP_LAST);
 #endif
 #endif
 

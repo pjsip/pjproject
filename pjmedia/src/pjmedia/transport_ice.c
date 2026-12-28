@@ -470,6 +470,9 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_update(
     PJ_ASSERT_RETURN(tp_ice->trickle_ice != PJ_ICE_SESS_TRICKLE_DISABLED,
                      PJ_EINVALIDOP);
 
+    /* ICE may have been stopped, e.g: on ICE mismatch in the remote offer */
+    if (!pj_ice_strans_has_sess(tp_ice->ice_st))
+        return PJ_EINVALIDOP;
 
     /* Update the checklist */
     status = pj_ice_strans_update_check_list(tp_ice->ice_st,
@@ -1099,13 +1102,17 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
 
             str.slen = PJ_ICE_UFRAG_LEN;
             str.ptr = (char*) pj_pool_alloc(sdp_pool, str.slen);
-            pj_create_random_string(str.ptr, str.slen);
+            status = pj_create_random_string2(str.ptr, str.slen);
+            if (status != PJ_SUCCESS)
+                return status;
             attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_UFRAG.ptr, &str);
             pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
 
             str.slen = PJ_ICE_PWD_LEN;
             str.ptr = (char*) pj_pool_alloc(sdp_pool, str.slen);
-            pj_create_random_string(str.ptr, str.slen);
+            status = pj_create_random_string2(str.ptr, str.slen);
+            if (status != PJ_SUCCESS)
+                return status;
             attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_PWD.ptr, &str);
             pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
         }
@@ -1877,6 +1884,11 @@ static pj_status_t transport_media_create(pjmedia_transport *tp,
         pj_ice_strans_get_running_comp_cnt(tp_ice->ice_st)>1)
     {
         pj_ice_strans_update_comp_cnt(tp_ice->ice_st, 1);
+
+        /* The RTCP component can't be restored, so stop offering it, also
+         * when the remote stops multiplexing later.
+         */
+        tp_ice->comp_cnt = 1;
     }
 
     /* Init ICE, the initial role is set now based on availability of
@@ -2552,6 +2564,19 @@ static pj_status_t transport_send_rtcp2(pjmedia_transport *tp,
 }
 
 
+#if defined(PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR) && \
+    (PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR == 1)
+/* Whether both addresses have the same IP address, ignoring the port */
+static pj_bool_t same_host(const pj_sockaddr *a, const pj_sockaddr *b)
+{
+    return (a->addr.sa_family == pj_AF_INET() ||
+            a->addr.sa_family == pj_AF_INET6()) &&
+           a->addr.sa_family == b->addr.sa_family &&
+           pj_memcmp(pj_sockaddr_get_addr(a), pj_sockaddr_get_addr(b),
+                     pj_sockaddr_get_addr_len(a)) == 0;
+}
+#endif
+
 static void ice_on_rx_data(pj_ice_strans *ice_st, unsigned comp_id,
                            void *pkt, pj_size_t size,
                            const pj_sockaddr_t *src_addr,
@@ -2686,6 +2711,11 @@ static void ice_on_rx_data(pj_ice_strans *ice_st, unsigned comp_id,
         {
             if (pj_sockaddr_cmp(&tp_ice->remote_rtcp, src_addr) == 0) {
                 tp_ice->rtcp_src_cnt = 0;
+            } else if (!same_host((const pj_sockaddr*)src_addr,
+                                  &tp_ice->remote_rtp))
+            {
+                /* Only follow a source on the remote RTP host */
+                discard = PJ_TRUE;
             } else {
                 char addr_text[PJ_INET6_ADDRSTRLEN+10];
 

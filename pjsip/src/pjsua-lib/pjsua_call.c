@@ -552,8 +552,14 @@ PJ_DEF(pj_status_t) pjsua_enum_calls( pjsua_call_id ids[],
 /* A media init still running keeps the slot reserved */
 static pj_bool_t call_slot_is_free(const pjsua_call *call)
 {
+    unsigned med_init_cnt;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    med_init_cnt = call->med_init_cnt;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
     return call->inv == NULL && call->async_call.dlg == NULL &&
-           call->med_init_cnt == 0;
+           med_init_cnt == 0;
 }
 
 /* Allocate one call id */
@@ -1629,6 +1635,8 @@ static pj_status_t process_incoming_call_replace(pjsua_call *call,
 {
     pjsip_inv_session *replaced_inv;
     struct pjsua_call *replaced_call;
+    pj_grp_lock_t *replaced_lock;
+    unsigned num_locks;
     pjsip_tx_data *tdata = NULL;
     pj_status_t status = PJ_SUCCESS;
 
@@ -1698,17 +1706,31 @@ static pj_status_t process_incoming_call_replace(pjsua_call *call,
      * starting the media.
      */
 
-    PJ_LOG(4,(THIS_FILE, "Disconnecting replaced call %d",
-                         replaced_call->index));
+    /* Disconnect replaced invite session. The PJSUA lock is taken after
+     * the dialog lock, e.g. when the call is disconnected, so release it
+     * before locking the replaced dialog. Lock its group lock only, as the
+     * dialog may have been destroyed (our reference keeps its memory), and
+     * check again whether the call has ended.
+     */
+    replaced_lock = pjsip_dlg_get_lock(replaced_dlg);
+    num_locks = PJSUA_RELEASE_LOCK();
+    pj_grp_lock_acquire(replaced_lock);
 
-    /* Disconnect replaced invite session */
-    status = pjsip_inv_end_session(replaced_inv, PJSIP_SC_GONE, NULL,
-                                   &tdata);
-    if (status == PJ_SUCCESS && tdata)
-        status = pjsip_inv_send_msg(replaced_inv, tdata);
+    if (replaced_inv->state < PJSIP_INV_STATE_DISCONNECTED) {
+        PJ_LOG(4,(THIS_FILE, "Disconnecting replaced call %d",
+                             replaced_call->index));
 
-    if (status != PJ_SUCCESS)
-        pjsua_perror(THIS_FILE, "Error terminating session", status);
+        status = pjsip_inv_end_session(replaced_inv, PJSIP_SC_GONE, NULL,
+                                       &tdata);
+        if (status == PJ_SUCCESS && tdata)
+            status = pjsip_inv_send_msg(replaced_inv, tdata);
+
+        if (status != PJ_SUCCESS)
+            pjsua_perror(THIS_FILE, "Error terminating session", status);
+    }
+
+    pj_grp_lock_release(replaced_lock);
+    PJSUA_RELOCK(num_locks);
 
     return status;
 }
@@ -2207,6 +2229,9 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
     pjsip_transaction *tsx = pjsip_rdata_get_tsx(rdata);
     pjsip_msg *msg = rdata->msg_info.msg;
     pjsip_tx_data *response = NULL;
+    static const pj_str_t STR_REPLACES = { "Replaces", 8 };
+    pjsip_tx_data *rep_response = NULL;
+    pj_status_t rep_status;
     unsigned options = 0;
     pjsip_inv_session *inv = NULL;
     int acc_id;
@@ -2245,12 +2270,60 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
     PJ_LOG(4,(THIS_FILE, "Incoming %s", rdata->msg_info.info));
     pj_log_push_indent();
 
+    /* Check INVITE request for Replaces header. If Replaces header is
+     * present, the function will make sure that we can handle the request.
+     * It locks the replaced dialog, so call it before taking the PJSUA
+     * lock: the lock order is dialog, then PJSUA lock.
+     *
+     * The PJSUA lock is still held here if an outer frame of this thread
+     * handles events with it, e.g. the STUN wait of an incoming call on the
+     * only worker, or the sync ICE wait of a re-INVITE. The replaced dialog
+     * mustn't be waited for then, as its holder may wait for the PJSUA lock:
+     * answer 500 with Retry-After, as for an INVITE that can't be handled
+     * yet (RFC 3261 Section 14.2).
+     */
+    if (PJSUA_LOCK_IS_LOCKED() &&
+        pjsip_msg_find_hdr_by_name(msg, &STR_REPLACES, NULL))
+    {
+        PJ_LOG(3,(THIS_FILE, "INVITE with Replaces received while this "
+                             "thread holds the PJSUA lock, asking to retry "
+                             "later"));
+        rep_status = pjsip_endpt_create_response(pjsua_var.endpt, rdata,
+                                            PJSIP_SC_INTERNAL_SERVER_ERROR,
+                                            NULL, &rep_response);
+        if (rep_status == PJ_SUCCESS) {
+            pjsip_retry_after_hdr *ra_hdr;
+
+            ra_hdr = pjsip_retry_after_hdr_create(rep_response->pool,
+                                                  1 + pj_rand() % 10);
+            pjsip_msg_add_hdr(rep_response->msg, (pjsip_hdr*)ra_hdr);
+            rep_status = PJSIP_ERRNO_FROM_SIP_STATUS(
+                                            PJSIP_SC_INTERNAL_SERVER_ERROR);
+        }
+    } else {
+        rep_status = pjsip_replaces_verify_request(rdata, &replaced_dlg,
+                                                   PJ_TRUE, &rep_response);
+        if (rep_status == PJ_SUCCESS && replaced_dlg) {
+            /* Events may be handled before this request is done, e.g.
+             * while the media waits for the STUN server, so the replaced
+             * call may end and its dialog be destroyed: keep the dialog's
+             * memory until the replacement is processed. The reference is
+             * released at on_return, or by the call that takes it over in
+             * async_call.replaced_dlg.
+             */
+            pj_grp_lock_add_ref(pjsip_dlg_get_lock(replaced_dlg));
+            pjsip_dlg_dec_lock(replaced_dlg);
+        }
+    }
+
     PJSUA_LOCK();
 
     /* Find free call slot. */
     call_id = alloc_call_id();
 
     if (call_id == PJSUA_INVALID_ID) {
+        if (rep_response)
+            pjsip_tx_data_dec_ref(rep_response);
         ret_st_code = PJSIP_SC_BUSY_HERE;
         pjsip_endpt_respond_stateless(pjsua_var.endpt, rdata, ret_st_code, 
                                       NULL, NULL, NULL);
@@ -2270,11 +2343,8 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
     /* Mark call start time. */
     pj_gettimeofday(&call->start_time);
 
-    /* Check INVITE request for Replaces header. If Replaces header is
-     * present, the function will make sure that we can handle the request.
-     */
-    status = pjsip_replaces_verify_request(rdata, &replaced_dlg, PJ_TRUE,
-                                           &response);
+    status = rep_status;
+    response = rep_response;
     if (status != PJ_SUCCESS) {
         /*
          * Something wrong with the Replaces header.
@@ -2298,27 +2368,25 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
     }
 
     if (replaced_dlg) {
+        const pjsip_inv_session *replaced_inv =
+                        pjsip_dlg_get_inv_session(replaced_dlg);
         const pjsua_call *replaced_call = (const pjsua_call*)
                         replaced_dlg->mod_data[pjsua_var.mod.id];
 
-        /* Events may be handled before this request is done, e.g. while
-         * the media waits for the STUN server, so the replaced call may end
-         * and its dialog be destroyed: keep the dialog's memory until the
-         * replacement is processed. The reference is released at on_return,
-         * or by the call that takes it over in async_call.replaced_dlg.
-         */
-        pj_grp_lock_add_ref(pjsip_dlg_get_lock(replaced_dlg));
-        pjsip_dlg_dec_lock(replaced_dlg);
-
         /* Decline Replaces for a call that is being hung up, as for a
-         * terminated dialog (RFC 3891 Section 3).
+         * terminated dialog (RFC 3891 Section 3). The call may also have
+         * ended since the check above, and its slot hold another call.
          */
-        if (replaced_call->hanging_up) {
+        if (!replaced_inv || !replaced_call ||
+            replaced_call->inv != replaced_inv ||
+            replaced_inv->state >= PJSIP_INV_STATE_DISCONNECTED ||
+            replaced_call->hanging_up)
+        {
             int st_code = PJSIP_SC_DECLINE;
             pj_str_t st_text = *pjsip_get_status_text(st_code);
 
-            PJ_LOG(3,(THIS_FILE, "Declining Replaces for call %d, which is "
-                                 "being hung up", replaced_call->index));
+            PJ_LOG(3,(THIS_FILE, "Declining Replaces, the replaced call has "
+                                 "ended or is being hung up"));
             pjsip_endpt_respond(pjsua_var.endpt, NULL, rdata,
                                 st_code, &st_text, NULL, NULL, NULL);
             ret_st_code = st_code;
@@ -5614,6 +5682,10 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
     int len;
     char call_id_dest_buf[PJSIP_MAX_URL_SIZE * 2];
     int call_id_len;
+    char rtag_buf[PJSIP_MAX_URL_SIZE];
+    int rtag_len;
+    char ltag_buf[PJSIP_MAX_URL_SIZE];
+    int ltag_len;
     pjsip_uri *uri;
     pj_status_t status;
     const pjsip_parser_const_t *pconst;
@@ -5640,13 +5712,19 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
      * Create REFER destination URI with Replaces field.
      */
 
-    /* Make sure we have sufficient buffer's length */
-    PJ_ASSERT_ON_FAIL(dest_dlg->remote.info_str.slen +
-                      dest_dlg->call_id->id.slen +
-                      dest_dlg->remote.info->tag.slen +
-                      dest_dlg->local.info->tag.slen + 32
-                      < (long)sizeof(str_dest_buf),
-                      { status=PJSIP_EURITOOLONG; goto on_error; });
+    /* Make sure we have sufficient buffer's length. The Call-ID and the
+     * tags, which may come from the remote party, can be longer once
+     * escaped: that is checked below.
+     */
+    if (dest_dlg->remote.info_str.slen +
+        dest_dlg->call_id->id.slen +
+        dest_dlg->remote.info->tag.slen +
+        dest_dlg->local.info->tag.slen + 32
+        >= (long)sizeof(str_dest_buf))
+    {
+        status = PJSIP_EURITOOLONG;
+        goto on_error;
+    }
 
     /* Print URI */
     str_dest_buf[0] = '<';
@@ -5672,8 +5750,15 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
     pconst = pjsip_parser_const();      
     call_id_len = (int)pj_strncpy2_escape(call_id_dest_buf, &dest_dlg->call_id->id,
                                           PJ_ARRAY_SIZE(call_id_dest_buf),
-                                          &pconst->pjsip_HDR_CHAR_SPEC);
-    if (call_id_len < 0) {
+                                          &pconst->pjsip_HDR_CHAR_SPEC_ESC);
+    /* The tags too, e.g. a remote tag given as a quoted string */
+    rtag_len = (int)pj_strncpy2_escape(rtag_buf, &dest_dlg->remote.info->tag,
+                                       PJ_ARRAY_SIZE(rtag_buf),
+                                       &pconst->pjsip_HDR_CHAR_SPEC_ESC);
+    ltag_len = (int)pj_strncpy2_escape(ltag_buf, &dest_dlg->local.info->tag,
+                                       PJ_ARRAY_SIZE(ltag_buf),
+                                       &pconst->pjsip_HDR_CHAR_SPEC_ESC);
+    if (call_id_len < 0 || rtag_len < 0 || ltag_len < 0) {
         status = PJSIP_EURITOOLONG;
         goto on_error;
     }
@@ -5689,13 +5774,14 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
                             "" : "Require=replaces&"),
                            call_id_len,
                            call_id_dest_buf,
-                           (int)dest_dlg->remote.info->tag.slen,
-                           dest_dlg->remote.info->tag.ptr,
-                           (int)dest_dlg->local.info->tag.slen,
-                           dest_dlg->local.info->tag.ptr);
+                           rtag_len, rtag_buf,
+                           ltag_len, ltag_buf);
 
-    PJ_ASSERT_ON_FAIL(len > 0 && len <= (int)sizeof(str_dest_buf)-str_dest.slen,
-                      { status=PJSIP_EURITOOLONG; goto on_error; });
+    /* The output is truncated if len is the space left or more */
+    if (len <= 0 || len >= (int)sizeof(str_dest_buf) - str_dest.slen) {
+        status = PJSIP_EURITOOLONG;
+        goto on_error;
+    }
 
     str_dest.ptr = str_dest_buf;
     str_dest.slen += len;
@@ -8862,13 +8948,14 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
             if (status == PJ_SUCCESS) {
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      200, NULL, &tdata);
-                if (status == PJ_SUCCESS)
-                    status = pjsip_tsx_send_msg(tsx, tdata);
             } else {
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      400, NULL, &tdata);
-                if (status == PJ_SUCCESS)
-                    status = pjsip_tsx_send_msg(tsx, tdata);
+            }
+            if (status == PJ_SUCCESS) {
+                status = pjsip_tsx_send_msg(tsx, tdata);
+                if (status != PJ_SUCCESS)
+                    pjsip_tx_data_dec_ref(tdata);
             }
         }
 
@@ -8976,8 +9063,11 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
 
                             status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                 200, NULL, &tdata);
-                            if (status == PJ_SUCCESS)
+                            if (status == PJ_SUCCESS) {
                                 status = pjsip_tsx_send_msg(tsx, tdata);
+                                if (status != PJ_SUCCESS)
+                                    pjsip_tx_data_dec_ref(tdata);
+                            }
                         }
                     }
                 }
@@ -8986,8 +9076,11 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
             if (!is_handled) {
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      400, NULL, &tdata);
-                if (status == PJ_SUCCESS)
+                if (status == PJ_SUCCESS) {
                     status = pjsip_tsx_send_msg(tsx, tdata);
+                    if (status != PJ_SUCCESS)
+                        pjsip_tx_data_dec_ref(tdata);
+                }
             }
         }
 
@@ -9017,8 +9110,11 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      400, NULL, &tdata);
             }
-            if (status == PJ_SUCCESS)
+            if (status == PJ_SUCCESS) {
                 status = pjsip_tsx_send_msg(tsx, tdata);
+                if (status != PJ_SUCCESS)
+                    pjsip_tx_data_dec_ref(tdata);
+            }
         }
 
     } else if (tsx->role == PJSIP_ROLE_UAC && 

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,6 +20,17 @@
 using namespace pj;
 using namespace std;
 
+/* Numbers are stored as float, where PJ_MAXINT32 is rounded up to a value
+ * that does not fit in an int.
+ */
+static int floatToInt(float num)
+{
+    if (num >= (float)PJ_MAXINT32)
+        return PJ_MAXINT32;
+    if (num <= -(float)PJ_MAXINT32)
+        return -PJ_MAXINT32 - 1;
+    return (int)num;
+}
 
 bool PersistentDocument::hasUnread() const
 {
@@ -33,7 +44,7 @@ string PersistentDocument::unreadName() const PJSUA2_THROW(Error)
 
 int PersistentDocument::readInt(const string &name) const PJSUA2_THROW(Error)
 {
-    return (int)getRootContainer().readNumber(name);
+    return floatToInt(getRootContainer().readNumber(name));
 }
 
 float PersistentDocument::readNumber(const string &name) const
@@ -141,7 +152,7 @@ string ContainerNode::unreadName() const PJSUA2_THROW(Error)
 
 int ContainerNode::readInt(const string &name) const PJSUA2_THROW(Error)
 {
-    return (int)op->readNumber(this, name);
+    return floatToInt(op->readNumber(this, name));
 }
 
 float ContainerNode::readNumber(const string &name) const PJSUA2_THROW(Error)

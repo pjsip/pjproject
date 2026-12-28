@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -321,6 +321,15 @@ static void transport_create(pj_sock_t sock, pj_turn_listener *lis,
 
 static void tcp_destroy(struct tcp_transport *tcp)
 {
+    /* The shutdown timer may still be scheduled, e.g: when the peer closes
+     * the connection. The entry lives in the pool released below.
+     */
+    if (tcp->timer.id != TIMER_NONE) {
+        pj_timer_heap_cancel(tcp->base.listener->server->core.timer_heap,
+                             &tcp->timer);
+        tcp->timer.id = TIMER_NONE;
+    }
+
     if (tcp->key) {
         pj_ioqueue_unregister(tcp->key);
         tcp->key = NULL;
@@ -328,6 +337,11 @@ static void tcp_destroy(struct tcp_transport *tcp)
     } else if (tcp->sock) {
         pj_sock_close(tcp->sock);
         tcp->sock = 0;
+    }
+
+    if (tcp->recv_op.pkt.pool) {
+        pj_pool_release(tcp->recv_op.pkt.pool);
+        tcp->recv_op.pkt.pool = NULL;
     }
 
     if (tcp->pool) {

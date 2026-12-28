@@ -68,6 +68,13 @@ typedef struct loopback_tp
 
     /* Writable, 32bit aligned buffer for delivering one packet. */
     pj_uint32_t         rx_buf[128];
+
+    /* Copy of the last RTP or RTCP packet sent. */
+    pj_uint32_t         tx_buf[128];
+    pj_size_t           tx_len;
+
+    /* Source address reported to the peer for RTP sent, if set. */
+    pj_sockaddr         src_addr;
 } loopback_tp;
 
 
@@ -114,6 +121,11 @@ static pj_status_t lb_send_rtp(pjmedia_transport *tp,
     loopback_tp *peer = lb->peer;
     pjmedia_tp_cb_param prm;
 
+    if (size <= sizeof(lb->tx_buf)) {
+        pj_memcpy(lb->tx_buf, pkt, size);
+        lb->tx_len = size;
+    }
+
     if (!peer)
         return PJ_SUCCESS;
 
@@ -129,6 +141,8 @@ static pj_status_t lb_send_rtp(pjmedia_transport *tp,
     prm.user_data = peer->user_data;
     prm.pkt = peer->rx_buf;
     prm.size = (pj_ssize_t)size;
+    if (lb->src_addr.addr.sa_family)
+        prm.src_addr = &lb->src_addr;
 
     if (peer->rtp_cb2) {
         (*peer->rtp_cb2)(&prm);
@@ -155,11 +169,15 @@ static pj_status_t lb_send_rtcp2(pjmedia_transport *tp,
                                  const void *pkt,
                                  pj_size_t size)
 {
-    PJ_UNUSED_ARG(tp);
+    loopback_tp *lb = (loopback_tp*)tp;
+
     PJ_UNUSED_ARG(addr);
     PJ_UNUSED_ARG(addr_len);
-    PJ_UNUSED_ARG(pkt);
-    PJ_UNUSED_ARG(size);
+
+    if (size <= sizeof(lb->tx_buf)) {
+        pj_memcpy(lb->tx_buf, pkt, size);
+        lb->tx_len = size;
+    }
     return PJ_SUCCESS;
 }
 
@@ -434,6 +452,185 @@ static int scenario_retry_recovery(pj_pool_t *pool, pjmedia_endpt *endpt)
 }
 
 
+/* Send an RTCP SR from the receiver and return its SRTCP index. */
+static pj_uint32_t fixture_send_rtcp_get_index(srtp_fixture *f)
+{
+    pj_uint8_t buf[28];
+    pj_uint32_t v32;
+    const pj_uint8_t *p;
+
+    pj_bzero(buf, sizeof(buf));
+    buf[0] = 0x80;                  /* V=2 */
+    buf[1] = 200;                   /* SR */
+    buf[3] = 6;                     /* length in 32-bit words minus one */
+    v32 = pj_htonl(TEST_SSRC_ALT);
+    pj_memcpy(&buf[4], &v32, 4);
+
+    f->b->tx_len = 0;
+    pjmedia_transport_send_rtcp(f->rx, buf, sizeof(buf));
+    if (f->b->tx_len < sizeof(buf) + 4 + 10)
+        return 0;
+
+    /* E flag and index precede the 10-byte auth tag */
+    p = (const pj_uint8_t*)f->b->tx_buf + f->b->tx_len - 14;
+    return (((pj_uint32_t)p[0] << 24) | ((pj_uint32_t)p[1] << 16) |
+            ((pj_uint32_t)p[2] << 8) | (pj_uint32_t)p[3]) & 0x7FFFFFFF;
+}
+
+
+/* A packet replayed during the probation period may reset the receiving
+ * direction, but only once per probation period, and with the configured
+ * RX ROC. The sending direction must keep its state (here the SRTCP
+ * index), as rebuilding it would reuse keystream.
+ */
+static int scenario_replay_rx_reset(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    srtp_fixture f;
+    pjmedia_srtp_setting tx_setting, rx_setting;
+    pj_uint32_t replay[128];
+    pj_size_t replay_len = 0;
+    pj_uint32_t idx1, idx2;
+    pj_uint16_t seq;
+    pj_status_t status;
+    int rc = 0;
+
+    pjmedia_srtp_setting_default(&tx_setting);
+    pjmedia_srtp_setting_default(&rx_setting);
+    tx_setting.tx_roc.ssrc = TEST_SSRC;
+    tx_setting.tx_roc.roc = 1;
+    rx_setting.rx_roc.ssrc = TEST_SSRC;
+    rx_setting.rx_roc.roc = 1;
+
+    status = fixture_init(&f, pool, endpt, &tx_setting, &rx_setting);
+    CHECK(status == PJ_SUCCESS, "fixture init (replay)");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    for (seq = 1000; seq < 1005; ++seq) {
+        fixture_send(&f, TEST_SSRC, seq);
+        if (seq == 1000) {
+            replay_len = f.a->tx_len;
+            pj_memcpy(replay, f.a->tx_buf, replay_len);
+        }
+    }
+    CHECK(f.rx_count == 5, "packets delivered before the replay");
+
+    fixture_send_rtcp_get_index(&f);
+    idx1 = fixture_send_rtcp_get_index(&f);
+    CHECK(idx1 != 0, "SRTCP index found");
+
+    lb_send_rtp(&f.a->base, replay, replay_len);
+    CHECK(f.rx_count == 6, "first replay in probation resets RX");
+
+    idx2 = fixture_send_rtcp_get_index(&f);
+    CHECK(idx2 == idx1 + 1, "SRTCP index continues after the RX reset");
+
+    lb_send_rtp(&f.a->base, replay, replay_len);
+    CHECK(f.rx_count == 6, "second replay in probation is dropped");
+
+    fixture_send(&f, TEST_SSRC, 1005);
+    CHECK(f.rx_count == 7 && f.rx_last_seq == 1005,
+          "stream continues with the configured RX ROC");
+
+    fixture_destroy(&f);
+    return rc;
+}
+
+
+/* The sender restarts SRTP and its stream with a lower RTP seq during
+ * the probation period. The receiver must reset RX and accept it.
+ */
+static int scenario_restart_lower_seq(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    srtp_fixture f;
+    pjmedia_srtp_setting setting;
+    pjmedia_srtp_crypto crypto_ab, crypto_ba;
+    pj_uint16_t seq;
+    pj_status_t status;
+    int rc = 0;
+
+    pjmedia_srtp_setting_default(&setting);
+    status = fixture_init(&f, pool, endpt, &setting, &setting);
+    CHECK(status == PJ_SUCCESS, "fixture init (lower seq)");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    for (seq = 1000; seq < 1005; ++seq)
+        fixture_send(&f, TEST_SSRC, seq);
+
+    make_crypto(&crypto_ab, test_key_ab);
+    make_crypto(&crypto_ba, test_key_ba);
+    status = pjmedia_transport_srtp_start(f.tx, &crypto_ab, &crypto_ba);
+    CHECK(status == PJ_SUCCESS, "sender SRTP restarted");
+
+    fixture_send(&f, TEST_SSRC, 10);
+    fixture_send(&f, TEST_SSRC, 11);
+    CHECK(f.rx_count == 7 && f.rx_last_seq == 11,
+          "restarted stream with a lower seq accepted");
+
+    fixture_destroy(&f);
+    return rc;
+}
+
+
+/* With the member transport reporting the source address, only the
+ * remote may reset the RX context during probation, and after a reset,
+ * copies of earlier packets from another source must not be accepted.
+ */
+static int scenario_replay_other_src(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    enum { REC_CNT = 5 };
+    srtp_fixture f;
+    pjmedia_srtp_setting setting;
+    pj_sockaddr peer_addr, other_addr;
+    pj_uint32_t rec[REC_CNT][16];
+    pj_size_t rec_len[REC_CNT];
+    pj_str_t s;
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    pjmedia_srtp_setting_default(&setting);
+    status = fixture_init(&f, pool, endpt, &setting, &setting);
+    CHECK(status == PJ_SUCCESS, "fixture init (other source)");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    pj_sockaddr_in_init(&peer_addr.ipv4, pj_cstr(&s, "127.0.0.1"), 4000);
+    pj_sockaddr_in_init(&other_addr.ipv4, pj_cstr(&s, "127.0.0.2"), 5000);
+
+    pj_sockaddr_cp(&f.a->src_addr, &peer_addr);
+    for (i = 0; i < REC_CNT; ++i) {
+        fixture_send(&f, TEST_SSRC, (pj_uint16_t)(1000 + i));
+        rec_len[i] = f.a->tx_len;
+        pj_memcpy(rec[i], f.a->tx_buf, rec_len[i]);
+    }
+    CHECK(f.rx_count == REC_CNT, "packets delivered from the remote");
+
+    pj_sockaddr_cp(&f.a->src_addr, &other_addr);
+    lb_send_rtp(&f.a->base, rec[0], rec_len[0]);
+    CHECK(f.rx_count == REC_CNT, "replay from another source dropped");
+
+    pj_sockaddr_cp(&f.a->src_addr, &peer_addr);
+    lb_send_rtp(&f.a->base, rec[0], rec_len[0]);
+    CHECK(f.rx_count == REC_CNT + 1, "replay from the remote resets RX");
+
+    pj_sockaddr_cp(&f.a->src_addr, &other_addr);
+    for (i = 1; i < REC_CNT; ++i)
+        lb_send_rtp(&f.a->base, rec[i], rec_len[i]);
+    CHECK(f.rx_count == REC_CNT + 1,
+          "copies from another source dropped after the RX reset");
+
+    pj_sockaddr_cp(&f.a->src_addr, &peer_addr);
+    fixture_send(&f, TEST_SSRC, 1000 + REC_CNT);
+    CHECK(f.rx_count == REC_CNT + 2 && f.rx_last_seq == 1000 + REC_CNT,
+          "stream from the remote continues");
+
+    fixture_destroy(&f);
+    return rc;
+}
+
+
 /* Remote SSRC change after the probation period: the receiver has a
  * specific stream for SSRC 1, but must still accept SSRC 2 through the
  * wildcard template kept alongside in the RX policy list.
@@ -617,6 +814,115 @@ static int scenario_retry_keeps_setting(pj_pool_t *pool, pjmedia_endpt *endpt)
     fixture_destroy(&f);
     return rc;
 }
+
+
+#if defined(PJMEDIA_SRTP_HAS_SDES) && (PJMEDIA_SRTP_HAS_SDES != 0)
+
+static void sdes_on_rx_rtp(void *user_data, void *pkt, pj_ssize_t size)
+{
+    PJ_UNUSED_ARG(pkt);
+    PJ_UNUSED_ARG(size);
+    ++*(unsigned*)user_data;
+}
+
+/* SDES offerer with SRTP mandatory. An answer key that decodes to zero
+ * bytes must be rejected, and no RTP may be sent in plain text. With a
+ * valid key the same flow must start SRTP.
+ */
+static int scenario_sdes_answer_key(pj_pool_t *pool, pjmedia_endpt *endpt,
+                                    pj_bool_t valid_key)
+{
+    static const char *offer_str =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\n";
+    enum { ANSWER_LEN = 256 };
+    loopback_tp *a, *b;
+    pjmedia_transport *tp = NULL;
+    pjmedia_srtp_setting opt;
+    pjmedia_transport_attach_param att;
+    pjmedia_sdp_session *offer, *answer;
+    char *answer_str;
+    pj_uint8_t rtp[20];
+    unsigned rx_cnt = 0;
+    int len;
+    pj_status_t status;
+    int rc = 0;
+
+    a = PJ_POOL_ZALLOC_T(pool, loopback_tp);
+    b = PJ_POOL_ZALLOC_T(pool, loopback_tp);
+    loopback_init(a, "sdesA", b);
+    loopback_init(b, "sdesB", a);
+
+    pj_bzero(&att, sizeof(att));
+    att.user_data = &rx_cnt;
+    att.rtp_cb = &sdes_on_rx_rtp;
+    pjmedia_transport_attach2(&b->base, &att);
+
+    pjmedia_srtp_setting_default(&opt);
+    opt.use = PJMEDIA_SRTP_MANDATORY;
+    opt.keying_count = 1;
+    opt.keying[0] = PJMEDIA_SRTP_KEYING_SDES;
+    opt.crypto_count = 1;
+    make_crypto(&opt.crypto[0], test_key_ab);
+
+    status = pjmedia_transport_srtp_create(endpt, &a->base, &opt, &tp);
+    CHECK(status == PJ_SUCCESS, "SDES transport created");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    answer_str = (char*)pj_pool_alloc(pool, ANSWER_LEN);
+    len = pj_ansi_snprintf(answer_str, ANSWER_LEN,
+                           "v=0\r\n"
+                           "o=- 2 2 IN IP4 127.0.0.1\r\n"
+                           "s=-\r\n"
+                           "c=IN IP4 127.0.0.1\r\n"
+                           "t=0 0\r\n"
+                           "m=audio 4002 RTP/SAVP 0\r\n"
+                           "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:%s\r\n",
+                           valid_key ?
+                               "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMy" :
+                               "=");
+
+    status = pjmedia_sdp_parse(pool, (char*)offer_str,
+                               pj_ansi_strlen(offer_str), &offer);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_sdp_parse(pool, answer_str, len, &answer);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_create(tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(tp, pool, offer, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "SDES offer created");
+    if (status != PJ_SUCCESS) {
+        pjmedia_transport_close(tp);
+        return 1;
+    }
+
+    status = pjmedia_transport_media_start(tp, pool, offer, answer, 0);
+    if (valid_key) {
+        CHECK(status == PJ_SUCCESS, "answer with a valid key accepted");
+    } else {
+        CHECK(status != PJ_SUCCESS, "answer with an empty key rejected");
+    }
+
+    pj_bzero(rtp, sizeof(rtp));
+    rtp[0] = 0x80;
+    rtp[11] = 1;
+    pjmedia_transport_send_rtp(tp, rtp, sizeof(rtp));
+    if (valid_key) {
+        CHECK(rx_cnt == 1, "SRTP packet sent");
+    } else {
+        CHECK(rx_cnt == 0, "no plain RTP sent");
+    }
+
+    pjmedia_transport_close(tp);
+    return rc;
+}
+
+#endif  /* PJMEDIA_SRTP_HAS_SDES */
 
 
 #if defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
@@ -845,6 +1151,8 @@ on_return:
     return rc;
 }
 
+#if !defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) || \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==0
 /* A verified call is re-offered with a fingerprint that does not match the
  * certificate the offerer presents in the new handshake, as with a man in
  * the middle. The answerer must abort that handshake on the certificate
@@ -946,6 +1254,7 @@ on_return:
         pjmedia_transport_close(a.tp);
     return rc;
 }
+#endif
 
 /* B, as the DTLS server, rejects the certificate of A. When A retries with
  * a new ClientHello, B must not run the handshake again, as the rejection
@@ -1036,6 +1345,158 @@ on_return:
     return rc;
 }
 
+#if defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) && \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==1
+/* With the ClientHello address check, a DTLS packet from an address other
+ * than the remote address in the SDP must be ignored, without taking over
+ * the remote address, so the handshake with the peer still completes.
+ */
+static int scenario_dtls_hello_addr(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    dtls_peer a, b;
+    pjmedia_transport_info info;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_uint8_t pkt[64];
+    pj_ssize_t len;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+
+    status = dtls_peer_create(endpt, "dtlsA", &a);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create(endpt, "dtlsB", &b);
+    CHECK(status == PJ_SUCCESS, "create DTLS-SRTP transports");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A offers (a=setup:actpass), so it will be the DTLS server */
+    status = pjmedia_transport_media_create(a.tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &a);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(a.tp, pool, a.sdp, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "create offer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A stranger's DTLS handshake record reaches A first */
+    pjmedia_transport_info_init(&info);
+    pjmedia_transport_get_info(a.tp, &info);
+    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock);
+    if (status == PJ_SUCCESS) {
+        pj_bzero(pkt, sizeof(pkt));
+        pkt[0] = 22;
+        pkt[1] = 0xFE;
+        pkt[2] = 0xFD;
+        len = sizeof(pkt);
+        status = pj_sock_sendto(sock, pkt, &len, 0,
+                                &info.sock_info.rtp_addr_name,
+                                pj_sockaddr_get_len(
+                                    &info.sock_info.rtp_addr_name));
+    }
+    CHECK(status == PJ_SUCCESS, "send stranger packet");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* B answers (a=setup:active) and sends its ClientHello */
+    status = pjmedia_transport_media_create(b.tp, pool, 0, a.sdp, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(b.tp, pool, b.sdp, a.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "create answer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A processes the answer before any packet */
+    status = pjmedia_transport_media_start(a.tp, pool, a.sdp, b.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "offerer media_start()");
+
+    dtls_poll(endpt, &a, 10000);
+    dtls_poll(endpt, &b, 2000);
+    CHECK(a.nego_status == PJ_SUCCESS && b.nego_status == PJ_SUCCESS,
+          "handshake with the SDP peer completes");
+    CHECK(dtls_srtp_active(&a), "offerer SRTP started");
+
+on_return:
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (b.tp)
+        pjmedia_transport_close(b.tp);
+    if (a.tp)
+        pjmedia_transport_close(a.tp);
+    return rc;
+}
+
+/* With the ClientHello address check, a ClientHello that arrives before
+ * the offerer has the answer is ignored. The handshake must then complete
+ * on its first retransmission after the answer, with the replies sent to
+ * the remote address in the answer.
+ */
+static int scenario_dtls_late_answer(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    dtls_peer a, b;
+    pj_timestamp t0, t1;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+
+    status = dtls_peer_create(endpt, "dtlsA", &a);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create(endpt, "dtlsB", &b);
+    CHECK(status == PJ_SUCCESS, "create DTLS-SRTP transports");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pjmedia_transport_media_create(a.tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &a);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(a.tp, pool, a.sdp, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "create offer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pjmedia_transport_media_create(b.tp, pool, 0, a.sdp, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(b.tp, pool, b.sdp, a.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "create answer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A gets B's ClientHello before the answer */
+    dtls_poll(endpt, NULL, 300);
+    CHECK(a.nego_status == PJ_EPENDING, "no handshake before the answer");
+
+    pj_get_timestamp(&t0);
+    status = pjmedia_transport_media_start(a.tp, pool, a.sdp, b.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "offerer media_start()");
+
+    dtls_poll(endpt, &a, 10000);
+    dtls_poll(endpt, &b, 2000);
+    pj_get_timestamp(&t1);
+    CHECK(a.nego_status == PJ_SUCCESS && b.nego_status == PJ_SUCCESS,
+          "handshake completes after the answer");
+
+    /* B retransmits after 1 s, then 2 s later */
+    CHECK(pj_elapsed_msec(&t0, &t1) < 2500,
+          "handshake completes on the first retransmission");
+
+on_return:
+    if (b.tp)
+        pjmedia_transport_close(b.tp);
+    if (a.tp)
+        pjmedia_transport_close(a.tp);
+    return rc;
+}
+#endif
+
 #endif  /* PJMEDIA_SRTP_HAS_DTLS */
 
 
@@ -1059,17 +1520,35 @@ int transport_srtp_test(void)
     }
 
     rc |= scenario_retry_recovery(pool, endpt);
+    rc |= scenario_replay_rx_reset(pool, endpt);
+    rc |= scenario_restart_lower_seq(pool, endpt);
+    rc |= scenario_replay_other_src(pool, endpt);
     rc |= scenario_new_ssrc(pool, endpt);
     rc |= scenario_winner_writeback(pool, endpt);
     rc |= scenario_other_ssrc_first(pool, endpt);
     rc |= scenario_retry_keeps_setting(pool, endpt);
+#if defined(PJMEDIA_SRTP_HAS_SDES) && (PJMEDIA_SRTP_HAS_SDES != 0)
+    rc |= scenario_sdes_answer_key(pool, endpt, PJ_TRUE);
+    rc |= scenario_sdes_answer_key(pool, endpt, PJ_FALSE);
+#endif
 #if defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
+#if !defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) || \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==0
+    /* These complete the handshake before the offerer has the answer,
+     * which the ClientHello address check does not allow.
+     */
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_VALID);
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_TAMPERED);
-    rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_EMPTY);
     rc |= scenario_dtls_reoffer_fprint(pool, endpt);
+#endif
+    rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_EMPTY);
     rc |= scenario_dtls_retry_after_reject(pool, endpt);
+#if defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) && \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==1
+    rc |= scenario_dtls_hello_addr(pool, endpt);
+    rc |= scenario_dtls_late_answer(pool, endpt);
+#endif
 #endif
 
     pj_pool_release(pool);

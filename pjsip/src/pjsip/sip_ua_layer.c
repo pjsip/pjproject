@@ -501,6 +501,7 @@ PJ_DEF(pjsip_dialog*) pjsip_ua_find_dialog(const pj_str_t *call_id,
 
     PJ_ASSERT_RETURN(call_id && local_tag && remote_tag, NULL);
 
+retry_on_busy:
     /* Lock user agent. */
     pj_mutex_lock(mod_ua.mutex);
 
@@ -540,31 +541,19 @@ PJ_DEF(pjsip_dialog*) pjsip_ua_find_dialog(const pj_str_t *call_id,
         return NULL;
     }
 
-    if (lock_dialog) {
-        if (pjsip_dlg_try_inc_lock(dlg) != PJ_SUCCESS) {
-
-            /*
-             * Unable to acquire dialog's lock while holding the user
-             * agent's mutex. Release the UA mutex before retrying once
-             * more.
-             *
-             * THIS MAY CAUSE RACE CONDITION!
-             */
-
-            /* Unlock user agent. */
-            pj_mutex_unlock(mod_ua.mutex);
-            /* Lock dialog */
-            pjsip_dlg_inc_lock(dlg);
-
-        } else {
-            /* Unlock user agent. */
-            pj_mutex_unlock(mod_ua.mutex);
-        }
-
-    } else {
-        /* Unlock user agent. */
+    if (lock_dialog && pjsip_dlg_try_inc_lock(dlg) != PJ_SUCCESS) {
+        /* Unable to acquire dialog's lock while holding the user agent's
+         * mutex. Once the UA mutex is released, the dialog may be destroyed
+         * while waiting for its lock, so release the UA mutex, yield, and
+         * find the dialog again, as in mod_ua_on_rx_request().
+         */
         pj_mutex_unlock(mod_ua.mutex);
+        pj_thread_sleep(0);
+        goto retry_on_busy;
     }
+
+    /* Unlock user agent. */
+    pj_mutex_unlock(mod_ua.mutex);
 
     return dlg;
 }

@@ -522,6 +522,78 @@ static void g7221_pcm_manip(short *pcm, unsigned count)
         pcm[i] &= 0xfffc;
 
 }
+
+/* A payload with a partial frame, or with more frames than requested, must
+ * give the whole frames that fit instead of asserting.
+ */
+static int g7221_parse_test(pjmedia_codec_mgr *mgr)
+{
+    enum { FRAME_LEN = 60 };    /* 20 ms at 24 kbit/s */
+    static const struct {
+        unsigned len;
+        unsigned max_cnt;
+        unsigned exp_cnt;
+    } cases[] = {
+        { FRAME_LEN * 2,     4, 2 },
+        { FRAME_LEN + 1,     4, 1 },
+        { FRAME_LEN * 2 - 1, 4, 1 },
+        { FRAME_LEN - 1,     4, 0 },
+        { FRAME_LEN * 3,     2, 2 },
+    };
+    pj_str_t codec_id = pj_str("G7221/16000/1");
+    const pjmedia_codec_info *ci;
+    pjmedia_codec_param param;
+    pjmedia_codec *codec = NULL;
+    pj_bool_t opened = PJ_FALSE;
+    pj_uint8_t pkt[FRAME_LEN * 3];
+    pj_pool_t *pool;
+    unsigned i, count = 1;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE,"  parse test"));
+
+    pool = pj_pool_create(mem, "g7221parse", 512, 512, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -200);
+
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id,
+                                                        &count, &ci, NULL),
+                    NULL, {rc = -210; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, ci, &param),
+                    NULL, {rc = -220; goto on_return;});
+    param.info.avg_bps = 24000;
+    param.setting.dec_fmtp.cnt = 0;
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_alloc_codec(mgr, ci, &codec), NULL,
+                    {rc = -230; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_init(codec, pool), NULL,
+                    {rc = -240; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_open(codec, &param), NULL,
+                    {rc = -250; goto on_return;});
+    opened = PJ_TRUE;
+
+    pj_bzero(pkt, sizeof(pkt));
+    for (i = 0; i < PJ_ARRAY_SIZE(cases); ++i) {
+        pjmedia_frame frames[4];
+        unsigned cnt = cases[i].max_cnt;
+        pj_timestamp ts;
+        char desc[40];
+
+        pj_ansi_snprintf(desc, sizeof(desc), "%u bytes, up to %u frames",
+                         cases[i].len, cases[i].max_cnt);
+        ts.u64 = 0;
+        PJ_TEST_SUCCESS(pjmedia_codec_parse(codec, pkt, cases[i].len, &ts,
+                                            &cnt, frames),
+                        desc, {rc = -260; goto on_return;});
+        PJ_TEST_EQ(cnt, cases[i].exp_cnt, desc, {rc = -270; goto on_return;});
+    }
+
+on_return:
+    if (opened)
+        pjmedia_codec_close(codec);
+    if (codec)
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+    pj_pool_release(pool);
+    return rc;
+}
 #endif  /* PJMEDIA_HAS_G7221_CODEC */
 
 int codec_test_vectors(void)
@@ -636,6 +708,12 @@ int codec_test_vectors(void)
         if (rc != 0)
             rc_final = rc;
     }
+
+#if PJMEDIA_HAS_G7221_CODEC
+    rc = g7221_parse_test(mgr);
+    if (rc != 0)
+        rc_final = rc;
+#endif
 
     if (pj_file_exists(TMP_OUT))
         pj_file_delete(TMP_OUT);
@@ -796,6 +874,87 @@ on_return:
     return rc;
 }
 #endif  /* HAS_G711_PARSE_TEST */
+
+#if HAS_AMR_MODE_SET_TEST
+/* Open an AMR-NB codec with the given remote mode-set */
+static pj_status_t amr_open(pjmedia_codec_mgr *mgr,
+                            const pjmedia_codec_info *info, pj_pool_t *pool,
+                            const char *mode_set)
+{
+    pjmedia_codec_param param;
+    pjmedia_codec *codec;
+    pj_status_t status;
+
+    status = pjmedia_codec_mgr_get_default_param(mgr, info, &param);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    param.setting.enc_fmtp.cnt = 1;
+    param.setting.enc_fmtp.param[0].name = pj_str("mode-set");
+    param.setting.enc_fmtp.param[0].val = pj_str((char*)mode_set);
+
+    status = pjmedia_codec_mgr_alloc_codec(mgr, info, &codec);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pjmedia_codec_init(codec, pool);
+    if (status == PJ_SUCCESS) {
+        status = pjmedia_codec_open(codec, &param);
+        if (status == PJ_SUCCESS)
+            pjmedia_codec_close(codec);
+    }
+    pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+
+    return status;
+}
+
+/* A mode-set without any usable mode must fail the open */
+int codec_amr_mode_set_test(void)
+{
+    static const struct {
+        const char  *mode_set;
+        pj_status_t  status;
+    } cases[] = {
+        { "0,2,4,7", PJ_SUCCESS },
+        { "9",       PJMEDIA_CODEC_EINMODE },
+        { "",        PJMEDIA_CODEC_EINMODE },
+    };
+    pj_str_t codec_id = pj_str("AMR/8000");
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    const pjmedia_codec_info *info;
+    pj_pool_t *pool = NULL;
+    unsigned i, cnt = 1;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+    PJ_TEST_SUCCESS(pjmedia_codec_opencore_amrnb_init(endpt), NULL,
+                    {rc = -2; goto on_return;});
+    pool = pj_pool_create(mem, "amrmode", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, {rc = -3; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id, &cnt,
+                                                        &info, NULL),
+                    NULL, {rc = -4; goto on_return;});
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
+        char desc[32];
+
+        pj_ansi_snprintf(desc, sizeof(desc), "mode-set \"%s\"",
+                         cases[i].mode_set);
+        PJ_TEST_EQ(amr_open(mgr, info, pool, cases[i].mode_set),
+                   cases[i].status, desc, rc = -5);
+    }
+
+on_return:
+    if (pool)
+        pj_pool_release(pool);
+    pjmedia_codec_opencore_amrnb_deinit();
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif  /* HAS_AMR_MODE_SET_TEST */
 
 #if PJMEDIA_HAS_OPUS_CODEC
 #include <opus/opus.h>
@@ -1110,3 +1269,97 @@ on_return:
     return rc;
 }
 #endif  /* PJMEDIA_HAS_OPUS_CODEC */
+
+#if HAS_ILBC_MODE_TEST
+/* Open an iLBC codec with the given decoder and encoder fmtp modes */
+static pj_status_t ilbc_open(pjmedia_codec_mgr *mgr,
+                             const pjmedia_codec_info *info, pj_pool_t *pool,
+                             const char *dec_mode, const char *enc_mode,
+                             unsigned *frm_ptime)
+{
+    pjmedia_codec_param param;
+    pjmedia_codec *codec;
+    pj_status_t status;
+
+    status = pjmedia_codec_mgr_get_default_param(mgr, info, &param);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    param.setting.dec_fmtp.cnt = 1;
+    param.setting.dec_fmtp.param[0].name = pj_str("mode");
+    param.setting.dec_fmtp.param[0].val = pj_str((char*)dec_mode);
+    param.setting.enc_fmtp.cnt = 1;
+    param.setting.enc_fmtp.param[0].name = pj_str("mode");
+    param.setting.enc_fmtp.param[0].val = pj_str((char*)enc_mode);
+
+    status = pjmedia_codec_mgr_alloc_codec(mgr, info, &codec);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pjmedia_codec_init(codec, pool);
+    if (status == PJ_SUCCESS) {
+        status = pjmedia_codec_open(codec, &param);
+        if (status == PJ_SUCCESS) {
+            *frm_ptime = param.info.frm_ptime;
+            pjmedia_codec_close(codec);
+        }
+    }
+    pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+
+    return status;
+}
+
+/* A mode other than 20 or 30 in either fmtp must fail the open */
+int codec_ilbc_mode_test(void)
+{
+    static const struct {
+        const char  *dec_mode;
+        const char  *enc_mode;
+        pj_status_t  status;
+        unsigned     frm_ptime;
+    } cases[] = {
+        { "20", "20", PJ_SUCCESS, 20 },
+        { "20", "30", PJ_SUCCESS, 30 },
+        { "30", "25", PJMEDIA_CODEC_EINMODE, 0 },
+        { "30", "",   PJMEDIA_CODEC_EINMODE, 0 },
+        { "25", "30", PJMEDIA_CODEC_EINMODE, 0 },
+    };
+    pj_str_t codec_id = pj_str("iLBC/8000");
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    const pjmedia_codec_info *info;
+    pj_pool_t *pool = NULL;
+    unsigned i, cnt = 1;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+    PJ_TEST_SUCCESS(pjmedia_codec_ilbc_init(endpt, 30), NULL,
+                    {rc = -2; goto on_return;});
+    pool = pj_pool_create(mem, "ilbcmode", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, {rc = -3; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id, &cnt,
+                                                        &info, NULL),
+                    NULL, {rc = -4; goto on_return;});
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
+        char desc[48];
+        unsigned frm_ptime = 0;
+
+        pj_ansi_snprintf(desc, sizeof(desc), "dec mode \"%s\", enc mode \"%s\"",
+                         cases[i].dec_mode, cases[i].enc_mode);
+        PJ_TEST_EQ(ilbc_open(mgr, info, pool, cases[i].dec_mode,
+                             cases[i].enc_mode, &frm_ptime),
+                   cases[i].status, desc, rc = -5);
+        PJ_TEST_EQ(frm_ptime, cases[i].frm_ptime, desc, rc = -6);
+    }
+
+on_return:
+    if (pool)
+        pj_pool_release(pool);
+    pjmedia_codec_ilbc_deinit();
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif  /* HAS_ILBC_MODE_TEST */
