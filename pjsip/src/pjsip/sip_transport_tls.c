@@ -2291,9 +2291,6 @@ static pj_bool_t on_connect_complete(pj_ssl_sock_t *ssock,
     if (ssl_info.remote_cert_info->version) {
         pj_str_t *remote_name;
         pj_ssl_cert_info *serv_cert = ssl_info.remote_cert_info;
-        pj_bool_t matched = PJ_FALSE;
-        pj_bool_t has_san = PJ_FALSE;
-        unsigned i;
 
         /* Remote name may be hostname or IP address */
         if (tls->remote_name.slen)
@@ -2301,52 +2298,17 @@ static pj_bool_t on_connect_complete(pj_ssl_sock_t *ssock,
         else
             remote_name = &tls->base.remote_name.host;
 
-        /* Start matching remote name with SubjectAltName fields of 
-         * server certificate.
+        /* Match with the rules of RFC 5922: the "sip:" and "sips:" URI
+         * entries of SubjectAltName are identities (section 7.1), the
+         * Common Name is one only when SubjectAltName presents none
+         * (section 7.1), and a wildcard never matches (section 7.2).
          */
-        for (i = 0; i < serv_cert->subj_alt_name.cnt; ++i) {
-            pj_str_t *cert_name = &serv_cert->subj_alt_name.entry[i].name;
-
-            switch (serv_cert->subj_alt_name.entry[i].type) {
-            case PJ_SSL_CERT_NAME_DNS:
-            case PJ_SSL_CERT_NAME_IP:
-                has_san = PJ_TRUE;
-                matched = !pj_stricmp(remote_name, cert_name);
-                break;
-            case PJ_SSL_CERT_NAME_URI:
-                if (pj_strnicmp2(cert_name, "sip:", 4) == 0 ||
-                    pj_strnicmp2(cert_name, "sips:", 5) == 0)
-                {
-                    pj_str_t host_part;
-                    char *p;
-
-                    p = pj_strchr(cert_name, ':') + 1;
-                    pj_strset(&host_part, p, cert_name->slen - 
-                                             (p - cert_name->ptr));
-                    has_san = PJ_TRUE;
-                    matched = !pj_stricmp(remote_name, &host_part);
-                }
-                break;
-            default:
-                break;
-            }
-
-            if (matched)
-                break;
-        }
-        
-        /* Only when the certificate presents no identity in SubjectAltName,
-         * try with Common Name of Subject field. RFC 5922 (section 7.2) and
-         * RFC 6125 (section 6.4.4) forbid falling back to Common Name when
-         * SubjectAltName identities are present but none of them matches.
-         */
-        if (!matched && !has_san && remote_name->slen &&
-            serv_cert->subject.cn.slen)
+        if (pj_ssl_cert_verify_name(serv_cert, remote_name,
+                                    PJ_SSL_CERT_NAME_MATCH_SIP_URI |
+                                    PJ_SSL_CERT_NAME_MATCH_CN |
+                                    PJ_SSL_CERT_NAME_NO_WILDCARD)
+            != PJ_SUCCESS)
         {
-            matched = !pj_stricmp(remote_name, &serv_cert->subject.cn);
-        }
-
-        if (!matched) {
             if (pj_strnicmp2(&serv_cert->subject.cn, "*.", 2) == 0) {
                 PJ_LOG(1,(tls->base.obj_name,
                     "RFC 5922 (section 7.2) does not allow TLS wildcard "
