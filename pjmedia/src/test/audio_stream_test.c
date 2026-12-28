@@ -137,12 +137,12 @@ on_return:
  * of being dropped.
  */
 #if PJMEDIA_HAS_G711_CODEC
-static pj_status_t send_pcmu(pjmedia_transport *tp, pj_uint32_t ssrc,
-                             pj_uint16_t seq, pj_uint32_t ts)
-{
-    pj_uint8_t pkt[12 + 160];
+#define PCMU_PKT_LEN    (12 + 160)
 
-    pj_memset(pkt, 0xFF, sizeof(pkt));
+static void build_pcmu(pj_uint8_t pkt[PCMU_PKT_LEN], pj_uint32_t ssrc,
+                       pj_uint16_t seq, pj_uint32_t ts)
+{
+    pj_memset(pkt, 0xFF, PCMU_PKT_LEN);
     pkt[0] = 0x80;
     pkt[1] = 0;
     pkt[2] = (pj_uint8_t)(seq >> 8);
@@ -155,6 +155,14 @@ static pj_status_t send_pcmu(pjmedia_transport *tp, pj_uint32_t ssrc,
     pkt[9] = (pj_uint8_t)(ssrc >> 16);
     pkt[10] = (pj_uint8_t)(ssrc >> 8);
     pkt[11] = (pj_uint8_t)ssrc;
+}
+
+static pj_status_t send_pcmu(pjmedia_transport *tp, pj_uint32_t ssrc,
+                             pj_uint16_t seq, pj_uint32_t ts)
+{
+    pj_uint8_t pkt[PCMU_PKT_LEN];
+
+    build_pcmu(pkt, ssrc, seq, ts);
     return pjmedia_transport_send_rtp(tp, pkt, sizeof(pkt));
 }
 
@@ -230,7 +238,442 @@ on_return:
     pj_pool_release(pool);
     return rc;
 }
+
+/* RTP source switch test.
+ *
+ * Another source sends RTP while the remote party is still sending: the
+ * stream must neither switch its remote RTP address to it nor take its
+ * packets. A new source on the remote's IP address, or with the remote's
+ * SSRC, as after a NAT rebinding, is switched to after
+ * PJMEDIA_RTP_NAT_PROBATION_CNT packets. One on another host with another
+ * SSRC is switched to only once the remote address has been idle for
+ * PJMEDIA_RTP_NAT_IDLE_MSEC, and a keep-alive from the remote address keeps
+ * it active. A transport stub feeds the stream packets from chosen source
+ * addresses.
+ */
+typedef struct latch_tp
+{
+    pjmedia_transport    base;
+    void                *user_data;
+    void               (*rtp_cb2)(pjmedia_tp_cb_param*);
+} latch_tp;
+
+static pj_status_t latch_tp_attach2(pjmedia_transport *tp,
+                                    pjmedia_transport_attach_param *prm)
+{
+    latch_tp *ltp = (latch_tp*)tp;
+
+    ltp->user_data = prm->user_data;
+    ltp->rtp_cb2 = prm->rtp_cb2;
+    return PJ_SUCCESS;
+}
+
+static void latch_tp_detach(pjmedia_transport *tp, void *user_data)
+{
+    PJ_UNUSED_ARG(user_data);
+    ((latch_tp*)tp)->rtp_cb2 = NULL;
+}
+
+static pj_status_t latch_tp_send(pjmedia_transport *tp, const void *pkt,
+                                 pj_size_t size)
+{
+    PJ_UNUSED_ARG(tp);
+    PJ_UNUSED_ARG(pkt);
+    PJ_UNUSED_ARG(size);
+    return PJ_SUCCESS;
+}
+
+static pj_status_t latch_tp_send_rtcp2(pjmedia_transport *tp,
+                                       const pj_sockaddr_t *addr,
+                                       unsigned addr_len,
+                                       const void *pkt, pj_size_t size)
+{
+    PJ_UNUSED_ARG(addr);
+    PJ_UNUSED_ARG(addr_len);
+    return latch_tp_send(tp, pkt, size);
+}
+
+/* Feed the stream one packet from src, return whether it asks the
+ * transport to switch to src.
+ */
+static pj_bool_t latch_rx(latch_tp *ltp, const pj_sockaddr *src,
+                          pj_uint32_t ssrc, pj_uint16_t seq)
+{
+    pj_uint8_t pkt[PCMU_PKT_LEN];
+    pj_sockaddr src_addr;
+    pjmedia_tp_cb_param param;
+
+    build_pcmu(pkt, ssrc, seq, seq * 160);
+    pj_sockaddr_cp(&src_addr, src);
+    pj_bzero(&param, sizeof(param));
+    param.user_data = ltp->user_data;
+    param.pkt = pkt;
+    param.size = sizeof(pkt);
+    param.src_addr = &src_addr;
+    (*ltp->rtp_cb2)(&param);
+    return param.rem_switch;
+}
+
+/* Feed the stream a CRLF keep-alive packet from src */
+static void latch_rx_ka(latch_tp *ltp, const pj_sockaddr *src)
+{
+    char pkt[] = "\r\n";
+    pj_sockaddr src_addr;
+    pjmedia_tp_cb_param param;
+
+    pj_sockaddr_cp(&src_addr, src);
+    pj_bzero(&param, sizeof(param));
+    param.user_data = ltp->user_data;
+    param.pkt = pkt;
+    param.size = 2;
+    param.src_addr = &src_addr;
+    (*ltp->rtp_cb2)(&param);
+}
+
+/* Make the current new source look as if it started long enough ago for
+ * the remote address to be idle.
+ */
+static void latch_age_src(pjmedia_stream *stream, const pj_timestamp *freq)
+{
+    pjmedia_stream_common *c_strm = (pjmedia_stream_common*)stream;
+
+    c_strm->rtp_src_ts.u64 -= freq->u64 *
+                              (PJMEDIA_RTP_NAT_IDLE_MSEC + 1000) / 1000;
+}
+
+static int latch_test(pjmedia_endpt *endpt, pj_bool_t with_ssrc)
+{
+    static const char sdp_str[] =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n";
+    static const char ssrc_attr[] = "a=ssrc:4369 cname:remote\r\n";
+    const char *title = with_ssrc? "RTP source switch, SDP SSRC" :
+                                   "RTP source switch";
+    char sdp[sizeof(sdp_str) + sizeof(ssrc_attr)];
+    pj_pool_t *pool;
+    pjmedia_sdp_session *lsdp, *rsdp;
+    pjmedia_stream_info si;
+    pjmedia_transport_op tp_op;
+    latch_tp ltp;
+    pjmedia_stream *stream = NULL;
+    pjmedia_rtcp_stat stat;
+    pj_sockaddr rem, rem_port, other, moved, third;
+    pj_str_t host = pj_str("127.0.0.1");
+    pj_str_t other_host = pj_str("192.0.2.1");
+    pj_str_t moved_host = pj_str("198.51.100.1");
+    pj_str_t third_host = pj_str("203.0.113.1");
+    pj_timestamp freq;
+    unsigned rx_pkt;
+    pj_uint16_t seq = 100;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  %s", title));
+
+    pool = pj_pool_create(mem, "audlatch", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, title, return -300);
+
+    pj_ansi_strxcpy(sdp, sdp_str, sizeof(sdp));
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, sdp, pj_ansi_strlen(sdp), &lsdp),
+                    title, {rc = -310; goto on_return;});
+    pj_ansi_strxcpy(sdp, sdp_str, sizeof(sdp));
+    if (with_ssrc)
+        pj_ansi_strxcat(sdp, ssrc_attr, sizeof(sdp));
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, sdp, pj_ansi_strlen(sdp), &rsdp),
+                    title, {rc = -320; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt,
+                                                 lsdp, rsdp, 0),
+                    title, {rc = -330; goto on_return;});
+
+    pj_bzero(&tp_op, sizeof(tp_op));
+    tp_op.attach2 = &latch_tp_attach2;
+    tp_op.detach = &latch_tp_detach;
+    tp_op.send_rtp = &latch_tp_send;
+    tp_op.send_rtcp = &latch_tp_send;
+    tp_op.send_rtcp2 = &latch_tp_send_rtcp2;
+    pj_bzero(&ltp, sizeof(ltp));
+    pj_ansi_strxcpy(ltp.base.name, "latchtp", sizeof(ltp.base.name));
+    ltp.base.op = &tp_op;
+    ltp.base.type = PJMEDIA_TRANSPORT_TYPE_USER;
+
+    PJ_TEST_SUCCESS(pjmedia_stream_create(endpt, pool, &si, &ltp.base, NULL,
+                                          &stream),
+                    title, {rc = -340; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_start(stream), title,
+                    {rc = -350; goto on_return;});
+    PJ_TEST_NOT_NULL(ltp.rtp_cb2, title, {rc = -355; goto on_return;});
+
+    PJ_TEST_SUCCESS(pj_get_timestamp_freq(&freq), title,
+                    {rc = -357; goto on_return;});
+    pj_sockaddr_init(pj_AF_INET(), &rem, &host, 4000);
+    pj_sockaddr_init(pj_AF_INET(), &rem_port, &host, 4002);
+    pj_sockaddr_init(pj_AF_INET(), &other, &other_host, 4000);
+    pj_sockaddr_init(pj_AF_INET(), &moved, &moved_host, 4000);
+    pj_sockaddr_init(pj_AF_INET(), &third, &third_host, 4000);
+
+    if (with_ssrc) {
+        /* Nothing from the remote address yet: a source with another SSRC
+         * than the SDP one is still switched to after the probation.
+         */
+        for (i = 1; i < PJMEDIA_RTP_NAT_PROBATION_CNT; ++i) {
+            PJ_TEST_EQ(latch_rx(&ltp, &other, 0x2222, seq++), PJ_FALSE,
+                       title, {rc = -360; goto on_return;});
+        }
+        PJ_TEST_EQ(latch_rx(&ltp, &other, 0x2222, seq++), PJ_TRUE,
+                   title, {rc = -365; goto on_return;});
+        goto on_return;
+    }
+
+    /* The remote party sends */
+    for (i = 0; i < 5; ++i) {
+        PJ_TEST_EQ(latch_rx(&ltp, &rem, 0x1111, seq++), PJ_FALSE,
+                   title, {rc = -370; goto on_return;});
+    }
+    PJ_TEST_SUCCESS(pjmedia_stream_get_stat(stream, &stat), title,
+                    {rc = -375; goto on_return;});
+    rx_pkt = stat.rx.pkt;
+
+    /* Another source on another host with another SSRC is not switched to,
+     * and its packets are dropped.
+     */
+    for (i = 0; i < 2 * PJMEDIA_RTP_NAT_PROBATION_CNT; ++i) {
+        PJ_TEST_EQ(latch_rx(&ltp, &other, 0x2222, seq++), PJ_FALSE,
+                   title, {rc = -380; goto on_return;});
+    }
+    PJ_TEST_SUCCESS(pjmedia_stream_get_stat(stream, &stat), title,
+                    {rc = -385; goto on_return;});
+    PJ_TEST_EQ(stat.rx.pkt, rx_pkt, title, {rc = -390; goto on_return;});
+
+    /* A keep-alive from the remote address shows it is still active, so
+     * the remote address does not look idle.
+     */
+    latch_rx_ka(&ltp, &rem);
+    for (i = 1; i < PJMEDIA_RTP_NAT_PROBATION_CNT; ++i) {
+        PJ_TEST_EQ(latch_rx(&ltp, &other, 0x2222, seq++), PJ_FALSE,
+                   title, {rc = -395; goto on_return;});
+    }
+    latch_age_src(stream, &freq);
+    latch_rx_ka(&ltp, &rem);
+    PJ_TEST_EQ(latch_rx(&ltp, &other, 0x2222, seq++), PJ_FALSE,
+               title, {rc = -400; goto on_return;});
+
+    /* The remote party moves to another port, as a B2BUA may do, with
+     * another SSRC.
+     */
+    PJ_TEST_EQ(latch_rx(&ltp, &rem, 0x1111, seq++), PJ_FALSE,
+               title, {rc = -405; goto on_return;});
+    for (i = 1; i < PJMEDIA_RTP_NAT_PROBATION_CNT; ++i) {
+        PJ_TEST_EQ(latch_rx(&ltp, &rem_port, 0x4444, seq++), PJ_FALSE,
+                   title, {rc = -410; goto on_return;});
+    }
+    PJ_TEST_EQ(latch_rx(&ltp, &rem_port, 0x4444, seq++), PJ_TRUE,
+               title, {rc = -415; goto on_return;});
+
+    /* The remote party still sends, then it moves to another host keeping
+     * its SSRC.
+     */
+    PJ_TEST_EQ(latch_rx(&ltp, &rem_port, 0x4444, seq++), PJ_FALSE,
+               title, {rc = -420; goto on_return;});
+    for (i = 1; i < PJMEDIA_RTP_NAT_PROBATION_CNT; ++i) {
+        PJ_TEST_EQ(latch_rx(&ltp, &moved, 0x4444, seq++), PJ_FALSE,
+                   title, {rc = -425; goto on_return;});
+    }
+    PJ_TEST_EQ(latch_rx(&ltp, &moved, 0x4444, seq++), PJ_TRUE,
+               title, {rc = -430; goto on_return;});
+
+    /* A source on another host with another SSRC is switched to once the
+     * remote address has been idle long enough. Instead of waiting, move
+     * back the time the new source started.
+     */
+    for (i = 0; i < PJMEDIA_RTP_NAT_PROBATION_CNT; ++i) {
+        PJ_TEST_EQ(latch_rx(&ltp, &third, 0x3333, seq++), PJ_FALSE,
+                   title, {rc = -435; goto on_return;});
+    }
+    latch_age_src(stream, &freq);
+    PJ_TEST_EQ(latch_rx(&ltp, &third, 0x3333, seq++), PJ_TRUE,
+               title, {rc = -440; goto on_return;});
+
+on_return:
+    if (stream)
+        pjmedia_stream_destroy(stream);
+    pj_pool_release(pool);
+    return rc;
+}
 #endif  /* PJMEDIA_HAS_G711_CODEC */
+
+/* RTCP source switch test.
+ *
+ * The UDP transport switches its remote RTCP address to a new source after
+ * PJMEDIA_RTCP_NAT_PROBATION_CNT packets only if the source is on the
+ * remote RTP host.
+ */
+#if defined(PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR) && \
+    (PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR == 1)
+static unsigned rtcp_latch_rx_cnt;
+
+static void rtcp_latch_rtp_cb(void *user_data, void *pkt, pj_ssize_t size)
+{
+    PJ_UNUSED_ARG(user_data);
+    PJ_UNUSED_ARG(pkt);
+    PJ_UNUSED_ARG(size);
+}
+
+static void rtcp_latch_rtcp_cb(void *user_data, void *pkt, pj_ssize_t size)
+{
+    PJ_UNUSED_ARG(user_data);
+    PJ_UNUSED_ARG(pkt);
+    if (size > 0)
+        ++rtcp_latch_rx_cnt;
+}
+
+static pj_status_t rtcp_latch_sock(pj_sock_t *sock, pj_sockaddr *addr)
+{
+    pj_str_t host = pj_str("127.0.0.1");
+    int addr_len = sizeof(*addr);
+    pj_status_t status;
+
+    pj_sockaddr_init(pj_AF_INET(), addr, &host, 0);
+    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, sock);
+    if (status != PJ_SUCCESS)
+        return status;
+    status = pj_sock_bind(*sock, addr, pj_sockaddr_get_len(addr));
+    if (status == PJ_SUCCESS)
+        status = pj_sock_getsockname(*sock, addr, &addr_len);
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(*sock);
+        *sock = PJ_INVALID_SOCKET;
+    }
+    return status;
+}
+
+/* Wait for a packet on either socket, return the index of the socket that
+ * got one, or -1.
+ */
+static int rtcp_latch_wait(pj_sock_t sock[2])
+{
+    pj_fd_set_t rset;
+    pj_time_val timeout = {2, 0};
+    int i, n;
+
+    PJ_FD_ZERO(&rset);
+    PJ_FD_SET(sock[0], &rset);
+    PJ_FD_SET(sock[1], &rset);
+    n = pj_sock_select((int)PJ_MAX(sock[0], sock[1]) + 1, &rset, NULL, NULL,
+                       &timeout);
+    if (n <= 0)
+        return -1;
+    for (i = 0; i < 2; ++i) {
+        if (PJ_FD_ISSET(sock[i], &rset))
+            return i;
+    }
+    return -1;
+}
+
+static int rtcp_latch_test(pjmedia_endpt *endpt, pj_bool_t same_host)
+{
+    /* Receiver report without report blocks */
+    static const pj_uint8_t rtcp_pkt[] = {
+        0x80, 0xC9, 0x00, 0x01, 0x00, 0x00, 0x22, 0x22
+    };
+    const char *title = same_host? "RTCP source switch, RTP host" :
+                                   "RTCP source switch, other host";
+    pj_pool_t *pool;
+    pjmedia_sock_info si;
+    pjmedia_transport *tp = NULL;
+    pjmedia_transport_attach_param ap;
+    pj_sock_t peer[2] = {PJ_INVALID_SOCKET, PJ_INVALID_SOCKET};
+    pj_sockaddr peer_addr[2];
+    pj_str_t rtp_host = pj_str(same_host? "127.0.0.1" : "192.0.2.1");
+    pj_uint8_t buf[64];
+    pj_ssize_t len;
+    pj_time_val timeout;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  %s", title));
+
+    pool = pj_pool_create(mem, "rtcplatch", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, title, return -500);
+
+    pj_bzero(&si, sizeof(si));
+    si.rtp_sock = si.rtcp_sock = PJ_INVALID_SOCKET;
+    PJ_TEST_SUCCESS(rtcp_latch_sock(&si.rtp_sock, &si.rtp_addr_name), title,
+                    {rc = -510; goto on_return;});
+    PJ_TEST_SUCCESS(rtcp_latch_sock(&si.rtcp_sock, &si.rtcp_addr_name), title,
+                    {rc = -515; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_transport_udp_attach(endpt, "rtcplatch", &si, 0,
+                                                 &tp),
+                    title, {rc = -520; goto on_return;});
+    si.rtp_sock = si.rtcp_sock = PJ_INVALID_SOCKET;
+
+    /* peer[0] is the remote RTCP address, peer[1] a new source on the same
+     * IP address.
+     */
+    for (i = 0; i < 2; ++i) {
+        PJ_TEST_SUCCESS(rtcp_latch_sock(&peer[i], &peer_addr[i]), title,
+                        {rc = -525; goto on_return;});
+    }
+
+    pj_bzero(&ap, sizeof(ap));
+    ap.user_data = &ap;
+    pj_sockaddr_init(pj_AF_INET(), &ap.rem_addr, &rtp_host, 4000);
+    pj_sockaddr_cp(&ap.rem_rtcp, &peer_addr[0]);
+    ap.addr_len = sizeof(pj_sockaddr_in);
+    ap.rtp_cb = &rtcp_latch_rtp_cb;
+    ap.rtcp_cb = &rtcp_latch_rtcp_cb;
+    PJ_TEST_SUCCESS(pjmedia_transport_attach2(tp, &ap), title,
+                    {rc = -530; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_transport_media_start(tp, pool, NULL, NULL, 0),
+                    title, {rc = -535; goto on_return;});
+
+    rtcp_latch_rx_cnt = 0;
+    for (i = 0; i < PJMEDIA_RTCP_NAT_PROBATION_CNT; ++i) {
+        len = sizeof(rtcp_pkt);
+        PJ_TEST_SUCCESS(pj_sock_sendto(peer[1], rtcp_pkt, &len, 0,
+                                       &si.rtcp_addr_name,
+                                       pj_sockaddr_get_len(&si.rtcp_addr_name)),
+                        title, {rc = -540; goto on_return;});
+    }
+    for (i = 0; i < 100 &&
+                rtcp_latch_rx_cnt < PJMEDIA_RTCP_NAT_PROBATION_CNT; ++i)
+    {
+        timeout.sec = 0;
+        timeout.msec = 50;
+        pj_ioqueue_poll(pjmedia_endpt_get_ioqueue(endpt), &timeout);
+    }
+    PJ_TEST_EQ(rtcp_latch_rx_cnt, PJMEDIA_RTCP_NAT_PROBATION_CNT, title,
+               {rc = -545; goto on_return;});
+
+    PJ_TEST_SUCCESS(pjmedia_transport_send_rtcp(tp, rtcp_pkt,
+                                                sizeof(rtcp_pkt)),
+                    title, {rc = -550; goto on_return;});
+    PJ_TEST_EQ(rtcp_latch_wait(peer), same_host? 1 : 0, title,
+               {rc = -555; goto on_return;});
+    len = sizeof(buf);
+    pj_sock_recv(peer[same_host? 1 : 0], buf, &len, 0);
+
+on_return:
+    if (tp) {
+        pjmedia_transport_detach(tp, &ap);
+        pjmedia_transport_close(tp);
+    }
+    if (si.rtp_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(si.rtp_sock);
+    if (si.rtcp_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(si.rtcp_sock);
+    for (i = 0; i < 2; ++i) {
+        if (peer[i] != PJ_INVALID_SOCKET)
+            pj_sock_close(peer[i]);
+    }
+    pj_pool_release(pool);
+    return rc;
+}
+#endif  /* PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR */
 
 /* G.722 source change test.
  *
@@ -797,6 +1240,21 @@ int audio_stream_test(void)
 
 #if PJMEDIA_HAS_G711_CODEC
     status = restart_pkt_test(endpt);
+    if (status != 0 && rc == 0)
+        rc = status;
+    status = latch_test(endpt, PJ_FALSE);
+    if (status != 0 && rc == 0)
+        rc = status;
+    status = latch_test(endpt, PJ_TRUE);
+    if (status != 0 && rc == 0)
+        rc = status;
+#endif
+#if defined(PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR) && \
+    (PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR == 1)
+    status = rtcp_latch_test(endpt, PJ_FALSE);
+    if (status != 0 && rc == 0)
+        rc = status;
+    status = rtcp_latch_test(endpt, PJ_TRUE);
     if (status != 0 && rc == 0)
         rc = status;
 #endif

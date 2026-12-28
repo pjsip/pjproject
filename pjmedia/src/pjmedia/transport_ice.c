@@ -2561,6 +2561,19 @@ static pj_status_t transport_send_rtcp2(pjmedia_transport *tp,
 }
 
 
+#if defined(PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR) && \
+    (PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR == 1)
+/* Whether both addresses have the same IP address, ignoring the port */
+static pj_bool_t same_host(const pj_sockaddr *a, const pj_sockaddr *b)
+{
+    return (a->addr.sa_family == pj_AF_INET() ||
+            a->addr.sa_family == pj_AF_INET6()) &&
+           a->addr.sa_family == b->addr.sa_family &&
+           pj_memcmp(pj_sockaddr_get_addr(a), pj_sockaddr_get_addr(b),
+                     pj_sockaddr_get_addr_len(a)) == 0;
+}
+#endif
+
 static void ice_on_rx_data(pj_ice_strans *ice_st, unsigned comp_id,
                            void *pkt, pj_size_t size,
                            const pj_sockaddr_t *src_addr,
@@ -2695,6 +2708,11 @@ static void ice_on_rx_data(pj_ice_strans *ice_st, unsigned comp_id,
         {
             if (pj_sockaddr_cmp(&tp_ice->remote_rtcp, src_addr) == 0) {
                 tp_ice->rtcp_src_cnt = 0;
+            } else if (!same_host((const pj_sockaddr*)src_addr,
+                                  &tp_ice->remote_rtp))
+            {
+                /* Only follow a source on the remote RTP host */
+                discard = PJ_TRUE;
             } else {
                 char addr_text[PJ_INET6_ADDRSTRLEN+10];
 

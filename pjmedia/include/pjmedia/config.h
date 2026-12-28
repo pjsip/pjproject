@@ -564,10 +564,34 @@
 /**
  * Number of RTP packets received from different source IP address from the
  * remote address required to make the stream switch transmission
- * to the source address.
+ * to the source address. See also #PJMEDIA_RTP_NAT_IDLE_MSEC.
  */
 #ifndef PJMEDIA_RTP_NAT_PROBATION_CNT   
 #  define PJMEDIA_RTP_NAT_PROBATION_CNT         10
+#endif
+
+
+/**
+ * Once RTP packets have come from the remote address, the stream switches
+ * to a new source address on another IP address whose packets carry
+ * another SSRC only after #PJMEDIA_RTP_NAT_PROBATION_CNT packets and once
+ * no packet, RTP or keep-alive, has come from the remote address for this
+ * long, in msec. This keeps a third party from taking over the stream
+ * while the remote party is still sending. A new source on the remote
+ * address' IP address, such as another port of a B2BUA, or whose packets
+ * carry the remote address' SSRC, as after a NAT rebinding, only needs
+ * #PJMEDIA_RTP_NAT_PROBATION_CNT packets.
+ *
+ * A third party can still take over while the remote party sends nothing,
+ * for example with silence suppression, or from the remote party's IP
+ * address, for example behind the same NAT. SRTP prevents that. The
+ * default is twice the default #PJMEDIA_CODEC_MAX_SILENCE_PERIOD, so a
+ * PJMEDIA peer with that default does not look idle.
+ *
+ * Default: 10000
+ */
+#ifndef PJMEDIA_RTP_NAT_IDLE_MSEC
+#  define PJMEDIA_RTP_NAT_IDLE_MSEC             10000
 #endif
 
 
@@ -586,7 +610,8 @@
 /**
  * Number of RTCP packets received from different source IP address from the
  * remote address required to make the stream switch RTCP transmission
- * to the source address.
+ * to the source address. Only a source on the same IP address as the
+ * remote RTP address is switched to.
  */
 #ifndef PJMEDIA_RTCP_NAT_PROBATION_CNT
 #  define PJMEDIA_RTCP_NAT_PROBATION_CNT        3
