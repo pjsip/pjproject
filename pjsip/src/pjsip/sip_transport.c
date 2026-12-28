@@ -2064,15 +2064,11 @@ PJ_DEF(unsigned) pjsip_tpmgr_get_transport_count_by_type(pjsip_tpmgr *mgr,
     itr = pj_hash_first(mgr->table, &itr_val);
     while (itr) {
         transport *tp_entry = (transport *)pj_hash_this(mgr->table, itr);
-        if (type<0) {
-            nr_of_transports += (int)pj_list_size(tp_entry);
-        } else {
-            transport *node = tp_entry->next;
-            for (; node!=tp_entry; node=node->next) {
-                if (tp_entry->tp->key.type==type)
-                    ++nr_of_transports;
-            }
-        }
+        /* The entry is itself the first transport of the list, and all
+         * transports of the list have the same key, hence the same type.
+         */
+        if (type<0 || tp_entry->tp->key.type==type)
+            nr_of_transports += (int)pj_list_size(tp_entry) + 1;
         itr = pj_hash_next(mgr->table, itr);
     }
 
