@@ -17,6 +17,7 @@
  */
 #include "test.h"
 #include <pjmedia-codec.h>
+#include <pjmedia-codec/h264_packetizer.h>
 #include <pjmedia-videodev/videodev.h>
 #include <pjmedia/vid_codec.h>
 #include <pjmedia/vid_codec_util.h>
@@ -645,6 +646,64 @@ static int h264_sprop_size_test(void)
     status = pjmedia_vid_codec_h264_parse_fmtp(&fmtp, &parsed);
     if (status != PJMEDIA_SDP_EINFMTP)
         return -630;
+
+    return 0;
+}
+
+/* A received H.264 payload that does not fit in the bitstream buffer
+ * must be rejected, for each packet type.
+ */
+static int h264_unpacketize_size_test(pj_pool_t *pool)
+{
+    enum { BUF_LEN = 64 };
+    pjmedia_h264_packetizer *pktz;
+    pj_uint8_t payload[BUF_LEN];
+    pj_uint8_t bits[BUF_LEN];
+    unsigned pos;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  H264 unpacketize buffer size test"));
+
+    status = pjmedia_h264_packetizer_create(pool, NULL, &pktz);
+    if (status != PJ_SUCCESS)
+        return -700;
+
+    pj_memset(payload, 0x11, sizeof(payload));
+
+    /* Single NAL unit (IDR): exact fit with the 3-byte start code */
+    payload[0] = 0x65;
+    pos = 0;
+    status = pjmedia_h264_unpacketize(pktz, payload, BUF_LEN - 3,
+                                      bits, BUF_LEN, &pos);
+    if (status != PJ_SUCCESS || pos != BUF_LEN)
+        return -710;
+
+    /* One byte too long */
+    pos = 0;
+    status = pjmedia_h264_unpacketize(pktz, payload, BUF_LEN - 2,
+                                      bits, BUF_LEN, &pos);
+    if (status != PJ_ETOOSMALL || pos != 0)
+        return -720;
+
+    /* STAP-A with one NAL unit, too long */
+    payload[0] = 0x18;
+    payload[1] = 0;
+    payload[2] = BUF_LEN - 32 + 1 - 3;
+    payload[3] = 0x65;
+    pos = 0;
+    status = pjmedia_h264_unpacketize(pktz, payload, BUF_LEN - 32 + 1,
+                                      bits, BUF_LEN, &pos);
+    if (status != PJ_ETOOSMALL || pos != 0)
+        return -730;
+
+    /* FU-A start fragment, too long */
+    payload[0] = 0x7C;
+    payload[1] = 0x85;
+    pos = 0;
+    status = pjmedia_h264_unpacketize(pktz, payload, BUF_LEN - 2,
+                                      bits, BUF_LEN, &pos);
+    if (status != PJ_ETOOSMALL || pos != 0)
+        return -740;
 
     return 0;
 }
@@ -1285,6 +1344,10 @@ int vid_codec_test(void)
         goto on_return;
 
     rc = h264_sprop_size_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = h264_unpacketize_size_test(pool);
     if (rc != 0)
         goto on_return;
 
