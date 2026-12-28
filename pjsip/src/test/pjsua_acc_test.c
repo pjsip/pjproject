@@ -62,6 +62,8 @@
  *      but not into the next REGISTER, which keeps the account proxy.
  *      Also with a server affinity UDP pin, whose hidden Route leads the
  *      account route set.
+ *  15. A 412 to a PUBLISH refresh makes pjsua publish again as new, once.
+ *      A 412 to a PUBLISH that was never accepted is not retried.
  */
 
 #include "test.h"
@@ -1665,6 +1667,165 @@ on_return:
 
 
 /*****************************************************************************
+ * PUBLISH answered with 412
+ *****************************************************************************/
+
+#define PUB_USER    "pjsua-acc-pub-test"
+
+static pj_bool_t mock_pub_rx_request(pjsip_rx_data *rdata);
+
+static struct {
+    pjsip_module  mod;
+    int           codes[4];     /* answers to the first requests, then 412 */
+    unsigned      count;        /* PUBLISH requests received */
+    pj_bool_t     if_match[4];  /* whether request i had SIP-If-Match */
+} g_mock_pub = {
+    {
+        NULL, NULL,
+        { "mod-pjsua-acc-pub", 17 },
+        -1,
+        PJSIP_MOD_PRIORITY_APPLICATION - 1,
+        NULL, NULL, NULL, NULL,
+        &mock_pub_rx_request,
+        NULL, NULL, NULL, NULL,
+    }
+};
+
+static pj_bool_t mock_pub_rx_request(pjsip_rx_data *rdata)
+{
+    const pj_str_t STR_IF_MATCH = { "SIP-If-Match", 12 };
+    const pj_str_t STR_ETAG = { "SIP-ETag", 8 };
+    pjsip_msg *msg = rdata->msg_info.msg;
+    pjsip_hdr  hdr_list;
+    int        code = 412;
+
+    if (!is_user_equal(rdata->msg_info.from, PUB_USER) ||
+        pjsip_method_cmp(&msg->line.req.method, &pjsip_publish_method) != 0)
+    {
+        return PJ_FALSE;
+    }
+
+    pj_list_init(&hdr_list);
+    if (g_mock_pub.count < PJ_ARRAY_SIZE(g_mock_pub.codes)) {
+        g_mock_pub.if_match[g_mock_pub.count] =
+            pjsip_msg_find_hdr_by_name(msg, &STR_IF_MATCH, NULL) != NULL;
+        if (g_mock_pub.codes[g_mock_pub.count])
+            code = g_mock_pub.codes[g_mock_pub.count];
+    }
+    ++g_mock_pub.count;
+
+    if (code / 100 == 2) {
+        pj_str_t etag = pj_str("pjsua-acc-test-etag");
+
+        pj_list_push_back(&hdr_list,
+                          pjsip_generic_string_hdr_create(
+                              rdata->tp_info.pool, &STR_ETAG, &etag));
+        pj_list_push_back(&hdr_list,
+                          pjsip_expires_hdr_create(rdata->tp_info.pool,
+                                                   TEST_EXPIRES));
+    }
+    pjsip_endpt_respond_stateless(pjsua_get_pjsip_endpt(), rdata, code,
+                                  NULL, &hdr_list, NULL);
+    return PJ_TRUE;
+}
+
+/* Pump events until there are more than max_count PUBLISH requests or
+ * the time is up.
+ */
+static void pump_publish(unsigned max_count, unsigned ms)
+{
+    unsigned elapsed;
+
+    for (elapsed = 0; elapsed < ms && g_mock_pub.count <= max_count;
+         elapsed += 10)
+    {
+        pjsua_handle_events(10);
+    }
+}
+
+/* With refresh, the first PUBLISH is accepted and the modification that
+ * follows, which carries SIP-If-Match, gets 412. Without, every PUBLISH
+ * gets 412.
+ */
+static int publish_412_test(pjsua_transport_id tp_id, int port,
+                            pj_bool_t refresh, int err_base)
+{
+    pjsua_acc_config acc_cfg;
+    pjsua_acc_id     acc_id = PJSUA_INVALID_ID;
+    pjrpid_element   elem;
+    char             id[64];
+    int              rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  412 to %s",
+               refresh? "a PUBLISH refresh" : "every PUBLISH"));
+
+    pj_bzero(&g_mock_pub.codes, sizeof(g_mock_pub.codes));
+    pj_bzero(&g_mock_pub.if_match, sizeof(g_mock_pub.if_match));
+    g_mock_pub.count = 0;
+    if (refresh)
+        g_mock_pub.codes[0] = 200;
+
+    pj_ansi_snprintf(id, sizeof(id), "sip:" PUB_USER "@127.0.0.1:%d", port);
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id = pj_str(id);
+    acc_cfg.transport_id = tp_id;
+    acc_cfg.publish_enabled = PJ_TRUE;
+
+    if (pjsua_acc_add(&acc_cfg, PJ_FALSE, &acc_id) != PJ_SUCCESS) {
+        acc_id = PJSUA_INVALID_ID;
+        rc = err_base - 1;
+        goto on_return;
+    }
+
+    /* The first PUBLISH goes out once the account is online */
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+    pump_publish(10, 1000);
+
+    if (refresh) {
+        if (g_mock_pub.count != 1) {
+            PJ_LOG(3, (THIS_FILE, "    error: %u PUBLISH before the "
+                       "refresh, expecting 1", g_mock_pub.count));
+            rc = err_base - 2;
+            goto on_return;
+        }
+
+        /* Send a modification on the accepted publication */
+        pj_bzero(&elem, sizeof(elem));
+        elem.type = PJRPID_ELEMENT_TYPE_PERSON;
+        elem.activity = PJRPID_ACTIVITY_BUSY;
+        pjsua_acc_set_online_status2(acc_id, PJ_TRUE, &elem);
+        pump_publish(10, 1000);
+
+        /* 200, 412 to the refresh, then a new PUBLISH, which gets 412 */
+        if (g_mock_pub.count != 3) {
+            PJ_LOG(3, (THIS_FILE, "    error: %u PUBLISH, expecting 3",
+                       g_mock_pub.count));
+            rc = err_base - 3;
+            goto on_return;
+        }
+        if (g_mock_pub.if_match[0] || !g_mock_pub.if_match[1] ||
+            g_mock_pub.if_match[2])
+        {
+            PJ_LOG(3, (THIS_FILE, "    error: wrong SIP-If-Match"));
+            rc = err_base - 4;
+            goto on_return;
+        }
+    } else if (g_mock_pub.count != 1) {
+        PJ_LOG(3, (THIS_FILE, "    error: %u PUBLISH, expecting 1",
+                   g_mock_pub.count));
+        rc = err_base - 5;
+        goto on_return;
+    }
+
+on_return:
+    if (acc_id != PJSUA_INVALID_ID)
+        pjsua_acc_del(acc_id);
+    pjsua_handle_events(200);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 
@@ -1886,6 +2047,17 @@ int pjsua_acc_test(void)
     rc = ipc_send_fail_test(tp_id, (int)port, PJ_TRUE);
     if (rc != 0) goto on_return;
 
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &g_mock_pub.mod);
+    if (status != PJ_SUCCESS) {
+        rc = -4400;
+        goto on_return;
+    }
+    rc = publish_412_test(tp_id, (int)port, PJ_FALSE, -4410);
+    if (rc != 0) goto on_return;
+    rc = publish_412_test(tp_id, (int)port, PJ_TRUE, -4420);
+    if (rc != 0) goto on_return;
+
 #if PJ_HAS_THREADS
     rc = abandon_window_test(tp_id, (int)port, PJ_FALSE);
     if (rc != 0) goto on_return;
@@ -1902,6 +2074,9 @@ int pjsua_acc_test(void)
 #endif
 
 on_return:
+    if (g_mock_pub.mod.id != -1)
+        pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(),
+                                      &g_mock_pub.mod);
     if (g_fail_tx.mod.id != -1)
         pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(),
                                       &g_fail_tx.mod);

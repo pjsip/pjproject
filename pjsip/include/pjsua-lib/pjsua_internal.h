@@ -438,6 +438,7 @@ typedef struct pjsua_acc
     pjsua_srv_pres   pres_srv_list; /**< Server subscription list.      */
     pjsip_publishc  *publish_sess;  /**< Client publication session.    */
     pj_bool_t        publish_state; /**< Last published online status   */
+    pj_bool_t        publish_accepted; /**< PUBLISH session got a 2xx  */
 
     pjsip_evsub     *mwi_sub;       /**< MWI client subscription        */
     pjsip_dialog    *mwi_dlg;       /**< Dialog for MWI sub.            */
