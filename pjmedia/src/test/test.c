@@ -190,6 +190,10 @@ int test_main(int argc, char *argv[])
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, codec_g711_parse_test, PJ_TEST_EXCLUSIVE);
 #endif
+#if HAS_AMR_MODE_SET_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, codec_amr_mode_set_test, PJ_TEST_EXCLUSIVE);
+#endif
 #if HAS_OPUS_FMTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, codec_opus_fmtp_test, PJ_TEST_EXCLUSIVE);

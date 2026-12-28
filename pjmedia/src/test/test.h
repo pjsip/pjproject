@@ -55,6 +55,7 @@
 #endif
 #define HAS_MIPS_TEST           WITH_BENCHMARK
 #define HAS_G711_PARSE_TEST     PJMEDIA_HAS_G711_CODEC
+#define HAS_AMR_MODE_SET_TEST   PJMEDIA_HAS_OPENCORE_AMRNB_CODEC
 #define HAS_OPUS_FMTP_TEST      PJMEDIA_HAS_OPUS_CODEC
 #define HAS_OPUS_PARSE_TEST     PJMEDIA_HAS_OPUS_CODEC
 #define HAS_ILBC_MODE_TEST      PJMEDIA_HAS_ILBC_CODEC
@@ -76,6 +77,7 @@ int sdp_attr_test(void);
 int mips_test(void);
 int codec_test_vectors(void);
 int codec_g711_parse_test(void);
+int codec_amr_mode_set_test(void);
 int codec_opus_fmtp_test(void);
 int codec_opus_parse_test(void);
 int codec_ilbc_mode_test(void);
