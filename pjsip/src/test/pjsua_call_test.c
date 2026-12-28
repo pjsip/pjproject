@@ -1429,11 +1429,147 @@ static pjsip_module mod_early_final =
     NULL,                               /* on_tsx_state()       */
 };
 
+/* A response to an INFO that can't be sent: the caller's INFO carries a
+ * Via maddr that the test's resolver fails at once.
+ */
+#define INFO_FAIL_HOST  "info-fail.invalid"
+
+static struct {
+    pj_bool_t       armed;
+    pjsip_tx_data  *info;       /* The INFO with the changed Via */
+    pjsip_tx_data  *res;        /* The failed response, one ref is ours */
+    pj_bool_t       uac_done;   /* The caller's INFO transaction ended */
+} g_info_fail;
+
+static pj_status_t info_fail_on_tx_request(pjsip_tx_data *tdata)
+{
+    pjsip_via_hdr *via;
+
+    if (!g_info_fail.armed ||
+        pjsip_method_cmp(&tdata->msg->line.req.method,
+                         &pjsip_info_method) != 0)
+    {
+        return PJ_SUCCESS;
+    }
+
+    /* No response will come back: end the INFO at its retransmission */
+    if (tdata == g_info_fail.info)
+        return PJ_ECANCELLED;
+
+    via = (pjsip_via_hdr*)pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+    if (via) {
+        via->maddr_param = pj_str(INFO_FAIL_HOST);
+        g_info_fail.info = tdata;
+    }
+    return PJ_SUCCESS;
+}
+
+static pjsip_module mod_info_fail =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-info-fail", 13 },            /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_APPLICATION,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &info_fail_on_tx_request,           /* on_tx_request.       */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+/* Fails INFO_FAIL_HOST at once. The other targets in this test are IP
+ * addresses.
+ */
+static void info_fail_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                              const pjsip_host_info *target, void *token,
+                              pjsip_resolver_callback *cb)
+{
+    pjsip_server_addresses svr;
+    pjsip_transport_type_e type = target->type;
+    unsigned port = target->addr.port;
+    pj_status_t status;
+
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+
+    if (pj_stricmp2(&target->addr.host, INFO_FAIL_HOST) == 0) {
+        (*cb)(PJ_ERESOLVE, token, NULL);
+        return;
+    }
+
+    pj_bzero(&svr, sizeof(svr));
+    status = pj_sockaddr_parse(pj_AF_UNSPEC(), 0, &target->addr.host,
+                               &svr.entry[0].addr);
+    if (status != PJ_SUCCESS) {
+        (*cb)(status, token, NULL);
+        return;
+    }
+    if (type == PJSIP_TRANSPORT_UNSPECIFIED)
+        type = PJSIP_TRANSPORT_UDP;
+    if (svr.entry[0].addr.addr.sa_family == pj_AF_INET6())
+        type = (pjsip_transport_type_e)(type | PJSIP_TRANSPORT_IPV6);
+    if (port == 0)
+        port = pjsip_transport_get_default_port_for_type(type);
+    pj_sockaddr_set_port(&svr.entry[0].addr, (pj_uint16_t)port);
+
+    svr.count = 1;
+    svr.entry[0].name = target->addr.host;
+    svr.entry[0].type = type;
+    svr.entry[0].addr_len = pj_sockaddr_get_len(&svr.entry[0].addr);
+    (*cb)(PJ_SUCCESS, token, &svr);
+}
+
+static pjsip_ext_resolver info_fail_resolver = { &info_fail_resolve };
+
+static pj_bool_t info_fail_res_seen(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_info_fail.res != NULL;
+}
+
+static pj_bool_t info_fail_res_released(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return pj_atomic_get(g_info_fail.res->ref_cnt) == 1;
+}
+
+static pj_bool_t info_fail_uac_done(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_info_fail.uac_done;
+}
+
+static void info_fail_on_dtmf_event(pjsua_call_id call_id,
+                                    const pjsua_dtmf_event *event)
+{
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(event);
+}
+
 /* Record the final status of the re-INVITE sent on the armed caller leg. */
 static void on_call_tsx_state(pjsua_call_id call_id,
                               pjsip_transaction *tsx,
                               pjsip_event *e)
 {
+    if (g_info_fail.armed &&
+        tsx->state == PJSIP_TSX_STATE_TERMINATED &&
+        pjsip_method_cmp(&tsx->method, &pjsip_info_method) == 0)
+    {
+        if (tsx->role == PJSIP_ROLE_UAC) {
+            g_info_fail.uac_done = PJ_TRUE;
+        } else if (!g_info_fail.res && e->type == PJSIP_EVENT_TSX_STATE &&
+                   e->body.tsx_state.type == PJSIP_EVENT_TRANSPORT_ERROR &&
+                   e->body.tsx_state.src.tdata)
+        {
+            g_info_fail.res = e->body.tsx_state.src.tdata;
+            pjsip_tx_data_add_ref(g_info_fail.res);
+        }
+    }
+
     if (g_ctx.app_med_armed && call_id == g_ctx.app_med_caller &&
         tsx->role == PJSIP_ROLE_UAC && tsx->status_code >= 200 &&
         pj_stricmp2(&tsx->method.name, "REFER") == 0)
@@ -7532,6 +7668,98 @@ on_return:
 }
 
 
+/* The response to an incoming INFO whose send fails at once must be
+ * released: for an INFO pjsua doesn't handle (400) and for a DTMF one (200).
+ */
+static int test_info_response_send_failure(int err_base)
+{
+    pjsip_endpoint *endpt = pjsua_get_pjsip_endpt();
+    pj_bool_t ext_set = PJ_FALSE;
+    void (*saved_dtmf_event)(pjsua_call_id, const pjsua_dtmf_event *);
+    pjsua_call_id caller = PJSUA_INVALID_ID, callee = PJSUA_INVALID_ID;
+    pjsua_call_send_dtmf_param dp;
+    unsigned round;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  response to an INFO that can't be sent"));
+
+    /* Setting an external resolver would destroy it */
+    if (pjsip_endpt_get_resolver(endpt)) {
+        PJ_LOG(3, (THIS_FILE, "    skipped: a DNS resolver is set"));
+        return 0;
+    }
+    saved_dtmf_event = pjsua_var.ua_cfg.cb.on_dtmf_event;
+
+    rc = establish_self_call(&caller, &callee, err_base - 20);
+    if (rc != 0)
+        goto on_return;
+
+    if (pjsip_endpt_set_ext_resolver(endpt, &info_fail_resolver) !=
+        PJ_SUCCESS)
+    {
+        rc = err_base - 2;
+        goto on_return;
+    }
+    ext_set = PJ_TRUE;
+
+    for (round = 0; round < 2; ++round) {
+        /* Round 0: no DTMF callback, 400. Round 1: DTMF handled, 200. */
+        pjsua_var.ua_cfg.cb.on_dtmf_event = round ?
+                                            &info_fail_on_dtmf_event : NULL;
+        pj_bzero(&g_info_fail, sizeof(g_info_fail));
+        g_info_fail.armed = PJ_TRUE;
+
+        pjsua_call_send_dtmf_param_default(&dp);
+        dp.method = PJSUA_DTMF_METHOD_SIP_INFO;
+        dp.digits = pj_str("1");
+        if (pjsua_call_send_dtmf(caller, &dp) != PJ_SUCCESS) {
+            rc = err_base - 3 - (int)round * 5;
+            goto on_return;
+        }
+
+        if (!wait_until(&info_fail_res_seen, PJSUA_INVALID_ID,
+                        TEST_TIMEOUT_MSEC))
+        {
+            PJ_LOG(1, (THIS_FILE, "    round %u: the response send did not "
+                       "fail", round));
+            rc = err_base - 4 - (int)round * 5;
+            goto on_return;
+        }
+
+        /* Only our reference may be left */
+        if (!wait_until(&info_fail_res_released, PJSUA_INVALID_ID,
+                        TEST_TIMEOUT_MSEC))
+        {
+            PJ_LOG(1, (THIS_FILE, "    round %u: the response was not "
+                       "released (ref count %ld)", round,
+                       (long)pj_atomic_get(g_info_fail.res->ref_cnt)));
+            rc = err_base - 5 - (int)round * 5;
+            goto on_return;
+        }
+        pjsip_tx_data_dec_ref(g_info_fail.res);
+        g_info_fail.res = NULL;
+
+        if (!wait_until(&info_fail_uac_done, PJSUA_INVALID_ID,
+                        TEST_TIMEOUT_MSEC))
+        {
+            rc = err_base - 6 - (int)round * 5;
+            goto on_return;
+        }
+    }
+
+on_return:
+    g_info_fail.armed = PJ_FALSE;
+    if (g_info_fail.res) {
+        pjsip_tx_data_dec_ref(g_info_fail.res);
+        g_info_fail.res = NULL;
+    }
+    pjsua_var.ua_cfg.cb.on_dtmf_event = saved_dtmf_event;
+    if (ext_set)
+        pjsip_endpt_set_ext_resolver(endpt, NULL);
+    drain_all_calls();
+    return rc;
+}
+
 int pjsua_call_test(void)
 {
     extern pjsip_endpoint *endpt;       /* test framework endpoint */
@@ -7615,6 +7843,15 @@ int pjsua_call_test(void)
         PJ_LOG(1, (THIS_FILE, "  register_module failed (%d)", status));
         pjsua_destroy();
         rc = -2008;
+        goto on_restore;
+    }
+
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &mod_info_fail);
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(1, (THIS_FILE, "  register_module failed (%d)", status));
+        pjsua_destroy();
+        rc = -2009;
         goto on_restore;
     }
 
@@ -7781,6 +8018,10 @@ int pjsua_call_test(void)
 
     rc = test_final_answer_in_early_callback();
     if (rc != 0) goto on_return;
+
+    rc = test_info_response_send_failure(-19400);
+    if (rc != 0) goto on_return;
+
 
 on_return:
     drain_all_calls();

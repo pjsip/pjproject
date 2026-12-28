@@ -8176,13 +8176,14 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
             if (status == PJ_SUCCESS) {
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      200, NULL, &tdata);
-                if (status == PJ_SUCCESS)
-                    status = pjsip_tsx_send_msg(tsx, tdata);
             } else {
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      400, NULL, &tdata);
-                if (status == PJ_SUCCESS)
-                    status = pjsip_tsx_send_msg(tsx, tdata);
+            }
+            if (status == PJ_SUCCESS) {
+                status = pjsip_tsx_send_msg(tsx, tdata);
+                if (status != PJ_SUCCESS)
+                    pjsip_tx_data_dec_ref(tdata);
             }
         }
 
@@ -8290,8 +8291,11 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
 
                             status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                 200, NULL, &tdata);
-                            if (status == PJ_SUCCESS)
+                            if (status == PJ_SUCCESS) {
                                 status = pjsip_tsx_send_msg(tsx, tdata);
+                                if (status != PJ_SUCCESS)
+                                    pjsip_tx_data_dec_ref(tdata);
+                            }
                         }
                     }
                 }
@@ -8300,8 +8304,11 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
             if (!is_handled) {
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      400, NULL, &tdata);
-                if (status == PJ_SUCCESS)
+                if (status == PJ_SUCCESS) {
                     status = pjsip_tsx_send_msg(tsx, tdata);
+                    if (status != PJ_SUCCESS)
+                        pjsip_tx_data_dec_ref(tdata);
+                }
             }
         }
 
@@ -8331,8 +8338,11 @@ static void pjsua_call_on_tsx_state_changed(pjsip_inv_session *inv,
                 status = pjsip_endpt_create_response(tsx->endpt, rdata,
                                                      400, NULL, &tdata);
             }
-            if (status == PJ_SUCCESS)
+            if (status == PJ_SUCCESS) {
                 status = pjsip_tsx_send_msg(tsx, tdata);
+                if (status != PJ_SUCCESS)
+                    pjsip_tx_data_dec_ref(tdata);
+            }
         }
 
     } else if (tsx->role == PJSIP_ROLE_UAC && 
