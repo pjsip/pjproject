@@ -1877,6 +1877,11 @@ static pj_status_t transport_media_create(pjmedia_transport *tp,
         pj_ice_strans_get_running_comp_cnt(tp_ice->ice_st)>1)
     {
         pj_ice_strans_update_comp_cnt(tp_ice->ice_st, 1);
+
+        /* The RTCP component can't be restored, so stop offering it, also
+         * when the remote stops multiplexing later.
+         */
+        tp_ice->comp_cnt = 1;
     }
 
     /* Init ICE, the initial role is set now based on availability of
