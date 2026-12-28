@@ -1734,6 +1734,64 @@ on_return:
 }
 
 
+/* ======== Test: discarded fragment drops the message ======== */
+/* A fragment over max_rx_msg_size spanning reads is discarded. The
+ * fragments before it must be dropped too, not joined with what follows.
+ */
+static int test_oversized_fragment(void)
+{
+    enum { MAX_MSG = 1024, LONG_LEN = 2000 };
+    test_state_t st;
+    pj_uint8_t *raw, *payload;
+    pj_size_t part_len[3];
+    pj_size_t len;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_oversized_fragment"));
+
+    PJ_TEST_SUCCESS(setup_test_state_ex(&st, NULL, MAX_MSG), NULL,
+                    { rc = -1900; goto on_return; });
+    PJ_TEST_EQ(connect_test_ws(&st, "fragment"), 0,
+               "WebSocket connect failed", { rc = -1910; goto on_return; });
+
+    payload = (pj_uint8_t*)pj_pool_alloc(st.pool, LONG_LEN);
+    pj_memset(payload, 'x', LONG_LEN);
+    raw = (pj_uint8_t*)pj_pool_alloc(st.pool, LONG_LEN + 40);
+
+    /* First fragment, then the start of an oversized one */
+    len = server_encode_frame(raw, PJ_WEBSOCK_OP_TEXT,
+                              (const pj_uint8_t*)"ab", 2);
+    raw[0] &= 0x7F;
+    part_len[0] = len;
+    len = server_encode_frame(raw + part_len[0], PJ_WEBSOCK_OP_CONT,
+                              payload, LONG_LEN);
+    raw[part_len[0]] &= 0x7F;
+    part_len[0] += len - LONG_LEN / 2;
+    part_len[1] = LONG_LEN / 2;
+
+    /* Last fragment, then another message */
+    len = server_encode_frame(raw + part_len[0] + part_len[1],
+                              PJ_WEBSOCK_OP_CONT,
+                              (const pj_uint8_t*)"cd", 2);
+    len += server_encode_frame(raw + part_len[0] + part_len[1] + len,
+                               PJ_WEBSOCK_OP_TEXT,
+                               (const pj_uint8_t*)"ok", 2);
+    part_len[2] = len;
+
+    send_raw_reply(&st, raw, part_len, 3);
+
+    PJ_TEST_EQ(st.rx_count, 1, "Message with a discarded fragment delivered",
+               { rc = -1920; goto on_return; });
+    PJ_TEST_EQ(st.rx_len[0], 2, NULL, { rc = -1930; goto on_return; });
+    PJ_TEST_TRUE(pj_memcmp(st.rx_data[0], "ok", 2) == 0, NULL,
+                 { rc = -1940; goto on_return; });
+
+on_return:
+    teardown_test_state(&st);
+    return rc;
+}
+
+
 /* ======== Test: destroy while another thread is connecting ======== */
 typedef struct connect_thread_t
 {
@@ -1883,6 +1941,9 @@ int websock_test(void)
     if (rc) goto on_return;
 
     rc = test_max_msg_size();
+    if (rc) goto on_return;
+
+    rc = test_oversized_fragment();
     if (rc) goto on_return;
 
     rc = test_destroy_while_connecting();
