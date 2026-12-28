@@ -656,6 +656,12 @@ PJ_DECL(pj_bool_t) pj_ioqueue_is_pending( pj_ioqueue_key_t *key,
  * received in read/write callback or the status in accept/connect callback
  * will be set from the \c bytes_status parameter.
  *
+ * The callback is normally called before this function returns. With the IOCP
+ * ioqueue, if concurrency is disabled for the key and another thread is in
+ * a read or write callback, that thread will call this read or write callback
+ * afterwards. As with any completion waiting for that, the read callback is
+ * not called any more if the key is unregistered first.
+ *
  * @param key           The key.
  * @param op_key        Pending operation key.
  * @param bytes_status  Number of bytes or status to be set. A good value

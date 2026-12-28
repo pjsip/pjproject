@@ -130,6 +130,19 @@ struct pending_op
     PJ_DECL_LIST_MEMBER(struct pending_op);
     union operation_key pending_key;
     pj_ioqueue_op_key_t *app_op_key;
+    volatile LONG       state;
+};
+
+/* State of a pending operation, decides who calls the callback. */
+enum op_state
+{
+    OP_STATE_PENDING,       /* Submitted to the system                      */
+    OP_STATE_QUEUED,        /* In read_cb_list or write_cb_list             */
+    OP_STATE_DISPATCHED,    /* Callback is being called                     */
+    OP_STATE_CANCELLED,     /* Taken over by post_completion(), the system
+                               may still use the buffer                     */
+    OP_STATE_DONE           /* As above, but completed by the system. May be
+                               in read_cb_list or write_cb_list             */
 };
 
 /* Type of handle in the key. */
@@ -951,12 +964,13 @@ static struct pending_op *alloc_pending_op(pj_ioqueue_key_t *key,
         op = key->free_pending_list.next;
         pj_list_erase(op);
     }
+    op->app_op_key = op_key;
+    op->state = OP_STATE_PENDING;
     pj_list_push_back(&key->pending_list, op);
     increment_counter(key);
     pj_grp_lock_release(grp_lock);
 
     /* Init the pending op */
-    op->app_op_key = op_key;
     op->pending_key.overlapped.wsabuf.buf = (CHAR*)buf;
     op->pending_key.overlapped.wsabuf.len = (ULONG)len;
 
@@ -977,6 +991,7 @@ static void release_pending_op(pj_ioqueue_key_t *key, struct pending_op *op)
     pj_grp_lock_acquire(grp_lock);
     pj_list_erase(op);
     pj_list_push_back(&key->free_pending_list, op);
+    op->app_op_key = NULL;
     ref_cnt = pj_grp_lock_get_ref(grp_lock);
     pj_grp_lock_release(grp_lock);
 
@@ -997,6 +1012,7 @@ static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
     /* Clear any pending read callbacks */
     while (!pj_list_empty(&key->read_cb_list)) {
         struct pending_op *op = key->read_cb_list.next;
+        op->app_op_key = NULL;
         pj_list_erase(op);
         pj_list_push_back(&key->free_pending_list, op);
         decrement_counter(key);
@@ -1019,6 +1035,7 @@ static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
                                    pj_ssize_t);
 
             pj_list_erase(op);
+            op->state = OP_STATE_DISPATCHED;
             on_wr_complete = key->cb.on_write_complete;
             OPKEY_OPERATION(op->app_op_key) = 0;
             pj_ioqueue_unlock_key(key);
@@ -1049,6 +1066,7 @@ static pj_status_t cancel_all_pending_op(pj_ioqueue_key_t *key)
             /* Clear any pending read callbacks again */
             while (!pj_list_empty(&key->read_cb_list)) {
                 struct pending_op *op = key->read_cb_list.next;
+                op->app_op_key = NULL;
                 pj_list_erase(op);
                 pj_list_push_back(&key->free_pending_list, op);
                 decrement_counter(key);
@@ -1123,6 +1141,7 @@ static unsigned ioqueue_dispatch_read_event_no_lock(pj_ioqueue_key_t* h,
         {
             read_op = h->read_cb_list.next;
             pj_list_erase(read_op);
+            read_op->state = OP_STATE_DISPATCHED;
             on_read_complete = h->cb.on_read_complete;
             OPKEY_OPERATION(read_op->app_op_key) = 0;
         } else {
@@ -1136,16 +1155,16 @@ static unsigned ioqueue_dispatch_read_event_no_lock(pj_ioqueue_key_t* h,
         pj_ioqueue_unlock_key(h);
         PJ_RACE_ME(5);
 
-        /* Invoke the callback or return */
+        if (!read_op)
+            break;
+
+        /* The operation must be released even without a callback */
         if (on_read_complete) {
             (*on_read_complete)(h, read_op->app_op_key,
                                 read_op->pending_key.overlapped.bytes_read);
-
-            release_pending_op(h, read_op);
-            ++event_cnt;
-        } else {
-            break;
         }
+        release_pending_op(h, read_op);
+        ++event_cnt;
     }
 
     return event_cnt;
@@ -1170,6 +1189,7 @@ static unsigned ioqueue_dispatch_write_event_no_lock(pj_ioqueue_key_t* h,
         {
             write_op = h->write_cb_list.next;
             pj_list_erase(write_op);
+            write_op->state = OP_STATE_DISPATCHED;
             on_write_complete = h->cb.on_write_complete;
             OPKEY_OPERATION(write_op->app_op_key) = 0;
         } else {
@@ -1183,21 +1203,69 @@ static unsigned ioqueue_dispatch_write_event_no_lock(pj_ioqueue_key_t* h,
         pj_ioqueue_unlock_key(h);
         PJ_RACE_ME(5);
 
-        /* Invoke the callback or return */
+        if (!write_op)
+            break;
+
+        /* The operation must be released even without a callback */
         if (on_write_complete) {
             (*on_write_complete)(h, write_op->app_op_key,
                                  write_op->pending_key.overlapped.bytes_read);
-
-            release_pending_op(h, write_op);
-            ++event_cnt;
-        } else {
-            break;
         }
+        release_pending_op(h, write_op);
+        ++event_cnt;
     }
 
     return event_cnt;
 }
 #endif
+
+/* Get the pending op of a completion packet. */
+static struct pending_op *overlapped_to_op(void *overlapped)
+{
+    return (struct pending_op*)
+           ((char*)overlapped - offsetof(struct pending_op, pending_key));
+}
+
+/*
+ * Wait until the system has completed an operation that has been cancelled,
+ * it may still write to the buffer until then. Only the completion packet
+ * tells, so take packets from the I/O Completion Port until it comes, unless
+ * a polling thread gets it. This normally takes a few microseconds.
+ * Other packets are put back at the end of the queue, so the callbacks of
+ * several operations of a key may be called in a different order.
+ */
+static void wait_cancelled_op(HANDLE hIocp, struct pending_op *op)
+{
+    enum { YIELD_CNT = 1000 };
+    unsigned spin = 0;
+
+    while (op->state != OP_STATE_DONE) {
+        DWORD bytes;
+        ULONG_PTR key;
+        OVERLAPPED *overlapped = NULL;
+        BOOL dequeued;
+
+        dequeued = GetQueuedCompletionStatus(hIocp, &bytes, &key,
+                                             &overlapped, 0);
+        if (overlapped &&
+            InterlockedCompareExchange(&overlapped_to_op(overlapped)->state,
+                                       OP_STATE_DONE, OP_STATE_CANCELLED) ==
+            OP_STATE_CANCELLED)
+        {
+            /* This operation, or one that another thread is waiting for */
+            continue;
+        }
+
+        if (dequeued || overlapped) {
+            /* Leave it to the polling threads */
+            while (!PostQueuedCompletionStatus(hIocp, bytes, key, overlapped))
+                pj_thread_sleep(1);
+        }
+
+        /* Also let threads with a lower priority run now and then */
+        pj_thread_sleep(++spin % YIELD_CNT ? 0 : 1);
+    }
+}
 
 /*
  * Poll the I/O Completion Port, execute callback, 
@@ -1219,6 +1287,21 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
     rcGetQueued = GetQueuedCompletionStatus(hIocp, &dwBytesTransferred,
                                             &dwKey, (OVERLAPPED**)&pOv, 
                                             dwTimeout);
+    if (pOv) {
+        op = overlapped_to_op(pOv);
+
+        /* If pj_ioqueue_post_completion() has taken over the operation, it is
+         * waiting for this with the key locked. Do not touch op afterwards.
+         */
+        if (InterlockedCompareExchange(&op->state, OP_STATE_DISPATCHED,
+                                       OP_STATE_PENDING) ==
+            OP_STATE_CANCELLED)
+        {
+            InterlockedExchange(&op->state, OP_STATE_DONE);
+            return PJ_TRUE;
+        }
+    }
+
     if (!rcGetQueued && pOv) {
         PJ_PERROR(4, (THIS_FILE, PJ_STATUS_FROM_OS(GetLastError()),
                       "GetQueuedCompletionStatus() error dwKey:%p, pOv:%p",
@@ -1253,15 +1336,11 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
 #if PJ_HAS_TCP
             case PJ_IOQUEUE_OP_ACCEPT:
 #endif
-                op = (struct pending_op*)
-                     ((char*)pOv - offsetof(struct pending_op, pending_key));
                 op_key = op->app_op_key;
                 break;
             default:
                 /* Invalid operation, just release op & ignore */
                 pj_assert(0);
-                op = (struct pending_op*)
-                    ((char*)pOv - offsetof(struct pending_op, pending_key));
                 release_pending_op(key, op);
                 return PJ_TRUE;
         }
@@ -1320,6 +1399,7 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
                      * callback later.
                      */
                     op->pending_key.overlapped.bytes_read = size_status;
+                    op->state = OP_STATE_QUEUED;
                     pj_list_erase(op);
                     pj_list_push_back(&key->read_cb_list, op);
                     pj_ioqueue_unlock_key(key);
@@ -1350,6 +1430,7 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
                      * callback later.
                      */
                     op->pending_key.overlapped.bytes_read = size_status;
+                    op->state = OP_STATE_QUEUED;
                     pj_list_erase(op);
                     pj_list_push_back(&key->write_cb_list, op);
                     pj_ioqueue_unlock_key(key);
@@ -1391,13 +1472,12 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
                                               -(pj_ssize_t)PJ_ECANCELLED);
                 }
 #if PJ_IOQUEUE_CALLBACK_NO_LOCK
-                /* Clear write_callback_thread that was set before this
-                 * closing check. Without this, cancel_all_pending_op
-                 * would wait and timeout. See #4878.
+                /* Call the write callbacks queued in the meantime, and clear
+                 * write_callback_thread that was set before this closing
+                 * check. Without this, cancel_all_pending_op would wait and
+                 * timeout. See #4878.
                  */
-                pj_ioqueue_lock_key(key);
-                key->write_callback_thread = NULL;
-                pj_ioqueue_unlock_key(key);
+                ioqueue_dispatch_write_event_no_lock(key, 0);
 #endif
                 release_pending_op(key, op);
                 decrement_counter(key);
@@ -1678,6 +1758,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_recv(  pj_ioqueue_key_t *key,
     DWORD dwFlags = 0;
     union operation_key *op_key_rec;
     struct pending_op *op;
+    pj_grp_lock_t *grp_lock;
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(key && op_key && buffer && length, PJ_EINVAL);
@@ -1710,9 +1791,15 @@ PJ_DEF(pj_status_t) pj_ioqueue_recv(  pj_ioqueue_key_t *key,
         }
     }
 
+    /* Submit with the lock held, see pj_ioqueue_post_completion() */
+    grp_lock = key->grp_lock;
+    pj_grp_lock_acquire(grp_lock);
+
     op = alloc_pending_op(key, op_key, buffer, *length);
-    if (!op)
+    if (!op) {
+        pj_grp_lock_release(grp_lock);
         return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
+    }
 
     op_key_rec = &op->pending_key;
 
@@ -1735,9 +1822,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_recv(  pj_ioqueue_key_t *key,
         if (dwStatus!=WSA_IO_PENDING) {
             *length = -1;
             release_pending_op(key, op);
+            pj_grp_lock_release(grp_lock);
             return PJ_STATUS_FROM_OS(dwStatus);
         }
     }
+
+    pj_grp_lock_release(grp_lock);
 
     /* Pending operation has been scheduled. */
     return PJ_EPENDING;
@@ -1761,6 +1851,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_recvfrom( pj_ioqueue_key_t *key,
     DWORD dwFlags = 0;
     union operation_key *op_key_rec;
     struct pending_op *op;
+    pj_grp_lock_t *grp_lock;
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(key && op_key && buffer, PJ_EINVAL);
@@ -1793,9 +1884,15 @@ PJ_DEF(pj_status_t) pj_ioqueue_recvfrom( pj_ioqueue_key_t *key,
         }
     }
 
+    /* Submit with the lock held, see pj_ioqueue_post_completion() */
+    grp_lock = key->grp_lock;
+    pj_grp_lock_acquire(grp_lock);
+
     op = alloc_pending_op(key, op_key, buffer, *length);
-    if (!op)
+    if (!op) {
+        pj_grp_lock_release(grp_lock);
         return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
+    }
 
     op_key_rec = &op->pending_key;
 
@@ -1818,9 +1915,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_recvfrom( pj_ioqueue_key_t *key,
         if (dwStatus!=WSA_IO_PENDING) {
             *length = -1;
             release_pending_op(key, op);
+            pj_grp_lock_release(grp_lock);
             return PJ_STATUS_FROM_OS(dwStatus);
         }
     } 
+
+    pj_grp_lock_release(grp_lock);
 
     /* Pending operation has been scheduled. */
     return PJ_EPENDING;
@@ -1859,6 +1959,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_sendto( pj_ioqueue_key_t *key,
     DWORD dwFlags;
     union operation_key *op_key_rec;
     struct pending_op *op;
+    pj_grp_lock_t *grp_lock;
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(key && op_key && data, PJ_EINVAL);
@@ -1893,9 +1994,15 @@ PJ_DEF(pj_status_t) pj_ioqueue_sendto( pj_ioqueue_key_t *key,
         }
     }
 
+    /* Submit with the lock held, see pj_ioqueue_post_completion() */
+    grp_lock = key->grp_lock;
+    pj_grp_lock_acquire(grp_lock);
+
     op = alloc_pending_op(key, op_key, (void *)data, *length);
-    if (!op)
+    if (!op) {
+        pj_grp_lock_release(grp_lock);
         return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
+    }
 
     op_key_rec = &op->pending_key;
 
@@ -1917,9 +2024,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_sendto( pj_ioqueue_key_t *key,
         DWORD dwStatus = WSAGetLastError();
         if (dwStatus!=WSA_IO_PENDING) {
             release_pending_op(key, op);
+            pj_grp_lock_release(grp_lock);
             return PJ_STATUS_FROM_OS(dwStatus);
         }
     }
+
+    pj_grp_lock_release(grp_lock);
 
     /* Asynchronous operation successfully submitted. */
     return PJ_EPENDING;
@@ -1945,6 +2055,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
     union operation_key *op_key_rec;
     SOCKET sock;
     struct pending_op *op;
+    pj_grp_lock_t *grp_lock;
 
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(key && op_key && new_sock, PJ_EINVAL);
@@ -1991,11 +2102,17 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
 
     /*
      * No connection is immediately available.
-     * Must schedule an asynchronous operation.
+     * Must schedule an asynchronous operation, with the lock held, see
+     * pj_ioqueue_post_completion().
      */
+    grp_lock = key->grp_lock;
+    pj_grp_lock_acquire(grp_lock);
+
     op = alloc_pending_op(key, op_key, NULL, 0);
-    if (!op)
+    if (!op) {
+        pj_grp_lock_release(grp_lock);
         return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
+    }
 
     op_key_rec = &op->pending_key;
 
@@ -2003,6 +2120,7 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
                             &op_key_rec->accept.newsock);
     if (status != PJ_SUCCESS) {
         release_pending_op(key, op);
+        pj_grp_lock_release(grp_lock);
         return status;
     }
 
@@ -2028,9 +2146,12 @@ PJ_DEF(pj_status_t) pj_ioqueue_accept( pj_ioqueue_key_t *key,
         DWORD dwStatus = WSAGetLastError();
         if (dwStatus!=WSA_IO_PENDING) {
             release_pending_op(key, op);
+            pj_grp_lock_release(grp_lock);
             return PJ_STATUS_FROM_OS(dwStatus);
         }
     }
+
+    pj_grp_lock_release(grp_lock);
 
     /* Asynchronous Accept() has been submitted. */
     return PJ_EPENDING;
@@ -2194,39 +2315,145 @@ PJ_DEF(pj_status_t) pj_ioqueue_post_completion( pj_ioqueue_key_t *key,
                                                 pj_ioqueue_op_key_t *op_key,
                                                 pj_ssize_t bytes_status )
 {
-    BOOL rc;
-    struct pending_op* op;
+    struct pending_op *op;
     pj_ioqueue_operation_e operation;
+    pj_bool_t has_lock;
+#if PJ_IOQUEUE_CALLBACK_NO_LOCK
+    pj_bool_t is_read;
+#endif
+    LONG state;
 
-    if (!get_pending_op(op_key))
-        return PJ_EINVAL;
+    PJ_ASSERT_RETURN(key && op_key, PJ_EINVAL);
 
-    operation = OPKEY_OPERATION(op_key);
-    if (operation == PJ_IOQUEUE_OP_NONE)
+    pj_ioqueue_lock_key(key);
+
+    if (key->closing) {
+        pj_ioqueue_unlock_key(key);
+        return PJ_ECANCELLED;
+    }
+
+    /* The pending op may have been released, or reused for another op key */
+    op = get_pending_op(op_key);
+    if (!op || op->app_op_key != op_key) {
+        pj_ioqueue_unlock_key(key);
         return PJ_EINVALIDOP;
+    }
 
-    /* The original op will still be completed by the system, so this
-     * completion needs its own pending op.
+    /* An op found here has been submitted, as this is done with the lock held.
+     * Leave it alone if its callback is already being called, or if another
+     * completion has been posted.
      */
-    op = alloc_pending_op(key, op_key, NULL, 0);
-    if (!op)
-        return key->closing ? PJ_ECANCELLED : PJ_ENOMEM;
+    state = InterlockedCompareExchange(&op->state, OP_STATE_CANCELLED,
+                                       OP_STATE_PENDING);
+    if (state != OP_STATE_PENDING && state != OP_STATE_QUEUED) {
+        pj_ioqueue_unlock_key(key);
+        return PJ_EINVALIDOP;
+    }
 
-    pj_bzero(&op->pending_key, sizeof(op->pending_key));
-    op->pending_key.generic.operation = operation;
-#if PJ_HAS_TCP
-    if (operation == PJ_IOQUEUE_OP_ACCEPT)
-        op->pending_key.accept.newsock = PJ_INVALID_SOCKET;
+    operation = op->pending_key.generic.operation;
+
+    if (state == OP_STATE_QUEUED) {
+        /* Already completed by the system, waiting for its callback */
+        op->state = OP_STATE_DONE;
+    } else {
+        fnCancelIoEx(key->hnd, &op->pending_key.generic.overlapped);
+        wait_cancelled_op(key->ioqueue->iocp, op);
+    }
+
+    increment_counter(key);
+
+    /* If concurrency is disabled, call the callback with the key locked... */
+    has_lock = (key->allow_concurrent == PJ_FALSE);
+
+#if PJ_IOQUEUE_CALLBACK_NO_LOCK
+    /* ...or for read and write, without the lock but one at a time, see
+     * poll_iocp().
+     */
+    is_read = (operation == PJ_IOQUEUE_OP_RECV ||
+               operation == PJ_IOQUEUE_OP_RECV_FROM);
+    if (has_lock && (is_read || operation == PJ_IOQUEUE_OP_SEND ||
+                     operation == PJ_IOQUEUE_OP_SEND_TO))
+    {
+        pj_thread_t **callback_thread = is_read ?
+                                        &key->read_callback_thread :
+                                        &key->write_callback_thread;
+
+        if (*callback_thread != pj_thread_this()) {
+            pj_bool_t is_busy = (*callback_thread != NULL);
+
+            op->pending_key.overlapped.bytes_read = bytes_status;
+            if (state == OP_STATE_PENDING) {
+                pj_list_erase(op);
+                pj_list_push_back(is_read ? &key->read_cb_list :
+                                            &key->write_cb_list, op);
+            }
+            if (!is_busy)
+                *callback_thread = pj_thread_this();
+            pj_ioqueue_unlock_key(key);
+
+            /* If busy, the thread in the callback will call this one later */
+            if (!is_busy) {
+                if (is_read)
+                    ioqueue_dispatch_read_event_no_lock(key, 0);
+                else
+                    ioqueue_dispatch_write_event_no_lock(key, 0);
+            }
+
+            decrement_counter(key);
+            return PJ_SUCCESS;
+        }
+
+        /* This is called from such a callback, so there is no other one */
+        has_lock = PJ_FALSE;
+    }
 #endif
 
-    rc = PostQueuedCompletionStatus(key->ioqueue->iocp, (DWORD)bytes_status,
-                                    (ULONG_PTR)key,
-                                    (OVERLAPPED*)&op->pending_key );
-    if (rc == FALSE) {
-        DWORD dwError = GetLastError();
-        release_pending_op(key, op);
-        return PJ_RETURN_OS_ERROR(dwError);
+    OPKEY_OPERATION(op_key) = 0;
+
+#if PJ_HAS_TCP
+    if (operation == PJ_IOQUEUE_OP_ACCEPT) {
+        ioqueue_accept_rec *accept_rec = &op->pending_key.accept;
+
+        if (accept_rec->newsock != PJ_INVALID_SOCKET) {
+            closesocket(accept_rec->newsock);
+            accept_rec->newsock = PJ_INVALID_SOCKET;
+        }
     }
+#endif
+
+    release_pending_op(key, op);
+
+    if (!has_lock)
+        pj_ioqueue_unlock_key(key);
+
+    switch (operation) {
+    case PJ_IOQUEUE_OP_RECV:
+    case PJ_IOQUEUE_OP_RECV_FROM:
+        if (key->cb.on_read_complete)
+            (*key->cb.on_read_complete)(key, op_key, bytes_status);
+        break;
+    case PJ_IOQUEUE_OP_SEND:
+    case PJ_IOQUEUE_OP_SEND_TO:
+        if (key->cb.on_write_complete)
+            (*key->cb.on_write_complete)(key, op_key, bytes_status);
+        break;
+#if PJ_HAS_TCP
+    case PJ_IOQUEUE_OP_ACCEPT:
+        if (key->cb.on_accept_complete) {
+            (*key->cb.on_accept_complete)(key, op_key, PJ_INVALID_SOCKET,
+                                          (pj_status_t)bytes_status);
+        }
+        break;
+#endif
+    default:
+        pj_assert(!"Invalid operation");
+        break;
+    }
+
+    if (has_lock)
+        pj_ioqueue_unlock_key(key);
+
+    decrement_counter(key);
 
     return PJ_SUCCESS;
 }
