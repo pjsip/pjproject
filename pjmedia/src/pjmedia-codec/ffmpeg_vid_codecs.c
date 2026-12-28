@@ -43,6 +43,7 @@
 #include "../pjmedia/ffmpeg_util.h"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/pixdesc.h>
 #if LIBAVCODEC_VER_AT_LEAST(53,20)
   /* Needed by 264 so far, on libavcodec 53.20 */
 # include <libavutil/opt.h>
@@ -80,6 +81,10 @@
 
 #ifndef AV_INPUT_BUFFER_PADDING_SIZE
 #  define AV_INPUT_BUFFER_PADDING_SIZE  FF_INPUT_BUFFER_PADDING_SIZE
+#endif
+
+#if !LIBAVUTIL_VER_AT_LEAST(52,3)
+#  define av_pix_fmt_desc_get(fmt)      (&av_pix_fmt_descriptors[fmt])
 #endif
 
 /* AVCodec H264 default PT */
@@ -1796,34 +1801,48 @@ static pj_status_t ffmpeg_codec_encode_more(pjmedia_vid_codec *codec,
 
 static pj_status_t check_decode_result(pjmedia_vid_codec *codec,
                                        const pj_timestamp *ts,
-                                       pj_bool_t got_keyframe)
+                                       pj_bool_t got_keyframe,
+                                       const AVFrame *frame)
 {
     ffmpeg_private *ff = (ffmpeg_private*)codec->codec_data;
     pjmedia_video_apply_fmt_param *vafp = &ff->dec_vafp;
     pjmedia_event event;
+    enum AVPixelFormat pix_fmt;
+    unsigned w, h;
+
+    /* Use the decoded frame's format and size: the decoder context's may
+     * differ, e.g. for a VP9 frame shown again from a reference.
+     *
+     * The planar formats need an even size, so drop the last column or
+     * row of a picture with an odd width or height.
+     */
+    pix_fmt = (enum AVPixelFormat)frame->format;
+    w = (unsigned)frame->width & ~1U;
+    h = (unsigned)frame->height & ~1U;
 
     /* Check for format change.
      * Decoder output format is set by libavcodec, in case it is different
      * to the configured param.
      */
-    if (ff->dec_ctx->pix_fmt != ff->expected_dec_fmt ||
-        ff->dec_ctx->width != (int)vafp->size.w ||
-        ff->dec_ctx->height != (int)vafp->size.h)
+    if (pix_fmt != ff->expected_dec_fmt ||
+        w != vafp->size.w || h != vafp->size.h)
     {
         pjmedia_format_id new_fmt_id;
         pj_status_t status;
 
+        if (w == 0 || h == 0)
+            return PJ_ENOTSUP;
+
         /* Get current raw format id from ffmpeg decoder context */
-        status = PixelFormat_to_pjmedia_format_id(ff->dec_ctx->pix_fmt, 
-                                                  &new_fmt_id);
+        status = PixelFormat_to_pjmedia_format_id(pix_fmt, &new_fmt_id);
         if (status != PJ_SUCCESS)
             return status;
 
         /* Update decoder format in param */
         ff->param->dec_fmt.id = new_fmt_id;
-        ff->param->dec_fmt.det.vid.size.w = ff->dec_ctx->width;
-        ff->param->dec_fmt.det.vid.size.h = ff->dec_ctx->height;
-        ff->expected_dec_fmt = ff->dec_ctx->pix_fmt;
+        ff->param->dec_fmt.det.vid.size.w = w;
+        ff->param->dec_fmt.det.vid.size.h = h;
+        ff->expected_dec_fmt = pix_fmt;
 
         /* Re-init format info and apply-param of decoder */
         ff->dec_vfi = pjmedia_get_video_format_info(NULL, ff->param->dec_fmt.id);
@@ -1871,6 +1890,24 @@ static pj_status_t check_decode_result(pjmedia_vid_codec *codec,
     }
 
     return PJ_SUCCESS;
+}
+
+/*
+ * Get the number of rows of a plane of the decoded picture.
+ */
+static unsigned dec_plane_rows(const AVFrame *frame, unsigned plane)
+{
+    const AVPixFmtDescriptor *desc;
+    unsigned shift = 0;
+
+    desc = av_pix_fmt_desc_get((enum AVPixelFormat)frame->format);
+    if (!desc || frame->height <= 0)
+        return 0;
+
+    if (plane == 1 || plane == 2)
+        shift = desc->log2_chroma_h;
+
+    return ((unsigned)frame->height + (1U << shift) - 1) >> shift;
 }
 
 /*
@@ -1986,10 +2023,10 @@ static pj_status_t ffmpeg_codec_decode_whole(pjmedia_vid_codec *codec,
          */
 #if LIBAVUTIL_VER_AT_LEAST(58,7)
         status = check_decode_result(codec, &input->timestamp,
-                !!(avframe.flags & AV_FRAME_FLAG_KEY));
+                !!(avframe.flags & AV_FRAME_FLAG_KEY), &avframe);
 #else
         status = check_decode_result(codec, &input->timestamp,
-                avframe.key_frame);
+                avframe.key_frame, &avframe);
 #endif
                                      /* avframe.key_frame); */
         if (status != PJ_SUCCESS) {
@@ -2003,26 +2040,33 @@ static pj_status_t ffmpeg_codec_decode_whole(pjmedia_vid_codec *codec,
             return PJ_ETOOSMALL;
         }
 
-        /* Get the decoded data */
+        /* Get the decoded data, the rows that fit in both the output and
+         * the decoded planes.
+         */
         for (i = 0; i < ff->dec_vfi->plane_cnt; ++i) {
             pj_uint8_t *p = avframe.data[i];
+            pj_uint8_t *q_end = q + vafp->plane_bytes[i];
+            pj_size_t stride = vafp->strides[i];
+            pj_size_t rows = dec_plane_rows(&avframe, i);
+
+            if (!stride)
+                rows = 0;
+            else if (rows > vafp->plane_bytes[i] / stride)
+                rows = vafp->plane_bytes[i] / stride;
 
             /* The decoded data may contain padding */
-            if (avframe.linesize[i]!=vafp->strides[i]) {
+            if (avframe.linesize[i] != vafp->strides[i]) {
                 /* Padding exists, copy line by line */
-                pj_uint8_t *q_end;
-
-                q_end = q+vafp->plane_bytes[i];
-                while(q < q_end) {
-                    pj_memcpy(q, p, vafp->strides[i]);
-                    q += vafp->strides[i];
+                for (; rows; --rows) {
+                    pj_memcpy(q, p, stride);
+                    q += stride;
                     p += avframe.linesize[i];
                 }
             } else {
-                /* No padding, copy the whole plane */
-                pj_memcpy(q, p, vafp->plane_bytes[i]);
-                q += vafp->plane_bytes[i];
+                /* No padding, copy the rows at once */
+                pj_memcpy(q, p, rows * stride);
             }
+            q = q_end;
         }
 
         output->type = PJMEDIA_FRAME_TYPE_VIDEO;
