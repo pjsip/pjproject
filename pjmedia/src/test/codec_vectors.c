@@ -640,6 +640,87 @@ int codec_test_vectors(void)
     return rc_final;
 }
 
+#if HAS_AMR_MODE_SET_TEST
+/* Open an AMR-NB codec with the given remote mode-set */
+static pj_status_t amr_open(pjmedia_codec_mgr *mgr,
+                            const pjmedia_codec_info *info, pj_pool_t *pool,
+                            const char *mode_set)
+{
+    pjmedia_codec_param param;
+    pjmedia_codec *codec;
+    pj_status_t status;
+
+    status = pjmedia_codec_mgr_get_default_param(mgr, info, &param);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    param.setting.enc_fmtp.cnt = 1;
+    param.setting.enc_fmtp.param[0].name = pj_str("mode-set");
+    param.setting.enc_fmtp.param[0].val = pj_str((char*)mode_set);
+
+    status = pjmedia_codec_mgr_alloc_codec(mgr, info, &codec);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pjmedia_codec_init(codec, pool);
+    if (status == PJ_SUCCESS) {
+        status = pjmedia_codec_open(codec, &param);
+        if (status == PJ_SUCCESS)
+            pjmedia_codec_close(codec);
+    }
+    pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+
+    return status;
+}
+
+/* A mode-set without any usable mode must fail the open */
+int codec_amr_mode_set_test(void)
+{
+    static const struct {
+        const char  *mode_set;
+        pj_status_t  status;
+    } cases[] = {
+        { "0,2,4,7", PJ_SUCCESS },
+        { "9",       PJMEDIA_CODEC_EINMODE },
+        { "",        PJMEDIA_CODEC_EINMODE },
+    };
+    pj_str_t codec_id = pj_str("AMR/8000");
+    pjmedia_endpt *endpt;
+    pjmedia_codec_mgr *mgr;
+    const pjmedia_codec_info *info;
+    pj_pool_t *pool = NULL;
+    unsigned i, cnt = 1;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -1);
+    mgr = pjmedia_endpt_get_codec_mgr(endpt);
+    PJ_TEST_SUCCESS(pjmedia_codec_opencore_amrnb_init(endpt), NULL,
+                    {rc = -2; goto on_return;});
+    pool = pj_pool_create(mem, "amrmode", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, {rc = -3; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id, &cnt,
+                                                        &info, NULL),
+                    NULL, {rc = -4; goto on_return;});
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
+        char desc[32];
+
+        pj_ansi_snprintf(desc, sizeof(desc), "mode-set \"%s\"",
+                         cases[i].mode_set);
+        PJ_TEST_EQ(amr_open(mgr, info, pool, cases[i].mode_set),
+                   cases[i].status, desc, rc = -5);
+    }
+
+on_return:
+    if (pool)
+        pj_pool_release(pool);
+    pjmedia_codec_opencore_amrnb_deinit();
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif  /* HAS_AMR_MODE_SET_TEST */
+
 #if PJMEDIA_HAS_OPUS_CODEC
 #include <opus/opus.h>
 
