@@ -1008,6 +1008,13 @@ static void mod_inv_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
     {
         cb_called = PJ_TRUE;
         (*mod_inv.cb.on_tsx_state_changed)(inv, tsx, e);
+
+        /* A response sent by the callback may have terminated the
+         * transaction at once, e.g. when it couldn't be sent. That has
+         * been handled already and the transaction has left the dialog.
+         */
+        if (pjsip_tsx_get_dlg(tsx) != dlg)
+            return;
     }
 
     /* Call state handler for the invite session. */
