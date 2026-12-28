@@ -30,6 +30,8 @@
  *      Authorization header must both be the new Contact.
  *   3. As 1, but the second NOTIFY has an X-PIDF body, which carries no
  *      RPID note: the note of the PIDF NOTIFY must not be kept.
+ *   4. A NOTIFY whose body cannot be used must not leave what its parsing
+ *      allocated in the subscriber's temporary pool.
  */
 
 #include "test.h"
@@ -362,6 +364,164 @@ on_return:
 
 
 /*****************************************************************************
+ * Sub-test 4: bad_notify_test
+ *****************************************************************************/
+
+/* Used size of the status and temporary pools of the presence subscription
+ * in the dialog whose pool is given, as named by presence.c. They swap
+ * roles on each accepted NOTIFY, so take both. Returns 0 if not found.
+ */
+static pj_size_t pres_pools_used_size(const pj_pool_t *dlg_pool)
+{
+#if PJ_HAS_POOL_ALT_API
+    PJ_UNUSED_ARG(dlg_pool);
+    return 0;
+#else
+    pj_caching_pool *cp = &pjsua_var.cp;
+    char name1[PJ_MAX_OBJ_NAME], name2[PJ_MAX_OBJ_NAME];
+    pj_pool_t *pool;
+    pj_size_t used = 0;
+
+    pj_ansi_snprintf(name1, sizeof(name1), "pres%p", dlg_pool);
+    pj_ansi_snprintf(name2, sizeof(name2), "tmpres%p", dlg_pool);
+
+    pj_lock_acquire(cp->lock);
+    for (pool = (pj_pool_t*)cp->used_list.next;
+         pool != (pj_pool_t*)&cp->used_list;
+         pool = pool->next)
+    {
+        if (pj_ansi_strcmp(pj_pool_getobjname(pool), name1) == 0 ||
+            pj_ansi_strcmp(pj_pool_getobjname(pool), name2) == 0)
+        {
+            used += pj_pool_get_used_size(pool);
+        }
+    }
+    pj_lock_release(cp->lock);
+
+    return used;
+#endif
+}
+
+static int bad_notify_test(pjsua_transport_id tp_id, int port)
+{
+    enum { ELEM_CNT = 400 };
+    const pj_str_t STR_APPLICATION = { "application", 11 };
+    const pj_str_t STR_PIDF_XML = { "pidf+xml", 8 };
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    pjsua_srv_pres    *uapres;
+    pjsip_tx_data     *tdata = NULL;
+    char               bud_uri[64];
+    const pj_pool_t   *dlg_pool = NULL;
+    char               body_buf[16 + ELEM_CNT * 4];
+    pj_size_t          used_before, used_after;
+    pj_status_t        status;
+    unsigned           elapsed, i;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: NOTIFY with a bad body"));
+
+    pj_bzero(&info, sizeof(info));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -3510;
+
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        pjsua_acc_del(acc_id);
+        return -3520;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE) {
+        rc = -3530;
+        goto on_return;
+    }
+
+    PJSUA_LOCK();
+    if (pjsua_var.buddy[buddy_id].dlg)
+        dlg_pool = pjsua_var.buddy[buddy_id].dlg->pool;
+    PJSUA_UNLOCK();
+
+    used_before = dlg_pool? pres_pools_used_size(dlg_pool) : 0;
+    if (used_before == 0) {
+        PJ_LOG(3, (THIS_FILE, "    presence pools not found, skipped"));
+        goto on_return;
+    }
+
+    /* Well-formed XML with many elements, but not PIDF */
+    pj_ansi_strxcpy(body_buf, "<x>", sizeof(body_buf));
+    for (i = 0; i < ELEM_CNT; ++i)
+        pj_ansi_strxcat(body_buf, "<a/>", sizeof(body_buf));
+    pj_ansi_strxcat(body_buf, "</x>", sizeof(body_buf));
+
+    PJSUA_LOCK();
+    uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
+    if (uapres != &pjsua_var.acc[acc_id].pres_srv_list &&
+        pjsip_pres_current_notify(uapres->sub, &tdata) == PJ_SUCCESS)
+    {
+        pj_str_t text;
+
+        pj_strdup2(tdata->pool, &text, body_buf);
+        tdata->msg->body = pjsip_msg_body_create(tdata->pool,
+                                                 &STR_APPLICATION,
+                                                 &STR_PIDF_XML, &text);
+        status = pjsip_pres_send_request(uapres->sub, tdata);
+    } else {
+        status = PJ_ENOTFOUND;
+    }
+    PJSUA_UNLOCK();
+    if (status != PJ_SUCCESS) {
+        rc = -3540;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 1000; elapsed += 50)
+        pjsua_handle_events(50);
+
+    used_after = pres_pools_used_size(dlg_pool);
+    if (used_after > used_before) {
+        PJ_LOG(3, (THIS_FILE, "    error: presence pools grew from %lu to "
+                   "%lu bytes", (unsigned long)used_before,
+                   (unsigned long)used_after));
+        rc = -3550;
+    }
+
+on_return:
+    pjsua_buddy_del(buddy_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 int pjsua_pres_test(void)
@@ -442,6 +602,8 @@ int pjsua_pres_test(void)
         rc = refresh_new_contact_test(tp_id, (int)port);
     if (rc == 0)
         rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
+    if (rc == 0)
+        rc = bad_notify_test(tp_id, (int)port);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 
