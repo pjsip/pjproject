@@ -5131,6 +5131,10 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
     int len;
     char call_id_dest_buf[PJSIP_MAX_URL_SIZE * 2];
     int call_id_len;
+    char rtag_buf[PJSIP_MAX_URL_SIZE];
+    int rtag_len;
+    char ltag_buf[PJSIP_MAX_URL_SIZE];
+    int ltag_len;
     pjsip_uri *uri;
     pj_status_t status;
     const pjsip_parser_const_t *pconst;
@@ -5157,13 +5161,19 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
      * Create REFER destination URI with Replaces field.
      */
 
-    /* Make sure we have sufficient buffer's length */
-    PJ_ASSERT_ON_FAIL(dest_dlg->remote.info_str.slen +
-                      dest_dlg->call_id->id.slen +
-                      dest_dlg->remote.info->tag.slen +
-                      dest_dlg->local.info->tag.slen + 32
-                      < (long)sizeof(str_dest_buf),
-                      { status=PJSIP_EURITOOLONG; goto on_error; });
+    /* Make sure we have sufficient buffer's length. The Call-ID and the
+     * tags, which may come from the remote party, can be longer once
+     * escaped: that is checked below.
+     */
+    if (dest_dlg->remote.info_str.slen +
+        dest_dlg->call_id->id.slen +
+        dest_dlg->remote.info->tag.slen +
+        dest_dlg->local.info->tag.slen + 32
+        >= (long)sizeof(str_dest_buf))
+    {
+        status = PJSIP_EURITOOLONG;
+        goto on_error;
+    }
 
     /* Print URI */
     str_dest_buf[0] = '<';
@@ -5189,8 +5199,15 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
     pconst = pjsip_parser_const();      
     call_id_len = (int)pj_strncpy2_escape(call_id_dest_buf, &dest_dlg->call_id->id,
                                           PJ_ARRAY_SIZE(call_id_dest_buf),
-                                          &pconst->pjsip_HDR_CHAR_SPEC);
-    if (call_id_len < 0) {
+                                          &pconst->pjsip_HDR_CHAR_SPEC_ESC);
+    /* The tags too, e.g. a remote tag given as a quoted string */
+    rtag_len = (int)pj_strncpy2_escape(rtag_buf, &dest_dlg->remote.info->tag,
+                                       PJ_ARRAY_SIZE(rtag_buf),
+                                       &pconst->pjsip_HDR_CHAR_SPEC_ESC);
+    ltag_len = (int)pj_strncpy2_escape(ltag_buf, &dest_dlg->local.info->tag,
+                                       PJ_ARRAY_SIZE(ltag_buf),
+                                       &pconst->pjsip_HDR_CHAR_SPEC_ESC);
+    if (call_id_len < 0 || rtag_len < 0 || ltag_len < 0) {
         status = PJSIP_EURITOOLONG;
         goto on_error;
     }
@@ -5206,13 +5223,14 @@ PJ_DEF(pj_status_t) pjsua_call_xfer_replaces( pjsua_call_id call_id,
                             "" : "Require=replaces&"),
                            call_id_len,
                            call_id_dest_buf,
-                           (int)dest_dlg->remote.info->tag.slen,
-                           dest_dlg->remote.info->tag.ptr,
-                           (int)dest_dlg->local.info->tag.slen,
-                           dest_dlg->local.info->tag.ptr);
+                           rtag_len, rtag_buf,
+                           ltag_len, ltag_buf);
 
-    PJ_ASSERT_ON_FAIL(len > 0 && len <= (int)sizeof(str_dest_buf)-str_dest.slen,
-                      { status=PJSIP_EURITOOLONG; goto on_error; });
+    /* The output is truncated if len is the space left or more */
+    if (len <= 0 || len >= (int)sizeof(str_dest_buf) - str_dest.slen) {
+        status = PJSIP_EURITOOLONG;
+        goto on_error;
+    }
 
     str_dest.ptr = str_dest_buf;
     str_dest.slen += len;
