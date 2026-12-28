@@ -10126,9 +10126,9 @@ static pj_bool_t th_tp_cb_done(void)
     return g_th.tp_cb_done;
 }
 
-/* The app re-INVITEs from its on_transport_state, which runs with the
- * transport manager locked. A hangup from another thread meanwhile ends the
- * re-INVITE's STUN wait and hangs the call up.
+/* The app re-INVITEs from its on_transport_state, which runs here with
+ * PJSUA_LOCK held by the IP change. A hangup from another thread meanwhile
+ * ends the re-INVITE's STUN wait and hangs the call up.
  */
 static int th_test_tp_state_cb_reinvite(int err_base)
 {

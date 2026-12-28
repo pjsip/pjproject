@@ -248,15 +248,6 @@ deadlock:call_wait_end
 #=============================================================================
 
 #=============================================================================
-# The STUN wait test of #5380 re-INVITEs from the application's
-# on_transport_state callback on purpose (th_on_transport_state). Sending
-# then locks a transaction while the transport manager is locked, the
-# reverse of the usual order. The inversion is the application's, as on
-# master; the test checks that pjsua doesn't turn it into a hang.
-deadlock:th_on_transport_state
-#=============================================================================
-
-#=============================================================================
 # Lock-order-inversion between two ioqueue keys of pjnath-test's TURN
 # server, reported about every other run of turn_sock_test.
 #
