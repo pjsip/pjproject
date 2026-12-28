@@ -11418,7 +11418,8 @@ static void th_on_call_state(pjsua_call_id call_id, pjsip_event *e)
 
     if (g_th.rep_check_armed && call_id == g_th.caller) {
         pjsua_call_info ci;
-        unsigned i, held = 0;
+        pj_time_val t0, now;
+        unsigned held = 0;
 
         /* Called with the dialog held: let the INVITE with Replaces be
          * sent, give the worker time to check it, holding the PJSUA lock
@@ -11426,13 +11427,17 @@ static void th_on_call_state(pjsua_call_id call_id, pjsip_event *e)
          */
         g_th.rep_check_armed = PJ_FALSE;
         g_th.rep_send = PJ_TRUE;
-        for (i = 0; i < 200 && held < 20; ++i) {
+        /* Limited by time, as the sleeps may take much longer on a busy host */
+        pj_gettickcount(&t0);
+        do {
             if (pjsua_var.mutex_owner == pjsua_var.thread[0])
                 ++held;
             else
                 held = 0;
             pj_thread_sleep(10);
-        }
+            pj_gettickcount(&now);
+            PJ_TIME_VAL_SUB(now, t0);
+        } while (held < 20 && PJ_TIME_VAL_MSEC(now) < 2000);
         pjsua_call_get_info(call_id, &ci);
         g_th.rep_held_done = PJ_TRUE;
     }
