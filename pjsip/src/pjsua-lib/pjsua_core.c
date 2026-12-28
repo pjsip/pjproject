@@ -2730,7 +2730,7 @@ static void on_tp_state_callback(pjsip_transport *tp,
                                  pjsip_transport_state state,
                                  const pjsip_transport_state_info *info)
 {
-    /* The transport manager is locked here */
+    /* The transport manager may be locked here */
     pj_bool_t prev_mark = pjsua_call_set_in_events(PJ_TRUE);
 
     if (pjsua_var.ua_cfg.cb.on_transport_state) {

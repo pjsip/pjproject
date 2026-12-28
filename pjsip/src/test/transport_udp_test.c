@@ -799,4 +799,179 @@ on_return:
     return rc;
 }
 
+
+/*
+ * The state callback of pjsip_transport_shutdown2() and
+ * pjsip_tpmgr_shutdown_all() runs without the manager and transport locks, as
+ * it may take locks (e.g. PJSUA_LOCK) that other threads hold while calling
+ * into the transport manager. The transport must still stay alive until the
+ * callback returns.
+ */
+static struct shutdown_cb_test
+{
+    pjsip_transport             *tp;
+    pjsip_transport             *tp2;
+    pjsip_tp_state_callback      old_cb;
+    pjsip_tp_state_listener_key *key;
+    pj_pool_t                   *pool;
+    pj_thread_t                 *thread;
+    pj_atomic_t                 *done;
+    pj_bool_t                    called;
+    pj_bool_t                    blocked;
+    pj_bool_t                    destroyed;
+    pj_bool_t                    destroyed_in_cb;
+    pj_bool_t                    destroyed2;
+    pj_bool_t                    destroyed2_in_cb;
+} sct;
+
+static void sct_listener(pjsip_transport *tp, pjsip_transport_state state,
+                         const pjsip_transport_state_info *info)
+{
+    PJ_UNUSED_ARG(tp);
+    PJ_UNUSED_ARG(state);
+    PJ_UNUSED_ARG(info);
+}
+
+/* Take the manager and transport locks, then let due timers run */
+static int sct_thread(void *arg)
+{
+    unsigned i;
+
+    PJ_UNUSED_ARG(arg);
+
+    pjsip_tpmgr_get_transport_count(pjsip_endpt_get_tpmgr(endpt));
+    pjsip_transport_remove_state_listener(sct.tp, sct.key, &sct);
+
+    /* Destroys the transport now if the caller holds no reference to it */
+    pjsip_transport_add_ref(sct.tp);
+    pjsip_transport_dec_ref(sct.tp);
+
+    for (i = 0; i < 10; ++i) {
+        pj_time_val delay = {0, 10};
+        pjsip_endpt_handle_events(endpt, &delay);
+    }
+
+    pj_atomic_set(sct.done, 1);
+    return 0;
+}
+
+static void sct_on_state(pjsip_transport *tp, pjsip_transport_state state,
+                         const pjsip_transport_state_info *info)
+{
+    unsigned i;
+
+    if (sct.old_cb)
+        (*sct.old_cb)(tp, state, info);
+
+    if (tp == sct.tp2 && state == PJSIP_TP_STATE_DESTROY)
+        sct.destroyed2 = PJ_TRUE;
+    if (tp != sct.tp)
+        return;
+
+    if (state == PJSIP_TP_STATE_DESTROY) {
+        sct.destroyed = PJ_TRUE;
+        return;
+    }
+    if (state != PJSIP_TP_STATE_DISCONNECTED)
+        return;
+
+    sct.called = PJ_TRUE;
+
+    /* Only the list of shutdown_all() keeps this one valid afterwards */
+    if (sct.tp2)
+        pjsip_transport_shutdown2(sct.tp2, PJ_TRUE);
+
+    if (pj_thread_create(sct.pool, "sct", &sct_thread, NULL, 0, 0,
+                         &sct.thread) != PJ_SUCCESS)
+    {
+        return;
+    }
+
+    /* Bounded wait, so that a held lock fails the test instead of hanging */
+    for (i = 0; i < 500 && !pj_atomic_get(sct.done); ++i)
+        pj_thread_sleep(10);
+
+    sct.blocked = !pj_atomic_get(sct.done);
+    sct.destroyed_in_cb = sct.destroyed;
+    sct.destroyed2_in_cb = sct.destroyed2;
+}
+
+/* Shut down with shutdown_all() or with shutdown2() */
+static int sct_run(pj_bool_t all)
+{
+    pjsip_tpmgr *tpmgr = pjsip_endpt_get_tpmgr(endpt);
+    pj_sockaddr_in addr;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&sct, sizeof(sct));
+    sct.pool = pjsip_endpt_create_pool(endpt, "sct", 1000, 1000);
+    PJ_TEST_NOT_NULL(sct.pool, NULL, return -200);
+    PJ_TEST_SUCCESS(pj_atomic_create(sct.pool, 0, &sct.done), NULL,
+                    { rc = -210; goto on_return; });
+
+    pj_sockaddr_in_init(&addr, NULL, 0);
+    PJ_TEST_SUCCESS(pjsip_udp_transport_start(endpt, &addr, NULL, 1, &sct.tp),
+                    NULL, { rc = -220; goto on_return; });
+    PJ_TEST_SUCCESS(pjsip_transport_add_state_listener(sct.tp, &sct_listener,
+                                                       &sct, &sct.key),
+                    NULL, { rc = -230; goto on_return; });
+
+    /* Started second, so that shutdown_all() gets to it after sct.tp */
+    if (all) {
+        pj_sockaddr_in_init(&addr, NULL, 0);
+        PJ_TEST_SUCCESS(pjsip_udp_transport_start(endpt, &addr, NULL, 1,
+                                                  &sct.tp2),
+                        NULL, { rc = -235; goto on_return; });
+    }
+
+    sct.old_cb = pjsip_tpmgr_get_state_cb(tpmgr);
+    pjsip_tpmgr_set_state_cb(tpmgr, &sct_on_state);
+
+    if (all) {
+        pjsip_tpmgr_shutdown_param prm;
+
+        pjsip_tpmgr_shutdown_param_default(&prm);
+        status = pjsip_tpmgr_shutdown_all(tpmgr, &prm);
+    } else {
+        status = pjsip_transport_shutdown2(sct.tp, PJ_TRUE);
+    }
+
+    if (sct.thread) {
+        pj_thread_join(sct.thread);
+        pj_thread_destroy(sct.thread);
+    }
+    flush_events(500);
+    pjsip_tpmgr_set_state_cb(tpmgr, sct.old_cb);
+
+    PJ_TEST_SUCCESS(status, NULL, rc = -240);
+    PJ_TEST_TRUE(sct.called && sct.thread, NULL, rc = -250);
+    PJ_TEST_TRUE(!sct.blocked, "lock held during state callback", rc = -260);
+    PJ_TEST_TRUE(!sct.destroyed_in_cb, "destroyed during state callback",
+                 rc = -270);
+    PJ_TEST_TRUE(sct.destroyed, "not destroyed afterwards", rc = -280);
+    PJ_TEST_TRUE(!sct.destroyed2_in_cb, "listed transport destroyed",
+                 rc = -290);
+    PJ_TEST_TRUE(!all || sct.destroyed2, "second one not destroyed",
+                 rc = -295);
+
+on_return:
+    if (sct.done)
+        pj_atomic_destroy(sct.done);
+    pj_pool_release(sct.pool);
+    return rc;
+}
+
+int transport_udp_shutdown_cb_test(void)
+{
+    int rc;
+
+    rc = sct_run(PJ_FALSE);
+    if (rc != 0)
+        return rc;
+
+    rc = sct_run(PJ_TRUE);
+    return rc? rc - 100 : 0;
+}
+
 #endif  /* PJ_HAS_THREADS */
