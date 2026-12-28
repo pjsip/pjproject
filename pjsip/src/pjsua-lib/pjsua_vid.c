@@ -1260,7 +1260,6 @@ pj_status_t pjsua_vid_channel_update(pjsua_call_media *call_med,
                              "capture device %d, format matching skipped",
                              call->index, call_med->idx,
                              call_med->strm.v.cap_dev));
-                status = PJ_SUCCESS;
             } else {
                 /* Find matched format ID */
                 for (i = 0; i < codec_info->dec_fmt_id_cnt; ++i) {

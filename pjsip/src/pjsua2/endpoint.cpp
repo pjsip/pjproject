@@ -603,6 +603,12 @@ void MediaConfig::readObject(const ContainerNode &node) PJSUA2_THROW(Error)
     NODE_READ_BOOL    ( this_node, vidPreviewEnableNative);
     NODE_READ_BOOL    ( this_node, sndUseSwClock);
     NODE_READ_INT_OPT ( this_node, confThreadPrio);
+
+    /* Older versions reloaded PJMEDIA_CONF_THREAD_PRIO_MAX as this value, and
+     * may have saved it again.
+     */
+    if (confThreadPrio == (int)PJ_MININT32)
+        confThreadPrio = PJMEDIA_CONF_THREAD_PRIO_MAX;
 }
 
 void MediaConfig::writeObject(ContainerNode &node) const PJSUA2_THROW(Error)

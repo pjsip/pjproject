@@ -421,8 +421,12 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
         if (inv->timer->use_update) {
             const pjmedia_sdp_session *offer = NULL;
 
-            if (inv->timer->with_sdp) {
-                pjmedia_sdp_neg_get_active_local(inv->neg, &offer);
+            /* Without an active local SDP, refresh without SDP */
+            if (inv->timer->with_sdp &&
+                pjmedia_sdp_neg_get_active_local(inv->neg, &offer) !=
+                    PJ_SUCCESS)
+            {
+                offer = NULL;
             }
             status = pjsip_inv_update(inv, NULL, offer, &tdata);
         } else {

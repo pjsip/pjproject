@@ -493,8 +493,12 @@ static pj_bool_t late_auth_on_rx_msg(pjsip_rx_data *rdata)
     if (pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL))
         late_auth.auth_cnt++;
 
-    if (late_auth.hold && !late_auth.rdata)
-        pjsip_rx_data_clone(rdata, 0, &late_auth.rdata);
+    if (late_auth.hold && !late_auth.rdata &&
+        pjsip_rx_data_clone(rdata, 0, &late_auth.rdata) != PJ_SUCCESS)
+    {
+        PJ_LOG(1,(THIS_FILE, "    unable to clone the request"));
+        late_auth.rdata = NULL;
+    }
 
     return PJ_TRUE;
 }
@@ -1002,6 +1006,13 @@ static int perform_test(inv_test_param_t *param)
     }
 
     flush_events(100);
+
+    if (param->test_null_offer_reinvite ||
+        param->test_non_sdp_body_reinvite ||
+        param->test_reinvite_after_disconnect)
+    {
+        PJ_TEST_NOT_NULL(inv_test.uas, "callee session", return -56);
+    }
 
     if (param->test_null_offer_reinvite ||
         param->test_non_sdp_body_reinvite)
@@ -1706,6 +1717,22 @@ static int inv_no_neg_test(void)
         if (t->prack) {
             PJ_TEST_NEQ(no_neg.rseq, 0, "RSeq", { rc = -621;
                                                   goto on_error; });
+        }
+
+        if (!t->offer_in_invite) {
+            /* The callee can't offer in an UPDATE before any offer/answer */
+            pjsip_inv_session *uas = inv_test.uas;
+            pjsip_tx_data *upd = NULL;
+            pj_status_t status;
+
+            pjsip_dlg_inc_lock(uas->dlg);
+            status = pjsip_inv_update(uas, NULL,
+                                      create_sdp(uas->dlg->pool,
+                                                 oa_sdp[0].offer), &upd);
+            pjsip_dlg_dec_lock(uas->dlg);
+            PJ_TEST_EQ(status, PJ_EINVALIDOP, "UPDATE without negotiator",
+                       { if (upd) pjsip_tx_data_dec_ref(upd);
+                         rc = -625; goto on_error; });
         }
 
         /* UPDATE or PRACK in the early dialog */

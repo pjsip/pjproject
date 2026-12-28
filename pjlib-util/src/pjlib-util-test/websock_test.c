@@ -385,7 +385,11 @@ static pj_status_t start_echo_server(void)
 
     /* Get assigned port */
     addr_len = sizeof(addr);
-    pj_sock_getsockname(g_server.sock, &addr, &addr_len);
+    status = pj_sock_getsockname(g_server.sock, &addr, &addr_len);
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(g_server.sock);
+        return status;
+    }
     g_server.port = pj_sockaddr_in_get_port(&addr);
 
     status = pj_sock_listen(g_server.sock, 1);
@@ -564,10 +568,13 @@ static void on_close(pj_websock *ws, pj_uint16_t status_code,
 
     if (st->reconnect_url) {
         const pj_str_t *url = st->reconnect_url;
+        pj_status_t status;
 
         st->reconnect_url = NULL;
         st->connected = PJ_FALSE;
-        pj_websock_connect(ws, url, NULL);
+        status = pj_websock_connect(ws, url, NULL);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING)
+            PJ_PERROR(1, (THIS_FILE, status, "Reconnect in on_close failed"));
     }
 }
 
@@ -1479,6 +1486,100 @@ static int test_destroy_in_rx_cb(pj_bool_t split)
 }
 
 
+/* ======== Test: destroy while another thread is connecting ======== */
+typedef struct connect_thread_t
+{
+    pj_websock         *ws;
+    pj_str_t            url;
+    volatile pj_bool_t  started;
+    pj_status_t         status;
+} connect_thread_t;
+
+static int connect_thread(void *p)
+{
+    connect_thread_t *ct = (connect_thread_t*)p;
+
+    ct->started = PJ_TRUE;
+    ct->status = pj_websock_connect(ct->ws, &ct->url, NULL);
+    return 0;
+}
+
+static int test_destroy_while_connecting(void)
+{
+    enum { LOOP = 50 };
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioq = NULL;
+    pj_timer_heap_t *timer = NULL;
+    pj_websock_param param;
+    char url_buf[64];
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  test_destroy_while_connecting"));
+
+    pool = pj_pool_create(mem, "wsdestroy", 8192, 4096, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -1500);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, LOOP + 4, &ioq), NULL,
+                    { rc = -1510; goto on_return; });
+    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 8, &timer), NULL,
+                    { rc = -1520; goto on_return; });
+    pj_ansi_snprintf(url_buf, sizeof(url_buf),
+                     "ws://127.0.0.1:%d/destroy", g_server.port);
+
+    pj_websock_param_default(&param);
+    param.ioqueue = ioq;
+    param.timer_heap = timer;
+
+    for (i = 0; i < LOOP; ++i) {
+        pj_time_val delay = {0, 0};
+        pj_timestamp t1, t2;
+        pj_thread_t *thread;
+        connect_thread_t ct;
+
+        pj_bzero(&ct, sizeof(ct));
+        pj_cstr(&ct.url, url_buf);
+
+        /* Keep the instance valid for the connecting thread */
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &param.grp_lock),
+                        NULL, { rc = -1530; goto on_return; });
+        pj_grp_lock_add_ref(param.grp_lock);
+        PJ_TEST_SUCCESS(pj_websock_create(pool, &param, &ct.ws), NULL,
+                        { pj_grp_lock_dec_ref(param.grp_lock);
+                          rc = -1540; goto on_return; });
+        PJ_TEST_SUCCESS(pj_thread_create(pool, "wsconn", &connect_thread,
+                                         &ct, 0, 0, &thread),
+                        NULL, { pj_websock_destroy(ct.ws);
+                                pj_grp_lock_dec_ref(param.grp_lock);
+                                rc = -1550; goto on_return; });
+
+        /* Destroy at various points of the connect */
+        while (!ct.started)
+            pj_thread_sleep(0);
+        pj_get_timestamp(&t1);
+        do {
+            pj_get_timestamp(&t2);
+        } while (pj_elapsed_usec(&t1, &t2) < i * 4);
+        pj_websock_destroy(ct.ws);
+
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+        pj_ioqueue_poll(ioq, &delay);
+        pj_grp_lock_dec_ref(param.grp_lock);
+
+        PJ_TEST_TRUE(ct.status == PJ_SUCCESS || ct.status == PJ_ECANCELLED,
+                     "connect status", { rc = -1560; goto on_return; });
+    }
+
+on_return:
+    if (ioq)
+        pj_ioqueue_destroy(ioq);
+    if (timer)
+        pj_timer_heap_destroy(timer);
+    pj_pool_release(pool);
+    return rc;
+}
+
+
 int websock_test(void)
 {
     int rc;
@@ -1525,6 +1626,9 @@ int websock_test(void)
     if (rc) goto on_return;
 
     rc = test_destroy_in_rx_cb(PJ_TRUE);
+    if (rc) goto on_return;
+
+    rc = test_destroy_while_connecting();
     if (rc) goto on_return;
 
 on_return:

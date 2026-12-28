@@ -4289,7 +4289,10 @@ PJ_DEF(pj_status_t) pjsip_inv_update (  pjsip_inv_session *inv,
 #endif
         }
 
-        switch (pjmedia_sdp_neg_get_state(inv->neg)) {
+        /* No negotiator yet when the INVITE was sent without an offer */
+        switch (inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                           PJMEDIA_SDP_NEG_STATE_NULL)
+        {
         case PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER:
             if ((inv->options & PJSIP_INV_SDP_PASSTHROUGH) == 0) {
                 PJ_LOG(4,(inv->dlg->obj_name,

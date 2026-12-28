@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -375,12 +375,18 @@ PJ_DEF(pj_status_t) pj_activesock_start_read2( pj_activesock_t *asock,
                                                void *readbuf[],
                                                pj_uint32_t flags)
 {
+    pj_ioqueue_key_t *key;
     unsigned i;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(asock && pool && buff_size, PJ_EINVAL);
     PJ_ASSERT_RETURN(asock->read_type == TYPE_NONE, PJ_EINVALIDOP);
     PJ_ASSERT_RETURN(asock->read_op == NULL, PJ_EINVALIDOP);
+
+    /* The socket may be closed by another thread at any time */
+    key = asock->key;
+    if ((asock->shutdown & SHUT_RX) || !key)
+        return PJ_EINVALIDOP;
 
     asock->read_op = (struct read_op*)
                      pj_pool_calloc(pool, asock->async_count, 
@@ -395,7 +401,7 @@ PJ_DEF(pj_status_t) pj_activesock_start_read2( pj_activesock_t *asock,
         r->pkt = (pj_uint8_t*)readbuf[i];
         size_to_read = r->max_size = buff_size;
 
-        status = pj_ioqueue_recv(asock->key, &r->op_key, r->pkt, &size_to_read,
+        status = pj_ioqueue_recv(key, &r->op_key, r->pkt, &size_to_read,
                                  PJ_IOQUEUE_ALWAYS_ASYNC | flags);
         PJ_ASSERT_RETURN(status != PJ_SUCCESS, PJ_EBUG);
 
@@ -435,11 +441,17 @@ PJ_DEF(pj_status_t) pj_activesock_start_recvfrom2( pj_activesock_t *asock,
                                                    void *readbuf[],
                                                    pj_uint32_t flags)
 {
+    pj_ioqueue_key_t *key;
     unsigned i;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(asock && pool && buff_size, PJ_EINVAL);
     PJ_ASSERT_RETURN(asock->read_type == TYPE_NONE, PJ_EINVALIDOP);
+
+    /* The socket may be closed by another thread at any time */
+    key = asock->key;
+    if ((asock->shutdown & SHUT_RX) || !key)
+        return PJ_EINVALIDOP;
 
     asock->read_op = (struct read_op*)
                      pj_pool_calloc(pool, asock->async_count, 
@@ -455,7 +467,7 @@ PJ_DEF(pj_status_t) pj_activesock_start_recvfrom2( pj_activesock_t *asock,
         size_to_read = r->max_size = buff_size;
         r->src_addr_len = sizeof(r->src_addr);
 
-        status = pj_ioqueue_recvfrom(asock->key, &r->op_key, r->pkt,
+        status = pj_ioqueue_recvfrom(key, &r->op_key, r->pkt,
                                      &size_to_read, 
                                      PJ_IOQUEUE_ALWAYS_ASYNC | flags,
                                      &r->src_addr, &r->src_addr_len);
@@ -671,13 +683,18 @@ static pj_status_t send_remaining(pj_activesock_t *asock,
                                   pj_ioqueue_op_key_t *send_key)
 {
     struct send_data *sd = (struct send_data*)send_key->activesock_data;
+    pj_ioqueue_key_t *key = asock->key;
     pj_status_t status;
+
+    /* The socket may be closed by another thread at any time */
+    if (!key)
+        return PJ_EINVALIDOP;
 
     do {
         pj_ssize_t size;
 
         size = sd->len - sd->sent;
-        status = pj_ioqueue_send(asock->key, send_key, 
+        status = pj_ioqueue_send(key, send_key,
                                  sd->data+sd->sent, &size, sd->flags);
         if (status != PJ_SUCCESS) {
             /* Pending or error */
@@ -702,9 +719,13 @@ PJ_DEF(pj_status_t) pj_activesock_send( pj_activesock_t *asock,
                                         pj_ssize_t *size,
                                         unsigned flags)
 {
+    pj_ioqueue_key_t *key;
+
     PJ_ASSERT_RETURN(asock && send_key && data && size, PJ_EINVAL);
 
-    if (asock->shutdown & SHUT_TX)
+    /* The socket may be closed by another thread at any time */
+    key = asock->key;
+    if ((asock->shutdown & SHUT_TX) || !key)
         return PJ_EINVALIDOP;
 
     send_key->activesock_data = NULL;
@@ -715,7 +736,7 @@ PJ_DEF(pj_status_t) pj_activesock_send( pj_activesock_t *asock,
 
         whole = *size;
 
-        status = pj_ioqueue_send(asock->key, send_key, data, size, flags);
+        status = pj_ioqueue_send(key, send_key, data, size, flags);
         if (status != PJ_SUCCESS) {
             /* Pending or error */
             return status;
@@ -741,7 +762,7 @@ PJ_DEF(pj_status_t) pj_activesock_send( pj_activesock_t *asock,
         return status;
 
     } else {
-        return pj_ioqueue_send(asock->key, send_key, data, size, flags);
+        return pj_ioqueue_send(key, send_key, data, size, flags);
     }
 }
 
@@ -754,13 +775,17 @@ PJ_DEF(pj_status_t) pj_activesock_sendto( pj_activesock_t *asock,
                                           const pj_sockaddr_t *addr,
                                           int addr_len)
 {
+    pj_ioqueue_key_t *key;
+
     PJ_ASSERT_RETURN(asock && send_key && data && size && addr && addr_len, 
                      PJ_EINVAL);
 
-    if (asock->shutdown & SHUT_TX)
+    /* The socket may be closed by another thread at any time */
+    key = asock->key;
+    if ((asock->shutdown & SHUT_TX) || !key)
         return PJ_EINVALIDOP;
 
-    return pj_ioqueue_sendto(asock->key, send_key, data, size, flags,
+    return pj_ioqueue_sendto(key, send_key, data, size, flags,
                              addr, addr_len);
 }
 
@@ -961,12 +986,15 @@ PJ_DEF(pj_status_t) pj_activesock_start_connect( pj_activesock_t *asock,
                                                  const pj_sockaddr_t *remaddr,
                                                  int addr_len)
 {
+    pj_ioqueue_key_t *key;
+
     PJ_UNUSED_ARG(pool);
 
-    if (asock->shutdown)
+    key = asock->key;
+    if (asock->shutdown || !key)
         return PJ_EINVALIDOP;
 
-    return pj_ioqueue_connect(asock->key, remaddr, addr_len);
+    return pj_ioqueue_connect(key, remaddr, addr_len);
 }
 
 #if PJ_HAS_TCP

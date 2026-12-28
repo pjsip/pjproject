@@ -343,11 +343,16 @@ static int check_connecting( pj_ioqueue_t *ioqueue )
                 events[count].key = ioqueue->connecting_keys[pos];
 
                 /* See whether connect has succeeded. */
-                WSAEnumNetworkEvents((pj_sock_t)events[count].key->hnd, 
-                                     ioqueue->connecting_handles[pos], 
-                                     &net_events);
-                events[count].status = 
-                    PJ_STATUS_FROM_OS(net_events.iErrorCode[FD_CONNECT_BIT]);
+                if (WSAEnumNetworkEvents((pj_sock_t)events[count].key->hnd,
+                                         ioqueue->connecting_handles[pos],
+                                         &net_events) == 0)
+                {
+                    events[count].status =
+                        PJ_STATUS_FROM_OS(net_events.iErrorCode[FD_CONNECT_BIT]);
+                } else {
+                    events[count].status =
+                        PJ_RETURN_OS_ERROR(WSAGetLastError());
+                }
 
                 /* Erase socket from pending connect. */
                 erase_connecting_socket(ioqueue, pos);
@@ -1161,6 +1166,16 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
                 operation == PJ_IOQUEUE_OP_RECV ||
                 operation == PJ_IOQUEUE_OP_RECV_FROM)
             {
+                /* The key may have been unregistered while waiting for the
+                 * lock. Its queued read ops have been released then, so an
+                 * op queued now would never be released.
+                 */
+                if (key->closing) {
+                    pj_ioqueue_unlock_key(key);
+                    release_pending_op(key, op);
+                    return PJ_TRUE;
+                }
+
                 /* If we're not allowing concurrency, we must prevent
                  * re-entrancy in the callback.
                  */
@@ -1935,6 +1950,11 @@ PJ_DEF(pj_status_t) pj_ioqueue_connect( pj_ioqueue_key_t *key,
     if (ioqueue->event_count) {
         hEvent = ioqueue->event_pool[ioqueue->event_count - 1];
         --ioqueue->event_count;
+
+        /* The event is still set if its previous socket was unregistered
+         * after the connect had completed, but before it was polled.
+         */
+        WSAResetEvent(hEvent);
     } else {
         hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
         if (hEvent == NULL) {
