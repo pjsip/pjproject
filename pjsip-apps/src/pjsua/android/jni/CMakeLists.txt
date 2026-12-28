@@ -55,8 +55,6 @@ target_compile_options(pjsuajni PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function>
 )
 
-pj_swig_include_pj_headers(pjsuajni)
-
 pj_android_java_helpers(pjsuajni_helpers "${_pj_java_out}" _pj_helpers)
 add_dependencies(pjsuajni pjsuajni_helpers)
 
