@@ -889,6 +889,62 @@ on_return:
 }
 #endif  /* PJ_HAS_THREADS */
 
+
+/* Operations on a closed active socket must fail gracefully, as it may be
+ * closed by another thread while it is still used in a callback.
+ */
+static int activesock_closed_op_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_activesock_t *asock = NULL;
+    pj_activesock_cb cb;
+    pj_ioqueue_op_key_t op_key;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_ssize_t len;
+    char buf[16];
+    void *readbuf[1];
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "asockclosed", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -300);
+    pj_bzero(&cb, sizeof(cb));
+    pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+    pj_sockaddr_in_init(&addr, &loopback, 9);
+    readbuf[0] = buf;
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -310; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &sock),
+                    NULL, { rc = -320; goto on_return; });
+    PJ_TEST_SUCCESS(pj_activesock_create(pool, sock, pj_SOCK_STREAM(), NULL,
+                                         ioqueue, &cb, NULL, &asock),
+                    NULL, { pj_sock_close(sock);
+                            rc = -330; goto on_return; });
+    PJ_TEST_SUCCESS(pj_activesock_close(asock), NULL,
+                    { rc = -340; goto on_return; });
+
+    PJ_TEST_EQ(pj_activesock_start_connect(asock, pool, &addr, sizeof(addr)),
+               PJ_EINVALIDOP, NULL, { rc = -350; goto on_return; });
+    PJ_TEST_EQ(pj_activesock_start_read2(asock, pool, sizeof(buf), readbuf,
+                                         0),
+               PJ_EINVALIDOP, NULL, { rc = -360; goto on_return; });
+    PJ_TEST_EQ(pj_activesock_start_recvfrom2(asock, pool, sizeof(buf),
+                                             readbuf, 0),
+               PJ_EINVALIDOP, NULL, { rc = -370; goto on_return; });
+    len = sizeof(buf);
+    PJ_TEST_EQ(pj_activesock_send(asock, &op_key, buf, &len, 0),
+               PJ_EINVALIDOP, NULL, { rc = -380; goto on_return; });
+
+on_return:
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 #endif  /* PJ_HAS_TCP */
 
 int activesock_test(void)
@@ -914,6 +970,9 @@ int activesock_test(void)
     if ((rc=activesock_close_accept_race_test()) != 0)
         return rc;
 #endif
+
+    if ((rc=activesock_closed_op_test()) != 0)
+        return rc;
 #endif
 
     return 0;

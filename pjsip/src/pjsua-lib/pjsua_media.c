@@ -3548,10 +3548,13 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
                     pj_assert(call->inv && call->inv->neg &&
                               sdp_neg_state == PJMEDIA_SDP_NEG_STATE_DONE);
                     {
-                        const pjmedia_sdp_session *s_;
-                        pjmedia_sdp_neg_get_active_local(call->inv->neg, &s_);
+                        const pjmedia_sdp_session *s_ = NULL;
 
-                        if (mi < s_->media_count) {
+                        if (call->inv && call->inv->neg &&
+                            pjmedia_sdp_neg_get_active_local(
+                                call->inv->neg, &s_) == PJ_SUCCESS &&
+                            mi < s_->media_count)
+                        {
                             m = pjmedia_sdp_media_clone(pool, s_->media[mi]);
                             m->desc.port = 0;
                         } else {

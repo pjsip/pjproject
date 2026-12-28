@@ -1933,7 +1933,8 @@ static int sdp_neg_static_pt_repr_test(pj_pool_t *pool)
 
     /* apply_answer_symmetric_pt rewrites the answer fmt to the offer's PT
      * string — verify the active local SDP carries the offer-side spelling. */
-    pjmedia_sdp_neg_get_active_local(neg, &active_local);
+    PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(neg, &active_local),
+                    NULL, return -2035);
     if (pj_strcmp2(&active_local->media[0]->desc.fmt[0], "0") != 0)
         return -2040;
 
@@ -2025,7 +2026,9 @@ static int sdp_neg_dup_fmt_test(pj_pool_t *pool)
                 PJ_TEST_SUCCESS(status, NULL, return -2135);
             }
 
-            pjmedia_sdp_neg_get_active_local(neg, &active_local);
+            PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(neg,
+                                                             &active_local),
+                            NULL, return -2137);
             m = active_local->media[0];
             PJ_TEST_EQ(m->desc.fmt_count, expected_fmt_count[t], NULL,
                        return -2140);
@@ -2132,7 +2135,8 @@ static int sdp_neg_dup_enc_name_run(pj_pool_t *pool)
         PJ_TEST_SUCCESS(pjmedia_sdp_neg_negotiate(pool, neg, 0), NULL,
                         return -2230);
 
-        pjmedia_sdp_neg_get_active_local(neg, &active_local);
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(neg, &active_local),
+                        NULL, return -2235);
         m = active_local->media[0];
         /* Both offer formats answered: local 97 for offer 96 and local 98
          * for offer 99, renumbered when answering with symmetric PT.
@@ -2929,7 +2933,9 @@ static int sdp_neg_bundle_only_test(pj_pool_t *pool)
         return -3030;
     }
 
-    pjmedia_sdp_neg_get_active_local(neg, &active_local);
+    status = pjmedia_sdp_neg_get_active_local(neg, &active_local);
+    if (status != PJ_SUCCESS)
+        return -3035;
 
     if (active_local->media_count != 2)
         return -3040;
@@ -3120,7 +3126,9 @@ static int sdp_neg_bundle_only_relaxed_test(pj_pool_t *pool)
         if (status != PJ_SUCCESS)
             return -3096 - i*10;
 
-        pjmedia_sdp_neg_get_active_local(neg, &active_local);
+        status = pjmedia_sdp_neg_get_active_local(neg, &active_local);
+        if (status != PJ_SUCCESS)
+            return -3097 - i*10;
 
         /* The media must be rejected as any other disabled media. */
         if (active_local->media_count != 2 ||

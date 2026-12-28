@@ -363,9 +363,12 @@ static pj_status_t dshow_enum_devices(unsigned *dev_cnt,
                                    NULL);
             if (SUCCEEDED(hr) && var_name.bstrVal) {
                 char tmp[MAX_DEV_NAME_LEN] = {0};
+                /* Leave room for the NUL: WideCharToMultiByte() does not add
+                 * one, and tmp is printed with %s below.
+                 */
                 WideCharToMultiByte(CP_ACP, 0, var_name.bstrVal,
                                     (int)wcslen(var_name.bstrVal),
-                                    tmp, MAX_DEV_NAME_LEN, NULL, NULL);
+                                    tmp, MAX_DEV_NAME_LEN-1, NULL, NULL);
                 pj_ansi_snprintf(dev_names[i++], MAX_DEV_NAME_LEN,
                                  "video=%s", tmp);
             }
