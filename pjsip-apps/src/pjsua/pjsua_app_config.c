@@ -1421,7 +1421,7 @@ static pj_status_t parse_args(int argc, char *argv[],
             {
                 pjsua_srtp_opt *srtp_opt = &app_config.cfg.srtp_opt;
                 pjmedia_srtp_crypto avail[PJMEDIA_SRTP_MAX_CRYPTOS];
-                unsigned j, avail_cnt = PJ_ARRAY_SIZE(avail);
+                unsigned j, k, avail_cnt = PJ_ARRAY_SIZE(avail);
                 pj_str_t names = pj_str(pj_optarg), name;
                 pj_ssize_t pos = 0;
 
@@ -1433,9 +1433,7 @@ static pj_status_t parse_args(int argc, char *argv[],
                         if (pj_stricmp(&name, &avail[j].name) == 0)
                             break;
                     }
-                    if (j == avail_cnt ||
-                        srtp_opt->crypto_count == PJ_ARRAY_SIZE(avail))
-                    {
+                    if (j == avail_cnt) {
                         PJ_LOG(1,(THIS_FILE,
                                   "Invalid value for --srtp-crypto option"));
                         printf("Available SRTP crypto suites (%u):\n",
@@ -1446,7 +1444,13 @@ static pj_status_t parse_args(int argc, char *argv[],
                         }
                         return -1;
                     }
-                    srtp_opt->crypto[srtp_opt->crypto_count++] = avail[j];
+                    /* DTLS-SRTP fails on a repeated suite, so skip it */
+                    for (k=0; k<srtp_opt->crypto_count; ++k) {
+                        if (pj_stricmp(&name, &srtp_opt->crypto[k].name) == 0)
+                            break;
+                    }
+                    if (k == srtp_opt->crypto_count)
+                        srtp_opt->crypto[srtp_opt->crypto_count++] = avail[j];
                     pos += name.slen;
                 } while (pos < names.slen);
 
