@@ -135,6 +135,10 @@ to do in the usual case. Building the libraries on their own does not: then
 they are yours to compile into the APK alongside the native library, the way
 `pjsip-apps/src/swig/java/android` does.
 
+The pjsua and pjsua2 sample apps always use the camera's `PjCameraInfo2`, so
+they need video and the camera backend, both on by default
+(`PJMEDIA_WITH_VIDEO`, `PJMEDIA_WITH_VIDEODEV_ANDROID`).
+
 ## The pjsua2 bindings and the AAR
 
 `-DPJ_BUILD_SWIG_JAVA=ON` adds a `pjsua2jni` target that runs SWIG over

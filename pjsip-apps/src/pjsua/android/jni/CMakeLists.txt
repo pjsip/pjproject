@@ -55,6 +55,8 @@ target_compile_options(pjsuajni PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-function>
 )
 
+# MainActivity uses PjCameraInfo2, so the app needs video and the camera
+# backend enabled, as they are by default
 pj_android_java_helpers(pjsuajni_helpers "${_pj_java_out}" _pj_helpers)
 add_dependencies(pjsuajni pjsuajni_helpers)
 
