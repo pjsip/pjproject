@@ -2827,6 +2827,7 @@ static int folded_string_test(void)
         { "Contact: \"a\\\" <sip:u@example.com>", NULL },
         { "Contact: Foo\r\nBar <sip:u@example.com>", NULL },
         { "Contact: Foo\rBar <sip:u@example.com>", NULL },
+        { "Contact: Foo\r Bar <sip:u@example.com>", NULL },
         { "Contact: Foo\r\n sip:u@example.com", NULL },
     };
     unsigned i;

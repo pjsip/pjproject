@@ -1325,7 +1325,7 @@ static void get_display_name( pj_scanner *scanner, pj_pool_t *pool,
         if (IS_NEWLINE(*s)) {
             if (*s == '\r' && s + 1 < end && s[1] == '\n')
                 ++s;
-            if (s + 1 >= end || !IS_SPACE(s[1]))
+            if (*s != '\n' || s + 1 >= end || !IS_SPACE(s[1]))
                 return;
             has_newline = PJ_TRUE;
             start_line = s + 1;
