@@ -1109,6 +1109,8 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
                 ws->rx_partial_fin = fin;
                 ws->rx_partial_total = payload_len;
                 ws->rx_partial_got = avail_discard;
+                /* Drop the message, as handle_frame() does */
+                ws->frag_len = 0;
                 return;
             }
 
