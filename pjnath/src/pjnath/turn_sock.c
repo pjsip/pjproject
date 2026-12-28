@@ -1886,9 +1886,14 @@ static void turn_on_connection_attempt(pj_turn_session *sess,
         return;
     }
 
-    PJ_ASSERT_ON_FAIL(turn_sock->conn_type == PJ_TURN_TP_TCP &&
-                      turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP,
-                      return);
+    /* Indications are not authenticated, ignore one not for TCP peers */
+    if (turn_sock->conn_type != PJ_TURN_TP_TCP ||
+        turn_sock->alloc_param.peer_conn_type != PJ_TURN_TP_TCP)
+    {
+        PJ_LOG(4,(turn_sock->pool->obj_name, "Ignored ConnectionAttempt "
+                  "indication on non-TCP allocation"));
+        return;
+    }
 
     PJ_LOG(5,(turn_sock->pool->obj_name, "Connection attempt from peer %s",
               pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3)));
