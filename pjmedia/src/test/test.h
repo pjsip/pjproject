@@ -57,6 +57,7 @@
 #define HAS_G711_PARSE_TEST     PJMEDIA_HAS_G711_CODEC
 #define HAS_OPUS_FMTP_TEST      PJMEDIA_HAS_OPUS_CODEC
 #define HAS_OPUS_PARSE_TEST     PJMEDIA_HAS_OPUS_CODEC
+#define HAS_ILBC_MODE_TEST      PJMEDIA_HAS_ILBC_CODEC
 #define HAS_TONE_DETECTOR_TEST  1
 /* The text stream paces its RTP with a clock thread */
 #define HAS_TXT_STREAM_TEST     PJ_HAS_THREADS
@@ -77,6 +78,7 @@ int codec_test_vectors(void);
 int codec_g711_parse_test(void);
 int codec_opus_fmtp_test(void);
 int codec_opus_parse_test(void);
+int codec_ilbc_mode_test(void);
 int vid_codec_test(void);
 int vid_dev_test(void);
 int vid_port_test(void);
