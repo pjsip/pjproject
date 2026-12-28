@@ -523,6 +523,8 @@ void AudioMediaAiPort::createPort(const AiMediaPortParam &prm)
                                    PJSUA2_THROW(Error)
 {
     pjmedia_ai_port_param ai_param;
+    pj_ssl_sock_param ssl_param;
+    pj_ssl_cert_t *ssl_cert = NULL;
     pjmedia_port *media_port;
     pjsip_endpoint *endpt;
     pj_status_t status;
@@ -535,6 +537,21 @@ void AudioMediaAiPort::createPort(const AiMediaPortParam &prm)
     if (!pool) {
         PJSUA2_RAISE_ERROR(PJ_ENOMEM);
     }
+
+#if defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK != 0
+    /* The wrapper pool is only released after the port is destroyed */
+    if (!prm.CaListFile.empty()) {
+        pj_str_t ca_file = str2Pj(prm.CaListFile);
+
+        status = pj_ssl_cert_load_from_files2(pool, &ca_file, NULL, NULL,
+                                              NULL, NULL, &ssl_cert);
+        if (status != PJ_SUCCESS) {
+            pj_pool_release(pool);
+            pool = NULL;
+            PJSUA2_RAISE_ERROR(status);
+        }
+    }
+#endif
 
     /* Use pjsua's SIP endpoint ioqueue and timer heap so that
      * WebSocket I/O is polled by pjsua's existing worker threads.
@@ -558,6 +575,11 @@ void AudioMediaAiPort::createPort(const AiMediaPortParam &prm)
     ai_param.backend = backend;
     ai_param.vad_enabled = prm.vadEnabled ? PJ_TRUE : PJ_FALSE;
     ai_param.ptime_msec = prm.ptimeMsec;
+
+    pj_ssl_sock_param_default(&ssl_param);
+    ssl_param.verify_peer = prm.verifyServer ? PJ_TRUE : PJ_FALSE;
+    ai_param.ssl_param = &ssl_param;
+    ai_param.ssl_cert = ssl_cert;
 
     status = pjmedia_ai_port_create(pool, &ai_param, &aiPort);
     if (status != PJ_SUCCESS) {

@@ -56,6 +56,7 @@ struct pj_websock
     pj_size_t               max_rx_msg_size;
     unsigned                ping_interval;
     pj_ssl_sock_param      *ssl_param;
+    pj_ssl_cert_t          *ssl_cert;
 
     /* Connect params (set by pj_websock_connect) */
     pj_str_t                subprotocol;
@@ -1286,6 +1287,7 @@ PJ_DEF(pj_status_t) pj_websock_create(pj_pool_t *pool,
         ws->ssl_param = PJ_POOL_ALLOC_T(ws->pool, pj_ssl_sock_param);
         pj_ssl_sock_param_copy(ws->pool, ws->ssl_param, param->ssl_param);
     }
+    ws->ssl_cert = param->ssl_cert;
 
     /* Allocate buffers */
     ws->rx_buf_size = PJ_WEBSOCK_RX_BUF_SIZE;
@@ -1454,6 +1456,19 @@ static pj_status_t start_connect(pj_websock *ws,
                           "Failed to create SSL socket"));
             ws->state = PJ_WEBSOCK_STATE_CLOSED;
             return status;
+        }
+
+        if (ws->ssl_cert) {
+            status = pj_ssl_sock_set_certificate(ws->ssl_sock, ws->pool,
+                                                 ws->ssl_cert);
+            if (status != PJ_SUCCESS) {
+                PJ_PERROR(2, (THIS_FILE, status,
+                              "Failed to set SSL certificate"));
+                pj_ssl_sock_close(ws->ssl_sock);
+                ws->ssl_sock = NULL;
+                ws->state = PJ_WEBSOCK_STATE_CLOSED;
+                return status;
+            }
         }
 
         {
