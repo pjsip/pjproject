@@ -364,8 +364,8 @@ PJ_DEF(pj_status_t) pj_ice_sess_create(pj_stun_config *stun_cfg,
     ice = PJ_POOL_ZALLOC_T(pool, pj_ice_sess);
     ice->pool = pool;
     ice->role = role;
-    ice->tie_breaker.u32.hi = pj_rand();
-    ice->tie_breaker.u32.lo = pj_rand();
+    /* Not a secret, so a weaker value will do if the generator fails */
+    pj_rand_bytes(&ice->tie_breaker, sizeof(ice->tie_breaker));
     ice->prefs = cand_type_prefs;
     pj_ice_sess_options_default(&ice->opt);
 
@@ -413,7 +413,11 @@ PJ_DEF(pj_status_t) pj_ice_sess_create(pj_stun_config *stun_cfg,
 
     if (local_ufrag == NULL) {
         ice->rx_ufrag.ptr = (char*) pj_pool_alloc(ice->pool, PJ_ICE_UFRAG_LEN);
-        pj_create_random_string(ice->rx_ufrag.ptr, PJ_ICE_UFRAG_LEN);
+        status = pj_create_random_string2(ice->rx_ufrag.ptr, PJ_ICE_UFRAG_LEN);
+        if (status != PJ_SUCCESS) {
+            destroy_ice(ice, status);
+            return status;
+        }
         ice->rx_ufrag.slen = PJ_ICE_UFRAG_LEN;
     } else {
         pj_strdup(ice->pool, &ice->rx_ufrag, local_ufrag);
@@ -421,7 +425,11 @@ PJ_DEF(pj_status_t) pj_ice_sess_create(pj_stun_config *stun_cfg,
 
     if (local_passwd == NULL) {
         ice->rx_pass.ptr = (char*) pj_pool_alloc(ice->pool, PJ_ICE_PWD_LEN);
-        pj_create_random_string(ice->rx_pass.ptr, PJ_ICE_PWD_LEN);
+        status = pj_create_random_string2(ice->rx_pass.ptr, PJ_ICE_PWD_LEN);
+        if (status != PJ_SUCCESS) {
+            destroy_ice(ice, status);
+            return status;
+        }
         ice->rx_pass.slen = PJ_ICE_PWD_LEN;
     } else {
         pj_strdup(ice->pool, &ice->rx_pass, local_passwd);
@@ -526,6 +534,13 @@ static void destroy_ice(pj_ice_sess *ice,
     pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap,
                                    &ice->clist.timer,
                                    PJ_FALSE);
+
+    /* On ICE restart, the session memory is released before the group lock
+     * is destroyed, so this timer must not outlive the session.
+     */
+    pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap,
+                                   &ice->timer_end_of_cand,
+                                   0);
 
     pj_grp_lock_dec_ref(ice->grp_lock);
     pj_grp_lock_release(ice->grp_lock);
@@ -2063,7 +2078,7 @@ static void end_of_cand_ind_timer(pj_timer_heap_t *th,
 
     pj_grp_lock_acquire(ice->grp_lock);
 
-    if (ice->is_trickling && !ice->is_complete) {
+    if (!ice->is_destroying && ice->is_trickling && !ice->is_complete) {
         LOG5((ice->obj_name, "End-of-candidate timer timeout, any future "
                              "remote candidate update will be ignored"));
         ice->is_trickling = PJ_FALSE;
@@ -2738,7 +2753,13 @@ static void start_nominated_check(pj_ice_sess *ice)
         unsigned j;
         const pj_ice_sess_check *vc = ice->comp[i].valid_check;
 
-        pj_assert(ice->comp[i].nominated_check == NULL);
+        /* Keep a pair nominated before a role switch */
+        if (ice->comp[i].nominated_check) {
+            LOG5((ice->obj_name, "Component %d already has a nominated pair",
+                  i+1));
+            continue;
+        }
+
         pj_assert(vc->err_code == PJ_SUCCESS);
 
         /* Find the pair that produced the valid check. Host candidates
@@ -3589,6 +3610,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
     pj_ice_sess_comp *comp;
     pj_ice_sess_cand *lcand = NULL;
     pj_ice_sess_cand *rcand;
+    pj_bool_t use_cand = rcheck->use_candidate;
     unsigned i;
 
     /* Check if ICE has been completed */
@@ -3596,6 +3618,12 @@ static void handle_incoming_check(pj_ice_sess *ice,
         PJ_LOG(5, (ice->obj_name,
               "Ignored incoming check after ICE nego has been completed!"));
         return;
+    }
+
+    /* Only the controlling agent nominates */
+    if (use_cand && ice->role == PJ_ICE_SESS_ROLE_CONTROLLING) {
+        LOG5((ice->obj_name, "Ignored USE-CANDIDATE as controlling agent"));
+        use_cand = PJ_FALSE;
     }
 
     comp = find_comp(ice, rcheck->comp_id);
@@ -3706,7 +3734,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         /* If USE-CANDIDATE is present, set nominated flag 
          * Note: DO NOT overwrite nominated flag if one is already set.
          */
-        c->nominated = ((rcheck->use_candidate) || c->nominated);
+        c->nominated = (use_cand || c->nominated);
 
         rcand->checked = PJ_TRUE;
 
@@ -3749,7 +3777,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
              * same check and update the nominated flag. A controlled 
              * agent might have finished the check earlier.
              */
-            if (rcheck->use_candidate) {
+            if (use_cand) {
                 for (j=0; j<ice->valid_list.count; ++j) {
                     pj_ice_sess_check *vc = &ice->valid_list.checks[j];
                     if (vc->lcand->transport_id == c->lcand->transport_id && 
@@ -3794,7 +3822,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         c->rcand = rcand;
         c->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
         c->state = PJ_ICE_SESS_CHECK_STATE_WAITING;
-        c->nominated = rcheck->use_candidate;
+        c->nominated = use_cand;
         c->err_code = PJ_SUCCESS;
         c->tdata = NULL;
         c->nominating = PJ_FALSE;

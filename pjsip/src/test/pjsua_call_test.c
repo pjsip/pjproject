@@ -1489,11 +1489,147 @@ static pjsip_module mod_early_final =
     NULL,                               /* on_tsx_state()       */
 };
 
+/* A response to an INFO that can't be sent: the caller's INFO carries a
+ * Via maddr that the test's resolver fails at once.
+ */
+#define INFO_FAIL_HOST  "info-fail.invalid"
+
+static struct {
+    pj_bool_t       armed;
+    pjsip_tx_data  *info;       /* The INFO with the changed Via */
+    pjsip_tx_data  *res;        /* The failed response, one ref is ours */
+    pj_bool_t       uac_done;   /* The caller's INFO transaction ended */
+} g_info_fail;
+
+static pj_status_t info_fail_on_tx_request(pjsip_tx_data *tdata)
+{
+    pjsip_via_hdr *via;
+
+    if (!g_info_fail.armed ||
+        pjsip_method_cmp(&tdata->msg->line.req.method,
+                         &pjsip_info_method) != 0)
+    {
+        return PJ_SUCCESS;
+    }
+
+    /* No response will come back: end the INFO at its retransmission */
+    if (tdata == g_info_fail.info)
+        return PJ_ECANCELLED;
+
+    via = (pjsip_via_hdr*)pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+    if (via) {
+        via->maddr_param = pj_str(INFO_FAIL_HOST);
+        g_info_fail.info = tdata;
+    }
+    return PJ_SUCCESS;
+}
+
+static pjsip_module mod_info_fail =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-info-fail", 13 },            /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_APPLICATION,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &info_fail_on_tx_request,           /* on_tx_request.       */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+/* Fails INFO_FAIL_HOST at once. The other targets in this test are IP
+ * addresses.
+ */
+static void info_fail_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                              const pjsip_host_info *target, void *token,
+                              pjsip_resolver_callback *cb)
+{
+    pjsip_server_addresses svr;
+    pjsip_transport_type_e type = target->type;
+    unsigned port = target->addr.port;
+    pj_status_t status;
+
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+
+    if (pj_stricmp2(&target->addr.host, INFO_FAIL_HOST) == 0) {
+        (*cb)(PJ_ERESOLVE, token, NULL);
+        return;
+    }
+
+    pj_bzero(&svr, sizeof(svr));
+    status = pj_sockaddr_parse(pj_AF_UNSPEC(), 0, &target->addr.host,
+                               &svr.entry[0].addr);
+    if (status != PJ_SUCCESS) {
+        (*cb)(status, token, NULL);
+        return;
+    }
+    if (type == PJSIP_TRANSPORT_UNSPECIFIED)
+        type = PJSIP_TRANSPORT_UDP;
+    if (svr.entry[0].addr.addr.sa_family == pj_AF_INET6())
+        type = (pjsip_transport_type_e)(type | PJSIP_TRANSPORT_IPV6);
+    if (port == 0)
+        port = pjsip_transport_get_default_port_for_type(type);
+    pj_sockaddr_set_port(&svr.entry[0].addr, (pj_uint16_t)port);
+
+    svr.count = 1;
+    svr.entry[0].name = target->addr.host;
+    svr.entry[0].type = type;
+    svr.entry[0].addr_len = pj_sockaddr_get_len(&svr.entry[0].addr);
+    (*cb)(PJ_SUCCESS, token, &svr);
+}
+
+static pjsip_ext_resolver info_fail_resolver = { &info_fail_resolve };
+
+static pj_bool_t info_fail_res_seen(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_info_fail.res != NULL;
+}
+
+static pj_bool_t info_fail_res_released(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return pj_atomic_get(g_info_fail.res->ref_cnt) == 1;
+}
+
+static pj_bool_t info_fail_uac_done(pjsua_call_id call_id)
+{
+    PJ_UNUSED_ARG(call_id);
+    return g_info_fail.uac_done;
+}
+
+static void info_fail_on_dtmf_event(pjsua_call_id call_id,
+                                    const pjsua_dtmf_event *event)
+{
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(event);
+}
+
 /* Record the final status of the re-INVITE sent on the armed caller leg. */
 static void on_call_tsx_state(pjsua_call_id call_id,
                               pjsip_transaction *tsx,
                               pjsip_event *e)
 {
+    if (g_info_fail.armed &&
+        tsx->state == PJSIP_TSX_STATE_TERMINATED &&
+        pjsip_method_cmp(&tsx->method, &pjsip_info_method) == 0)
+    {
+        if (tsx->role == PJSIP_ROLE_UAC) {
+            g_info_fail.uac_done = PJ_TRUE;
+        } else if (!g_info_fail.res && e->type == PJSIP_EVENT_TSX_STATE &&
+                   e->body.tsx_state.type == PJSIP_EVENT_TRANSPORT_ERROR &&
+                   e->body.tsx_state.src.tdata)
+        {
+            g_info_fail.res = e->body.tsx_state.src.tdata;
+            pjsip_tx_data_add_ref(g_info_fail.res);
+        }
+    }
+
     if (g_ctx.app_med_armed && call_id == g_ctx.app_med_caller &&
         tsx->role == PJSIP_ROLE_UAC && tsx->status_code >= 200 &&
         pj_stricmp2(&tsx->method.name, "REFER") == 0)
@@ -2061,7 +2197,8 @@ on_return:
      * including when testing a broken build that closed the clock early.
      */
     pjsua_var.media_cfg.snd_auto_close_time = -1;
-    pjsua_set_null_snd_dev();
+    if (pjsua_set_null_snd_dev() != PJ_SUCCESS)
+        PJ_LOG(2, (THIS_FILE, "    no null sound device for the cleanup"));
     if (slot != PJSUA_INVALID_ID)
         pjsua_conf_remove_port(slot);
     pump_events(MEDIA_SETTLE_MSEC);
@@ -5410,6 +5547,156 @@ on_return:
 }
 
 
+/* Get the ICE ufrag and count the candidates of an RTP/RTCP component in the
+ * active local SDP of a call.
+ */
+static pj_status_t get_local_ice_info(pjsua_call_id call_id, char *ufrag,
+                                      unsigned ufrag_size,
+                                      unsigned cand_cnt[2])
+{
+    const pjmedia_sdp_session *sdp;
+    const pjmedia_sdp_media *m;
+    const pjmedia_sdp_attr *attr;
+    pj_status_t status;
+    unsigned i;
+
+    cand_cnt[0] = cand_cnt[1] = 0;
+    ufrag[0] = '\0';
+
+    status = pjmedia_sdp_neg_get_active_local(
+                                pjsua_var.calls[call_id].inv->neg, &sdp);
+    if (status != PJ_SUCCESS)
+        return status;
+    if (sdp->media_count == 0)
+        return PJ_ENOTFOUND;
+
+    m = sdp->media[0];
+    attr = pjmedia_sdp_attr_find2(m->attr_count, m->attr, "ice-ufrag", NULL);
+    if (!attr || attr->value.slen >= (pj_ssize_t)ufrag_size)
+        return PJ_ENOTFOUND;
+    pj_memcpy(ufrag, attr->value.ptr, attr->value.slen);
+    ufrag[attr->value.slen] = '\0';
+
+    for (i = 0; i < m->attr_count; ++i) {
+        const pj_str_t *val = &m->attr[i]->value;
+        const char *p;
+
+        if (pj_strcmp2(&m->attr[i]->name, "candidate") != 0)
+            continue;
+
+        /* The component ID follows the foundation */
+        p = pj_strchr(val, ' ');
+        if (p && p + 1 < val->ptr + val->slen) {
+            if (p[1] == '1')
+                ++cand_cnt[0];
+            else if (p[1] == '2')
+                ++cand_cnt[1];
+        }
+    }
+
+    return PJ_SUCCESS;
+}
+
+
+/* With ICE and RTP/RTCP multiplexing, the RTCP component is removed from the
+ * ICE transport of the callee. An offerless re-INVITE then makes the callee
+ * restart ICE and create an offer, which must not refer to that component.
+ */
+static int test_ice_rtcp_mux_offerless_reinvite(void)
+{
+    pjsua_call_setting opt;
+    pjsua_acc_config acc_cfg, orig_cfg;
+    pj_pool_t *pool;
+    pj_status_t status;
+    pjsua_call_id caller = PJSUA_INVALID_ID, callee = PJSUA_INVALID_ID;
+    char ufrag[2][64];
+    unsigned cand_cnt[2];
+    pj_bool_t acc_cfg_valid = PJ_FALSE;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  offerless re-INVITE with ICE and rtcp-mux"));
+
+    pool = pjsua_pool_create("ice-rtcp-mux", 4096, 4096);
+    if (!pool)
+        return -19500;
+
+    status = pjsua_acc_get_config(g_ctx.acc_id, pool, &orig_cfg);
+    if (status != PJ_SUCCESS) {
+        rc = -19501;
+        goto on_return;
+    }
+    acc_cfg_valid = PJ_TRUE;
+
+    pjsua_acc_config_dup(pool, &acc_cfg, &orig_cfg);
+    acc_cfg.ice_cfg_use = PJSUA_ICE_CONFIG_USE_CUSTOM;
+    acc_cfg.ice_cfg.enable_ice = PJ_TRUE;
+    /* The UPDATE sent when ICE completes would collide with the re-INVITE */
+    acc_cfg.ice_cfg.ice_always_update = PJ_FALSE;
+    acc_cfg.enable_rtcp_mux = PJ_TRUE;
+    status = pjsua_acc_modify(g_ctx.acc_id, &acc_cfg);
+    if (status != PJ_SUCCESS) {
+        rc = -19502;
+        goto on_return;
+    }
+
+    rc = establish_self_call(&caller, &callee, -19520);
+    if (rc != 0)
+        goto on_return;
+
+    /* Make sure that the call does use ICE with a single component */
+    status = get_local_ice_info(callee, ufrag[0], sizeof(ufrag[0]), cand_cnt);
+    if (status != PJ_SUCCESS || cand_cnt[0] == 0 || cand_cnt[1] != 0) {
+        PJ_LOG(1, (THIS_FILE, "    unexpected ICE info in the answer: "
+                   "status=%d, candidates=%u/%u", status, cand_cnt[0],
+                   cand_cnt[1]));
+        rc = -19503;
+        goto on_return;
+    }
+
+    pjsua_call_setting_default(&opt);
+    opt.aud_cnt = 1;
+    opt.vid_cnt = 0;
+    opt.txt_cnt = 0;
+    opt.flag |= PJSUA_CALL_NO_SDP_OFFER;
+    pj_memcpy(g_ctx.med_state_base, g_ctx.med_state_cnt,
+              sizeof(g_ctx.med_state_base));
+    status = pjsua_call_reinvite2(caller, &opt, NULL);
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(1, (THIS_FILE, "    reinvite2 failed (%d)", status));
+        rc = -19504;
+        goto on_return;
+    }
+
+    if (!wait_until(&media_state_advanced, callee, TEST_TIMEOUT_MSEC) ||
+        !wait_until(&media_state_advanced, caller, TEST_TIMEOUT_MSEC))
+    {
+        PJ_LOG(1, (THIS_FILE, "    re-INVITE media update did not complete"));
+        rc = -19505;
+        goto on_return;
+    }
+
+    /* ICE must have been restarted, still with a single component */
+    status = get_local_ice_info(callee, ufrag[1], sizeof(ufrag[1]), cand_cnt);
+    if (status != PJ_SUCCESS || cand_cnt[0] == 0 || cand_cnt[1] != 0 ||
+        pj_ansi_strcmp(ufrag[0], ufrag[1]) == 0)
+    {
+        PJ_LOG(1, (THIS_FILE, "    unexpected ICE info in the offer: "
+                   "status=%d, candidates=%u/%u, ufrag %s -> %s", status,
+                   cand_cnt[0], cand_cnt[1], ufrag[0], ufrag[1]));
+        rc = -19506;
+        goto on_return;
+    }
+
+on_return:
+    drain_all_calls();
+    if (acc_cfg_valid)
+        pjsua_acc_modify(g_ctx.acc_id, &orig_cfg);
+    pj_pool_release(pool);
+
+    return rc;
+}
+
+
 #if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
     defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
@@ -7915,6 +8202,25 @@ static pj_status_t acc_set_ice(pjsua_acc_id acc_id, pj_bool_t enable)
     return status;
 }
 
+static pj_status_t acc_set_media_stun(pjsua_acc_id acc_id,
+                                      pjsua_stun_use use)
+{
+    pjsua_acc_config acc_cfg;
+    pj_pool_t *pool;
+    pj_status_t status;
+
+    pool = pjsua_pool_create("accstun", 512, 512);
+    if (!pool)
+        return PJ_ENOMEM;
+    status = pjsua_acc_get_config(acc_id, pool, &acc_cfg);
+    if (status == PJ_SUCCESS) {
+        acc_cfg.media_stun_use = use;
+        status = pjsua_acc_modify(acc_id, &acc_cfg);
+    }
+    pj_pool_release(pool);
+    return status;
+}
+
 static pj_status_t stun_wait_reinit(pjsua_call_id call_id)
 {
     pjsua_call_setting opt;
@@ -8118,10 +8424,15 @@ static pj_bool_t stun_wait_reoffer_done(pjsua_call_id call_id)
 
 static void stun_wait_reoffer_bye_cb(void *user_data)
 {
+    pj_bool_t med_wait;
+
     PJ_UNUSED_ARG(user_data);
 
     /* The callee handles the re-offer and waits for STUN meanwhile */
-    if (!pjsua_var.calls[g_stun_wait.callee].med_wait) {
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    med_wait = pjsua_var.calls[g_stun_wait.callee].med_wait;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    if (!med_wait) {
         pjsua_schedule_timer2(&stun_wait_reoffer_bye_cb, NULL,
                               TEST_POLL_MSEC);
         return;
@@ -8367,12 +8678,17 @@ static void incoming_wait_cb(void *user_data)
 
     for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
         pjsua_call *call = &pjsua_var.calls[i];
+        unsigned med_init_cnt;
+        pj_bool_t med_wait;
 
-        if (call->med_init_cnt == 0)
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        med_init_cnt = call->med_init_cnt;
+        med_wait = call->med_wait;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+        if (med_init_cnt == 0)
             continue;
-        if (g_incoming_wait.phase == 0 && call->inv == NULL &&
-            call->med_wait)
-        {
+        if (g_incoming_wait.phase == 0 && call->inv == NULL && med_wait) {
             pjsua_cancel_stun_resolution(NULL, PJ_TRUE);
             g_incoming_wait.phase = 1;
             break;
@@ -8607,6 +8923,98 @@ on_return:
 }
 #endif
 
+/* The response to an incoming INFO whose send fails at once must be
+ * released: for an INFO pjsua doesn't handle (400) and for a DTMF one (200).
+ */
+static int test_info_response_send_failure(int err_base)
+{
+    pjsip_endpoint *endpt = pjsua_get_pjsip_endpt();
+    pj_bool_t ext_set = PJ_FALSE;
+    void (*saved_dtmf_event)(pjsua_call_id, const pjsua_dtmf_event *);
+    pjsua_call_id caller = PJSUA_INVALID_ID, callee = PJSUA_INVALID_ID;
+    pjsua_call_send_dtmf_param dp;
+    unsigned round;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  response to an INFO that can't be sent"));
+
+    /* Setting an external resolver would destroy it */
+    if (pjsip_endpt_get_resolver(endpt)) {
+        PJ_LOG(3, (THIS_FILE, "    skipped: a DNS resolver is set"));
+        return 0;
+    }
+    saved_dtmf_event = pjsua_var.ua_cfg.cb.on_dtmf_event;
+
+    rc = establish_self_call(&caller, &callee, err_base - 20);
+    if (rc != 0)
+        goto on_return;
+
+    if (pjsip_endpt_set_ext_resolver(endpt, &info_fail_resolver) !=
+        PJ_SUCCESS)
+    {
+        rc = err_base - 2;
+        goto on_return;
+    }
+    ext_set = PJ_TRUE;
+
+    for (round = 0; round < 2; ++round) {
+        /* Round 0: no DTMF callback, 400. Round 1: DTMF handled, 200. */
+        pjsua_var.ua_cfg.cb.on_dtmf_event = round ?
+                                            &info_fail_on_dtmf_event : NULL;
+        pj_bzero(&g_info_fail, sizeof(g_info_fail));
+        g_info_fail.armed = PJ_TRUE;
+
+        pjsua_call_send_dtmf_param_default(&dp);
+        dp.method = PJSUA_DTMF_METHOD_SIP_INFO;
+        dp.digits = pj_str("1");
+        if (pjsua_call_send_dtmf(caller, &dp) != PJ_SUCCESS) {
+            rc = err_base - 3 - (int)round * 5;
+            goto on_return;
+        }
+
+        if (!wait_until(&info_fail_res_seen, PJSUA_INVALID_ID,
+                        TEST_TIMEOUT_MSEC))
+        {
+            PJ_LOG(1, (THIS_FILE, "    round %u: the response send did not "
+                       "fail", round));
+            rc = err_base - 4 - (int)round * 5;
+            goto on_return;
+        }
+
+        /* Only our reference may be left */
+        if (!wait_until(&info_fail_res_released, PJSUA_INVALID_ID,
+                        TEST_TIMEOUT_MSEC))
+        {
+            PJ_LOG(1, (THIS_FILE, "    round %u: the response was not "
+                       "released (ref count %ld)", round,
+                       (long)pj_atomic_get(g_info_fail.res->ref_cnt)));
+            rc = err_base - 5 - (int)round * 5;
+            goto on_return;
+        }
+        pjsip_tx_data_dec_ref(g_info_fail.res);
+        g_info_fail.res = NULL;
+
+        if (!wait_until(&info_fail_uac_done, PJSUA_INVALID_ID,
+                        TEST_TIMEOUT_MSEC))
+        {
+            rc = err_base - 6 - (int)round * 5;
+            goto on_return;
+        }
+    }
+
+on_return:
+    g_info_fail.armed = PJ_FALSE;
+    if (g_info_fail.res) {
+        pjsip_tx_data_dec_ref(g_info_fail.res);
+        g_info_fail.res = NULL;
+    }
+    pjsua_var.ua_cfg.cb.on_dtmf_event = saved_dtmf_event;
+    if (ext_set)
+        pjsip_endpt_set_ext_resolver(endpt, NULL);
+    drain_all_calls();
+    return rc;
+}
+
 int pjsua_call_test(void)
 {
     extern pjsip_endpoint *endpt;       /* test framework endpoint */
@@ -8691,6 +9099,15 @@ int pjsua_call_test(void)
         PJ_LOG(1, (THIS_FILE, "  register_module failed (%d)", status));
         pjsua_destroy();
         rc = -2008;
+        goto on_restore;
+    }
+
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &mod_info_fail);
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(1, (THIS_FILE, "  register_module failed (%d)", status));
+        pjsua_destroy();
+        rc = -2009;
         goto on_restore;
     }
 
@@ -8846,6 +9263,9 @@ int pjsua_call_test(void)
     rc = test_rtcp_mux_no_spurious_restart();
     if (rc != 0) goto on_return;
 
+    rc = test_ice_rtcp_mux_offerless_reinvite();
+    if (rc != 0) goto on_return;
+
 #if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
     defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
@@ -8899,6 +9319,9 @@ int pjsua_call_test(void)
     rc = test_keyframe_req_while_locked(-8000);
     if (rc != 0) goto on_return;
 #endif
+
+    rc = test_info_response_send_failure(-19400);
+    if (rc != 0) goto on_return;
 
 
 on_return:
@@ -9322,6 +9745,27 @@ static struct {
     int             rep_owner;
     pj_bool_t       rep_owner_armed;
 
+    /* The replaced call's dialog held by a thread that then takes the PJSUA
+     * lock, while the INVITE with Replaces is checked or answered; and a
+     * second thread polling the events.
+     */
+    pjsip_inv_session *rep_inv;
+    pj_bool_t       rep_check_armed;
+    pj_bool_t       rep_answer_armed;
+    pj_bool_t       rep_send;
+    pj_bool_t       rep_held_done;
+    pj_bool_t       poll_run;
+    pj_bool_t       poll_quit;
+
+    /* INVITEs sent with pjsip only: the final status of a call that waits
+     * for STUN, and of an INVITE with Replaces and whether it had a
+     * Retry-After; and the status that answers incoming calls, if not 200
+     */
+    int             wait_code;
+    int             rep2_code;
+    pj_bool_t       rep2_retry_after;
+    int             answer_code;
+
     /* A re-INVITE from the app's on_transport_state */
     pj_bool_t       tp_cb_armed;
     pj_bool_t       tp_cb_done;
@@ -9445,7 +9889,8 @@ static void th_on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
     opt.aud_cnt = g_th.answer_aud_cnt ? g_th.answer_aud_cnt : 1;
     opt.vid_cnt = 0;
     opt.txt_cnt = 0;
-    pjsua_call_answer2(call_id, &opt, 200, NULL, NULL);
+    pjsua_call_answer2(call_id, &opt,
+                       g_th.answer_code ? g_th.answer_code : 200, NULL, NULL);
 }
 
 static int th_stun_server_proc(void *arg)
@@ -9606,7 +10051,8 @@ static int th_establish_call(int err_base)
 static void th_end_calls(void)
 {
     pjsua_call_hangup_all();
-    th_wait(&th_no_calls, TEST_TIMEOUT_MSEC);
+    if (!th_wait(&th_no_calls, TEST_TIMEOUT_MSEC))
+        PJ_LOG(2, (THIS_FILE, "    calls still active after hangup"));
 }
 
 /* The re-INVITE as the IP change sends it, through the API that takes the
@@ -9811,7 +10257,8 @@ static int th_test_hangup_during_wait(enum th_wait_point point, int err_base)
     }
 
 on_return:
-    th_wait(&th_reinvite_done, TEST_TIMEOUT_MSEC);
+    if (!th_wait(&th_reinvite_done, TEST_TIMEOUT_MSEC))
+        PJ_LOG(2, (THIS_FILE, "    re-INVITE not done at cleanup"));
     if (thread) {
         pj_thread_join(thread);
         pj_thread_destroy(thread);
@@ -10072,9 +10519,9 @@ static pj_bool_t th_tp_cb_done(void)
     return g_th.tp_cb_done;
 }
 
-/* The app re-INVITEs from its on_transport_state, which runs with the
- * transport manager locked. A hangup from another thread meanwhile ends the
- * re-INVITE's STUN wait and hangs the call up.
+/* The app re-INVITEs from its on_transport_state, which runs here with
+ * PJSUA_LOCK held by the IP change. A hangup from another thread meanwhile
+ * ends the re-INVITE's STUN wait and hangs the call up.
  */
 static int th_test_tp_state_cb_reinvite(int err_base)
 {
@@ -10301,8 +10748,26 @@ static pj_bool_t th_replaced_dlg_gone(void)
                                 &g_th.rep_dlg_id[2], PJ_FALSE) == NULL;
 }
 
-/* Make a call that replaces the caller's call, whose dialog ID is saved */
-static pj_status_t th_make_replacing_call(pj_bool_t tcp)
+/* Save the dialog ID of the call to replace */
+static void th_save_replaced_dlg_id(pjsua_call_id call_id)
+{
+    const pjsip_dialog *dlg;
+    const pj_str_t *dlg_id[3];
+    unsigned i;
+
+    dlg = pjsua_var.calls[call_id].inv->dlg;
+    dlg_id[0] = &dlg->call_id->id;
+    dlg_id[1] = &dlg->local.info->tag;
+    dlg_id[2] = &dlg->remote.info->tag;
+    for (i = 0; i < 3; ++i) {
+        g_th.rep_dlg_id[i].ptr = g_th.rep_dlg_buf[i];
+        pj_strncpy(&g_th.rep_dlg_id[i], dlg_id[i],
+                   sizeof(g_th.rep_dlg_buf[i]));
+    }
+}
+
+/* Make a call that replaces the call whose dialog ID is saved */
+static pj_status_t th_send_replacing_call(pj_bool_t tcp)
 {
     char uri_buf[80];
     pj_str_t uri = pj_str(g_th.callee_uri);
@@ -10312,19 +10777,7 @@ static pj_status_t th_make_replacing_call(pj_bool_t tcp)
     pjsip_generic_string_hdr rep_hdr;
     pjsua_msg_data msg_data;
     pjsua_call_setting opt;
-    const pjsip_dialog *dlg;
-    const pj_str_t *dlg_id[3];
-    unsigned i;
 
-    dlg = pjsua_var.calls[g_th.caller].inv->dlg;
-    dlg_id[0] = &dlg->call_id->id;
-    dlg_id[1] = &dlg->local.info->tag;
-    dlg_id[2] = &dlg->remote.info->tag;
-    for (i = 0; i < 3; ++i) {
-        g_th.rep_dlg_id[i].ptr = g_th.rep_dlg_buf[i];
-        pj_strncpy(&g_th.rep_dlg_id[i], dlg_id[i],
-                   sizeof(g_th.rep_dlg_buf[i]));
-    }
     pj_ansi_snprintf(hval_buf, sizeof(hval_buf),
                      "%.*s;to-tag=%.*s;from-tag=%.*s",
                      (int)g_th.rep_dlg_id[0].slen, g_th.rep_dlg_id[0].ptr,
@@ -10349,6 +10802,13 @@ static pj_status_t th_make_replacing_call(pj_bool_t tcp)
     g_th.rep_code = 0;
     return pjsua_call_make_call(g_th.callee_acc, &uri, &opt, NULL,
                                 &msg_data, &g_th.rep_call);
+}
+
+/* Make a call that replaces the caller's call */
+static pj_status_t th_make_replacing_call(pj_bool_t tcp)
+{
+    th_save_replaced_dlg_id(g_th.caller);
+    return th_send_replacing_call(tcp);
 }
 
 /* An INVITE with Replaces whose media waits for ICE candidates while the
@@ -10844,7 +11304,9 @@ static void th_lock_probe_cb(void *user_data)
         return;
 
     PJSUA_LOCK();
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
     locked_in_op = (pjsua_var.med_init_cnt > 0);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
     PJSUA_UNLOCK();
     if (!locked_in_op) {
         if (pjsua_schedule_timer2(&th_lock_probe_cb, NULL, 10) != PJ_SUCCESS)
@@ -10953,6 +11415,32 @@ static void th_make_call_dlg_cb(void *user_data)
 static void th_on_call_state(pjsua_call_id call_id, pjsip_event *e)
 {
     PJ_UNUSED_ARG(e);
+
+    if (g_th.rep_check_armed && call_id == g_th.caller) {
+        pjsua_call_info ci;
+        pj_time_val t0, now;
+        unsigned held = 0;
+
+        /* Called with the dialog held: let the INVITE with Replaces be
+         * sent, give the worker time to check it, holding the PJSUA lock
+         * for a while if it waits there for the dialog, and take that lock.
+         */
+        g_th.rep_check_armed = PJ_FALSE;
+        g_th.rep_send = PJ_TRUE;
+        /* Limited by time, as the sleeps may take much longer on a busy host */
+        pj_gettickcount(&t0);
+        do {
+            if (pjsua_var.mutex_owner == pjsua_var.thread[0])
+                ++held;
+            else
+                held = 0;
+            pj_thread_sleep(10);
+            pj_gettickcount(&now);
+            PJ_TIME_VAL_SUB(now, t0);
+        } while (held < 20 && PJ_TIME_VAL_MSEC(now) < 2000);
+        pjsua_call_get_info(call_id, &ci);
+        g_th.rep_held_done = PJ_TRUE;
+    }
 
     if (call_id == g_th.state_call)
         ++g_th.state_cnt;
@@ -11106,7 +11594,8 @@ static int th_test_make_call_in_callback(pj_bool_t from_hangup, int err_base)
 on_return:
     if (scheduled && !g_th.cb_call_done) {
         g_th.stun_answers = 100;
-        th_wait(&th_cb_call_done, 3 * TEST_TIMEOUT_MSEC);
+        if (!th_wait(&th_cb_call_done, 3 * TEST_TIMEOUT_MSEC))
+            PJ_LOG(2, (THIS_FILE, "    make call callback not done"));
     }
     g_th.redial_armed = PJ_FALSE;
     if (thread) {
@@ -11119,6 +11608,426 @@ on_return:
     if (!th_stun_stop() && rc == 0)
         rc = err_base - 15;
     th_end_calls();
+    return rc;
+}
+
+static pj_bool_t th_rep_send(void)
+{
+    return g_th.rep_send;
+}
+
+static pj_bool_t th_rep_held_done(void)
+{
+    return g_th.rep_held_done;
+}
+
+/* An INVITE with Replaces arrives while an app thread hangs up the replaced
+ * call and takes the PJSUA lock in its on_call_state(), as
+ * pjsua_call_get_info() does, with the dialog held: the Replaces header
+ * must be checked without the PJSUA lock.
+ */
+static int th_test_replaces_check_dlg_held(int err_base)
+{
+    pj_pool_t *pool = NULL;
+    pj_thread_t *thread = NULL;
+    int rc;
+
+    PJ_LOG(3, (THIS_FILE, "  INVITE with Replaces while the replaced call "
+               "is hung up with its dialog held"));
+
+    rc = th_establish_call(err_base);
+    if (rc != 0)
+        goto on_return;
+
+    th_save_replaced_dlg_id(g_th.caller);
+    g_th.rep_send = PJ_FALSE;
+    g_th.rep_held_done = PJ_FALSE;
+    pool = pj_pool_create(&caching_pool.factory, "threpchk", 1000, 1000,
+                          NULL);
+    if (!pool) {
+        rc = err_base - 10;
+        goto on_return;
+    }
+    th_watchdog_start(pool, "Replaces check with the dialog held", 30000);
+    g_th.rep_check_armed = PJ_TRUE;
+    if (pj_thread_create(pool, "threpchk", &th_hangup_thread, NULL, 0, 0,
+                         &thread) != PJ_SUCCESS)
+    {
+        rc = err_base - 11;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep_send, TEST_TIMEOUT_MSEC)) {
+        rc = err_base - 12;
+        goto on_return;
+    }
+    if (th_send_replacing_call(PJ_TRUE) != PJ_SUCCESS) {
+        rc = err_base - 13;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep_held_done, TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    on_call_state() didn't get the lock"));
+        rc = err_base - 14;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep_call_ended, TEST_TIMEOUT_MSEC) ||
+        (g_th.rep_code != PJSIP_SC_DECLINE &&
+         g_th.rep_code != PJSIP_SC_CALL_TSX_DOES_NOT_EXIST))
+    {
+        PJ_LOG(1, (THIS_FILE, "    the replacing call ended with %d, "
+                   "expected %d or %d", g_th.rep_code, PJSIP_SC_DECLINE,
+                   PJSIP_SC_CALL_TSX_DOES_NOT_EXIST));
+        rc = err_base - 15;
+        goto on_return;
+    }
+
+on_return:
+    g_th.rep_check_armed = PJ_FALSE;
+    if (thread) {
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    th_watchdog_stop();
+    if (pool)
+        pj_pool_release(pool);
+    g_th.rep_call = PJSUA_INVALID_ID;
+    th_end_calls();
+    return rc;
+}
+
+/* Handles the events next to the worker, once poll_run is set */
+static int th_poll_proc(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+
+    while (!g_th.poll_quit) {
+        if (g_th.poll_run)
+            pjsua_handle_events(10);
+        else
+            pj_thread_sleep(10);
+    }
+    return 0;
+}
+
+/* Runs on the worker with the PJSUA lock held. The other end hangs up the
+ * replaced call, the callee's, and the poller handles its BYE, which holds
+ * the replaced dialog and waits for the PJSUA lock.
+ */
+static void th_on_call_replaced(pjsua_call_id old_call_id,
+                                pjsua_call_id new_call_id)
+{
+    unsigned i;
+
+    PJ_UNUSED_ARG(old_call_id);
+
+    if (!g_th.rep_answer_armed)
+        return;
+    g_th.rep_answer_armed = PJ_FALSE;
+    g_th.rep_uas = new_call_id;
+
+    /* The BYE waits on the UDP transport until the poller runs */
+    pjsua_call_hangup(g_th.caller, 0, NULL, NULL);
+    g_th.poll_run = PJ_TRUE;
+    for (i = 0; i < 300; ++i) {
+        if (g_th.rep_inv->state >= PJSIP_INV_STATE_DISCONNECTED)
+            break;
+        pj_thread_sleep(10);
+    }
+    pj_thread_sleep(100);
+    g_th.rep_held_done = PJ_TRUE;
+}
+
+static pj_bool_t th_rep_calls_confirmed(void)
+{
+    return th_call_confirmed(g_th.rep_call) &&
+           th_call_confirmed(g_th.rep_uas);
+}
+
+/* The replaced call's BYE is handled on another thread while the INVITE
+ * with Replaces is answered: the replaced call must be ended without the
+ * PJSUA lock, which that thread waits for with the replaced dialog held.
+ */
+static int th_test_replaces_bye_while_answering(int err_base)
+{
+    pj_pool_t *pool = NULL;
+    pj_thread_t *poller = NULL;
+    int rc;
+
+    PJ_LOG(3, (THIS_FILE, "  BYE of the replaced call while the replacing "
+               "call is answered"));
+
+    rc = th_establish_call(err_base);
+    if (rc != 0)
+        goto on_return;
+
+    g_th.poll_run = PJ_FALSE;
+    g_th.poll_quit = PJ_FALSE;
+    g_th.rep_held_done = PJ_FALSE;
+    pool = pj_pool_create(&caching_pool.factory, "threpbye", 1000, 1000,
+                          NULL);
+    if (!pool || pj_thread_create(pool, "threpbye", &th_poll_proc, NULL, 0,
+                                  0, &poller) != PJ_SUCCESS)
+    {
+        rc = err_base - 10;
+        goto on_return;
+    }
+    th_watchdog_start(pool, "BYE of the replaced call while answering",
+                      30000);
+    /* The callee's call: the caller's account, bound to the UDP transport,
+     * would give the replacing call a Contact that TCP can't reach
+     */
+    th_save_replaced_dlg_id(g_th.callee);
+    g_th.rep_inv = pjsua_var.calls[g_th.callee].inv;
+    g_th.rep_answer_armed = PJ_TRUE;
+    pjsua_var.ua_cfg.cb.on_call_replaced = &th_on_call_replaced;
+
+    /* Over TCP, so the poller reads the BYE on the UDP transport */
+    if (th_send_replacing_call(PJ_TRUE) != PJ_SUCCESS) {
+        rc = err_base - 11;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep_held_done, TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    the replacement wasn't processed"));
+        rc = err_base - 12;
+        goto on_return;
+    }
+    if (!th_wait(&th_callee_reset, TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    the replaced call didn't end"));
+        rc = err_base - 13;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep_calls_confirmed, TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    the replacing call wasn't answered"));
+        rc = err_base - 14;
+        goto on_return;
+    }
+
+on_return:
+    pjsua_var.ua_cfg.cb.on_call_replaced = NULL;
+    g_th.rep_answer_armed = PJ_FALSE;
+    if (poller) {
+        g_th.poll_quit = PJ_TRUE;
+        pj_thread_join(poller);
+        pj_thread_destroy(poller);
+    }
+    th_watchdog_stop();
+    if (pool)
+        pj_pool_release(pool);
+    g_th.rep_call = PJSUA_INVALID_ID;
+    g_th.rep_uas = PJSUA_INVALID_ID;
+    th_end_calls();
+    return rc;
+}
+
+/* Final responses to the INVITEs sent by th_send_invite() */
+static void th_invite_tsx_cb(void *token, pjsip_event *e)
+{
+    int *code = (int*)token;
+
+    if (e->type != PJSIP_EVENT_TSX_STATE)
+        return;
+    if (code == &g_th.rep2_code &&
+        e->body.tsx_state.type == PJSIP_EVENT_RX_MSG)
+    {
+        const pjsip_msg *msg = e->body.tsx_state.src.rdata->msg_info.msg;
+
+        g_th.rep2_retry_after =
+                pjsip_msg_find_hdr(msg, PJSIP_H_RETRY_AFTER, NULL) != NULL;
+    }
+    *code = e->body.tsx_state.tsx->status_code;
+}
+
+static pj_bool_t th_wait_call_ended(void)
+{
+    return g_th.wait_code != 0;
+}
+
+static pj_bool_t th_rep2_answered(void)
+{
+    return g_th.rep2_code != 0;
+}
+
+/* An INVITE sent with pjsip only, as pjsua can't make a call while the
+ * worker holds its lock, and without media of its own: over UDP with
+ * Replaces for the saved dialog, or over TCP with an offer
+ */
+static pj_status_t th_send_invite(pj_bool_t replaces, int *code)
+{
+    static const char sdp[] = "v=0\r\n"
+                              "o=- 0 0 IN IP4 127.0.0.1\r\n"
+                              "s=-\r\n"
+                              "c=IN IP4 127.0.0.1\r\n"
+                              "t=0 0\r\n"
+                              "m=audio 4000 RTP/AVP 0\r\n";
+    pjsip_endpoint *endpt = pjsua_get_pjsip_endpt();
+    pj_str_t from = pj_str("<sip:th-sender@127.0.0.1>");
+    pj_str_t target;
+    char uri_buf[80];
+    pjsip_tx_data *tdata;
+    pj_status_t status;
+
+    if (replaces) {
+        target = pj_str(g_th.callee_uri);
+    } else {
+        pj_ansi_snprintf(uri_buf, sizeof(uri_buf),
+                         "sip:%s@127.0.0.1:%u;transport=tcp", TH_CALLEE_USER,
+                         g_th.tcp_port);
+        target = pj_str(uri_buf);
+    }
+    status = pjsip_endpt_create_request(endpt, &pjsip_invite_method, &target,
+                                        &from, &target, &from, NULL, -1,
+                                        NULL, &tdata);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    if (replaces) {
+        pj_str_t hname = pj_str("Replaces");
+        pj_str_t hvalue;
+        char hval_buf[512];
+        pjsip_generic_string_hdr *hdr;
+
+        pj_ansi_snprintf(hval_buf, sizeof(hval_buf),
+                         "%.*s;to-tag=%.*s;from-tag=%.*s",
+                         (int)g_th.rep_dlg_id[0].slen, g_th.rep_dlg_id[0].ptr,
+                         (int)g_th.rep_dlg_id[1].slen, g_th.rep_dlg_id[1].ptr,
+                         (int)g_th.rep_dlg_id[2].slen, g_th.rep_dlg_id[2].ptr);
+        hvalue = pj_str(hval_buf);
+        hdr = pjsip_generic_string_hdr_create(tdata->pool, &hname, &hvalue);
+        pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)hdr);
+        g_th.rep2_retry_after = PJ_FALSE;
+    } else {
+        pj_str_t type = pj_str("application");
+        pj_str_t subtype = pj_str("sdp");
+        pj_str_t text = pj_str((char*)sdp);
+
+        tdata->msg->body = pjsip_msg_body_create(tdata->pool, &type,
+                                                 &subtype, &text);
+    }
+
+    *code = 0;
+    return pjsip_endpt_send_request(endpt, tdata, -1, code,
+                                    &th_invite_tsx_cb);
+}
+
+/* As th_test_replaces_check_dlg_held(), while the worker waits for STUN
+ * for another incoming call and keeps the PJSUA lock meanwhile: the INVITE
+ * with Replaces that it handles in that wait mustn't wait for the dialog.
+ */
+static int th_test_replaces_in_locked_wait(int err_base)
+{
+    pj_pool_t *pool = NULL;
+    pj_thread_t *thread = NULL;
+    int rc;
+
+    PJ_LOG(3, (THIS_FILE, "  INVITE with Replaces handled in a STUN wait "
+               "that keeps the PJSUA lock"));
+
+    rc = th_establish_call(err_base);
+    if (rc != 0)
+        goto on_return;
+
+    /* The call that waits goes to the callee's account, with STUN for its
+     * media as by default: it retries the failed resolution, with a server
+     * that doesn't answer yet. Answered with 486, which ends it once the
+     * wait is over.
+     */
+    if (acc_set_media_stun(g_th.callee_acc, PJSUA_STUN_RETRY_ON_FAILURE) !=
+            PJ_SUCCESS ||
+        th_stun_start2(0, PJ_FALSE) != PJ_SUCCESS)
+    {
+        rc = err_base - 10;
+        goto on_return;
+    }
+    g_th.answer_code = PJSIP_SC_BUSY_HERE;
+
+    th_save_replaced_dlg_id(g_th.caller);
+    g_th.rep_send = PJ_FALSE;
+    g_th.rep_held_done = PJ_FALSE;
+    pool = pj_pool_create(&caching_pool.factory, "threpwt", 1000, 1000,
+                          NULL);
+    if (!pool) {
+        rc = err_base - 11;
+        goto on_return;
+    }
+    th_watchdog_start(pool, "Replaces in a wait with the PJSUA lock", 30000);
+
+    /* An app thread hangs up the call, with its dialog held in
+     * on_call_state() until it gets the PJSUA lock
+     */
+    g_th.rep_check_armed = PJ_TRUE;
+    if (pj_thread_create(pool, "threpwt", &th_hangup_thread, NULL, 0, 0,
+                         &thread) != PJ_SUCCESS)
+    {
+        rc = err_base - 12;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep_send, TEST_TIMEOUT_MSEC)) {
+        rc = err_base - 13;
+        goto on_return;
+    }
+
+    /* Over TCP, so that the worker can still receive on UDP while it
+     * waits
+     */
+    if (th_send_invite(PJ_FALSE, &g_th.wait_code) != PJ_SUCCESS) {
+        rc = err_base - 14;
+        goto on_return;
+    }
+    if (!th_wait(&th_replacing_call_waiting, TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    the call didn't wait for STUN"));
+        rc = err_base - 15;
+        goto on_return;
+    }
+
+    if (th_send_invite(PJ_TRUE, &g_th.rep2_code) != PJ_SUCCESS) {
+        rc = err_base - 16;
+        goto on_return;
+    }
+    if (!th_wait(&th_rep2_answered, TEST_TIMEOUT_MSEC) ||
+        g_th.rep2_code != PJSIP_SC_INTERNAL_SERVER_ERROR ||
+        !g_th.rep2_retry_after)
+    {
+        PJ_LOG(1, (THIS_FILE, "    the INVITE with Replaces got %d (with "
+                   "Retry-After: %d), expected 500 with Retry-After",
+                   g_th.rep2_code, g_th.rep2_retry_after));
+        rc = err_base - 17;
+        goto on_return;
+    }
+
+    /* Let the wait end */
+    g_th.stun_answers = 10;
+    if (!th_wait(&th_rep_held_done, 2 * TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    on_call_state() didn't get the lock"));
+        rc = err_base - 18;
+        goto on_return;
+    }
+    if (!th_wait(&th_wait_call_ended, 2 * TEST_TIMEOUT_MSEC) ||
+        g_th.wait_code != PJSIP_SC_BUSY_HERE)
+    {
+        PJ_LOG(1, (THIS_FILE, "    the waiting call ended with %d, "
+                   "expected %d", g_th.wait_code, PJSIP_SC_BUSY_HERE));
+        rc = err_base - 19;
+        goto on_return;
+    }
+
+on_return:
+    g_th.rep_check_armed = PJ_FALSE;
+    if (thread) {
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    th_watchdog_stop();
+    if (pool)
+        pj_pool_release(pool);
+    g_th.answer_code = 0;
+    g_th.rep_uas = PJSUA_INVALID_ID;
+    if (!th_stun_stop() && rc == 0)
+        rc = err_base - 20;
+    th_end_calls();
+    if (acc_set_media_stun(g_th.callee_acc, PJSUA_STUN_USE_DISABLED) !=
+            PJ_SUCCESS && rc == 0)
+    {
+        rc = err_base - 21;
+    }
     return rc;
 }
 
@@ -11623,6 +12532,12 @@ int pjsua_stun_wait_test(void)
         rc = th_test_replaces_during_ice_init(-10100);
     if (rc == 0)
         rc = th_test_replaces_during_stun_wait(-10120);
+    if (rc == 0)
+        rc = th_test_replaces_check_dlg_held(-10140);
+    if (rc == 0)
+        rc = th_test_replaces_bye_while_answering(-10160);
+    if (rc == 0)
+        rc = th_test_replaces_in_locked_wait(-10180);
 
     if (rc == 0) {
         /* Destroys pjsua */

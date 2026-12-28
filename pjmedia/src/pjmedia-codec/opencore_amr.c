@@ -627,7 +627,8 @@ static pj_status_t amr_codec_open( pjmedia_codec *codec,
                 }
                 ++p;
             }
-            PJ_ASSERT_RETURN(diff != 99, PJMEDIA_CODEC_EFAILED);
+            if (diff == 99)
+                return PJMEDIA_CODEC_EINMODE;
 
             enc_mode = enc_mode + diff;
 

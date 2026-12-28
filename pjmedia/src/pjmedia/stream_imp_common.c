@@ -392,6 +392,31 @@ static void on_rx_rtcp( void *data,
     }
 }
 
+/* Whether no packet has come from rem_rtp_addr for PJMEDIA_RTP_NAT_IDLE_MSEC
+ * since packets from other addresses started coming.
+ */
+static pj_bool_t rtp_src_idle(const pjmedia_stream_common *c_strm)
+{
+    pj_timestamp now;
+
+    pj_get_timestamp(&now);
+    return pj_elapsed_msec(&c_strm->rtp_src_ts, &now) >=
+           PJMEDIA_RTP_NAT_IDLE_MSEC;
+}
+
+/* Whether addr has the IP address of rem_rtp_addr, ignoring the port */
+static pj_bool_t rtp_src_same_host(const pjmedia_stream_common *c_strm,
+                                   const pj_sockaddr *addr)
+{
+    const pj_sockaddr *rem = &c_strm->rem_rtp_addr;
+
+    return (rem->addr.sa_family == pj_AF_INET() ||
+            rem->addr.sa_family == pj_AF_INET6()) &&
+           rem->addr.sa_family == addr->addr.sa_family &&
+           pj_memcmp(pj_sockaddr_get_addr(rem), pj_sockaddr_get_addr(addr),
+                     pj_sockaddr_get_addr_len(rem)) == 0;
+}
+
 /*
  * This callback is called by stream transport on receipt of packets
  * in the RTP socket.
@@ -442,6 +467,15 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
         goto on_ret;
     }
 
+    /* Any packet from rem_rtp_addr, such as a keep-alive, shows it is
+     * still active.
+     */
+    if (param->src_addr &&
+        pj_sockaddr_cmp(&c_strm->rem_rtp_addr, param->src_addr) == 0)
+    {
+        c_strm->rtp_src_cnt = 0;
+    }
+
     /* Ignore non-RTP keep-alive packets */
     if (bytes_read < (pj_ssize_t) sizeof(pjmedia_rtp_hdr))
         goto on_ret;
@@ -481,8 +515,12 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
             /* We're still receiving from rem_rtp_addr. */
             c_strm->rtp_src_cnt = 0;
             c_strm->rem_rtp_flag = badssrc? 2: 1;
+            c_strm->rem_rtp_ssrc = pj_ntohl(hdr->ssrc);
         } else {
-            c_strm->rtp_src_cnt++;
+            if (c_strm->rtp_src_cnt == 0)
+                pj_get_timestamp(&c_strm->rtp_src_ts);
+            if (c_strm->rtp_src_cnt < PJMEDIA_RTP_NAT_PROBATION_CNT)
+                c_strm->rtp_src_cnt++;
 
             if (c_strm->rtp_src_cnt < PJMEDIA_RTP_NAT_PROBATION_CNT) {
                 if (c_strm->rem_rtp_flag == 1 ||
@@ -504,9 +542,18 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
                      */
                     param->rem_switch = PJ_TRUE;
                 }
-            } else {
+            } else if (c_strm->rem_rtp_flag == 0 ||
+                       pj_ntohl(hdr->ssrc) == c_strm->rem_rtp_ssrc ||
+                       rtp_src_same_host(c_strm, param->src_addr) ||
+                       rtp_src_idle(c_strm))
+            {
                 /* Switch. We no longer receive packets from rem_rtp_addr. */
                 param->rem_switch = PJ_TRUE;
+            } else {
+                /* Another host and SSRC while rem_rtp_addr may still be
+                 * active.
+                 */
+                goto on_ret;
             }
 
             if (param->rem_switch) {
@@ -516,6 +563,7 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
                 /* Reset counter and flag */
                 c_strm->rtp_src_cnt = 0;
                 c_strm->rem_rtp_flag = badssrc? 2: 1;
+                c_strm->rem_rtp_ssrc = pj_ntohl(hdr->ssrc);
 
                 /* Update RTCP peer ssrc */
                 c_strm->rtcp.peer_ssrc = pj_ntohl(hdr->ssrc);

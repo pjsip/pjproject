@@ -854,8 +854,14 @@ static void pres_on_evsub_rx_notify( pjsip_evsub *sub,
     if (rdata->msg_info.msg->body) {
         status = pres_process_rx_notify( pres, rdata, p_st_code, p_st_text,
                                          res_hdr );
-        if (status != PJ_SUCCESS)
+        if (status != PJ_SUCCESS) {
+            /* Release what the failed parsing has allocated */
+            pj_mutex_lock(pres->mutex);
+            pres->is_ts_valid = PJ_FALSE;
+            pj_pool_reset(pres->tmp_pool);
+            pj_mutex_unlock(pres->mutex);
             return;
+        }
 
     } else {
 #if 1

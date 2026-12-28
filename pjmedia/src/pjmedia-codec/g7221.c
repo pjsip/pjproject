@@ -791,7 +791,7 @@ static pj_status_t codec_parse( pjmedia_codec *codec,
         ++count;
     }
 
-    pj_assert(pkt_size == 0);
+    /* Ignore the rest: a partial frame or frames beyond *frame_cnt */
     *frame_cnt = count;
 
     return PJ_SUCCESS;

@@ -1606,6 +1606,12 @@ PJ_DEF(pj_status_t) pjsip_transport_shutdown2(pjsip_transport *tp,
     if (status == PJ_SUCCESS)
         tp->is_shutdown = PJ_TRUE;
 
+    /* Keep the transport valid during the callback */
+    pjsip_transport_add_ref(tp);
+
+    pj_lock_release(tp->lock);
+    pj_lock_release(mgr->lock);
+
     /* Notify application of transport shutdown */
     state_cb = pjsip_tpmgr_get_state_cb(mgr);
     if (state_cb) {
@@ -1617,14 +1623,8 @@ PJ_DEF(pj_status_t) pjsip_transport_shutdown2(pjsip_transport *tp,
                     PJSIP_TP_STATE_SHUTDOWN), &state_info);
     }
 
-    /* If transport reference count is zero, start timer count-down */
-    if (pj_atomic_get(tp->ref_cnt) == 0) {
-        pjsip_transport_add_ref(tp);
-        pjsip_transport_dec_ref(tp);
-    }
-
-    pj_lock_release(tp->lock);
-    pj_lock_release(mgr->lock);
+    /* This starts the destroy timer if no one else uses the transport */
+    pjsip_transport_dec_ref(tp);
 
     return status;
 }
@@ -2064,15 +2064,11 @@ PJ_DEF(unsigned) pjsip_tpmgr_get_transport_count_by_type(pjsip_tpmgr *mgr,
     itr = pj_hash_first(mgr->table, &itr_val);
     while (itr) {
         transport *tp_entry = (transport *)pj_hash_this(mgr->table, itr);
-        if (type<0) {
-            nr_of_transports += (int)pj_list_size(tp_entry);
-        } else {
-            transport *node = tp_entry->next;
-            for (; node!=tp_entry; node=node->next) {
-                if (tp_entry->tp->key.type==type)
-                    ++nr_of_transports;
-            }
-        }
+        /* The entry is itself the first transport of the list, and all
+         * transports of the list have the same key, hence the same type.
+         */
+        if (type<0 || tp_entry->tp->key.type==type)
+            nr_of_transports += (int)pj_list_size(tp_entry) + 1;
         itr = pj_hash_next(mgr->table, itr);
     }
 
@@ -2191,11 +2187,22 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_shutdown_all(
 {
     pj_hash_iterator_t itr_val;
     pj_hash_iterator_t *itr;
+    pj_pool_t *pool;
+    transport list, *item;
 
     PJ_ASSERT_RETURN(mgr, PJ_EINVAL);
 
     PJ_LOG(3, (THIS_FILE, "Shutting down all transports"));
 
+    pool = pjsip_endpt_create_pool(mgr->endpt, "tpshut%p", 512, 512);
+    if (!pool)
+        return PJ_ENOMEM;
+
+    pj_list_init(&list);
+
+    /* Collect the transports first: pjsip_transport_shutdown2() calls the
+     * state callback, which must run without the manager's lock.
+     */
     pj_lock_acquire(mgr->lock);
 
     itr = pj_hash_first(mgr->table, &itr_val);
@@ -2205,11 +2212,16 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_shutdown_all(
             transport *tp_iter = tp_entry;
             do {
                 pjsip_transport *tp = tp_iter->tp;
-                if (prm->include_udp ||
-                    ((tp->key.type & ~PJSIP_TRANSPORT_IPV6) !=
-                            PJSIP_TRANSPORT_UDP))
+                /* No new reference to a transport being destroyed */
+                if (!tp->is_shutdown && !tp->is_destroying &&
+                    (prm->include_udp ||
+                     ((tp->key.type & ~PJSIP_TRANSPORT_IPV6) !=
+                             PJSIP_TRANSPORT_UDP)))
                 {
-                    pjsip_transport_shutdown2(tp, prm->force);
+                    pjsip_transport_add_ref(tp);
+                    item = PJ_POOL_ALLOC_T(pool, transport);
+                    item->tp = tp;
+                    pj_list_push_back(&list, item);
                 }
                 tp_iter = tp_iter->next;
             } while (tp_iter != tp_entry);
@@ -2219,15 +2231,19 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_shutdown_all(
 
     pj_lock_release(mgr->lock);
 
+    for (item = list.next; item != &list; item = item->next) {
+        pjsip_transport_shutdown2(item->tp, prm->force);
+        pjsip_transport_dec_ref(item->tp);
+    }
+
+    pjsip_endpt_release_pool(mgr->endpt, pool);
+
     return PJ_SUCCESS;
 }
 
 
 /* Shut down a transport whose input can no longer be processed. Transport
- * users are notified as in a disconnection: unlike in
- * pjsip_transport_shutdown2(), without holding the manager's lock, as they
- * may take their own lock (e.g. PJSUA_LOCK), which could deadlock with a
- * thread that is sending.
+ * users are notified as in a disconnection, with the given reason.
  */
 static void disconnect_transport(pjsip_transport *tp, pj_status_t reason)
 {
