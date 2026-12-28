@@ -373,6 +373,39 @@ static int parse_test(void)
     return 0;
 }
 
+/* Host names longer than PJ_MAX_HOSTNAME must fail without asserting */
+static int long_host_test(void)
+{
+    char buf[300];
+    pj_str_t host;
+    pj_sockaddr addr;
+    pj_hostent he;
+    pj_status_t status;
+
+    PJ_LOG(3,("test", "...long host name"));
+
+    pj_memset(buf, 'a', sizeof(buf));
+    pj_strset(&host, buf, sizeof(buf));
+
+    status = pj_sockaddr_init(PJ_AF_INET, &addr, &host, 5060);
+    if (status == PJ_SUCCESS)
+        return -200;
+
+    status = pj_sockaddr_parse(PJ_AF_UNSPEC, 0, &host, &addr);
+    if (status == PJ_SUCCESS)
+        return -210;
+
+    status = pj_sockaddr_parse(PJ_AF_INET, 0, &host, &addr);
+    if (status == PJ_SUCCESS)
+        return -220;
+
+    status = pj_gethostbyname(&host, &he);
+    if (status == PJ_SUCCESS)
+        return -230;
+
+    return 0;
+}
+
 static int purity_test(void)
 {
     PJ_LOG(3,("test", "...purity_test()"));
@@ -993,6 +1026,10 @@ int sock_test()
         return rc;
 
     rc = parse_test();
+    if (rc != 0)
+        return rc;
+
+    rc = long_host_test();
     if (rc != 0)
         return rc;
 
