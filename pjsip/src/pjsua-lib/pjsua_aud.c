@@ -1107,7 +1107,6 @@ PJ_DEF(pj_status_t) pjsua_conf_connect2( pjsua_conf_port_id source,
         peer_id = (source!=0)? source : sink;
         status = pjmedia_conf_get_port_info(pjsua_var.mconf, peer_id,
                                             &peer_info);
-        pj_assert(status == PJ_SUCCESS);
         if (status != PJ_SUCCESS)
             goto on_return;
 
