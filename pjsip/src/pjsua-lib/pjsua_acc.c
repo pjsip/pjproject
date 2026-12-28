@@ -2510,8 +2510,10 @@ static pj_bool_t acc_check_nat_addr(pjsua_acc *acc,
     if (acc->cfg.allow_contact_rewrite == PJ_FALSE)
         return PJ_FALSE;
 
-    /* Don't register an account the application has unregistered */
-    if (acc->app_unreg)
+    /* Don't register an account the application has unregistered, or while
+     * the library is being destroyed, which unregisters it.
+     */
+    if (acc->app_unreg || pjsua_var.state >= PJSUA_STATE_CLOSING)
         return PJ_FALSE;
 
     /* If SIP outbound is active, no need to update */

@@ -1964,9 +1964,11 @@ on_return:
 /* pjsua_destroy() while a REGISTER is still unanswered: the account must
  * be unregistered once that REGISTER completes. With a code, the REGISTER
  * fails before the destroy instead, and the retry it schedules must not
- * register again during the destroy.
+ * register again during the destroy. With a received address, the late 2xx
+ * must not make it register a rewritten Contact first.
  */
-static int destroy_unreg_test(unsigned unreg_timeout, int code, int err_base)
+static int destroy_unreg_test(unsigned unreg_timeout, int code,
+                              const char *received, int err_base)
 {
     pjsua_config           ua_cfg;
     pjsua_logging_config   log_cfg;
@@ -1977,10 +1979,13 @@ static int destroy_unreg_test(unsigned unreg_timeout, int code, int err_base)
     pjsua_acc_id           acc_id;
     char                   reg_uri[64];
     pj_time_val            timeout, now;
+    unsigned               reg_count;
+    pj_bool_t              skip = PJ_FALSE;
     int rc = 0;
 
     PJ_LOG(3, (THIS_FILE, "  pjsua acc: destroy during a REGISTER, "
-               "unreg_timeout %u, code %d", unreg_timeout, code));
+               "unreg_timeout %u, code %d, received %s", unreg_timeout, code,
+               received ? received : "-"));
 
     if (pjsua_create() != PJ_SUCCESS)
         return err_base;
@@ -2010,27 +2015,29 @@ static int destroy_unreg_test(unsigned unreg_timeout, int code, int err_base)
     pj_ansi_snprintf(reg_uri, sizeof(reg_uri), "sip:127.0.0.1:%d",
                      pj_sockaddr_get_port(&ti.local_addr));
 
-    g_mock_reg.received    = NULL;
+    g_mock_reg.received    = received;
     g_mock_reg.req_count   = 0;
     g_mock_reg.reg_count   = 0;
     g_mock_reg.unreg_count = 0;
     g_mock_reg.bound       = PJ_FALSE;
     /* Without a code, only the retransmitted REGISTER is answered */
     g_mock_reg.drop_count  = code ? 0 : 1;
+    /* A retransmission gets the code too */
     g_mock_reg.code        = code;
-    g_mock_reg.code_once   = PJ_TRUE;
+    g_mock_reg.code_once   = PJ_FALSE;
 
     pjsua_acc_config_default(&acc_cfg);
     acc_cfg.id           = pj_str("sip:" TEST_USER "@pjsip.org");
     acc_cfg.reg_uri      = pj_str(reg_uri);
     acc_cfg.transport_id = tp_id;
     acc_cfg.unreg_timeout = unreg_timeout;
-    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = received ? 2 : PJ_FALSE;
     /* With a code, the retry falls in the pause at the end of the destroy */
     acc_cfg.reg_first_retry_interval  = 1;
     acc_cfg.reg_retry_random_interval = 0;
 
     if (pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id) != PJ_SUCCESS) {
+        g_mock_reg.received = NULL;
         g_mock_reg.drop_count = 0;
         g_mock_reg.code = 0;
         g_mock_reg.code_once = PJ_FALSE;
@@ -2060,21 +2067,25 @@ static int destroy_unreg_test(unsigned unreg_timeout, int code, int err_base)
             pj_gettickcount(&now);
         } while (PJ_TIME_VAL_LT(now, timeout));
     }
-    /* A slow runner may also see a retransmission */
-    if (g_mock_reg.req_count == 0 ||
-        g_mock_reg.reg_count != (code ? 1u : 0u))
-    {
-        PJ_LOG(3, (THIS_FILE, "    error: %u requests, %u registrations "
-                   "before destroy", g_mock_reg.req_count,
-                   g_mock_reg.reg_count));
+    if (g_mock_reg.req_count == 0) {
+        PJ_LOG(3, (THIS_FILE, "    error: no request before destroy"));
         rc = err_base - 3;
+    } else if (!code && g_mock_reg.reg_count != 0) {
+        /* A slow runner has had a retransmission answered already */
+        PJ_LOG(3, (THIS_FILE, "    REGISTER answered before destroy, "
+                   "skipped"));
+        skip = PJ_TRUE;
     }
+
+    reg_count = g_mock_reg.reg_count;
 
     pjsua_destroy();
 
-    if (rc == 0 && (g_mock_reg.bound ||
-                    (code ? g_mock_reg.unreg_count != 0 :
-                            g_mock_reg.unreg_count == 0)))
+    if (rc == 0 && !skip &&
+        (g_mock_reg.bound ||
+         (code ? (g_mock_reg.unreg_count != 0 ||
+                  g_mock_reg.reg_count != reg_count) :
+                 g_mock_reg.unreg_count == 0)))
     {
         PJ_LOG(3, (THIS_FILE, "    error: %u registrations, %u "
                    "unregistrations at the registrar, %s",
@@ -2082,6 +2093,15 @@ static int destroy_unreg_test(unsigned unreg_timeout, int code, int err_base)
                    g_mock_reg.bound ? "still bound" : "not bound"));
         rc = err_base - 4;
     }
+    /* The last request is the un-REGISTER */
+    if (rc == 0 && !skip && received &&
+        pj_ansi_strstr(g_mock_reg.last_contact, received))
+    {
+        PJ_LOG(3, (THIS_FILE, "    error: Contact rewritten during destroy: "
+                   "%s", g_mock_reg.last_contact));
+        rc = err_base - 5;
+    }
+    g_mock_reg.received = NULL;
     g_mock_reg.drop_count = 0;
     g_mock_reg.code = 0;
     g_mock_reg.code_once = PJ_FALSE;
@@ -2114,12 +2134,14 @@ int pjsua_acc_test(void)
     t1 = pjsip_cfg()->tsx.t1;
     pjsip_tsx_set_timers(200, pjsip_cfg()->tsx.t2, pjsip_cfg()->tsx.t4,
                          pjsip_cfg()->tsx.td);
-    rc = destroy_unreg_test(5000, 0, -4300);
+    rc = destroy_unreg_test(5000, 0, NULL, -4300);
     /* unreg_timeout 0: the wait is at its minimum, 100 ms */
     if (rc == 0)
-        rc = destroy_unreg_test(0, 0, -4310);
+        rc = destroy_unreg_test(0, 0, NULL, -4310);
     if (rc == 0)
-        rc = destroy_unreg_test(5000, 503, -4320);
+        rc = destroy_unreg_test(5000, 503, NULL, -4320);
+    if (rc == 0)
+        rc = destroy_unreg_test(5000, 0, "1.2.3.4", -4330);
     pjsip_tsx_set_timers(t1, pjsip_cfg()->tsx.t2, pjsip_cfg()->tsx.t4,
                          pjsip_cfg()->tsx.td);
     if (rc != 0) {
