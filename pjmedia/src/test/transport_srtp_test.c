@@ -68,6 +68,13 @@ typedef struct loopback_tp
 
     /* Writable, 32bit aligned buffer for delivering one packet. */
     pj_uint32_t         rx_buf[128];
+
+    /* Copy of the last RTP or RTCP packet sent. */
+    pj_uint32_t         tx_buf[128];
+    pj_size_t           tx_len;
+
+    /* Source address reported to the peer for RTP sent, if set. */
+    pj_sockaddr         src_addr;
 } loopback_tp;
 
 
@@ -114,6 +121,11 @@ static pj_status_t lb_send_rtp(pjmedia_transport *tp,
     loopback_tp *peer = lb->peer;
     pjmedia_tp_cb_param prm;
 
+    if (size <= sizeof(lb->tx_buf)) {
+        pj_memcpy(lb->tx_buf, pkt, size);
+        lb->tx_len = size;
+    }
+
     if (!peer)
         return PJ_SUCCESS;
 
@@ -129,6 +141,8 @@ static pj_status_t lb_send_rtp(pjmedia_transport *tp,
     prm.user_data = peer->user_data;
     prm.pkt = peer->rx_buf;
     prm.size = (pj_ssize_t)size;
+    if (lb->src_addr.addr.sa_family)
+        prm.src_addr = &lb->src_addr;
 
     if (peer->rtp_cb2) {
         (*peer->rtp_cb2)(&prm);
@@ -155,11 +169,15 @@ static pj_status_t lb_send_rtcp2(pjmedia_transport *tp,
                                  const void *pkt,
                                  pj_size_t size)
 {
-    PJ_UNUSED_ARG(tp);
+    loopback_tp *lb = (loopback_tp*)tp;
+
     PJ_UNUSED_ARG(addr);
     PJ_UNUSED_ARG(addr_len);
-    PJ_UNUSED_ARG(pkt);
-    PJ_UNUSED_ARG(size);
+
+    if (size <= sizeof(lb->tx_buf)) {
+        pj_memcpy(lb->tx_buf, pkt, size);
+        lb->tx_len = size;
+    }
     return PJ_SUCCESS;
 }
 
@@ -428,6 +446,185 @@ static int scenario_retry_recovery(pj_pool_t *pool, pjmedia_endpt *endpt)
           "winning ROC 0 written back to rx_roc");
     CHECK(after.prev_rx_roc.ssrc == 0,
           "retry window closed after the stream authenticated");
+
+    fixture_destroy(&f);
+    return rc;
+}
+
+
+/* Send an RTCP SR from the receiver and return its SRTCP index. */
+static pj_uint32_t fixture_send_rtcp_get_index(srtp_fixture *f)
+{
+    pj_uint8_t buf[28];
+    pj_uint32_t v32;
+    const pj_uint8_t *p;
+
+    pj_bzero(buf, sizeof(buf));
+    buf[0] = 0x80;                  /* V=2 */
+    buf[1] = 200;                   /* SR */
+    buf[3] = 6;                     /* length in 32-bit words minus one */
+    v32 = pj_htonl(TEST_SSRC_ALT);
+    pj_memcpy(&buf[4], &v32, 4);
+
+    f->b->tx_len = 0;
+    pjmedia_transport_send_rtcp(f->rx, buf, sizeof(buf));
+    if (f->b->tx_len < sizeof(buf) + 4 + 10)
+        return 0;
+
+    /* E flag and index precede the 10-byte auth tag */
+    p = (const pj_uint8_t*)f->b->tx_buf + f->b->tx_len - 14;
+    return (((pj_uint32_t)p[0] << 24) | ((pj_uint32_t)p[1] << 16) |
+            ((pj_uint32_t)p[2] << 8) | (pj_uint32_t)p[3]) & 0x7FFFFFFF;
+}
+
+
+/* A packet replayed during the probation period may reset the receiving
+ * direction, but only once per probation period, and with the configured
+ * RX ROC. The sending direction must keep its state (here the SRTCP
+ * index), as rebuilding it would reuse keystream.
+ */
+static int scenario_replay_rx_reset(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    srtp_fixture f;
+    pjmedia_srtp_setting tx_setting, rx_setting;
+    pj_uint32_t replay[128];
+    pj_size_t replay_len = 0;
+    pj_uint32_t idx1, idx2;
+    pj_uint16_t seq;
+    pj_status_t status;
+    int rc = 0;
+
+    pjmedia_srtp_setting_default(&tx_setting);
+    pjmedia_srtp_setting_default(&rx_setting);
+    tx_setting.tx_roc.ssrc = TEST_SSRC;
+    tx_setting.tx_roc.roc = 1;
+    rx_setting.rx_roc.ssrc = TEST_SSRC;
+    rx_setting.rx_roc.roc = 1;
+
+    status = fixture_init(&f, pool, endpt, &tx_setting, &rx_setting);
+    CHECK(status == PJ_SUCCESS, "fixture init (replay)");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    for (seq = 1000; seq < 1005; ++seq) {
+        fixture_send(&f, TEST_SSRC, seq);
+        if (seq == 1000) {
+            replay_len = f.a->tx_len;
+            pj_memcpy(replay, f.a->tx_buf, replay_len);
+        }
+    }
+    CHECK(f.rx_count == 5, "packets delivered before the replay");
+
+    fixture_send_rtcp_get_index(&f);
+    idx1 = fixture_send_rtcp_get_index(&f);
+    CHECK(idx1 != 0, "SRTCP index found");
+
+    lb_send_rtp(&f.a->base, replay, replay_len);
+    CHECK(f.rx_count == 6, "first replay in probation resets RX");
+
+    idx2 = fixture_send_rtcp_get_index(&f);
+    CHECK(idx2 == idx1 + 1, "SRTCP index continues after the RX reset");
+
+    lb_send_rtp(&f.a->base, replay, replay_len);
+    CHECK(f.rx_count == 6, "second replay in probation is dropped");
+
+    fixture_send(&f, TEST_SSRC, 1005);
+    CHECK(f.rx_count == 7 && f.rx_last_seq == 1005,
+          "stream continues with the configured RX ROC");
+
+    fixture_destroy(&f);
+    return rc;
+}
+
+
+/* The sender restarts SRTP and its stream with a lower RTP seq during
+ * the probation period. The receiver must reset RX and accept it.
+ */
+static int scenario_restart_lower_seq(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    srtp_fixture f;
+    pjmedia_srtp_setting setting;
+    pjmedia_srtp_crypto crypto_ab, crypto_ba;
+    pj_uint16_t seq;
+    pj_status_t status;
+    int rc = 0;
+
+    pjmedia_srtp_setting_default(&setting);
+    status = fixture_init(&f, pool, endpt, &setting, &setting);
+    CHECK(status == PJ_SUCCESS, "fixture init (lower seq)");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    for (seq = 1000; seq < 1005; ++seq)
+        fixture_send(&f, TEST_SSRC, seq);
+
+    make_crypto(&crypto_ab, test_key_ab);
+    make_crypto(&crypto_ba, test_key_ba);
+    status = pjmedia_transport_srtp_start(f.tx, &crypto_ab, &crypto_ba);
+    CHECK(status == PJ_SUCCESS, "sender SRTP restarted");
+
+    fixture_send(&f, TEST_SSRC, 10);
+    fixture_send(&f, TEST_SSRC, 11);
+    CHECK(f.rx_count == 7 && f.rx_last_seq == 11,
+          "restarted stream with a lower seq accepted");
+
+    fixture_destroy(&f);
+    return rc;
+}
+
+
+/* With the member transport reporting the source address, only the
+ * remote may reset the RX context during probation, and after a reset,
+ * copies of earlier packets from another source must not be accepted.
+ */
+static int scenario_replay_other_src(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    enum { REC_CNT = 5 };
+    srtp_fixture f;
+    pjmedia_srtp_setting setting;
+    pj_sockaddr peer_addr, other_addr;
+    pj_uint32_t rec[REC_CNT][16];
+    pj_size_t rec_len[REC_CNT];
+    pj_str_t s;
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    pjmedia_srtp_setting_default(&setting);
+    status = fixture_init(&f, pool, endpt, &setting, &setting);
+    CHECK(status == PJ_SUCCESS, "fixture init (other source)");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    pj_sockaddr_in_init(&peer_addr.ipv4, pj_cstr(&s, "127.0.0.1"), 4000);
+    pj_sockaddr_in_init(&other_addr.ipv4, pj_cstr(&s, "127.0.0.2"), 5000);
+
+    pj_sockaddr_cp(&f.a->src_addr, &peer_addr);
+    for (i = 0; i < REC_CNT; ++i) {
+        fixture_send(&f, TEST_SSRC, (pj_uint16_t)(1000 + i));
+        rec_len[i] = f.a->tx_len;
+        pj_memcpy(rec[i], f.a->tx_buf, rec_len[i]);
+    }
+    CHECK(f.rx_count == REC_CNT, "packets delivered from the remote");
+
+    pj_sockaddr_cp(&f.a->src_addr, &other_addr);
+    lb_send_rtp(&f.a->base, rec[0], rec_len[0]);
+    CHECK(f.rx_count == REC_CNT, "replay from another source dropped");
+
+    pj_sockaddr_cp(&f.a->src_addr, &peer_addr);
+    lb_send_rtp(&f.a->base, rec[0], rec_len[0]);
+    CHECK(f.rx_count == REC_CNT + 1, "replay from the remote resets RX");
+
+    pj_sockaddr_cp(&f.a->src_addr, &other_addr);
+    for (i = 1; i < REC_CNT; ++i)
+        lb_send_rtp(&f.a->base, rec[i], rec_len[i]);
+    CHECK(f.rx_count == REC_CNT + 1,
+          "copies from another source dropped after the RX reset");
+
+    pj_sockaddr_cp(&f.a->src_addr, &peer_addr);
+    fixture_send(&f, TEST_SSRC, 1000 + REC_CNT);
+    CHECK(f.rx_count == REC_CNT + 2 && f.rx_last_seq == 1000 + REC_CNT,
+          "stream from the remote continues");
 
     fixture_destroy(&f);
     return rc;
@@ -846,6 +1043,9 @@ int transport_srtp_test(void)
     }
 
     rc |= scenario_retry_recovery(pool, endpt);
+    rc |= scenario_replay_rx_reset(pool, endpt);
+    rc |= scenario_restart_lower_seq(pool, endpt);
+    rc |= scenario_replay_other_src(pool, endpt);
     rc |= scenario_new_ssrc(pool, endpt);
     rc |= scenario_winner_writeback(pool, endpt);
     rc |= scenario_other_ssrc_first(pool, endpt);
