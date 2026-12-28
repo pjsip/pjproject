@@ -19,6 +19,7 @@
 
 #include "test.h"
 #include <pjsip.h>
+#include <pjsip_ua.h>
 #include <pjlib.h>
 
 #define THIS_FILE   "dlg_core_test.c"
@@ -274,6 +275,76 @@ on_return:
     return rc;
 }
 
+/*
+ * A header field of the target URI with a line break decoded in its value,
+ * e.g. a Replaces in the Refer-To of a call transfer, must not add header
+ * lines to the first INVITE of a dialog. The Replaces parser must not read
+ * the Call-ID past the end of the line either.
+ */
+static int target_hdr_crlf_test(void)
+{
+    const pj_str_t local = pj_str("sip:dlg_core_test@127.0.0.1");
+    const pj_str_t target = pj_str("sip:bob@127.0.0.1"
+                                   "?Replaces=a%0D%0AX-Foo%3A%201"
+                                   "%3Bto-tag%3Db%3Bfrom-tag%3Dc"
+                                   "&Subject=hi%0D%0AX-Foo%3A%201"
+                                   "&Priority=urgent");
+    const pj_str_t replaces = pj_str("Replaces");
+    const pj_str_t priority = pj_str("Priority");
+    char value[] = "a\r\nX-Foo: 1;to-tag=b;from-tag=c";
+    char buf[256];
+    pj_pool_t *pool;
+    pjsip_dialog *dlg;
+    pjsip_hdr *hdr;
+    int len;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  Line break in a header field of the target URI"));
+
+    PJ_TEST_SUCCESS(init_ua_layer(NULL), NULL, return -300);
+    PJ_TEST_SUCCESS(pjsip_replaces_init_module(endpt), NULL, return -301);
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
+                                         &target, &target, &dlg),
+                    NULL, return -310);
+    /* Without a session, the unlock below destroys the dialog */
+    pjsip_dlg_inc_lock(dlg);
+    for (hdr = dlg->inv_hdr.next; hdr != &dlg->inv_hdr; hdr = hdr->next) {
+        if (pj_stricmp(&hdr->name, &priority) != 0) {
+            PJ_LOG(3,(THIS_FILE, "  \"%.*s\" header taken from the target "
+                      "URI", (int)hdr->name.slen, hdr->name.ptr));
+            rc = -320;
+        }
+    }
+    if (rc == 0) {
+        PJ_TEST_EQ(count_hdrs(&dlg->inv_hdr), 1,
+                   "Priority header not taken from the target URI",
+                   rc = -330);
+    }
+    pjsip_dlg_dec_lock(dlg);
+    if (rc != 0)
+        return rc;
+
+    pool = pjsip_endpt_create_pool(endpt, "dlgcrlf", 512, 512);
+    PJ_TEST_NOT_NULL(pool, NULL, return -340);
+    hdr = (pjsip_hdr*) pjsip_parse_hdr(pool, &replaces, value,
+                                       pj_ansi_strlen(value), NULL);
+    if (hdr) {
+        len = pjsip_hdr_print_on(hdr, buf, sizeof(buf));
+        PJ_TEST_GT(len, 0, NULL, rc = -350);
+        if (rc == 0 && (pj_memchr(buf, '\r', len) ||
+                        pj_memchr(buf, '\n', len)))
+        {
+            PJ_LOG(3,(THIS_FILE, "  Replaces parsed past the end of the "
+                      "line: %.*s", len, buf));
+            rc = -360;
+        }
+    }
+    pjsip_endpt_release_pool(endpt, pool);
+
+    return rc;
+}
+
 int dlg_core_test(void)
 {
     int rc;
@@ -286,7 +357,11 @@ int dlg_core_test(void)
     if (rc != 0)
         return rc;
 
-    return request_hdr_test();
+    rc = request_hdr_test();
+    if (rc != 0)
+        return rc;
+
+    return target_hdr_crlf_test();
 }
 
 /* What the test sees of the request and its dialog */
