@@ -702,6 +702,7 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_create(
     /* Create WebSocket */
     {
         pj_websock_param ws_param;
+        pj_ssl_sock_param ssl_param;
 
         pj_websock_param_default(&ws_param);
         ws_param.ioqueue = param->ioqueue;
@@ -713,6 +714,13 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_create(
         ws_param.grp_lock = aip->lock;
 
         ws_param.ssl_param = param->ssl_param;
+        if (!ws_param.ssl_param) {
+            /* The authentication token is sent over this connection */
+            pj_ssl_sock_param_default(&ssl_param);
+            ssl_param.verify_peer = PJ_TRUE;
+            ws_param.ssl_param = &ssl_param;
+        }
+        ws_param.ssl_cert = param->ssl_cert;
 
         status = pj_websock_create(own_pool, &ws_param, &aip->ws);
         if (status != PJ_SUCCESS) {

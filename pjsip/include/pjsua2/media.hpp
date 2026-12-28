@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -627,9 +627,35 @@ struct AiMediaPortParam
      */
     unsigned            ptimeMsec;
 
+    /**
+     * Certificate of Authority (CA) list file, used to verify the AI
+     * service's TLS certificate when \a verifyServer is enabled, as it is
+     * by default. Some TLS backends, e.g. OpenSSL and Mbed TLS, don't use
+     * the system CA store, so verification fails unless this is set.
+     *
+     * Default: empty
+     */
+    string              CaListFile;
+
+    /**
+     * Verify the AI service's TLS certificate for wss:// URLs, including
+     * that it identifies the host in the URL passed to
+     * AudioMediaAiPort::connect(). If verification fails, the connection
+     * fails and the authentication token is not sent.
+     *
+     * Unlike TlsConfig::verifyServer, this is enabled by default, since
+     * the authentication token is sent over this connection. Set
+     * \a CaListFile too if the TLS backend needs it.
+     *
+     * Default: true
+     */
+    bool                verifyServer;
+
 public:
     /** Default constructor */
-    AiMediaPortParam() : vadEnabled(false), ptimeMsec(20) {}
+    AiMediaPortParam() : vadEnabled(false), ptimeMsec(20),
+                         verifyServer(true)
+    {}
 };
 
 

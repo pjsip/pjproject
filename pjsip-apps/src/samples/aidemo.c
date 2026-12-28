@@ -36,6 +36,9 @@
  *                 headless testing.
  *   -d seconds    Duration in seconds for null-audio mode (default 10).
  *   -L N          Set pjlib log level (0-6, default 4).
+ *   -c file       Trusted CA list file, to verify the server with TLS
+ *                 backends that don't use the system CA store (e.g.
+ *                 OpenSSL).
  */
 
 #include <pjmedia.h>
@@ -192,6 +195,8 @@ static void print_usage(void)
     puts("  -n            Use null audio (no sound device)");
     puts("  -d seconds    Duration for null-audio mode (default 10)");
     puts("  -L N          Set log level (0-6, default 4)");
+    puts("  -c file       Trusted CA list file, to verify the server with");
+    puts("                TLS backends that don't use the system CA store");
     puts("");
     puts("Environment:");
     puts("  OPENAI_API_KEY   Required. Your OpenAI API key.");
@@ -209,7 +214,7 @@ int main(int argc, char *argv[])
     pj_str_t url_str;
     pj_str_t token_str;
     pjmedia_ai_port_param ai_param;
-    pj_ssl_sock_param ssl_param;
+    const char *ca_file = NULL;
     pjmedia_port *ai_media_port;
     unsigned ai_rate, ai_ccnt, ai_spf, ai_bps;
     char tmp[10];
@@ -224,7 +229,7 @@ int main(int argc, char *argv[])
     app.duration = 10;
 
     /* Parse args */
-    while ((c = pj_getopt(argc, argv, "m:L:r:nd:h")) != -1) {
+    while ((c = pj_getopt(argc, argv, "m:L:r:nd:c:h")) != -1) {
         switch (c) {
         case 'm':
             pj_ansi_strxcpy(app.url, pj_optarg, sizeof(app.url));
@@ -241,6 +246,9 @@ int main(int argc, char *argv[])
         case 'd':
             app.duration = atoi(pj_optarg);
             if (app.duration <= 0) app.duration = 10;
+            break;
+        case 'c':
+            ca_file = pj_optarg;
             break;
         case 'h':
             print_usage();
@@ -327,12 +335,23 @@ int main(int argc, char *argv[])
     ai_param.cb.on_event = &on_ai_event;
     ai_param.backend = app.backend;
 
-    /* To enable TLS certificate verification, set verify_peer=PJ_TRUE
-     * and supply a CA certificate via pj_ssl_cert_load_from_files()
-     * + pj_ssl_sock_set_certificate() on the ssl_param.
+    /* The server is verified by default. TLS backends that don't use
+     * the system CA store (e.g. OpenSSL) need the trusted CA list.
      */
-    pj_ssl_sock_param_default(&ssl_param);
-    ai_param.ssl_param = &ssl_param;
+#if defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK != 0
+    if (ca_file) {
+        pj_str_t ca_str = pj_str((char*)ca_file);
+
+        status = pj_ssl_cert_load_from_files2(app.pool, &ca_str, NULL, NULL,
+                                              NULL, NULL, &ai_param.ssl_cert);
+        if (status != PJ_SUCCESS) {
+            app_perror(THIS_FILE, "Error loading CA list", status);
+            goto on_error;
+        }
+    }
+#else
+    PJ_UNUSED_ARG(ca_file);
+#endif
 
     status = pjmedia_ai_port_create(app.pool, &ai_param, &app.ai_port);
     if (status != PJ_SUCCESS) {
