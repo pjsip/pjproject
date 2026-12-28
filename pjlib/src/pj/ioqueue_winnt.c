@@ -1516,6 +1516,13 @@ PJ_DEF(pj_status_t) pj_ioqueue_unregister( pj_ioqueue_key_t *key )
         return PJ_SUCCESS;
 
     pj_lock_acquire(key->ioqueue->lock);
+
+    /* Check again with the lock held, in case of simultaneous calls */
+    if (key->closing) {
+        pj_lock_release(key->ioqueue->lock);
+        return PJ_SUCCESS;
+    }
+
 #if PJ_HAS_TCP
     cancel_connecting(key);
 #endif
