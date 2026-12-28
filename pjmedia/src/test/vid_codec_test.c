@@ -937,6 +937,299 @@ on_return:
 }
 #endif /* PJMEDIA_HAS_VPX_CODEC && PJMEDIA_HAS_VPX_CODEC_VP8 */
 
+#if PJMEDIA_HAS_FFMPEG_VID_CODEC
+/* A 33x17 red JPEG with 4:2:0 chroma, without Huffman tables (the decoder
+ * has the default ones)
+ */
+static const pj_uint8_t odd_size_jpeg[] = {
+    0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x3e, 0x3e, 0x49, 0x3e,
+    0x49, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x64, 0x5d, 0x64, 0x68, 0x68,
+    0x68, 0x64, 0x64, 0x64, 0x64, 0x68, 0x68, 0x68, 0x70, 0x70, 0x70, 0x83,
+    0x83, 0x83, 0x70, 0x70, 0x70, 0x68, 0x68, 0x70, 0x70, 0x7c, 0x7c, 0x83,
+    0x83, 0x8f, 0x93, 0x8f, 0x87, 0x87, 0x83, 0x87, 0x93, 0x93, 0x9b, 0x9b,
+    0x9b, 0xba, 0xba, 0xb2, 0xb2, 0xd9, 0xd9, 0xe0, 0xff, 0xff, 0xff, 0xff,
+    0xc0, 0x00, 0x11, 0x08, 0x00, 0x11, 0x00, 0x21, 0x03, 0x01, 0x22, 0x00,
+    0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
+    0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xe2, 0xe8, 0xa2, 0x8a,
+    0xf9, 0x33, 0xf7, 0xf0, 0xa2, 0x8a, 0x28, 0x00, 0xa2, 0x8a, 0x28, 0x00,
+    0xa2, 0x8a, 0x28, 0x00, 0xa2, 0x8a, 0x28, 0x00, 0xa2, 0x8a, 0x28, 0x03,
+    0xff, 0xd9
+};
+
+/* The decoder must crop a picture of an odd width and height to an even
+ * size, and copy no more than that size to the output frame.
+ */
+static int ffmpeg_odd_size_test(pj_pool_t *pool)
+{
+    enum { W = 32, H = 16, IN_PAD = 256, GUARD = 64 };
+    static const unsigned plane_size[] = { W * H, W * H / 4, W * H / 4 };
+    static const pj_uint8_t plane_val[] = { 76, 84, 255 };
+    pj_str_t codec_id = pj_str("JPEG");
+    const pjmedia_vid_codec_info *info;
+    const pjmedia_video_format_info *vfi;
+    pjmedia_video_apply_fmt_param vafp;
+    pjmedia_vid_codec_param param;
+    pjmedia_vid_codec *codec = NULL;
+    pj_bool_t opened = PJ_FALSE;
+    pjmedia_frame in, out;
+    pj_uint8_t *out_buf, *p;
+    unsigned i, j, cnt = 1;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  FFmpeg odd size decoding test"));
+
+    if (pjmedia_vid_codec_mgr_find_codecs_by_id(NULL, &codec_id, &cnt,
+                                                &info, NULL) != PJ_SUCCESS)
+    {
+        PJ_LOG(3, (THIS_FILE, "  no JPEG decoder, skipped"));
+        return 0;
+    }
+
+    /* Output buffer of the I420 size that 33x17 gets, and a guard */
+    vfi = pjmedia_get_video_format_info(NULL, PJMEDIA_FORMAT_I420JPEG);
+    if (!vfi)
+        return -710;
+    pj_bzero(&vafp, sizeof(vafp));
+    vafp.size.w = 33;
+    vafp.size.h = 17;
+    if ((*vfi->apply_fmt)(vfi, &vafp) != PJ_SUCCESS)
+        return -711;
+    out_buf = (pj_uint8_t*)pj_pool_alloc(pool, vafp.framebytes + GUARD);
+    pj_memset(out_buf, 0xA5, vafp.framebytes + GUARD);
+
+    pj_bzero(&in, sizeof(in));
+    in.type = PJMEDIA_FRAME_TYPE_VIDEO;
+    in.size = sizeof(odd_size_jpeg);
+    in.buf = pj_pool_zalloc(pool, in.size + IN_PAD);
+    pj_memcpy(in.buf, odd_size_jpeg, in.size);
+    pj_bzero(&out, sizeof(out));
+    out.buf = out_buf;
+
+    if (pjmedia_vid_codec_mgr_get_default_param(NULL, info, &param) !=
+        PJ_SUCCESS)
+    {
+        return -712;
+    }
+    param.dir = PJMEDIA_DIR_DECODING;
+    param.packing = PJMEDIA_VID_PACKING_WHOLE;
+    /* Not much larger than the picture, or the decoder takes it for one
+     * field of an interlaced picture
+     */
+    param.dec_fmt.det.vid.size.w = 20;
+    param.dec_fmt.det.vid.size.h = 14;
+
+    if (pjmedia_vid_codec_mgr_alloc_codec(NULL, info, &codec) != PJ_SUCCESS)
+        return -713;
+    if (pjmedia_vid_codec_init(codec, pool) != PJ_SUCCESS) {
+        rc = -714; goto on_return;
+    }
+    if (pjmedia_vid_codec_open(codec, &param) != PJ_SUCCESS) {
+        rc = -715; goto on_return;
+    }
+    opened = PJ_TRUE;
+
+    status = pjmedia_vid_codec_decode(codec, 1, &in,
+                                      (unsigned)vafp.framebytes, &out);
+    if (status != PJ_SUCCESS) {
+        app_perror(status, "  decode failed");
+        rc = -720; goto on_return;
+    }
+
+    /* Nothing written past the output buffer */
+    for (p = out_buf + vafp.framebytes; p < out_buf + vafp.framebytes + GUARD;
+         ++p)
+    {
+        if (*p != 0xA5) {
+            PJ_LOG(3, (THIS_FILE, "  written past the buffer, at %lu",
+                       (unsigned long)(p - out_buf)));
+            rc = -730; goto on_return;
+        }
+    }
+
+    if (out.type != PJMEDIA_FRAME_TYPE_VIDEO || out.size != W * H * 3 / 2) {
+        PJ_LOG(3, (THIS_FILE, "  decoded size %lu", (unsigned long)out.size));
+        rc = -740; goto on_return;
+    }
+
+    /* Each plane in its place */
+    for (i = 0, p = out_buf; i < PJ_ARRAY_SIZE(plane_size); ++i) {
+        for (j = 0; j < plane_size[i]; ++j, ++p) {
+            if (PJ_ABS((int)*p - (int)plane_val[i]) > 2) {
+                PJ_LOG(3, (THIS_FILE, "  plane %u byte %u: %u", i, j, *p));
+                rc = -750; goto on_return;
+            }
+        }
+    }
+
+    if (pjmedia_vid_codec_get_param(codec, &param) != PJ_SUCCESS ||
+        param.dec_fmt.det.vid.size.w != W ||
+        param.dec_fmt.det.vid.size.h != H)
+    {
+        rc = -760; goto on_return;
+    }
+
+on_return:
+    if (opened)
+        pjmedia_vid_codec_close(codec);
+    pjmedia_vid_codec_mgr_dealloc_codec(NULL, codec);
+    return rc;
+}
+#endif /* PJMEDIA_HAS_FFMPEG_VID_CODEC */
+
+#if PJMEDIA_HAS_FFMPEG_VID_CODEC && PJMEDIA_HAS_FFMPEG_CODEC_VP9
+/* Grey VP9 frames: a 1280x720 key frame, a 640x360 frame that only
+ * updates the golden reference, a 1280x720 frame that only updates the
+ * last reference, then a frame that shows the golden reference again.
+ */
+static const pj_uint8_t vp9_key_1280x720[] = {
+    0x82, 0x49, 0x83, 0x42, 0x00, 0x4f, 0xf0, 0x2c, 0xf6, 0x4a, 0x38, 0x24,
+    0x1c, 0x19, 0x6e, 0x18, 0x00, 0x18, 0x43, 0xe8, 0xbf, 0xf0, 0xe0, 0x00,
+    0x00, 0x00, 0x00, 0x4f, 0x70, 0x07, 0x8d, 0xfe, 0x8c, 0xa6, 0xd7, 0x25,
+    0xcf, 0x0a, 0x76, 0x5c, 0x96, 0xe7, 0x35, 0x37, 0x29, 0x2a, 0x3a, 0x86,
+    0xcf, 0x5e, 0x35, 0x04, 0xbb, 0x2d, 0xcf, 0xba, 0x6e, 0x5a, 0xd4, 0x95,
+    0x1d, 0xa4, 0xc0, 0xea, 0x09, 0x76, 0x5c, 0x9f, 0x94, 0xe4, 0xb5, 0xa9,
+    0x2a, 0x3b, 0x49, 0x81, 0xd4, 0x12, 0xec, 0xb9, 0x3f, 0x29, 0xc9, 0x6b,
+    0x52, 0x54, 0x76, 0x93, 0x03, 0xa8, 0x25, 0xd9, 0x72, 0x7e, 0x53, 0x92,
+    0xd6, 0xa4, 0xa8, 0xe9, 0xbc, 0x21, 0x0e, 0x47, 0x22, 0x10, 0x80, 0x00,
+    0x00, 0x00, 0x4f, 0x70, 0x07, 0x8d, 0xfe, 0x8c, 0xa6, 0xd7, 0x25, 0xcf,
+    0x0a, 0x76, 0x5c, 0x96, 0xe7, 0x35, 0x37, 0x29, 0x2a, 0x3a, 0x86, 0xcf,
+    0x5e, 0x35, 0x04, 0xbb, 0x2d, 0xcf, 0xba, 0x6e, 0x5a, 0xd4, 0x95, 0x1d,
+    0xa4, 0xc0, 0xea, 0x09, 0x76, 0x5c, 0x9f, 0x94, 0xe4, 0xb5, 0xa9, 0x2a,
+    0x3b, 0x49, 0x81, 0xd4, 0x12, 0xec, 0xb9, 0x3f, 0x29, 0xc9, 0x6b, 0x52,
+    0x54, 0x76, 0x93, 0x03, 0xa8, 0x25, 0xd9, 0x72, 0x7e, 0x53, 0x92, 0xd6,
+    0xa4, 0xa8, 0xe9, 0xbc, 0x21, 0x0e, 0x47, 0x22, 0x10, 0x80, 0x00, 0x00,
+    0x00, 0x4f, 0x70, 0x07, 0x8d, 0xfe, 0x8c, 0xa6, 0xd7, 0x25, 0xcf, 0x0a,
+    0x76, 0x5c, 0x96, 0xe7, 0x35, 0x37, 0x29, 0x2a, 0x3a, 0x86, 0xcf, 0x5e,
+    0x35, 0x04, 0xbb, 0x2d, 0xcf, 0xba, 0x6e, 0x5a, 0xd4, 0x95, 0x1d, 0xa4,
+    0xc0, 0xea, 0x09, 0x76, 0x5c, 0x9f, 0x94, 0xe4, 0xb5, 0xa9, 0x2a, 0x3b,
+    0x49, 0x81, 0xd4, 0x12, 0xec, 0xb9, 0x3f, 0x29, 0xc9, 0x6b, 0x52, 0x54,
+    0x76, 0x93, 0x03, 0xa8, 0x25, 0xd9, 0x72, 0x7e, 0x53, 0x92, 0xd6, 0xa4,
+    0xa8, 0xe9, 0xbc, 0x21, 0x0e, 0x47, 0x22, 0x10, 0x80, 0x70, 0x07, 0x8d,
+    0xfe, 0x8c, 0xa6, 0xd7, 0x25, 0xcf, 0x0a, 0x76, 0x5c, 0x96, 0xe7, 0x35,
+    0x37, 0x29, 0x2a, 0x3a, 0x86, 0xcf, 0x5e, 0x35, 0x04, 0xbb, 0x2d, 0xcf,
+    0xba, 0x6e, 0x5a, 0xd4, 0x95, 0x1d, 0xa4, 0xc0, 0xea, 0x09, 0x76, 0x5c,
+    0x9f, 0x94, 0xe4, 0xb5, 0xa9, 0x2a, 0x3b, 0x49, 0x81, 0xd4, 0x12, 0xec,
+    0xb9, 0x3f, 0x29, 0xc9, 0x6b, 0x52, 0x54, 0x76, 0x93, 0x03, 0xa8, 0x25,
+    0xd9, 0x72, 0x7e, 0x53, 0x92, 0xd6, 0xa4, 0xa8, 0xe9, 0xbc, 0x21, 0x0e,
+    0x47, 0x22, 0x10, 0x80,
+};
+static const pj_uint8_t vp9_golden_640x360[] = {
+    0x86, 0x00, 0x80, 0x90, 0x01, 0x3f, 0x80, 0xb3, 0xa7, 0x34, 0x16, 0x28,
+    0x40, 0x00, 0xc0, 0x70, 0xb8, 0xaf, 0x52, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x58, 0x1a, 0xa0, 0x9c, 0x58, 0x1a, 0xa0, 0x9c,
+};
+static const pj_uint8_t vp9_last_1280x720[] = {
+    0x86, 0x00, 0x40, 0x92, 0x9c, 0xb8, 0x57, 0xc1, 0x80, 0x02, 0x00, 0x70,
+    0x69, 0x24, 0x95, 0x79, 0xd3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x68,
+    0x6c, 0x7a, 0x20, 0x00, 0x00, 0x00, 0x04, 0x68, 0x6c, 0x7a, 0x20, 0x00,
+    0x00, 0x00, 0x04, 0x68, 0x6c, 0x7a, 0x20, 0x68, 0x6c, 0x7a, 0x20,
+};
+static const pj_uint8_t vp9_show_golden[] = {
+    0x89,
+};
+
+/* The decoder must copy the frame by its own size, not by the decoder
+ * context's, which still has the 1280x720 size when the golden 640x360
+ * frame is shown again.
+ */
+static int ffmpeg_vp9_show_existing_test(pj_pool_t *pool)
+{
+    enum { MAX_W = 1280, MAX_H = 720, W = 640, H = 360, IN_PAD = 256 };
+    static const struct {
+        const pj_uint8_t *data;
+        unsigned          len;
+    } frames[] = {
+        { vp9_key_1280x720,   sizeof(vp9_key_1280x720) },
+        { vp9_golden_640x360, sizeof(vp9_golden_640x360) },
+        { vp9_last_1280x720,  sizeof(vp9_last_1280x720) },
+        { vp9_show_golden,    sizeof(vp9_show_golden) },
+    };
+    pj_str_t codec_id = pj_str("VP9");
+    const pjmedia_vid_codec_info *info;
+    pjmedia_vid_codec_param param;
+    pjmedia_vid_codec *codec = NULL;
+    pj_bool_t opened = PJ_FALSE;
+    pjmedia_frame in, out;
+    unsigned out_len = MAX_W * MAX_H * 3 / 2;
+    pj_uint8_t *p;
+    unsigned i, cnt = 1;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  FFmpeg VP9 show existing frame test"));
+
+    if (pjmedia_vid_codec_mgr_find_codecs_by_id(NULL, &codec_id, &cnt,
+                                                &info, NULL) != PJ_SUCCESS)
+    {
+        PJ_LOG(3, (THIS_FILE, "  no VP9 decoder, skipped"));
+        return 0;
+    }
+
+    pj_bzero(&in, sizeof(in));
+    in.type = PJMEDIA_FRAME_TYPE_VIDEO;
+    in.buf = pj_pool_zalloc(pool, sizeof(vp9_key_1280x720) + IN_PAD);
+    pj_bzero(&out, sizeof(out));
+    out.buf = pj_pool_alloc(pool, out_len);
+
+    if (pjmedia_vid_codec_mgr_get_default_param(NULL, info, &param) !=
+        PJ_SUCCESS)
+    {
+        return -800;
+    }
+    param.dir = PJMEDIA_DIR_DECODING;
+    param.packing = PJMEDIA_VID_PACKING_WHOLE;
+
+    if (pjmedia_vid_codec_mgr_alloc_codec(NULL, info, &codec) != PJ_SUCCESS)
+        return -801;
+    if (pjmedia_vid_codec_init(codec, pool) != PJ_SUCCESS) {
+        rc = -802; goto on_return;
+    }
+    if (pjmedia_vid_codec_open(codec, &param) != PJ_SUCCESS) {
+        rc = -803; goto on_return;
+    }
+    opened = PJ_TRUE;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(frames); ++i) {
+        pj_bzero(in.buf, sizeof(vp9_key_1280x720) + IN_PAD);
+        pj_memcpy(in.buf, frames[i].data, frames[i].len);
+        in.size = frames[i].len;
+        status = pjmedia_vid_codec_decode(codec, 1, &in, out_len, &out);
+        if (status != PJ_SUCCESS) {
+            app_perror(status, "  decode failed");
+            rc = -810; goto on_return;
+        }
+    }
+
+    if (out.type != PJMEDIA_FRAME_TYPE_VIDEO || out.size != W * H * 3 / 2) {
+        PJ_LOG(3, (THIS_FILE, "  decoded size %lu", (unsigned long)out.size));
+        rc = -820; goto on_return;
+    }
+
+    for (p = (pj_uint8_t*)out.buf; p < (pj_uint8_t*)out.buf + out.size; ++p)
+    {
+        if (PJ_ABS((int)*p - 0x80) > 4) {
+            PJ_LOG(3, (THIS_FILE, "  byte %lu: %u",
+                       (unsigned long)(p - (pj_uint8_t*)out.buf), *p));
+            rc = -830; goto on_return;
+        }
+    }
+
+    if (pjmedia_vid_codec_get_param(codec, &param) != PJ_SUCCESS ||
+        param.dec_fmt.det.vid.size.w != W ||
+        param.dec_fmt.det.vid.size.h != H)
+    {
+        rc = -840; goto on_return;
+    }
+
+on_return:
+    if (opened)
+        pjmedia_vid_codec_close(codec);
+    pjmedia_vid_codec_mgr_dealloc_codec(NULL, codec);
+    return rc;
+}
+#endif /* PJMEDIA_HAS_FFMPEG_VID_CODEC && PJMEDIA_HAS_FFMPEG_CODEC_VP9 */
+
 int vid_codec_test(void)
 {
     pj_pool_t *pool;
@@ -1010,6 +1303,16 @@ int vid_codec_test(void)
         goto on_return;
 
     rc = encode_decode_test(pool, "h263-1998", PJMEDIA_VID_PACKING_PACKETS);
+    if (rc != 0)
+        goto on_return;
+
+    rc = ffmpeg_odd_size_test(pool);
+    if (rc != 0)
+        goto on_return;
+#endif
+
+#if PJMEDIA_HAS_FFMPEG_VID_CODEC && PJMEDIA_HAS_FFMPEG_CODEC_VP9
+    rc = ffmpeg_vp9_show_existing_test(pool);
     if (rc != 0)
         goto on_return;
 #endif
