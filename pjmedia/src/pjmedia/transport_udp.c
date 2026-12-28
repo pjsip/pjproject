@@ -806,6 +806,19 @@ static void on_rtp_data_sent(pj_ioqueue_key_t *key,
     }
 }
 
+#if defined(PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR) && \
+    (PJMEDIA_TRANSPORT_SWITCH_REMOTE_ADDR == 1)
+/* Whether both addresses have the same IP address, ignoring the port */
+static pj_bool_t same_host(const pj_sockaddr *a, const pj_sockaddr *b)
+{
+    return (a->addr.sa_family == PJ_AF_INET ||
+            a->addr.sa_family == PJ_AF_INET6) &&
+           a->addr.sa_family == b->addr.sa_family &&
+           pj_memcmp(pj_sockaddr_get_addr(a), pj_sockaddr_get_addr(b),
+                     pj_sockaddr_get_addr_len(a)) == 0;
+}
+#endif
+
 /* Notification from ioqueue about incoming RTCP packet */
 static void on_rx_rtcp(pj_ioqueue_key_t *key, 
                        pj_ioqueue_op_key_t *op_key, 
@@ -867,7 +880,8 @@ static void on_rx_rtcp(pj_ioqueue_key_t *key,
             if (pj_sockaddr_cmp(&udp->rem_rtcp_addr, &src_addr) == 0) {
                 /* Still receiving from rem_rtcp_addr, don't switch */
                 udp->rtcp_src_cnt = 0;
-            } else {
+            } else if (same_host(&src_addr, &udp->rem_rtp_addr)) {
+                /* Only follow a source on the remote RTP host */
                 ++udp->rtcp_src_cnt;
 
                 if (udp->rtcp_src_cnt >= PJMEDIA_RTCP_NAT_PROBATION_CNT ) {
