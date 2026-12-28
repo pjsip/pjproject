@@ -693,7 +693,7 @@ west build -p always -b nucleo_h563zi/stm32h563xx -d build-mips $PJ_DIR/zephyr/t
 west flash
 ```
 
-The application's `prj.conf` builds at `-O2` and sizes the heap for the 16-port conference bridge at 16 kHz, the benchmark's largest user; the entries that need a hundred streams are left out below 2 MB of RAM. The figures measured on the NUCLEO-H563ZI are in "Processing cost" at the top. Two tests stay out on Zephyr, in the suite's `test.h`: the jitter buffer test and the codec test vectors read their data from files.
+The application's `prj.conf` builds at `-O2` and sizes the heap for the 16-port conference bridge at 16 kHz, the benchmark's largest user; the entries that need a hundred streams are left out below 2 MB of RAM. The figures measured on the NUCLEO-H563ZI are in "Processing cost" at the top. Three tests stay out on Zephyr, in the suite's `test.h`: the jitter buffer test and the codec test vectors read their data from files, and the UDP transport test polls its sockets without a pause, which never ends on native_sim.
 
 ### pjlib-util-test, pjnath-test and pjsip-test
 
