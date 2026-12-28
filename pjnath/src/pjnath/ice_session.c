@@ -364,8 +364,8 @@ PJ_DEF(pj_status_t) pj_ice_sess_create(pj_stun_config *stun_cfg,
     ice = PJ_POOL_ZALLOC_T(pool, pj_ice_sess);
     ice->pool = pool;
     ice->role = role;
-    ice->tie_breaker.u32.hi = pj_rand();
-    ice->tie_breaker.u32.lo = pj_rand();
+    /* Not a secret, so a weaker value will do if the generator fails */
+    pj_rand_bytes(&ice->tie_breaker, sizeof(ice->tie_breaker));
     ice->prefs = cand_type_prefs;
     pj_ice_sess_options_default(&ice->opt);
 
@@ -413,7 +413,11 @@ PJ_DEF(pj_status_t) pj_ice_sess_create(pj_stun_config *stun_cfg,
 
     if (local_ufrag == NULL) {
         ice->rx_ufrag.ptr = (char*) pj_pool_alloc(ice->pool, PJ_ICE_UFRAG_LEN);
-        pj_create_random_string(ice->rx_ufrag.ptr, PJ_ICE_UFRAG_LEN);
+        status = pj_create_random_string2(ice->rx_ufrag.ptr, PJ_ICE_UFRAG_LEN);
+        if (status != PJ_SUCCESS) {
+            destroy_ice(ice, status);
+            return status;
+        }
         ice->rx_ufrag.slen = PJ_ICE_UFRAG_LEN;
     } else {
         pj_strdup(ice->pool, &ice->rx_ufrag, local_ufrag);
@@ -421,7 +425,11 @@ PJ_DEF(pj_status_t) pj_ice_sess_create(pj_stun_config *stun_cfg,
 
     if (local_passwd == NULL) {
         ice->rx_pass.ptr = (char*) pj_pool_alloc(ice->pool, PJ_ICE_PWD_LEN);
-        pj_create_random_string(ice->rx_pass.ptr, PJ_ICE_PWD_LEN);
+        status = pj_create_random_string2(ice->rx_pass.ptr, PJ_ICE_PWD_LEN);
+        if (status != PJ_SUCCESS) {
+            destroy_ice(ice, status);
+            return status;
+        }
         ice->rx_pass.slen = PJ_ICE_PWD_LEN;
     } else {
         pj_strdup(ice->pool, &ice->rx_pass, local_passwd);

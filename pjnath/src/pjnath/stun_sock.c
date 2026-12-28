@@ -174,7 +174,6 @@ PJ_DEF(pj_status_t) pj_stun_sock_create( pj_stun_config *stun_cfg,
     pj_stun_sock *stun_sock;
     pj_stun_sock_cfg default_cfg;
     pj_sockaddr bound_addr;
-    unsigned i;
     pj_uint16_t max_bind_retry;
     pj_status_t status;
 
@@ -370,9 +369,9 @@ PJ_DEF(pj_status_t) pj_stun_sock_create( pj_stun_config *stun_cfg,
      * STUN messages we sent with STUN messages that the application sends.
      * The last 16bit value in the array is a counter.
      */
-    for (i=0; i<PJ_ARRAY_SIZE(stun_sock->tsx_id); ++i) {
-        stun_sock->tsx_id[i] = (pj_uint16_t) pj_rand();
-    }
+    status = pj_rand_bytes(stun_sock->tsx_id, sizeof(stun_sock->tsx_id));
+    if (status != PJ_SUCCESS)
+        goto on_error;
     stun_sock->tsx_id[5] = 0;
 
 
