@@ -5547,6 +5547,156 @@ on_return:
 }
 
 
+/* Get the ICE ufrag and count the candidates of an RTP/RTCP component in the
+ * active local SDP of a call.
+ */
+static pj_status_t get_local_ice_info(pjsua_call_id call_id, char *ufrag,
+                                      unsigned ufrag_size,
+                                      unsigned cand_cnt[2])
+{
+    const pjmedia_sdp_session *sdp;
+    const pjmedia_sdp_media *m;
+    const pjmedia_sdp_attr *attr;
+    pj_status_t status;
+    unsigned i;
+
+    cand_cnt[0] = cand_cnt[1] = 0;
+    ufrag[0] = '\0';
+
+    status = pjmedia_sdp_neg_get_active_local(
+                                pjsua_var.calls[call_id].inv->neg, &sdp);
+    if (status != PJ_SUCCESS)
+        return status;
+    if (sdp->media_count == 0)
+        return PJ_ENOTFOUND;
+
+    m = sdp->media[0];
+    attr = pjmedia_sdp_attr_find2(m->attr_count, m->attr, "ice-ufrag", NULL);
+    if (!attr || attr->value.slen >= (pj_ssize_t)ufrag_size)
+        return PJ_ENOTFOUND;
+    pj_memcpy(ufrag, attr->value.ptr, attr->value.slen);
+    ufrag[attr->value.slen] = '\0';
+
+    for (i = 0; i < m->attr_count; ++i) {
+        const pj_str_t *val = &m->attr[i]->value;
+        const char *p;
+
+        if (pj_strcmp2(&m->attr[i]->name, "candidate") != 0)
+            continue;
+
+        /* The component ID follows the foundation */
+        p = pj_strchr(val, ' ');
+        if (p && p + 1 < val->ptr + val->slen) {
+            if (p[1] == '1')
+                ++cand_cnt[0];
+            else if (p[1] == '2')
+                ++cand_cnt[1];
+        }
+    }
+
+    return PJ_SUCCESS;
+}
+
+
+/* With ICE and RTP/RTCP multiplexing, the RTCP component is removed from the
+ * ICE transport of the callee. An offerless re-INVITE then makes the callee
+ * restart ICE and create an offer, which must not refer to that component.
+ */
+static int test_ice_rtcp_mux_offerless_reinvite(void)
+{
+    pjsua_call_setting opt;
+    pjsua_acc_config acc_cfg, orig_cfg;
+    pj_pool_t *pool;
+    pj_status_t status;
+    pjsua_call_id caller = PJSUA_INVALID_ID, callee = PJSUA_INVALID_ID;
+    char ufrag[2][64];
+    unsigned cand_cnt[2];
+    pj_bool_t acc_cfg_valid = PJ_FALSE;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  offerless re-INVITE with ICE and rtcp-mux"));
+
+    pool = pjsua_pool_create("ice-rtcp-mux", 4096, 4096);
+    if (!pool)
+        return -19500;
+
+    status = pjsua_acc_get_config(g_ctx.acc_id, pool, &orig_cfg);
+    if (status != PJ_SUCCESS) {
+        rc = -19501;
+        goto on_return;
+    }
+    acc_cfg_valid = PJ_TRUE;
+
+    pjsua_acc_config_dup(pool, &acc_cfg, &orig_cfg);
+    acc_cfg.ice_cfg_use = PJSUA_ICE_CONFIG_USE_CUSTOM;
+    acc_cfg.ice_cfg.enable_ice = PJ_TRUE;
+    /* The UPDATE sent when ICE completes would collide with the re-INVITE */
+    acc_cfg.ice_cfg.ice_always_update = PJ_FALSE;
+    acc_cfg.enable_rtcp_mux = PJ_TRUE;
+    status = pjsua_acc_modify(g_ctx.acc_id, &acc_cfg);
+    if (status != PJ_SUCCESS) {
+        rc = -19502;
+        goto on_return;
+    }
+
+    rc = establish_self_call(&caller, &callee, -19520);
+    if (rc != 0)
+        goto on_return;
+
+    /* Make sure that the call does use ICE with a single component */
+    status = get_local_ice_info(callee, ufrag[0], sizeof(ufrag[0]), cand_cnt);
+    if (status != PJ_SUCCESS || cand_cnt[0] == 0 || cand_cnt[1] != 0) {
+        PJ_LOG(1, (THIS_FILE, "    unexpected ICE info in the answer: "
+                   "status=%d, candidates=%u/%u", status, cand_cnt[0],
+                   cand_cnt[1]));
+        rc = -19503;
+        goto on_return;
+    }
+
+    pjsua_call_setting_default(&opt);
+    opt.aud_cnt = 1;
+    opt.vid_cnt = 0;
+    opt.txt_cnt = 0;
+    opt.flag |= PJSUA_CALL_NO_SDP_OFFER;
+    pj_memcpy(g_ctx.med_state_base, g_ctx.med_state_cnt,
+              sizeof(g_ctx.med_state_base));
+    status = pjsua_call_reinvite2(caller, &opt, NULL);
+    if (status != PJ_SUCCESS) {
+        PJ_LOG(1, (THIS_FILE, "    reinvite2 failed (%d)", status));
+        rc = -19504;
+        goto on_return;
+    }
+
+    if (!wait_until(&media_state_advanced, callee, TEST_TIMEOUT_MSEC) ||
+        !wait_until(&media_state_advanced, caller, TEST_TIMEOUT_MSEC))
+    {
+        PJ_LOG(1, (THIS_FILE, "    re-INVITE media update did not complete"));
+        rc = -19505;
+        goto on_return;
+    }
+
+    /* ICE must have been restarted, still with a single component */
+    status = get_local_ice_info(callee, ufrag[1], sizeof(ufrag[1]), cand_cnt);
+    if (status != PJ_SUCCESS || cand_cnt[0] == 0 || cand_cnt[1] != 0 ||
+        pj_ansi_strcmp(ufrag[0], ufrag[1]) == 0)
+    {
+        PJ_LOG(1, (THIS_FILE, "    unexpected ICE info in the offer: "
+                   "status=%d, candidates=%u/%u, ufrag %s -> %s", status,
+                   cand_cnt[0], cand_cnt[1], ufrag[0], ufrag[1]));
+        rc = -19506;
+        goto on_return;
+    }
+
+on_return:
+    drain_all_calls();
+    if (acc_cfg_valid)
+        pjsua_acc_modify(g_ctx.acc_id, &orig_cfg);
+    pj_pool_release(pool);
+
+    return rc;
+}
+
+
 #if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
     defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
@@ -9111,6 +9261,9 @@ int pjsua_call_test(void)
     if (rc != 0) goto on_return;
 
     rc = test_rtcp_mux_no_spurious_restart();
+    if (rc != 0) goto on_return;
+
+    rc = test_ice_rtcp_mux_offerless_reinvite();
     if (rc != 0) goto on_return;
 
 #if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0) && \
