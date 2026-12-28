@@ -782,6 +782,84 @@ static pj_bool_t late_2xx_on_rx_invite(pjsip_rx_data *rdata)
     return PJ_TRUE;
 }
 
+static pjsip_module mod_inv_oa_test;
+
+/* State of inv_redirect_pending_test() */
+static struct redirect_test_t
+{
+    pj_bool_t           pending;            /* Leave redirects pending  */
+    unsigned            redirect_cnt;       /* on_redirected() calls    */
+    pjsip_dialog       *callee_dlg;         /* The callee, a bare dialog*/
+    pjsip_transaction  *callee_tsx;         /* Its INVITE transaction   */
+    pjsip_tx_data      *redirect;           /* Its 302, sent later      */
+    int                 req_code;           /* Final response to the
+                                               callee's request         */
+} redirect;
+
+/* The caller asks the application, which decides later */
+static pjsip_redirect_op on_redirected(pjsip_inv_session *inv,
+                                       const pjsip_uri *target,
+                                       const pjsip_event *e)
+{
+    PJ_UNUSED_ARG(inv);
+    PJ_UNUSED_ARG(target);
+    PJ_UNUSED_ARG(e);
+
+    if (!redirect.pending)
+        return PJSIP_REDIRECT_STOP;
+
+    redirect.redirect_cnt++;
+    return PJSIP_REDIRECT_PENDING;
+}
+
+/* Callee of inv_redirect_pending_test(): answer 180, and prepare a 302 for
+ * the test to send. The dialog is kept for the callee's requests after the
+ * 302.
+ */
+static pj_bool_t redirect_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pjsip_contact_hdr *contact;
+    pjsip_sip_uri *uri;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    pjsip_dlg_inc_session(dlg, &mod_inv_oa_test);
+    redirect.callee_dlg = dlg;
+    redirect.callee_tsx = pjsip_rdata_get_tsx(rdata);
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, 302, NULL,
+                                              &tdata),
+                    NULL, { pjsip_dlg_dec_lock(dlg); return PJ_TRUE; });
+    uri = pjsip_sip_uri_create(tdata->pool, PJ_FALSE);
+    uri->user = pj_str("redirected");
+    uri->host = pj_str("127.0.0.1");
+    contact = pjsip_contact_hdr_create(tdata->pool);
+    contact->uri = (pjsip_uri*)uri;
+    pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)contact);
+    redirect.redirect = tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, 180, NULL,
+                                              &tdata),
+                    NULL, { pjsip_dlg_dec_lock(dlg); return PJ_TRUE; });
+    PJ_TEST_SUCCESS(pjsip_dlg_send_response(dlg, redirect.callee_tsx, tdata),
+                    NULL, { pjsip_dlg_dec_lock(dlg); return PJ_TRUE; });
+    pjsip_dlg_dec_lock(dlg);
+    return PJ_TRUE;
+}
+
+/* Final response to a request of the callee in inv_redirect_pending_test() */
+static void redirect_on_req_result(void *token, pjsip_event *e)
+{
+    PJ_UNUSED_ARG(token);
+
+    if (e->type == PJSIP_EVENT_TSX_STATE)
+        redirect.req_code = e->body.tsx_state.tsx->status_code;
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     if (rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
@@ -806,6 +884,9 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_target_hdr_test"))
             return target_hdr_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_redirect_test"))
+            return redirect_on_rx_invite(rdata);
 
         if (!is_user_equal(rdata->msg_info.from, "inv_offer_answer_test"))
             return PJ_FALSE;
@@ -2321,6 +2402,177 @@ on_error:
     return rc;
 }
 
+/*
+ * The callee answers 180 and then 302, and the application of the caller
+ * leaves the redirect pending. Its session has no INVITE transaction then,
+ * but must handle a BYE or an INVITE of the callee, and its application
+ * must be able to end it or stop the redirect. The redirect can't be
+ * processed again afterwards, and the dialog session kept for it must be
+ * released once.
+ */
+static int inv_redirect_pending_test(void)
+{
+    enum { CALLEE_BYE, CALLEE_INVITE, CALLER_END, CALLER_STOP };
+    struct test_vec
+    {
+        const char     *title;
+        int             type;
+    } test_vec[] =
+    {
+        { "BYE from the callee while a redirect is pending", CALLEE_BYE },
+        { "INVITE from the callee while a redirect is pending",
+          CALLEE_INVITE },
+        { "caller ends the session while a redirect is pending",
+          CALLER_END },
+        { "caller stops a pending redirect", CALLER_STOP },
+    };
+    pj_str_t local = pj_str("sip:inv_redirect_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    char local_contact_buf[80];
+    pj_str_t contact;
+    unsigned i;
+    int rc = 0;
+
+    /* The callee sends its requests to the caller's Contact */
+    pj_ansi_snprintf(local_contact_buf, sizeof(local_contact_buf),
+                     "sip:inv_redirect_test@%s",
+                     pj_ansi_strchr(contact_buf, '@') + 1);
+    contact = pj_str(local_contact_buf);
+
+    for (i = 0; i < PJ_ARRAY_SIZE(test_vec) && rc == 0; ++i) {
+        const struct test_vec *t = &test_vec[i];
+        pjsip_dialog *dlg;
+        pjsip_tx_data *tdata;
+        pj_status_t status;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", t->title));
+
+        pj_bzero(&inv_test, sizeof(inv_test));
+        pj_bzero(&redirect, sizeof(redirect));
+        redirect.pending = PJ_TRUE;
+
+        PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                             &contact, &target, &target,
+                                             &dlg),
+                        NULL, return -1000);
+
+        /* Keep the dialog, to check its session count after the session
+         * is destroyed.
+         */
+        pjsip_dlg_inc_session(dlg, &mod_inv_oa_test);
+
+        PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg,
+                                             create_sdp(dlg->pool,
+                                                        oa_sdp[0].offer),
+                                             0, &inv_test.uac),
+                        NULL, { rc = -1001; goto on_error; });
+        pjsip_inv_add_ref(inv_test.uac);
+
+        PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), NULL,
+                        { rc = -1010; goto on_error; });
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -1011; goto on_error; });
+
+        WAIT_UNTIL(redirect.redirect &&
+                   inv_test.uac->state == PJSIP_INV_STATE_EARLY,
+                   MAX_WAIT_TIME);
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_EARLY,
+                   "caller got no 180", { rc = -1020; goto on_error; });
+
+        tdata = redirect.redirect;
+        redirect.redirect = NULL;
+        PJ_TEST_SUCCESS(pjsip_dlg_send_response(redirect.callee_dlg,
+                                                redirect.callee_tsx, tdata),
+                        NULL, { rc = -1021; goto on_error; });
+        WAIT_UNTIL(redirect.redirect_cnt > 0, MAX_WAIT_TIME);
+        PJ_TEST_EQ(redirect.redirect_cnt, 1, "redirect not pending",
+                   { rc = -1022; goto on_error; });
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_EARLY, NULL,
+                   { rc = -1023; goto on_error; });
+
+        if (t->type == CALLEE_BYE || t->type == CALLEE_INVITE) {
+            PJ_TEST_SUCCESS(pjsip_dlg_create_request(
+                                redirect.callee_dlg,
+                                (t->type == CALLEE_BYE ?
+                                    pjsip_get_bye_method() :
+                                    pjsip_get_invite_method()),
+                                -1, &tdata),
+                            NULL, { rc = -1030; goto on_error; });
+            PJ_TEST_SUCCESS(pjsip_endpt_send_request(endpt, tdata, -1, NULL,
+                                                     &redirect_on_req_result),
+                            NULL, { rc = -1031; goto on_error; });
+            WAIT_UNTIL(redirect.req_code >= 200, MAX_WAIT_TIME);
+        }
+
+        if (t->type == CALLEE_BYE) {
+            PJ_TEST_EQ(redirect.req_code, PJSIP_SC_OK, t->title,
+                       { rc = -1032; goto on_error; });
+        } else if (t->type == CALLEE_INVITE) {
+            PJ_TEST_EQ(redirect.req_code, PJSIP_SC_REQUEST_PENDING, t->title,
+                       { rc = -1033; goto on_error; });
+            PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_EARLY, t->title,
+                       { rc = -1034; goto on_error; });
+        }
+
+        if (t->type == CALLEE_INVITE || t->type == CALLER_END) {
+            /* Nothing to CANCEL */
+            tdata = NULL;
+            PJ_TEST_SUCCESS(pjsip_inv_end_session(inv_test.uac,
+                                                  PJSIP_SC_DECLINE, NULL,
+                                                  &tdata),
+                            t->title, { rc = -1040; goto on_error; });
+            PJ_TEST_TRUE(tdata == NULL, "request to end the session",
+                         { pjsip_tx_data_dec_ref(tdata);
+                           rc = -1041; goto on_error; });
+        } else if (t->type == CALLER_STOP) {
+            PJ_TEST_SUCCESS(pjsip_inv_process_redirect(inv_test.uac,
+                                                       PJSIP_REDIRECT_STOP,
+                                                       NULL),
+                            t->title, { rc = -1042; goto on_error; });
+        }
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_DISCONNECTED,
+                   t->title, { rc = -1050; goto on_error; });
+
+        /* The redirect is no longer pending */
+        status = pjsip_inv_process_redirect(inv_test.uac,
+                                            PJSIP_REDIRECT_ACCEPT, NULL);
+        PJ_TEST_EQ(status, PJ_EINVALIDOP, "redirect processed again",
+                   { rc = -1051; goto on_error; });
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_DISCONNECTED,
+                   t->title, { rc = -1052; goto on_error; });
+
+        /* Destroy the session: only the test's dialog session remains */
+        pjsip_inv_dec_ref(inv_test.uac);
+        inv_test.uac = NULL;
+        flush_events(100);
+        pjsip_dlg_inc_lock(dlg);
+        pjsip_dlg_dec_lock(dlg);
+        PJ_TEST_EQ(dlg->sess_count, 1, "dialog session count",
+                   { rc = -1053; goto on_error; });
+
+on_error:
+        redirect.pending = PJ_FALSE;
+        if (redirect.redirect) {
+            pjsip_tx_data_dec_ref(redirect.redirect);
+            redirect.redirect = NULL;
+        }
+        if (inv_test.uac) {
+            if (inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED) {
+                pjsip_inv_terminate(inv_test.uac,
+                                    PJSIP_SC_REQUEST_TERMINATED, PJ_FALSE);
+            }
+            pjsip_inv_dec_ref(inv_test.uac);
+            inv_test.uac = NULL;
+        }
+        flush_events(100);
+        if (redirect.callee_dlg)
+            pjsip_dlg_dec_session(redirect.callee_dlg, &mod_inv_oa_test);
+        pjsip_dlg_dec_session(dlg, &mod_inv_oa_test);
+    }
+
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -2344,6 +2596,7 @@ int inv_offer_answer_test(void)
         inv_cb.on_create_offer = &on_create_offer;
         inv_cb.on_state_changed = &on_state_changed;
         inv_cb.on_new_session = &on_new_session;
+        inv_cb.on_redirected = &on_redirected;
         PJ_TEST_SUCCESS(init_inv_usage(&inv_cb), NULL, return -1);
     }
 
@@ -2409,6 +2662,10 @@ int inv_offer_answer_test(void)
         goto on_return;
 
     rc = inv_late_2xx_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_redirect_pending_test();
     if (rc != 0)
         goto on_return;
 

@@ -648,6 +648,9 @@ struct pjsip_inv_session
                                                          UPDATE tsx carrying
                                                          an unanswered
                                                          offer, if any.     */
+    pj_bool_t            redirect_pending;          /**< Internal, redirect
+                                                         waiting for the
+                                                         application?       */
 };
 
 
@@ -1009,7 +1012,9 @@ PJ_DECL(pj_bool_t) pjsip_inv_uac_try_next_target(
  *                      not accepted here.
  * @param e             Should be set to NULL.
  *
- * @return              PJ_SUCCESS on successful operation.
+ * @return              PJ_SUCCESS on successful operation, or
+ *                      PJ_EINVALIDOP if no redirection is pending, e.g.
+ *                      because the session has ended.
  */
 PJ_DECL(pj_status_t) pjsip_inv_process_redirect(pjsip_inv_session *inv,
                                                 pjsip_redirect_op cmd,
