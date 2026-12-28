@@ -48,6 +48,8 @@
 #define HAS_TXT_STREAM_TEST     1
 #define HAS_AUDIO_STREAM_TEST   1
 #define HAS_AI_PORT_TEST        (PJ_HAS_THREADS && PJ_HAS_TCP)
+/* A thread polls the sockets while the test starts the transport */
+#define HAS_TRANSPORT_UDP_TEST  PJ_HAS_THREADS
 #define HAS_TRANSPORT_SRTP_TEST (PJMEDIA_HAS_SRTP && \
                                  PJMEDIA_SRTP_CHECK_ROC_ON_RESTART)
 
@@ -73,6 +75,7 @@ int txt_stream_test(void);
 int audio_stream_test(void);
 int ai_port_test(void);
 int transport_srtp_test(void);
+int transport_udp_test(void);
 
 extern pj_pool_factory *mem;
 void app_perror(pj_status_t status, const char *title);

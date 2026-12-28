@@ -1317,6 +1317,7 @@ if(BUILD_TESTING)
     src/test/sdp_neg_test.c
     src/test/sdp_attr_test.c
     src/test/transport_srtp_test.c
+    src/test/transport_udp_test.c
   )
 
   target_link_libraries(pjmedia-test
