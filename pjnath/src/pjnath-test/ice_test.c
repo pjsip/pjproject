@@ -3196,3 +3196,82 @@ on_return:
 
     return rc;
 }
+
+
+/*
+ * The timers of an ICE session, including the trickle ICE end-of-candidates
+ * one, must be cancelled when the session is stopped: on ICE restart its
+ * memory is released while the ICE stream transport is still alive.
+ */
+int ice_trickle_restart_test(void)
+{
+    app_sess_t app_sess;
+    pj_ice_strans *ice = NULL;
+    pj_ice_strans_cb cb;
+    pj_ice_strans_cfg cfg;
+    pj_str_t rem_ufrag = pj_str((char*)"remufrag");
+    pj_str_t rem_pwd = pj_str((char*)"rempassword0123456789a");
+    pj_size_t timer_cnt;
+    pj_status_t status;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "Trickle ICE restart"));
+    pj_log_push_indent();
+
+    status = create_stun_config(&app_sess);
+    if (status != PJ_SUCCESS) {
+        pj_log_pop_indent();
+        return -10;
+    }
+
+    pj_bzero(&cb, sizeof(cb));
+    pj_ice_strans_cfg_default(&cfg);
+    pj_memcpy(&cfg.stun_cfg, &app_sess.stun_cfg, sizeof(pj_stun_config));
+    cfg.opt.trickle = PJ_ICE_SESS_TRICKLE_FULL;
+    cfg.stun_tp_cnt = 1;
+    pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
+
+    status = pj_ice_strans_create(NULL, &cfg, 1, NULL, &cb, &ice);
+    if (status != PJ_SUCCESS) { rc = -20; goto on_return; }
+
+    /* No event is polled in this loop, so only the ICE session changes the
+     * number of timers.
+     */
+    timer_cnt = pj_timer_heap_count(app_sess.stun_cfg.timer_heap);
+    for (i = 0; i < 2; ++i) {
+        pj_size_t cnt;
+
+        status = pj_ice_strans_init_ice(ice, PJ_ICE_SESS_ROLE_CONTROLLED,
+                                        NULL, NULL);
+        if (status != PJ_SUCCESS) { rc = -30; goto on_return; }
+
+        /* No remote candidate yet, more will be trickled */
+        status = pj_ice_strans_start_ice(ice, &rem_ufrag, &rem_pwd, 0, NULL);
+        if (status != PJ_SUCCESS) { rc = -40; goto on_return; }
+
+        cnt = pj_timer_heap_count(app_sess.stun_cfg.timer_heap);
+        if (cnt <= timer_cnt) {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: no ICE session timer"));
+            rc = -50; goto on_return;
+        }
+
+        status = pj_ice_strans_stop_ice(ice);
+        if (status != PJ_SUCCESS) { rc = -60; goto on_return; }
+
+        cnt = pj_timer_heap_count(app_sess.stun_cfg.timer_heap);
+        if (cnt != timer_cnt) {
+            PJ_LOG(1,(THIS_FILE, INDENT "err: %d timer(s) left after ICE "
+                      "is stopped", (int)(cnt - timer_cnt)));
+            rc = -70; goto on_return;
+        }
+    }
+
+on_return:
+    if (ice)
+        pj_ice_strans_destroy(ice);
+    poll_events(&app_sess.stun_cfg, 500, PJ_FALSE);
+    destroy_stun_config(&app_sess);
+    pj_log_pop_indent();
+    return rc;
+}
