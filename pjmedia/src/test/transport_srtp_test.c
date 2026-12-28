@@ -1042,6 +1042,8 @@ on_return:
     return rc;
 }
 
+#if !defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) || \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==0
 /* A verified call is re-offered with a fingerprint that does not match the
  * certificate the offerer presents in the new handshake, as with a man in
  * the middle. The answerer must abort that handshake on the certificate
@@ -1143,6 +1145,7 @@ on_return:
         pjmedia_transport_close(a.tp);
     return rc;
 }
+#endif
 
 /* B, as the DTLS server, rejects the certificate of A. When A retries with
  * a new ClientHello, B must not run the handshake again, as the rejection
@@ -1233,6 +1236,158 @@ on_return:
     return rc;
 }
 
+#if defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) && \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==1
+/* With the ClientHello address check, a DTLS packet from an address other
+ * than the remote address in the SDP must be ignored, without taking over
+ * the remote address, so the handshake with the peer still completes.
+ */
+static int scenario_dtls_hello_addr(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    dtls_peer a, b;
+    pjmedia_transport_info info;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_uint8_t pkt[64];
+    pj_ssize_t len;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+
+    status = dtls_peer_create(endpt, "dtlsA", &a);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create(endpt, "dtlsB", &b);
+    CHECK(status == PJ_SUCCESS, "create DTLS-SRTP transports");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A offers (a=setup:actpass), so it will be the DTLS server */
+    status = pjmedia_transport_media_create(a.tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &a);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(a.tp, pool, a.sdp, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "create offer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A stranger's DTLS handshake record reaches A first */
+    pjmedia_transport_info_init(&info);
+    pjmedia_transport_get_info(a.tp, &info);
+    status = pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock);
+    if (status == PJ_SUCCESS) {
+        pj_bzero(pkt, sizeof(pkt));
+        pkt[0] = 22;
+        pkt[1] = 0xFE;
+        pkt[2] = 0xFD;
+        len = sizeof(pkt);
+        status = pj_sock_sendto(sock, pkt, &len, 0,
+                                &info.sock_info.rtp_addr_name,
+                                pj_sockaddr_get_len(
+                                    &info.sock_info.rtp_addr_name));
+    }
+    CHECK(status == PJ_SUCCESS, "send stranger packet");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* B answers (a=setup:active) and sends its ClientHello */
+    status = pjmedia_transport_media_create(b.tp, pool, 0, a.sdp, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(b.tp, pool, b.sdp, a.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "create answer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A processes the answer before any packet */
+    status = pjmedia_transport_media_start(a.tp, pool, a.sdp, b.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "offerer media_start()");
+
+    dtls_poll(endpt, &a, 10000);
+    dtls_poll(endpt, &b, 2000);
+    CHECK(a.nego_status == PJ_SUCCESS && b.nego_status == PJ_SUCCESS,
+          "handshake with the SDP peer completes");
+    CHECK(dtls_srtp_active(&a), "offerer SRTP started");
+
+on_return:
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (b.tp)
+        pjmedia_transport_close(b.tp);
+    if (a.tp)
+        pjmedia_transport_close(a.tp);
+    return rc;
+}
+
+/* With the ClientHello address check, a ClientHello that arrives before
+ * the offerer has the answer is ignored. The handshake must then complete
+ * on its first retransmission after the answer, with the replies sent to
+ * the remote address in the answer.
+ */
+static int scenario_dtls_late_answer(pj_pool_t *pool, pjmedia_endpt *endpt)
+{
+    dtls_peer a, b;
+    pj_timestamp t0, t1;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+
+    status = dtls_peer_create(endpt, "dtlsA", &a);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create(endpt, "dtlsB", &b);
+    CHECK(status == PJ_SUCCESS, "create DTLS-SRTP transports");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pjmedia_transport_media_create(a.tp, pool, 0, NULL, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &a);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(a.tp, pool, a.sdp, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "create offer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    status = pjmedia_transport_media_create(b.tp, pool, 0, a.sdp, 0);
+    if (status == PJ_SUCCESS)
+        status = dtls_peer_create_sdp(pool, &b);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_encode_sdp(b.tp, pool, b.sdp, a.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "create answer");
+    if (status != PJ_SUCCESS)
+        goto on_return;
+
+    /* A gets B's ClientHello before the answer */
+    dtls_poll(endpt, NULL, 300);
+    CHECK(a.nego_status == PJ_EPENDING, "no handshake before the answer");
+
+    pj_get_timestamp(&t0);
+    status = pjmedia_transport_media_start(a.tp, pool, a.sdp, b.sdp, 0);
+    CHECK(status == PJ_SUCCESS, "offerer media_start()");
+
+    dtls_poll(endpt, &a, 10000);
+    dtls_poll(endpt, &b, 2000);
+    pj_get_timestamp(&t1);
+    CHECK(a.nego_status == PJ_SUCCESS && b.nego_status == PJ_SUCCESS,
+          "handshake completes after the answer");
+
+    /* B retransmits after 1 s, then 2 s later */
+    CHECK(pj_elapsed_msec(&t0, &t1) < 2500,
+          "handshake completes on the first retransmission");
+
+on_return:
+    if (b.tp)
+        pjmedia_transport_close(b.tp);
+    if (a.tp)
+        pjmedia_transport_close(a.tp);
+    return rc;
+}
+#endif
+
 #endif  /* PJMEDIA_SRTP_HAS_DTLS */
 
 
@@ -1265,11 +1420,22 @@ int transport_srtp_test(void)
     rc |= scenario_retry_keeps_setting(pool, endpt);
 #if defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
+#if !defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) || \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==0
+    /* These complete the handshake before the offerer has the answer,
+     * which the ClientHello address check does not allow.
+     */
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_VALID);
     rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_TAMPERED);
-    rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_EMPTY);
     rc |= scenario_dtls_reoffer_fprint(pool, endpt);
+#endif
+    rc |= scenario_dtls_fprint(pool, endpt, DTLS_FPRINT_EMPTY);
     rc |= scenario_dtls_retry_after_reject(pool, endpt);
+#if defined(PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR) && \
+    PJMEDIA_SRTP_DTLS_CHECK_HELLO_ADDR==1
+    rc |= scenario_dtls_hello_addr(pool, endpt);
+    rc |= scenario_dtls_late_answer(pool, endpt);
+#endif
 #endif
 
     pj_pool_release(pool);
