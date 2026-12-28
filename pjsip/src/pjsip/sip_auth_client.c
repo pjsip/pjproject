@@ -55,25 +55,19 @@
 #    endif
 #  endif
 
-#  define DEFINE_HASH_CONTEXT EVP_MD_CTX* mdctx
-
 #else
 #define HAVE_NO_OPENSSL 1
 #define MD5_DIGEST_LENGTH (PJSIP_MD5STRLEN / 2)
 #define SHA256_DIGEST_LENGTH (PJSIP_SHA256STRLEN / 2)
-/* A macro just to get rid of type mismatch between char and unsigned char */
-#define MD5_APPEND(pms,buf,len) pj_md5_update(pms, (const pj_uint8_t*)buf, \
-                                              (unsigned)len)
-#define EVP_MD char
-#define EVP_MD_CTX pj_md5_context;
-#define DEFINE_HASH_CONTEXT pj_md5_context pmc; pj_md5_context* mdctx = &pmc
-
-#define EVP_get_digestbyname(digest_name) (digest_name)
-#define EVP_MD_CTX_new() &pmc
-#define EVP_DigestInit_ex(mdctx, md, _unused) (void)md; pj_md5_init(mdctx)
-#define EVP_DigestUpdate(mdctx, data, len) MD5_APPEND(mdctx, data, len)
-#define EVP_DigestFinal_ex(mdctx, digest, _unused) pj_md5_final(mdctx, digest)
-#define EVP_MD_CTX_free(mdctx)
+#  if defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK != 0 && \
+      PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_SCHANNEL && \
+      defined(_MSC_VER) && _MSC_VER >= 1900
+#    define PJSIP_AUTH_USE_CNG 1
+#    include <limits.h>
+#    include <windows.h>
+#    include <bcrypt.h>
+#    pragma comment(lib, "bcrypt.lib")
+#  endif
 #endif
 
 /*
@@ -104,6 +98,95 @@ static pj_bool_t md5_evp_is_supported(void)
     return g_md5_evp_supported ? PJ_TRUE : PJ_FALSE;
 }
 #endif
+
+#ifdef PJSIP_AUTH_USE_CNG
+static pj_status_t cng_sha256(const pj_str_t *parts, unsigned count,
+                              unsigned char *digest)
+{
+    BCRYPT_ALG_HANDLE provider = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    NTSTATUS status;
+    unsigned i;
+
+    for (i = 0; i < count; ++i) {
+        if (parts[i].slen < 0 || (pj_size_t)parts[i].slen > ULONG_MAX)
+            return PJ_EINVAL;
+    }
+
+    status = BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA256_ALGORITHM,
+                                         NULL, 0);
+    if (!BCRYPT_SUCCESS(status))
+        return PJ_EUNKNOWN;
+
+    status = BCryptCreateHash(provider, &hash, NULL, 0, NULL, 0, 0);
+    if (BCRYPT_SUCCESS(status)) {
+        for (i = 0; i < count && BCRYPT_SUCCESS(status); ++i) {
+            if (parts[i].slen != 0)
+                status = BCryptHashData(hash, (PUCHAR)parts[i].ptr,
+                                        (ULONG)parts[i].slen, 0);
+        }
+        if (BCRYPT_SUCCESS(status))
+            status = BCryptFinishHash(hash, digest, SHA256_DIGEST_LENGTH, 0);
+
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(provider, 0);
+
+    return BCRYPT_SUCCESS(status) ? PJ_SUCCESS : PJ_EUNKNOWN;
+}
+#endif
+
+static pj_status_t hash_parts(const pjsip_auth_algorithm *algorithm,
+                              const pj_str_t *parts, unsigned count,
+                              unsigned char *digest)
+{
+    pj_md5_context md5;
+    unsigned i;
+
+#ifdef PJSIP_AUTH_USE_CNG
+    if (algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_SHA256)
+        return cng_sha256(parts, count, digest);
+#endif
+
+#ifndef HAVE_NO_OPENSSL
+    if (algorithm->algorithm_type != PJSIP_AUTH_ALGORITHM_MD5 ||
+        md5_evp_is_supported())
+    {
+        const EVP_MD *md = EVP_get_digestbyname(algorithm->openssl_name);
+        EVP_MD_CTX *ctx;
+        unsigned length = 0;
+        int ok;
+
+        if (!md)
+            return PJ_ENOTSUP;
+        ctx = EVP_MD_CTX_new();
+        if (!ctx)
+            return PJ_ENOMEM;
+
+        ok = EVP_DigestInit_ex(ctx, md, NULL);
+        for (i = 0; i < count && ok == 1; ++i) {
+            if (parts[i].slen != 0)
+                ok = EVP_DigestUpdate(ctx, parts[i].ptr, parts[i].slen);
+        }
+        if (ok == 1)
+            ok = EVP_DigestFinal_ex(ctx, digest, &length);
+        EVP_MD_CTX_free(ctx);
+        return ok == 1 && length == algorithm->digest_length ?
+               PJ_SUCCESS : PJ_EUNKNOWN;
+    }
+#else
+    PJ_UNUSED_ARG(algorithm);
+#endif
+
+    pj_md5_init(&md5);
+    for (i = 0; i < count; ++i) {
+        if (parts[i].slen != 0)
+            pj_md5_update(&md5, (const pj_uint8_t *)parts[i].ptr,
+                          (unsigned)parts[i].slen);
+    }
+    pj_md5_final(&md5, digest);
+    return PJ_SUCCESS;
+}
 
 const pjsip_auth_algorithm pjsip_auth_algorithms[] = {
 /*    TYPE                             IANA name            OpenSSL name */
@@ -264,10 +347,10 @@ PJ_DEF(pj_status_t) pjsip_auth_create_digest2( pj_str_t *result,
     char ha1[PJSIP_AUTH_MAX_DIGEST_BUFFER_LENGTH * 2];
     char ha2[PJSIP_AUTH_MAX_DIGEST_BUFFER_LENGTH * 2];
     unsigned char digest[PJSIP_AUTH_MAX_DIGEST_BUFFER_LENGTH];
-    unsigned dig_len = 0;
-    const EVP_MD* md;
-    DEFINE_HASH_CONTEXT;
-    pj_bool_t use_builtin_md5 = PJ_FALSE;
+    pj_str_t parts[11];
+    pj_str_t colon = {":", 1};
+    unsigned count;
+    pj_status_t status;
 
     PJ_ASSERT_RETURN(result && nonce && uri && realm && cred_info && method, PJ_EINVAL);
     pj_bzero(result->ptr, result->slen);
@@ -292,7 +375,6 @@ PJ_DEF(pj_status_t) pjsip_auth_create_digest2( pj_str_t *result,
 
     digest_len = algorithm->digest_length;
     digest_strlen = algorithm->digest_str_length;
-    dig_len = digest_len;
 
     if (result->slen < (pj_ssize_t)digest_strlen) {
         PJ_LOG(4, (THIS_FILE,
@@ -329,19 +411,6 @@ PJ_DEF(pj_status_t) pjsip_auth_create_digest2( pj_str_t *result,
                          PJ_EINVAL);
     }
 
-    md = EVP_get_digestbyname(algorithm->openssl_name);
-    /* For MD5, if OpenSSL doesn't provide/allow it, we'll fallback. */
-#if defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK != 0 && \
-    PJ_SSL_SOCK_IMP==PJ_SSL_SOCK_IMP_OPENSSL
-    if (algorithm->algorithm_type == PJSIP_AUTH_ALGORITHM_MD5 && !md5_evp_is_supported()) {
-        use_builtin_md5 = PJ_TRUE;
-    }
-#endif
-    if (md == NULL && !use_builtin_md5) {
-        /* Shouldn't happen since it was checked above, unless provider disabled; */
-        return PJ_ENOTSUP;
-    }
-
     AUTH_TRACE_((THIS_FILE, "Begin creating %.*s digest",
             (int)algorithm->iana_name.slen, algorithm->iana_name.ptr));
 
@@ -352,28 +421,15 @@ PJ_DEF(pj_status_t) pjsip_auth_create_digest2( pj_str_t *result,
         /***
          *** ha1 = (digest)(username ":" realm ":" password)
          ***/
-        if (use_builtin_md5) {
-            pj_md5_context ctx;
-            pj_md5_init(&ctx);
-            pj_md5_update(&ctx, (const pj_uint8_t*)cred_info->username.ptr, (unsigned)cred_info->username.slen);
-            pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-            pj_md5_update(&ctx, (const pj_uint8_t*)realm->ptr, (unsigned)realm->slen);
-            pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-            pj_md5_update(&ctx, (const pj_uint8_t*)cred_info->data.ptr, (unsigned)cred_info->data.slen);
-            pj_md5_final(&ctx, digest);
-            dig_len = digest_len;
-        } else {
-            mdctx = EVP_MD_CTX_new();
-            EVP_DigestInit_ex(mdctx, md, NULL);
-            EVP_DigestUpdate(mdctx, cred_info->username.ptr, cred_info->username.slen);
-            EVP_DigestUpdate(mdctx, ":", 1);
-            EVP_DigestUpdate(mdctx, realm->ptr, realm->slen);
-            EVP_DigestUpdate(mdctx, ":", 1);
-            EVP_DigestUpdate(mdctx, cred_info->data.ptr, cred_info->data.slen);
-            EVP_DigestFinal_ex(mdctx, digest, &dig_len);
-            EVP_MD_CTX_free(mdctx);
-        }
-        digestNtoStr(digest, dig_len, ha1);
+        parts[0] = cred_info->username;
+        parts[1] = colon;
+        parts[2] = *realm;
+        parts[3] = colon;
+        parts[4] = cred_info->data;
+        status = hash_parts(algorithm, parts, 5, digest);
+        if (status != PJ_SUCCESS)
+            return status;
+        digestNtoStr(digest, digest_len, ha1);
 
     } else {
         AUTH_TRACE_((THIS_FILE, " Using pre computed digest for %.*s digest",
@@ -386,24 +442,13 @@ PJ_DEF(pj_status_t) pjsip_auth_create_digest2( pj_str_t *result,
     /***
      *** ha2 = (digest)(method ":" req_uri)
      ***/
-    if (use_builtin_md5) {
-        pj_md5_context ctx;
-        pj_md5_init(&ctx);
-        pj_md5_update(&ctx, (const pj_uint8_t*)method->ptr, (unsigned)method->slen);
-        pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-        pj_md5_update(&ctx, (const pj_uint8_t*)uri->ptr, (unsigned)uri->slen);
-        pj_md5_final(&ctx, digest);
-        dig_len = digest_len;
-    } else {
-        mdctx = EVP_MD_CTX_new();
-        EVP_DigestInit_ex(mdctx, md, NULL);
-        EVP_DigestUpdate(mdctx, method->ptr, method->slen);
-        EVP_DigestUpdate(mdctx, ":", 1);
-        EVP_DigestUpdate(mdctx, uri->ptr, uri->slen);
-        EVP_DigestFinal_ex(mdctx, digest, &dig_len);
-        EVP_MD_CTX_free(mdctx);
-    }
-    digestNtoStr(digest, dig_len, ha2);
+    parts[0] = *method;
+    parts[1] = colon;
+    parts[2] = *uri;
+    status = hash_parts(algorithm, parts, 3, digest);
+    if (status != PJ_SUCCESS)
+        return status;
+    digestNtoStr(digest, digest_len, ha2);
 
     AUTH_TRACE_((THIS_FILE, " ha2=%.*s", algorithm->digest_str_length, ha2));
 
@@ -414,43 +459,25 @@ PJ_DEF(pj_status_t) pjsip_auth_create_digest2( pj_str_t *result,
      *** When qop=auth is used:
      ***   response = (digest)(ha1 ":" nonce ":" nc ":" cnonce ":" qop ":" ha2)
      ***/
-    if (use_builtin_md5) {
-        pj_md5_context ctx;
-        pj_md5_init(&ctx);
-        pj_md5_update(&ctx, (const pj_uint8_t*)ha1, (unsigned)digest_strlen);
-        pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-        pj_md5_update(&ctx, (const pj_uint8_t*)nonce->ptr, (unsigned)nonce->slen);
-        if (qop && qop->slen != 0) {
-            pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-            pj_md5_update(&ctx, (const pj_uint8_t*)nc->ptr, (unsigned)nc->slen);
-            pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-            pj_md5_update(&ctx, (const pj_uint8_t*)cnonce->ptr, (unsigned)cnonce->slen);
-            pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-            pj_md5_update(&ctx, (const pj_uint8_t*)qop->ptr, (unsigned)qop->slen);
-        }
-        pj_md5_update(&ctx, (const pj_uint8_t*)":", 1);
-        pj_md5_update(&ctx, (const pj_uint8_t*)ha2, (unsigned)digest_strlen);
-        pj_md5_final(&ctx, digest);
-        dig_len = digest_len;
-    } else {
-        mdctx = EVP_MD_CTX_new();
-        EVP_DigestInit_ex(mdctx, md, NULL);
-        EVP_DigestUpdate(mdctx, ha1, digest_strlen);
-        EVP_DigestUpdate(mdctx, ":", 1);
-        EVP_DigestUpdate(mdctx, nonce->ptr, nonce->slen);
-        if (qop && qop->slen != 0) {
-            EVP_DigestUpdate(mdctx, ":", 1);
-            EVP_DigestUpdate(mdctx, nc->ptr, nc->slen);
-            EVP_DigestUpdate(mdctx, ":", 1);
-            EVP_DigestUpdate(mdctx, cnonce->ptr, cnonce->slen);
-            EVP_DigestUpdate(mdctx, ":", 1);
-            EVP_DigestUpdate(mdctx, qop->ptr, qop->slen);
-        }
-        EVP_DigestUpdate(mdctx, ":", 1);
-        EVP_DigestUpdate(mdctx, ha2, digest_strlen);
-        EVP_DigestFinal_ex(mdctx, digest, &dig_len);
-        EVP_MD_CTX_free(mdctx);
+    count = 0;
+    parts[count].ptr = ha1;
+    parts[count++].slen = digest_strlen;
+    parts[count++] = colon;
+    parts[count++] = *nonce;
+    if (qop && qop->slen != 0) {
+        parts[count++] = colon;
+        parts[count++] = *nc;
+        parts[count++] = colon;
+        parts[count++] = *cnonce;
+        parts[count++] = colon;
+        parts[count++] = *qop;
     }
+    parts[count++] = colon;
+    parts[count].ptr = ha2;
+    parts[count++].slen = digest_strlen;
+    status = hash_parts(algorithm, parts, count, digest);
+    if (status != PJ_SUCCESS)
+        return status;
 
     /* Convert digest to string and store in chal->response. */
     result->slen = digest_strlen;
@@ -535,7 +562,6 @@ PJ_DEF(const pjsip_auth_algorithm *) pjsip_auth_get_algorithm_by_iana_name(
     for (i = PJSIP_AUTH_ALGORITHM_NOT_SET + 1; i < PJSIP_AUTH_ALGORITHM_COUNT; i++) {
         if (pj_stricmp(iana_name, &pjsip_auth_algorithms[i].iana_name) == 0) {
 #ifdef HAVE_NO_OPENSSL
-            /* Only MD5 and the AKA algorithms work without OpenSSL. */
             if (!pjsip_auth_is_algorithm_supported(
                                         (pjsip_auth_algorithm_type)i))
             {
@@ -569,6 +595,10 @@ PJ_DEF(pj_bool_t) pjsip_auth_is_algorithm_supported(
     }
 
 #ifdef HAVE_NO_OPENSSL
+#  ifdef PJSIP_AUTH_USE_CNG
+    if (algorithm_type == PJSIP_AUTH_ALGORITHM_SHA256)
+        return PJ_TRUE;
+#  endif
     return (algorithm_type == PJSIP_AUTH_ALGORITHM_MD5);
 #else
     /* For MD5, allow support even if OpenSSL disables it; we'll fallback. */
