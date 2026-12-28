@@ -2778,6 +2778,118 @@ static int find_msg_test(void)
 }
 
 
+/*
+ * Quoted strings and display names with line folding, which is the same as a
+ * space, and quoted strings with a bare CR, which is replaced with a space.
+ * No line break may be printed back.
+ */
+static int folded_string_test(void)
+{
+    static const struct {
+        const char *hdr;            /* Header to parse              */
+        const char *printed;        /* NULL if it must be rejected  */
+    } tests[] =
+    {
+        /* Line folding */
+        { "Contact: \"a\r\n b\" <sip:u@example.com>",
+          "Contact: \"a b\" <sip:u@example.com>" },
+        { "Contact: \"a\n\t  b\r\n c\" <sip:u@example.com>",
+          "Contact: \"a b c\" <sip:u@example.com>" },
+        { "Contact: \"a\\\"\r\n b\\\\\" <sip:u@example.com>",
+          "Contact: \"a\\\" b\\\\\" <sip:u@example.com>" },
+        { "Contact: \"\r\n \" <sip:u@example.com>",
+          "Contact: \" \" <sip:u@example.com>" },
+        { "Contact: <sip:u@example.com>;x=\"a\r\n b\"",
+          "Contact: <sip:u@example.com>;x=\"a b\"" },
+        { "WWW-Authenticate: Digest realm=\"a\r\n b\",nonce=\"n\"",
+          "WWW-Authenticate: Digest realm=\"a b\",nonce=\"n\"" },
+        { "Retry-After: 5 (a\r\n b)",
+          "Retry-After: 5(a b)" },
+        { "Contact: Foo\r\n <sip:u@example.com>",
+          "Contact: \"Foo\" <sip:u@example.com>" },
+        { "Contact: Foo\r\n Bar\n\t Baz <sip:u@example.com>",
+          "Contact: \"Foo Bar Baz\" <sip:u@example.com>" },
+        /* Bare CR */
+        { "Contact: \"a\rX-Foo: 1\" <sip:u@example.com>",
+          "Contact: \"a X-Foo: 1\" <sip:u@example.com>" },
+        { "Contact: \"a\\\rX-Foo: 1\" <sip:u@example.com>",
+          "Contact: \"a\\ X-Foo: 1\" <sip:u@example.com>" },
+        { "Via: SIP/2.0/UDP example.com;maddr=\"1\rX-Foo: 1\";branch=z",
+          "Via: SIP/2.0/UDP example.com;maddr=[\"1 X-Foo: 1\"];branch=z" },
+        { "WWW-Authenticate: Digest realm=\"a\",nonce=\"n\rX-Foo: 1\"",
+          "WWW-Authenticate: Digest realm=\"a\",nonce=\"n X-Foo: 1\"" },
+        { "Retry-After: 5 (a\rX-Foo: 1)",
+          "Retry-After: 5(a X-Foo: 1)" },
+        /* A new header line, or not terminated */
+        { "Contact: \"a\nX-Foo: 1\" <sip:u@example.com>", NULL },
+        { "Contact: \"a\r\nX-Foo: 1\" <sip:u@example.com>", NULL },
+        { "Contact: \"a\r\n b <sip:u@example.com>", NULL },
+        { "Contact: \"a\\\" <sip:u@example.com>", NULL },
+        { "Contact: Foo\r\nBar <sip:u@example.com>", NULL },
+        { "Contact: Foo\rBar <sip:u@example.com>", NULL },
+        { "Contact: Foo\r\n sip:u@example.com", NULL },
+    };
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, "  testing line breaks in strings.."));
+
+    for (i=0; i<PJ_ARRAY_SIZE(tests); ++i) {
+        const pj_str_t STR_SUBJECT = { "Subject", 7 };
+        pj_pool_t *pool;
+        pjsip_parser_err_report err_list;
+        pjsip_msg *msg;
+        pjsip_generic_string_hdr *subject;
+        char *buf, *printed;
+        int len, rc = 0;
+
+        pool = pjsip_endpt_create_pool(endpt, NULL, POOL_SIZE, POOL_SIZE);
+        if (!pool)
+            return -3000;
+
+        buf = (char*) pj_pool_alloc(pool, 1024);
+        printed = (char*) pj_pool_alloc(pool, 1024);
+        len = pj_ansi_snprintf(buf, 1024,
+                               "SIP/2.0 200 OK\r\n%s\r\nSubject: last\r\n\r\n",
+                               tests[i].hdr);
+
+        pj_list_init(&err_list);
+        msg = pjsip_parse_msg(pool, buf, len, &err_list);
+        if (!msg) {
+            rc = -3010;
+        } else if (!tests[i].printed) {
+            if (pj_list_empty(&err_list))
+                rc = -3020;
+        } else if (!pj_list_empty(&err_list)) {
+            rc = -3030;
+        } else {
+            len = pjsip_hdr_print_on(msg->hdr.next, printed, 1023);
+            printed[len > 0 ? len : 0] = '\0';
+            if (pj_ansi_strcmp(printed, tests[i].printed) != 0) {
+                PJ_LOG(3,(THIS_FILE, "    printed: %s", printed));
+                rc = -3040;
+            }
+        }
+
+        /* The next header must not be affected */
+        if (rc == 0) {
+            subject = (pjsip_generic_string_hdr*)
+                      pjsip_msg_find_hdr_by_name(msg, &STR_SUBJECT, NULL);
+            if (!subject || pj_strcmp2(&subject->hvalue, "last") != 0)
+                rc = -3050;
+        }
+
+        pjsip_endpt_release_pool(endpt, pool);
+        if (rc != 0) {
+            PJ_LOG(3,(THIS_FILE, "    error %d in folded string test %u",
+                      rc, i));
+            return rc;
+        }
+    }
+
+    return 0;
+}
+
+
 int msg_test(void)
 {
 #if INCLUDE_BENCHMARKS
@@ -2801,6 +2913,10 @@ int msg_test(void)
         return status;
 
     status = malformed_hdr_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = folded_string_test();
     if (status != PJ_SUCCESS)
         return status;
 
