@@ -902,11 +902,14 @@ static void ioqueue_on_accept_complete(pj_ioqueue_key_t *key,
 
     PJ_UNUSED_ARG(new_sock);
 
-    /* Ignore if we've been shutdown */
-    if (asock->shutdown)
-        return;
-
     do {
+        /* Ignore if we've been shutdown, but don't leak the new socket */
+        if (asock->shutdown) {
+            if (status == PJ_SUCCESS)
+                pj_sock_close(accept_op->new_sock);
+            return;
+        }
+
         if (status == asock->last_err && status != PJ_SUCCESS) {
             asock->err_counter++;
             if (asock->err_counter >= PJ_ACTIVESOCK_MAX_CONSECUTIVE_ACCEPT_ERROR) {
@@ -971,7 +974,7 @@ static void ioqueue_on_accept_complete(pj_ioqueue_key_t *key,
         accept_op->new_sock = PJ_INVALID_SOCKET;
         accept_op->rem_addr_len = sizeof(accept_op->rem_addr);
 
-        status = pj_ioqueue_accept(asock->key, op_key, &accept_op->new_sock,
+        status = pj_ioqueue_accept(key, op_key, &accept_op->new_sock,
                                    NULL, &accept_op->rem_addr, 
                                    &accept_op->rem_addr_len);
 
