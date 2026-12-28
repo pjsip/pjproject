@@ -687,11 +687,13 @@ static pj_status_t ilbc_codec_encode(pjmedia_codec *codec,
     pcm_in = (pj_int16_t*)input->buf;
     nsamples = input->size >> 1;
 
-    PJ_ASSERT_RETURN(nsamples % ilbc_codec->enc_samples_per_frame == 0, 
-                     PJMEDIA_CODEC_EPCMFRMINLEN);
-    PJ_ASSERT_RETURN(output_buf_len >= ilbc_codec->enc_frame_size * nsamples /
-                     ilbc_codec->enc_samples_per_frame,
-                     PJMEDIA_CODEC_EFRMTOOSHORT);
+    if (nsamples % ilbc_codec->enc_samples_per_frame != 0)
+        return PJMEDIA_CODEC_EPCMFRMINLEN;
+    if (output_buf_len < ilbc_codec->enc_frame_size * nsamples /
+                         ilbc_codec->enc_samples_per_frame)
+    {
+        return PJMEDIA_CODEC_EFRMTOOSHORT;
+    }
 
     /* Detect silence */
     if (ilbc_codec->vad_enabled) {
