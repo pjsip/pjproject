@@ -354,6 +354,33 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
         ssock->timer.id = TIMER_NONE;
     }
 
+    /* Renegotiation: the application has been notified of the connect or
+     * accept, so don't notify it again.
+     */
+    if (ssock->handshake_done) {
+        if (status == PJ_SUCCESS) {
+            update_certs_info_if_open(ssock);
+            if (!pj_list_empty(&ssock->write_pending))
+                flush_delayed_send(ssock);
+            return PJ_TRUE;
+        }
+
+        PJ_PERROR(1,(ssock->pool->obj_name, status, "Renegotiation failed"));
+
+        if (ssock->read_started && ssock->param.cb.on_data_read) {
+            pj_size_t remainder = 0;
+
+            if (!(*ssock->param.cb.on_data_read)(ssock, NULL, 0, status,
+                                                 &remainder))
+            {
+                return PJ_FALSE;
+            }
+        }
+
+        ssl_reset_sock_state(ssock);
+        return PJ_FALSE;
+    }
+
     /* Update certificates info on successful handshake */
     if (status == PJ_SUCCESS) {
         status = update_certs_info_if_open(ssock);
@@ -365,6 +392,9 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             pj_lock_release(ssock->write_mutex);
         }
     }
+
+    if (status == PJ_SUCCESS)
+        ssock->handshake_done = PJ_TRUE;
 
     /* Accepting */
     if (ssock->is_server) {
@@ -998,6 +1028,7 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
 
     /* Check if SSL handshake hasn't finished yet */
     if (ssock->ssl_state == SSL_STATE_HANDSHAKING) {
+        pj_bool_t renego = ssock->handshake_done;
         pj_bool_t ret = PJ_TRUE;
 
         if (status == PJ_SUCCESS)
@@ -1007,7 +1038,9 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
         if (status != PJ_EPENDING)
             ret = on_handshake_complete(ssock, status);
 
-        return ret;
+        /* After a renegotiation, application data may already be buffered */
+        if (!renego || !ret || status != PJ_SUCCESS)
+            return ret;
     }
 
     /* See if there is any decrypted data for the application */

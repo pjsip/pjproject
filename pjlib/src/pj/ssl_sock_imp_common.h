@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2019-2019 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2019-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -127,6 +127,7 @@ struct pj_ssl_sock_t
     pj_timer_entry        timer;
     pj_status_t           verify_status;
     pj_status_t           handshake_status;
+    pj_bool_t             handshake_done;
 
     pj_bool_t             is_closing;
     unsigned long         last_err;
