@@ -3275,3 +3275,322 @@ on_return:
     pj_log_pop_indent();
     return rc;
 }
+
+
+/*****************************************************************************
+ * USE-CANDIDATE from the peer with regular nomination and two components.
+ * Scenario 0: the agent is controlling and the peer's requests for
+ * component 1 carry USE-CANDIDATE. They must be ignored, and the agent
+ * must nominate both components itself.
+ * Scenario 1: the agent is controlled when component 1 is nominated, then
+ * switches to controlling on the peer's ICE-CONTROLLED. The nomination is
+ * kept, and only component 2 is nominated by the agent.
+ */
+struct ucrole_test
+{
+    pj_pool_t       *scratch;
+    pj_ice_sess     *victim;
+    pj_ice_sess     *peer;
+    unsigned         scenario;
+    pj_sockaddr      vaddr[2];
+    pj_sockaddr      paddr[2];
+    pj_str_t         key;
+    unsigned         injected;
+    unsigned         vnom[2];
+    pj_bool_t        completed;
+    pj_status_t      ice_status;
+    pj_bool_t        shim_err;
+    struct vfull_pkt txq;
+    struct vfull_pkt freeq;
+    pj_pool_t       *pool;
+};
+
+/* Rewrite a request from the peer, return the new length or 0 */
+static pj_size_t ucrole_rewrite(struct ucrole_test *t, unsigned comp_id,
+                                const void *pkt, pj_size_t size,
+                                pj_uint8_t *buf, pj_size_t buf_size)
+{
+    pj_stun_msg *msg;
+    pj_stun_empty_attr *uc;
+    pj_stun_attr_hdr *role;
+    pj_size_t len = 0;
+    unsigned i;
+
+    if (pj_stun_msg_decode(t->scratch, (const pj_uint8_t*)pkt, size,
+                           PJ_STUN_IS_DATAGRAM, &msg, NULL, NULL) ||
+        msg->hdr.type != PJ_STUN_BINDING_REQUEST)
+    {
+        goto on_return;
+    }
+
+    if (comp_id == 2) {
+        /* Claim to be controlled, the agent has the higher tie-breaker */
+        if (t->scenario == 0)
+            goto on_return;
+        role = pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_ICE_CONTROLLING, 0);
+        if (role)
+            role->type = PJ_STUN_ATTR_ICE_CONTROLLED;
+    } else {
+        if (pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USE_CANDIDATE, 0) ||
+            msg->attr_count >= PJ_STUN_MAX_ATTR ||
+            pj_stun_empty_attr_create(t->scratch,
+                                      PJ_STUN_ATTR_USE_CANDIDATE, &uc))
+        {
+            goto on_return;
+        }
+        for (i=0; i<msg->attr_count; ++i) {
+            if (msg->attr[i]->type == PJ_STUN_ATTR_MESSAGE_INTEGRITY)
+                break;
+        }
+        pj_memmove(&msg->attr[i+1], &msg->attr[i],
+                   (msg->attr_count - i) * sizeof(msg->attr[0]));
+        msg->attr[i] = &uc->hdr;
+        ++msg->attr_count;
+        ++t->injected;
+    }
+
+    if (pj_stun_msg_encode(msg, buf, buf_size, 0, &t->key, &len))
+        len = 0;
+
+on_return:
+    pj_pool_reset(t->scratch);
+    return len;
+}
+
+static pj_status_t ucrole_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
+                                    unsigned transport_id,
+                                    const void *pkt, pj_size_t size,
+                                    const pj_sockaddr_t *dst_addr,
+                                    unsigned dst_addr_len)
+{
+    struct ucrole_test *t = (struct ucrole_test*) ice->user_data;
+    pj_uint8_t buf[sizeof(t->txq.data)];
+    struct vfull_pkt *p;
+
+    PJ_UNUSED_ARG(dst_addr);
+    PJ_UNUSED_ARG(dst_addr_len);
+
+    if (transport_id != 1 || comp_id < 1 || comp_id > 2 || size < 20 ||
+        size > sizeof(p->data))
+    {
+        t->shim_err = PJ_TRUE;
+        return PJ_EINVAL;
+    }
+
+    if (ice == t->peer) {
+        pj_size_t len = ucrole_rewrite(t, comp_id, pkt, size, buf,
+                                       sizeof(buf));
+        if (len) {
+            pkt = buf;
+            size = len;
+        }
+    } else {
+        pj_stun_msg *msg;
+
+        if (pj_stun_msg_decode(t->scratch, (const pj_uint8_t*)pkt, size,
+                               PJ_STUN_IS_DATAGRAM, &msg, NULL,
+                               NULL) == PJ_SUCCESS &&
+            pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USE_CANDIDATE, 0))
+        {
+            ++t->vnom[comp_id-1];
+        }
+        pj_pool_reset(t->scratch);
+    }
+
+    if (!pj_list_empty(&t->freeq)) {
+        p = t->freeq.next;
+        pj_list_erase(p);
+        pj_bzero(p, sizeof(*p));
+    } else {
+        p = PJ_POOL_ZALLOC_T(t->pool, struct vfull_pkt);
+    }
+    p->dst = (ice == t->peer) ? t->victim : t->peer;
+    p->comp_id = comp_id;
+    p->transport_id = 1;
+    pj_sockaddr_cp(&p->src_addr, (ice == t->peer) ? &t->paddr[comp_id-1] :
+                                                    &t->vaddr[comp_id-1]);
+    p->len = size;
+    pj_memcpy(p->data, pkt, size);
+    pj_list_push_back(&t->txq, p);
+    return PJ_SUCCESS;
+}
+
+static void ucrole_on_ice_complete(pj_ice_sess *ice, pj_status_t status)
+{
+    struct ucrole_test *t = (struct ucrole_test*) ice->user_data;
+
+    if (ice == t->victim) {
+        t->completed = PJ_TRUE;
+        t->ice_status = status;
+    }
+}
+
+static int ucrole_run(unsigned scenario)
+{
+    app_sess_t app_sess;
+    struct ucrole_test t;
+    pj_ice_sess_cb cb;
+    pj_ice_sess_options opt;
+    pj_ice_sess_cand rcand[2];
+    pj_str_t vufrag, pufrag, pass, ip, fnd;
+    pj_time_val stop, now;
+    unsigned i, cand_id;
+    pj_status_t status;
+    int rc = 0;
+
+    status = create_stun_config(&app_sess);
+    if (status != PJ_SUCCESS)
+        return -10;
+
+    pj_bzero(&t, sizeof(t));
+    t.pool = app_sess.pool;
+    t.scenario = scenario;
+    pj_list_init(&t.txq);
+    pj_list_init(&t.freeq);
+    t.scratch = pj_pool_create(&app_sess.cp.factory, "ucrole", 1024, 1024,
+                               NULL);
+    if (t.scratch == NULL) {
+        rc = -11; goto on_return;
+    }
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_tx_pkt = &ucrole_on_tx_pkt;
+    cb.on_ice_complete = &ucrole_on_ice_complete;
+    cb.on_rx_data = &wvp_on_rx_data;
+
+    vufrag = pj_str((char*)"ucroleUA1");
+    pufrag = pj_str((char*)"ucroleUA2");
+    t.key = pass = pj_str((char*)"0123456789012345678901");
+    ip = pj_str((char*)"127.0.0.1");
+    fnd = pj_str((char*)"H");
+
+    status = pj_ice_sess_create(&app_sess.stun_cfg, "ucroleUA1",
+                                scenario == 0 ? PJ_ICE_SESS_ROLE_CONTROLLING :
+                                                PJ_ICE_SESS_ROLE_CONTROLLED,
+                                2, &cb, &vufrag, &pass, NULL, &t.victim);
+    if (status != PJ_SUCCESS) {
+        rc = -20; goto on_return;
+    }
+    t.victim->user_data = &t;
+    t.victim->tie_breaker.u32.hi = 0xFFFFFFFF;
+
+    status = pj_ice_sess_create(&app_sess.stun_cfg, "ucroleUA2",
+                                scenario == 0 ? PJ_ICE_SESS_ROLE_CONTROLLED :
+                                                PJ_ICE_SESS_ROLE_CONTROLLING,
+                                2, &cb, &pufrag, &pass, NULL, &t.peer);
+    if (status != PJ_SUCCESS) {
+        rc = -21; goto on_return;
+    }
+    t.peer->user_data = &t;
+    t.peer->tie_breaker.u32.hi = 0;
+
+    pj_ice_sess_get_options(t.victim, &opt);
+    opt.aggressive = PJ_FALSE;
+    pj_ice_sess_set_options(t.victim, &opt);
+    pj_ice_sess_set_options(t.peer, &opt);
+
+    for (i=0; i<2; ++i) {
+        pj_sockaddr_init(pj_AF_INET(), &t.vaddr[i], &ip,
+                         (pj_uint16_t)(34601 + i));
+        pj_sockaddr_init(pj_AF_INET(), &t.paddr[i], &ip,
+                         (pj_uint16_t)(34701 + i));
+        status = pj_ice_sess_add_cand(t.victim, i+1, 1,
+                                      PJ_ICE_CAND_TYPE_HOST, 65535, &fnd,
+                                      &t.vaddr[i], &t.vaddr[i], NULL,
+                                      pj_sockaddr_get_len(&t.vaddr[i]),
+                                      &cand_id);
+        if (status != PJ_SUCCESS) {
+            rc = -22; goto on_return;
+        }
+        status = pj_ice_sess_add_cand(t.peer, i+1, 1,
+                                      PJ_ICE_CAND_TYPE_HOST, 65535, &fnd,
+                                      &t.paddr[i], &t.paddr[i], NULL,
+                                      pj_sockaddr_get_len(&t.paddr[i]),
+                                      &cand_id);
+        if (status != PJ_SUCCESS) {
+            rc = -23; goto on_return;
+        }
+    }
+
+    pj_memcpy(rcand, t.peer->lcand, sizeof(rcand));
+    if (pj_ice_sess_create_check_list(t.victim, &pufrag, &pass, 2, rcand)) {
+        rc = -24; goto on_return;
+    }
+    pj_memcpy(rcand, t.victim->lcand, sizeof(rcand));
+    if (pj_ice_sess_create_check_list(t.peer, &vufrag, &pass, 2, rcand)) {
+        rc = -25; goto on_return;
+    }
+
+    if (pj_ice_sess_start_check(t.victim)) {
+        rc = -26; goto on_return;
+    }
+
+    pj_gettimeofday(&stop);
+    stop.sec += 5;
+    do {
+        struct vfull_pkt *p;
+
+        pj_timer_heap_poll(app_sess.stun_cfg.timer_heap, NULL);
+        while (!pj_list_empty(&t.txq)) {
+            p = t.txq.next;
+            pj_list_erase(p);
+            pj_ice_sess_on_rx_pkt(p->dst, p->comp_id, p->transport_id,
+                                  p->data, p->len, &p->src_addr,
+                                  pj_sockaddr_get_len(&p->src_addr));
+            pj_list_push_back(&t.freeq, p);
+        }
+        pj_thread_sleep(1);
+        pj_gettimeofday(&now);
+    } while (!t.completed && PJ_TIME_VAL_LT(now, stop));
+
+    if (t.shim_err) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: transport shim error"));
+        rc = -30; goto on_return;
+    }
+    if (t.injected == 0) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: no USE-CANDIDATE was injected"));
+        rc = -31; goto on_return;
+    }
+    if (!t.completed || t.ice_status != PJ_SUCCESS ||
+        t.victim->role != PJ_ICE_SESS_ROLE_CONTROLLING ||
+        !t.victim->comp[0].nominated_check ||
+        !t.victim->comp[1].nominated_check)
+    {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: ICE did not complete as "
+                  "controlling agent (completed=%d status=%d)",
+                  t.completed, t.ice_status));
+        rc = -32; goto on_return;
+    }
+    if (t.vnom[1] == 0 || (scenario == 0) != (t.vnom[0] != 0)) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: unexpected nominations sent: "
+                  "comp1=%d comp2=%d", t.vnom[0], t.vnom[1]));
+        rc = -33; goto on_return;
+    }
+
+on_return:
+    if (t.victim) pj_ice_sess_destroy(t.victim);
+    if (t.peer) pj_ice_sess_destroy(t.peer);
+    pj_list_init(&t.txq);
+    if (t.scratch) pj_pool_release(t.scratch);
+    destroy_stun_config(&app_sess);
+
+    return rc;
+}
+
+int ice_use_cand_role_test(void)
+{
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "ICE USE-CANDIDATE and agent role"));
+    pj_log_push_indent();
+
+    for (i=0; i<2 && rc==0; ++i) {
+        rc = ucrole_run(i);
+        if (rc)
+            rc = rc*10 - (int)i;
+    }
+
+    pj_log_pop_indent();
+    return rc;
+}
