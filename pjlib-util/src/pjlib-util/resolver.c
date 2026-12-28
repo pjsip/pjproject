@@ -1701,9 +1701,11 @@ PJ_DEF(pj_status_t) pj_dns_resolver_start_query( pj_dns_resolver *resolver,
     /* Validate arguments */
     PJ_ASSERT_RETURN(resolver && name && type, PJ_EINVAL);
 
-    /* Check name is not too long. */
-    PJ_ASSERT_RETURN(name->slen>0 && name->slen < PJ_MAX_HOSTNAME,
-                     PJ_ENAMETOOLONG);
+    /* The name may come from a remote party, so don't assert */
+    if (name->slen <= 0)
+        return PJ_EINVAL;
+    if (name->slen >= PJ_MAX_HOSTNAME)
+        return PJ_ENAMETOOLONG;
 
     /* Check type */
     PJ_ASSERT_RETURN(type > 0 && type < 0xFFFF, PJ_EINVAL);
