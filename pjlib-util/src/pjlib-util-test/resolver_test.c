@@ -4683,21 +4683,34 @@ static void srv_cb_sys(void *user_data, pj_status_t status,
 {
     PJ_UNUSED_ARG(user_data);
 
+    /* Another thread may call this while the test waits for it */
+    lock();
     sys_srv.called++;
     sys_srv.status = status;
     if (rec)
         pj_memcpy(&sys_srv.rec, rec, sizeof(*rec));
     else
         pj_bzero(&sys_srv.rec, sizeof(sys_srv.rec));
+    unlock();
+}
+
+static int sys_srv_called(void)
+{
+    int called;
+
+    lock();
+    called = sys_srv.called;
+    unlock();
+    return called;
 }
 
 static int wait_sys_srv(void)
 {
     unsigned n;
 
-    for (n = 0; !sys_srv.called && n < 300; ++n)
+    for (n = 0; !sys_srv_called() && n < 300; ++n)
         pj_thread_sleep(10);
-    return sys_srv.called ? 0 : -1;
+    return sys_srv_called() ? 0 : -1;
 }
 
 /* The SRV resolution falls back to the address of the domain from the
@@ -4733,7 +4746,7 @@ static int dns_sys_fallback_srv_test(void)
                                        PJ_DNS_SRV_FALLBACK_A, NULL,
                                        &srv_cb_sys, NULL),
                     NULL, SYS_FAIL(-1032));
-    PJ_TEST_EQ(sys_srv.called, 0, NULL, SYS_FAIL(-1033));
+    PJ_TEST_EQ(sys_srv_called(), 0, NULL, SYS_FAIL(-1033));
     PJ_TEST_EQ(wait_sys_srv(), 0, NULL, SYS_FAIL(-1034));
     PJ_TEST_SUCCESS(sys_srv.status, NULL, SYS_FAIL(-1035));
     PJ_TEST_EQ(sys_srv.rec.count, 1, NULL, SYS_FAIL(-1036));
