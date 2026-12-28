@@ -518,6 +518,78 @@ static void g7221_pcm_manip(short *pcm, unsigned count)
         pcm[i] &= 0xfffc;
 
 }
+
+/* A payload with a partial frame, or with more frames than requested, must
+ * give the whole frames that fit instead of asserting.
+ */
+static int g7221_parse_test(pjmedia_codec_mgr *mgr)
+{
+    enum { FRAME_LEN = 60 };    /* 20 ms at 24 kbit/s */
+    static const struct {
+        unsigned len;
+        unsigned max_cnt;
+        unsigned exp_cnt;
+    } cases[] = {
+        { FRAME_LEN * 2,     4, 2 },
+        { FRAME_LEN + 1,     4, 1 },
+        { FRAME_LEN * 2 - 1, 4, 1 },
+        { FRAME_LEN - 1,     4, 0 },
+        { FRAME_LEN * 3,     2, 2 },
+    };
+    pj_str_t codec_id = pj_str("G7221/16000/1");
+    const pjmedia_codec_info *ci;
+    pjmedia_codec_param param;
+    pjmedia_codec *codec = NULL;
+    pj_bool_t opened = PJ_FALSE;
+    pj_uint8_t pkt[FRAME_LEN * 3];
+    pj_pool_t *pool;
+    unsigned i, count = 1;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE,"  parse test"));
+
+    pool = pj_pool_create(mem, "g7221parse", 512, 512, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -200);
+
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_find_codecs_by_id(mgr, &codec_id,
+                                                        &count, &ci, NULL),
+                    NULL, {rc = -210; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_get_default_param(mgr, ci, &param),
+                    NULL, {rc = -220; goto on_return;});
+    param.info.avg_bps = 24000;
+    param.setting.dec_fmtp.cnt = 0;
+    PJ_TEST_SUCCESS(pjmedia_codec_mgr_alloc_codec(mgr, ci, &codec), NULL,
+                    {rc = -230; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_init(codec, pool), NULL,
+                    {rc = -240; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_codec_open(codec, &param), NULL,
+                    {rc = -250; goto on_return;});
+    opened = PJ_TRUE;
+
+    pj_bzero(pkt, sizeof(pkt));
+    for (i = 0; i < PJ_ARRAY_SIZE(cases); ++i) {
+        pjmedia_frame frames[4];
+        unsigned cnt = cases[i].max_cnt;
+        pj_timestamp ts;
+        char desc[40];
+
+        pj_ansi_snprintf(desc, sizeof(desc), "%u bytes, up to %u frames",
+                         cases[i].len, cases[i].max_cnt);
+        ts.u64 = 0;
+        PJ_TEST_SUCCESS(pjmedia_codec_parse(codec, pkt, cases[i].len, &ts,
+                                            &cnt, frames),
+                        desc, {rc = -260; goto on_return;});
+        PJ_TEST_EQ(cnt, cases[i].exp_cnt, desc, {rc = -270; goto on_return;});
+    }
+
+on_return:
+    if (opened)
+        pjmedia_codec_close(codec);
+    if (codec)
+        pjmedia_codec_mgr_dealloc_codec(mgr, codec);
+    pj_pool_release(pool);
+    return rc;
+}
 #endif  /* PJMEDIA_HAS_G7221_CODEC */
 
 int codec_test_vectors(void)
@@ -632,6 +704,12 @@ int codec_test_vectors(void)
         if (rc != 0)
             rc_final = rc;
     }
+
+#if PJMEDIA_HAS_G7221_CODEC
+    rc = g7221_parse_test(mgr);
+    if (rc != 0)
+        rc_final = rc;
+#endif
 
     if (pj_file_exists(TMP_OUT))
         pj_file_delete(TMP_OUT);
