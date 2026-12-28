@@ -470,6 +470,9 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_update(
     PJ_ASSERT_RETURN(tp_ice->trickle_ice != PJ_ICE_SESS_TRICKLE_DISABLED,
                      PJ_EINVALIDOP);
 
+    /* ICE may have been stopped, e.g: on ICE mismatch in the remote offer */
+    if (!pj_ice_strans_has_sess(tp_ice->ice_st))
+        return PJ_EINVALIDOP;
 
     /* Update the checklist */
     status = pj_ice_strans_update_check_list(tp_ice->ice_st,
