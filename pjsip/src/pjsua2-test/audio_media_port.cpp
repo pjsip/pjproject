@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
 
 #if PJ_HAS_THREADS
@@ -150,7 +151,7 @@ public:
     }
 
     /* A throwing callback must not escape into the C caller. */
-    static void runThrow(int mode)
+    static void runThrow(Endpoint &ep, int mode)
     {
         AudioMediaPortTest media;
         media.throwMode = mode;
@@ -176,8 +177,13 @@ public:
         frame.size = sizeof(buffer);
         CHECK(pjmedia_port_put_frame(port, &frame) == PJ_SUCCESS);
 
-        CHECK(pj_grp_lock_tryacquire(port->grp_lock) == PJ_SUCCESS);
-        pj_grp_lock_release(port->grp_lock);
+        /* The lock is recursive, so check it from another thread. */
+        std::thread checker([&]() {
+            ep.libRegisterThread("throw-check");
+            CHECK(pj_grp_lock_tryacquire(port->grp_lock) == PJ_SUCCESS);
+            pj_grp_lock_release(port->grp_lock);
+        });
+        checker.join();
         CHECK(media.requested == 1 && media.received == 1);
         media.detachCallbacks();
     }
@@ -188,6 +194,8 @@ private:
         if (throwMode == 1)
             throw Error(PJ_EINVAL, "callback", "test", __FILE__, __LINE__);
         if (throwMode == 2)
+            throw std::runtime_error("test");
+        if (throwMode == 3)
             throw 1;
     }
 
@@ -220,8 +228,9 @@ void audioMediaPortTest()
     ep.audDevManager().setNoDev();
     pj::AudioMediaPortTest::run(ep, false);
     pj::AudioMediaPortTest::run(ep, true);
-    pj::AudioMediaPortTest::runThrow(1);
-    pj::AudioMediaPortTest::runThrow(2);
+    pj::AudioMediaPortTest::runThrow(ep, 1);
+    pj::AudioMediaPortTest::runThrow(ep, 2);
+    pj::AudioMediaPortTest::runThrow(ep, 3);
     ep.libDestroy();
     std::cout << "AudioMediaPort callback fence tests passed" << std::endl;
 }

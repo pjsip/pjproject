@@ -20,6 +20,7 @@
 #include <pjsua2/types.hpp>
 #include <pjsua2/endpoint.hpp>
 #include "util.hpp"
+#include <exception>
 
 using namespace pj;
 using namespace std;
@@ -338,6 +339,11 @@ static pj_status_t get_frame(pjmedia_port *port, pjmedia_frame *frame)
         frame->type = PJMEDIA_FRAME_TYPE_NONE;
         frame->size = 0;
         goto on_return;
+    } catch (std::exception &e) {
+        PJ_LOG(1,(THIS_FILE, "onFrameRequested() exception: %s", e.what()));
+        frame->type = PJMEDIA_FRAME_TYPE_NONE;
+        frame->size = 0;
+        goto on_return;
     } catch (...) {
         PJ_LOG(1,(THIS_FILE, "onFrameRequested() threw an unknown "
                   "exception"));
@@ -382,6 +388,8 @@ static pj_status_t put_frame(pjmedia_port *port, pjmedia_frame *frame)
     } catch (Error &err) {
         PJ_LOG(1,(THIS_FILE, "onFrameReceived() error: %s",
                   err.info().c_str()));
+    } catch (std::exception &e) {
+        PJ_LOG(1,(THIS_FILE, "onFrameReceived() exception: %s", e.what()));
     } catch (...) {
         PJ_LOG(1,(THIS_FILE, "onFrameReceived() threw an unknown "
                   "exception"));
