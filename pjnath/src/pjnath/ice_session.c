@@ -525,6 +525,13 @@ static void destroy_ice(pj_ice_sess *ice,
                                    &ice->clist.timer,
                                    PJ_FALSE);
 
+    /* On ICE restart, the session memory is released before the group lock
+     * is destroyed, so this timer must not outlive the session.
+     */
+    pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap,
+                                   &ice->timer_end_of_cand,
+                                   0);
+
     pj_grp_lock_dec_ref(ice->grp_lock);
     pj_grp_lock_release(ice->grp_lock);
 }
@@ -1934,7 +1941,7 @@ static void end_of_cand_ind_timer(pj_timer_heap_t *th,
 
     pj_grp_lock_acquire(ice->grp_lock);
 
-    if (ice->is_trickling && !ice->is_complete) {
+    if (!ice->is_destroying && ice->is_trickling && !ice->is_complete) {
         LOG5((ice->obj_name, "End-of-candidate timer timeout, any future "
                              "remote candidate update will be ignored"));
         ice->is_trickling = PJ_FALSE;
