@@ -342,7 +342,12 @@ static void add_timer_headers(pjsip_inv_session *inv, pjsip_tx_data *tdata,
 
 /* Timer callback. When the timer is fired, it can be time to refresh
  * the session if UA is the refresher, otherwise it is time to end 
- * the session.
+ * the session. It is also called directly, with NULL timer_heap, to
+ * resend a refresh.
+ *
+ * The timers are scheduled with the dialog's group lock, which keeps the
+ * dialog, and the session allocated from its pool, alive until this
+ * callback returns.
  */
 static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
 {
@@ -355,10 +360,19 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
 
     pj_assert(inv);
 
-    PJ_UNUSED_ARG(timer_heap);
-
     /* Lock dialog. */
     pjsip_dlg_inc_lock(inv->dlg);
+
+    /* Ignore the timer if it was rescheduled or stopped, or the session
+     * has ended, while this callback was waiting for the dialog lock.
+     */
+    if (timer_heap &&
+        (pj_timer_entry_running(entry) || entry->id == 0 ||
+         !inv->timer->active || inv->state == PJSIP_INV_STATE_DISCONNECTED))
+    {
+        pjsip_dlg_dec_lock(inv->dlg);
+        return;
+    }
 
     /* Check our role */
     as_refresher =
@@ -405,9 +419,10 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
         {
             pj_time_val delay = {1, 0};
 
-            inv->timer->timer.id = 1;
-            pjsip_endpt_schedule_timer(inv->dlg->endpt, &inv->timer->timer,
-                                       &delay);
+            pjsip_endpt_schedule_timer_w_grp_lock(inv->dlg->endpt,
+                                                  &inv->timer->timer,
+                                                  &delay, 1,
+                                                  pjsip_dlg_get_lock(inv->dlg));
             pjsip_dlg_dec_lock(inv->dlg);
 
             PJ_LOG(3, (obj_name,
@@ -542,8 +557,10 @@ static void start_timer(pjsip_inv_session *inv)
 
         delay.sec = se;
         /* Schedule the timer */
-        pjsip_endpt_schedule_timer(inv->dlg->endpt, &timer->expire_timer, 
-                                   &delay);
+        pjsip_endpt_schedule_timer_w_grp_lock(inv->dlg->endpt,
+                                              &timer->expire_timer, &delay,
+                                              REFRESHER_EXPIRE_TIMER_ID,
+                                              pjsip_dlg_get_lock(inv->dlg));
 
         /* Next refresh, the delay is half of session expire */
         delay.sec = se / 2;
@@ -557,7 +574,9 @@ static void start_timer(pjsip_inv_session *inv)
     }
 
     /* Schedule the timer */
-    pjsip_endpt_schedule_timer(inv->dlg->endpt, &timer->timer, &delay);
+    pjsip_endpt_schedule_timer_w_grp_lock(inv->dlg->endpt, &timer->timer,
+                                          &delay, 1,
+                                          pjsip_dlg_get_lock(inv->dlg));
 
     /* Update last refresh time */
     pj_gettimeofday(&timer->last_refresh);
@@ -566,15 +585,14 @@ static void start_timer(pjsip_inv_session *inv)
 /* Stop Session Timers */
 static void stop_timer(pjsip_inv_session *inv)
 {
-    if (inv->timer->timer.id != 0) {
-        pjsip_endpt_cancel_timer(inv->dlg->endpt, &inv->timer->timer);
-        inv->timer->timer.id = 0;       
-    }
+    pj_timer_heap_t *ht = pjsip_endpt_get_timer_heap(inv->dlg->endpt);
 
-    if (inv->timer->expire_timer.id != 0) {
-        pjsip_endpt_cancel_timer(inv->dlg->endpt, &inv->timer->expire_timer);
-        inv->timer->expire_timer.id = 0;
-    }
+    /* Cancel whatever is in the timer heap, regardless of the entry id */
+    pj_timer_heap_cancel_if_active(ht, &inv->timer->timer, 0);
+    inv->timer->timer.id = 0;
+
+    pj_timer_heap_cancel_if_active(ht, &inv->timer->expire_timer, 0);
+    inv->timer->expire_timer.id = 0;
 }
 
 /* Deinitialize Session Timers */
@@ -1051,9 +1069,10 @@ PJ_DEF(pj_status_t)  pjsip_timer_handle_refresh_error(
                 PJ_LOG(3, (inv->pool->obj_name, "Scheduling to retry refresh "
                            "request after %ld second(s)", delay.sec));
 
-                inv->timer->timer.id = 1;
-                pjsip_endpt_schedule_timer(inv->dlg->endpt,
-                                           &inv->timer->timer, &delay);
+                pjsip_endpt_schedule_timer_w_grp_lock(
+                                            inv->dlg->endpt,
+                                            &inv->timer->timer, &delay, 1,
+                                            pjsip_dlg_get_lock(inv->dlg));
             } else {
                 PJ_LOG(3, (inv->pool->obj_name, "Ending session now"));
 
