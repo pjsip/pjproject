@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1339,9 +1339,11 @@ static void publish_cb(struct pjsip_publishc_cbparam *param)
     pjsua_acc *acc = (pjsua_acc*) param->token;
 
     if (param->code/100 != 2 || param->status != PJ_SUCCESS) {
+        pj_bool_t was_accepted = acc->publish_accepted;
 
         pjsip_publishc_destroy(param->pubc);
         acc->publish_sess = NULL;
+        acc->publish_accepted = PJ_FALSE;
 
         if (param->status != PJ_SUCCESS) {
             char errmsg[PJ_ERR_MSG_SIZE];
@@ -1350,9 +1352,11 @@ static void publish_cb(struct pjsip_publishc_cbparam *param)
             PJ_LOG(1,(THIS_FILE, 
                       "Client publication (PUBLISH) failed, status=%d, msg=%s",
                        param->status, errmsg));
-        } else if (param->code == 412) {
+        } else if (param->code == 412 && was_accepted) {
             /* 412 (Conditional Request Failed)
-             * The PUBLISH refresh has failed, retry with new one.
+             * The PUBLISH refresh has failed, retry with new one. Only a
+             * refresh, i.e. after a 2xx, is retried, so that a server
+             * answering every PUBLISH with 412 can't cause a loop.
              */
             pjsua_pres_init_publish_acc(acc->index);
             
@@ -1364,12 +1368,15 @@ static void publish_cb(struct pjsip_publishc_cbparam *param)
         }
 
     } else {
+        acc->publish_accepted = PJ_TRUE;
+
         if (param->expiration < 1) {
             /* Could happen if server "forgot" to include Expires header
              * in the response. We will not renew, so destroy the pubc.
              */
             pjsip_publishc_destroy(param->pubc);
             acc->publish_sess = NULL;
+            acc->publish_accepted = PJ_FALSE;
         }
     }
 }
@@ -1511,6 +1518,7 @@ pj_status_t pjsua_pres_init_publish_acc(int acc_id)
             acc->publish_sess = NULL;
             return status;
         }
+        acc->publish_accepted = PJ_FALSE;
 
         /* Initialize client publication */
         status = pjsip_publishc_init(acc->publish_sess, &STR_PRESENCE,
