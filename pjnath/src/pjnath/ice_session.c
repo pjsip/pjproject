@@ -2612,7 +2612,13 @@ static void start_nominated_check(pj_ice_sess *ice)
         unsigned j;
         const pj_ice_sess_check *vc = ice->comp[i].valid_check;
 
-        pj_assert(ice->comp[i].nominated_check == NULL);
+        /* Keep a pair nominated before a role switch */
+        if (ice->comp[i].nominated_check) {
+            LOG5((ice->obj_name, "Component %d already has a nominated pair",
+                  i+1));
+            continue;
+        }
+
         pj_assert(vc->err_code == PJ_SUCCESS);
 
         for (j=0; j<ice->clist.count; ++j) {
@@ -3464,6 +3470,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
     pj_ice_sess_comp *comp;
     pj_ice_sess_cand *lcand = NULL;
     pj_ice_sess_cand *rcand;
+    pj_bool_t use_cand = rcheck->use_candidate;
     unsigned i;
 
     /* Check if ICE has been completed */
@@ -3471,6 +3478,12 @@ static void handle_incoming_check(pj_ice_sess *ice,
         PJ_LOG(5, (ice->obj_name,
               "Ignored incoming check after ICE nego has been completed!"));
         return;
+    }
+
+    /* Only the controlling agent nominates */
+    if (use_cand && ice->role == PJ_ICE_SESS_ROLE_CONTROLLING) {
+        LOG5((ice->obj_name, "Ignored USE-CANDIDATE as controlling agent"));
+        use_cand = PJ_FALSE;
     }
 
     comp = find_comp(ice, rcheck->comp_id);
@@ -3581,7 +3594,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         /* If USE-CANDIDATE is present, set nominated flag 
          * Note: DO NOT overwrite nominated flag if one is already set.
          */
-        c->nominated = ((rcheck->use_candidate) || c->nominated);
+        c->nominated = (use_cand || c->nominated);
 
         rcand->checked = PJ_TRUE;
 
@@ -3624,7 +3637,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
              * same check and update the nominated flag. A controlled 
              * agent might have finished the check earlier.
              */
-            if (rcheck->use_candidate) {
+            if (use_cand) {
                 for (j=0; j<ice->valid_list.count; ++j) {
                     pj_ice_sess_check *vc = &ice->valid_list.checks[j];
                     if (vc->lcand->transport_id == c->lcand->transport_id && 
@@ -3669,7 +3682,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         c->rcand = rcand;
         c->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
         c->state = PJ_ICE_SESS_CHECK_STATE_WAITING;
-        c->nominated = rcheck->use_candidate;
+        c->nominated = use_cand;
         c->err_code = PJ_SUCCESS;
         ++ice->clist.count;
 

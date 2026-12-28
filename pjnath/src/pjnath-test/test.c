@@ -252,6 +252,7 @@ static int test_inner(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, ice_valid_list_full_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_rx_data_stop_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_trickle_restart_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, ice_use_cand_role_test, 0);
 #endif
 
 #if INCLUDE_TURN_SOCK_TEST
