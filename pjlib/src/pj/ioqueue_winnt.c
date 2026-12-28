@@ -1161,6 +1161,16 @@ static pj_bool_t poll_iocp( HANDLE hIocp, DWORD dwTimeout,
                 operation == PJ_IOQUEUE_OP_RECV ||
                 operation == PJ_IOQUEUE_OP_RECV_FROM)
             {
+                /* The key may have been unregistered while waiting for the
+                 * lock. Its queued read ops have been released then, so an
+                 * op queued now would never be released.
+                 */
+                if (key->closing) {
+                    pj_ioqueue_unlock_key(key);
+                    release_pending_op(key, op);
+                    return PJ_TRUE;
+                }
+
                 /* If we're not allowing concurrency, we must prevent
                  * re-entrancy in the callback.
                  */
