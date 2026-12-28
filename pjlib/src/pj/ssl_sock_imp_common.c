@@ -315,6 +315,23 @@ static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
     return ssock->param.verify_peer? PJ_EINVAL : PJ_SUCCESS;
 }
 
+/* Update the certificates info after a handshake, unless the application has
+ * closed the socket in another thread, which resets the SSL state.
+ */
+static pj_status_t update_certs_info_if_open(pj_ssl_sock_t *ssock)
+{
+    pj_status_t status = PJ_ECANCELLED;
+
+    pj_lock_acquire(ssock->write_mutex);
+    if (!ssock->is_closing) {
+        ssl_update_certs_info(ssock);
+        status = PJ_SUCCESS;
+    }
+    pj_lock_release(ssock->write_mutex);
+
+    return status;
+}
+
 /* When handshake completed:
  * - notify application
  * - if handshake failed, reset SSL state
@@ -339,9 +356,9 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
 
     /* Update certificates info on successful handshake */
     if (status == PJ_SUCCESS) {
-        ssl_update_certs_info(ssock);
-
-        status = verify_server_name(ssock);
+        status = update_certs_info_if_open(ssock);
+        if (status == PJ_SUCCESS)
+            status = verify_server_name(ssock);
         if (status != PJ_SUCCESS) {
             pj_lock_acquire(ssock->write_mutex);
             ssock->handshake_status = status;
@@ -1044,7 +1061,7 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
                     /* Renegotiation completed */
 
                     /* Update certificates */
-                    ssl_update_certs_info(ssock);
+                    update_certs_info_if_open(ssock);
 
                     // Ticket #1573: Don't hold mutex while calling
                     //               PJLIB socket send().

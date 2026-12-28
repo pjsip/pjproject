@@ -761,14 +761,19 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_connect(pjmedia_ai_port *ai_port,
                                              const pj_str_t *auth_token)
 {
     pj_websock_connect_param cparam;
+    pj_grp_lock_t *lock;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(ai_port && url, PJ_EINVAL);
 
-    pj_grp_lock_acquire(ai_port->lock);
+    /* The port may be destroyed while we are connecting */
+    lock = ai_port->lock;
+    pj_grp_lock_add_ref(lock);
+    pj_grp_lock_acquire(lock);
 
     if (ai_port->state != AI_STATE_IDLE) {
         pj_grp_lock_release(ai_port->lock);
+        pj_grp_lock_dec_ref(lock);
         return PJ_EBUSY;
     }
 
@@ -785,6 +790,7 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_connect(pjmedia_ai_port *ai_port,
             pj_grp_lock_acquire(ai_port->lock);
             ai_port->state = AI_STATE_IDLE;
             pj_grp_lock_release(ai_port->lock);
+            pj_grp_lock_dec_ref(lock);
             return status;
         }
     }
@@ -797,6 +803,7 @@ PJ_DEF(pj_status_t) pjmedia_ai_port_connect(pjmedia_ai_port *ai_port,
         PJ_PERROR(3, (THIS_FILE, status, "WebSocket connect failed"));
     }
 
+    pj_grp_lock_dec_ref(lock);
     return status;
 }
 
