@@ -421,25 +421,6 @@ static void on_state_changed(pjsip_inv_session *inv, pjsip_event *e)
 
 /**************** MODULE TO RECEIVE INITIAL INVITE ******************/
 
-/* Poll until the condition is met, or the time is up */
-#define WAIT_UNTIL(cond, max_msec) \
-    do { \
-        pj_time_val end_, now_; \
-        pj_gettickcount(&end_); \
-        end_.msec += (max_msec); \
-        pj_time_val_normalize(&end_); \
-        for (;;) { \
-            if (cond) \
-                break; \
-            pj_gettickcount(&now_); \
-            if (PJ_TIME_VAL_GTE(now_, end_)) \
-                break; \
-            flush_events(10); \
-        } \
-    } while (0)
-
-#define MAX_WAIT_TIME           10000
-
 /* State of inv_late_auth_test() */
 static struct late_auth_test_t
 {
