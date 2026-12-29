@@ -32,6 +32,8 @@
  *      RPID note: the note of the PIDF NOTIFY must not be kept.
  *   4. A NOTIFY whose body cannot be used must not leave what its parsing
  *      allocated in the subscriber's temporary pool.
+ *   5. Going offline reads the status of the server subscription, which
+ *      has no mutex. The buddy must then see the account offline.
  */
 
 #include "test.h"

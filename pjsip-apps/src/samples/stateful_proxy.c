@@ -229,7 +229,9 @@ static pj_bool_t proxy_on_rx_request( pjsip_rx_data *rdata )
             /* Send 500/Internal Server Error to UAS transaction */
             pjsip_endpt_create_response(global.endpt, rdata,
                                         500, NULL, &err_res);
-            pjsip_tsx_send_msg(uas_tsx, err_res);
+            status = pjsip_tsx_send_msg(uas_tsx, err_res);
+            if (status != PJ_SUCCESS)
+                pjsip_tx_data_dec_ref(err_res);
 
             return PJ_TRUE;
         }
@@ -240,7 +242,9 @@ static pj_bool_t proxy_on_rx_request( pjsip_rx_data *rdata )
 
             pjsip_endpt_create_response(global.endpt, rdata, 100, NULL, 
                                         &res100);
-            pjsip_tsx_send_msg(uas_tsx, res100);
+            status = pjsip_tsx_send_msg(uas_tsx, res100);
+            if (status != PJ_SUCCESS)
+                pjsip_tx_data_dec_ref(res100);
         }
 
     } else {
@@ -405,6 +409,10 @@ static void tu_on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
         {
             return;
         }
+
+        /* The UAS transaction is gone, e.g. it failed to send a response */
+        if (uac_data->uas_tsx == NULL)
+            return;
 
         /* Create response to be forwarded upstream 
          * (Via will be stripped here) 
