@@ -593,8 +593,10 @@ PJ_DEF(void) pjsip_resolve( pjsip_resolver_t *resolver,
 
     /* Set the transport type if not explicitly specified. 
      * RFC 3263 section 4.1 specify rules to set up this.
+     * Note that an unspecified type may have the IPv6 flag, which has been
+     * taken into the address family above.
      */
-    if (type == PJSIP_TRANSPORT_UNSPECIFIED) {
+    if ((type & ~PJSIP_TRANSPORT_IPV6) == PJSIP_TRANSPORT_UNSPECIFIED) {
         if (ip_addr_ver || (target->addr.port != 0)) {
 #if PJ_HAS_TCP
             if (target->flag & PJSIP_TRANSPORT_SECURE) 
@@ -800,10 +802,11 @@ PJ_DEF(void) pjsip_resolve( pjsip_resolver_t *resolver,
             query->naptr[0].res_type = pj_str("_sip._tcp.");
         else if (type == PJSIP_TRANSPORT_UDP || type == PJSIP_TRANSPORT_UDP6)
             query->naptr[0].res_type = pj_str("_sip._udp.");
-        else if (type == PJSIP_TRANSPORT_LOOP_DGRAM)
-            query->naptr[0].res_type = pj_str("_sip._udp.");
         else {
-            pj_assert(!"Unknown transport type");
+            /* Loop or user defined transport, or a type without transport,
+             * which may come from the remote (e.g. ";transport=sctp") and
+             * will fail when acquiring the transport.
+             */
             query->naptr[0].res_type = pj_str("_sip._udp.");
         }
 
