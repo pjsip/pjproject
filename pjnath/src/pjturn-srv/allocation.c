@@ -222,8 +222,12 @@ static pj_status_t send_allocate_response(pj_turn_allocation *alloc,
                                   &alloc->hkey.clt_addr,
                                   pj_sockaddr_get_len(&alloc->hkey.clt_addr));
 
-    /* Send the response */
-    return pj_stun_session_send_msg(srv_sess, transport, PJ_TRUE,
+    /* Send the response. Cache it only on UDP, as the cache may outlive a
+     * TCP transport.
+     */
+    return pj_stun_session_send_msg(srv_sess, transport,
+                                    transport->listener->tp_type ==
+                                        PJ_TURN_TP_UDP,
                                     PJ_FALSE, &alloc->hkey.clt_addr,
                                     pj_sockaddr_get_len(&alloc->hkey.clt_addr),
                                     tdata);
@@ -384,7 +388,9 @@ on_error:
     /* Send reply to the ALLOCATE request */
     pj_strerror(status, str_tmp, sizeof(str_tmp));
     pj_stun_session_respond(srv_sess, rdata, PJ_STUN_SC_BAD_REQUEST, str_tmp,
-                            transport, PJ_TRUE, src_addr, src_addr_len);
+                            transport,
+                            transport->listener->tp_type == PJ_TURN_TP_UDP,
+                            src_addr, src_addr_len);
 
     /* Cleanup */
     destroy_allocation(alloc);
