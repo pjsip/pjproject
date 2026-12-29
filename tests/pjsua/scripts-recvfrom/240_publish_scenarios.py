@@ -38,7 +38,7 @@ req4 = sip.RecvfromTransaction("New PUBLISH, will be replied with 200", 200,
 
 # PUBLISH refresh, respond with 408
 req5 = sip.RecvfromTransaction("PUBLISH refresh, will be replied with 408", 408,
-				include=["PUBLISH sip", "SIP-If-Match: dx200xyz"], 
+				include=["PUBLISH sip", "SIP-If-Match: dx200abc"], 
 				exclude=["Expires:"],
 				resp_hdr=["Expires: 60", "SIP-ETag: dx200xyz"]
 			  	)
