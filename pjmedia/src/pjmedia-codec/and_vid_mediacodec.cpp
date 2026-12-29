@@ -567,11 +567,16 @@ static char platform_dec_buf[AND_MEDIA_CODEC_CNT][CODEC_NAME_MAX];
 static pj_str_t platform_dec_name[AND_MEDIA_CODEC_CNT];
 
 /* The decoder the platform picks for mime_type, or NULL if there is none
- * or its name can't be read (before API 28).
+ * or its name can't be read (before API 28). Looked up once per process:
+ * a failed lookup is tried again on the next init.
  */
 static pj_str_t *platform_decoder(unsigned idx, const char *mime_type)
 {
-    platform_dec_buf[idx][0] = '\0';
+    /* Already looked up by an earlier init. */
+    if (platform_dec_buf[idx][0])
+        return &platform_dec_name[idx];
+
+
     if (API_AT_LEAST(28)) {
         AMediaCodec *codec = AMediaCodec_createDecoderByType(mime_type);
         char *name = NULL;
@@ -1692,6 +1697,10 @@ static int write_yuv(pj_uint8_t *buf,
     unsigned chroma_left = crop_left / 2;
     unsigned chroma_top = crop_top / 2;
     unsigned i, j;
+
+    /* No chroma row: the size checks below would wrap. */
+    if (half_height == 0)
+        return -1;
 
     if (stride_len < crop_left + input_width)
         stride_len = crop_left + input_width;

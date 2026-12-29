@@ -855,7 +855,9 @@
  * PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC, is kept as fallback if the preferred one
  * can't be created or configured, also when recreated after a codec error,
  * or outputs a layout that can't be copied.
- * Requires API 28; on older devices the fixed list is used.
+ * Requires API 28, like the rest of the Android MediaCodec support:
+ * pjmedia_codec_and_media_vid_init() does not register the codecs on older
+ * devices.
  *
  * Set to 0 to let PJMEDIA_AND_MEDIA_PRIO_SW_VID_DEC choose the decoder.
  *
