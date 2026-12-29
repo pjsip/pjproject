@@ -11825,6 +11825,7 @@ on_return:
     return rc;
 }
 
+#if PJ_HAS_SEMAPHORE
 /* Clears the owner as pjsua_call_release_owner() does, once the worker has
  * had time to block on the mutex that guards it. Nothing tells when it does:
  * if it takes longer, the test misses a stale owner, but it can't fail
@@ -11994,6 +11995,7 @@ on_return:
     th_end_calls();
     return rc;
 }
+#endif  /* PJ_HAS_SEMAPHORE */
 
 /* Final responses to the INVITEs sent by th_send_invite() */
 static void th_invite_tsx_cb(void *token, pjsip_event *e)
@@ -12715,6 +12717,7 @@ int pjsua_stun_wait_test(void)
         rc = th_test_replaces_bye_while_answering(-10160);
     if (rc == 0)
         rc = th_test_replaces_in_locked_wait(-10180);
+#if PJ_HAS_SEMAPHORE
     if (rc == 0)
         rc = th_test_inherit_owner(PJ_FALSE, PJ_FALSE, -10210);
     if (rc == 0)
@@ -12723,6 +12726,7 @@ int pjsua_stun_wait_test(void)
         rc = th_test_inherit_owner(PJ_TRUE, PJ_FALSE, -10230);
     if (rc == 0)
         rc = th_test_inherit_owner(PJ_TRUE, PJ_TRUE, -10240);
+#endif
 
     if (rc == 0) {
         /* Destroys pjsua */
