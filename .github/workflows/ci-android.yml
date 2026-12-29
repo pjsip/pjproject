@@ -10,9 +10,10 @@ on:
 
 # Cancel superseded PR, master and maintenance branch (e.g. 2.18.x) runs on
 # the same ref (e.g. a force-push to a PR) so they stop holding CI runner
-# slots. A manual run gets a group of its own.
+# slots. A manual run or a re-run of a push gets a group of its own, so
+# re-running an older commit doesn't cancel the head's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.run_attempt == 1)) && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
