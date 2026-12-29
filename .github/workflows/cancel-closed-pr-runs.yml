@@ -41,8 +41,8 @@ jobs:
           [ "$state" = closed ] || continue
           grep -- "-refs/pull/$pr/merge\$" <<< "$groups" | while read -r g; do
             ids=$(gh api "repos/$REPO/actions/concurrency_groups/$(jq -rn \
-              --arg g "$g" '$g|@uri')" --jq '.group_members[].run_id') ||
-              continue
+              --arg g "$g" '$g|@uri')" --jq '.group_members[].run_id') || {
+              echo "::warning::Could not list the runs of $g"; continue; }
             for id in $ids; do
               echo "#$pr is closed: cancelling run $id ($g)"
               gh run cancel "$id" -R "$REPO" ||
