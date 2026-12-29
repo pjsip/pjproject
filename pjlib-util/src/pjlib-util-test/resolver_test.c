@@ -61,6 +61,7 @@ static struct server_t
 } g_server[2];
 
 static pj_pool_t *pool;
+static pj_pool_t *srv_pool;      /* for the server threads, under lock() */
 static pj_mutex_t *mutex;
 static pj_dns_resolver *resolver;
 static pj_bool_t thread_quit;
@@ -406,7 +407,7 @@ static int server_thread(void *p)
                   (long)(srv - &g_server[0])));
 
         lock();
-        rc = pj_dns_parse_packet(pool, pkt, (unsigned)pkt_len, &req);
+        rc = pj_dns_parse_packet(srv_pool, pkt, (unsigned)pkt_len, &req);
         unlock();
         if (rc != PJ_SUCCESS) {
             app_perror("server error parsing packet", rc);
@@ -466,6 +467,27 @@ static int poll_worker_thread(void *p)
     return 0;
 }
 
+/* Create a timer heap which is polled by a thread while others schedule */
+static pj_status_t create_timer_heap(pj_pool_t *th_pool, pj_size_t size,
+                                     pj_timer_heap_t **p_th)
+{
+    pj_lock_t *th_lock;
+    pj_status_t status;
+
+    status = pj_lock_create_simple_mutex(pool, NULL, &th_lock);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pj_timer_heap_create(th_pool, size, p_th);
+    if (status != PJ_SUCCESS) {
+        pj_lock_destroy(th_lock);
+        return status;
+    }
+
+    pj_timer_heap_set_lock(*p_th, th_lock, PJ_TRUE);
+    return PJ_SUCCESS;
+}
+
 static void destroy(void);
 
 static int init(pj_bool_t use_ipv6)
@@ -483,6 +505,7 @@ static int init(pj_bool_t use_ipv6)
     }
 
     pool = pj_pool_create(mem, NULL, 2000, 2000, NULL);
+    srv_pool = pj_pool_create(mem, NULL, 2000, 2000, NULL);
 
     PJ_TEST_SUCCESS(pj_mutex_create_simple(pool, "resolver_test", &mutex),
                     NULL, return -3);
@@ -518,7 +541,8 @@ static int init(pj_bool_t use_ipv6)
                         NULL, return -30);
     }
 
-    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 16, &timer_heap), NULL, return -31);
+    PJ_TEST_SUCCESS(create_timer_heap(pool, 16, &timer_heap), NULL,
+                    return -31);
     PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 16, &ioqueue), NULL, return -32);
     PJ_TEST_SUCCESS(pj_dns_resolver_create(mem, NULL, 0, timer_heap, ioqueue, &resolver),
                     NULL, return -40);
@@ -566,6 +590,8 @@ static void destroy(void)
     sem = NULL;
     pj_mutex_destroy(mutex);
     mutex = NULL;
+    pj_pool_release(srv_pool);
+    srv_pool = NULL;
     pj_pool_release(pool);
     pool = NULL;
 
@@ -2062,14 +2088,14 @@ static void action1_1(const pj_dns_parsed_packet *pkt,
     char *target = "sip.somedomain.com";
 
     lock();
-    res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
+    res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
 
     if (res->q == NULL) {
-        res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
+        res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
     }
     if (res->ans == NULL) {
         res->ans = (pj_dns_parsed_rr*) 
-                  pj_pool_calloc(pool, 4, sizeof(pj_dns_parsed_rr));
+                  pj_pool_calloc(srv_pool, 4, sizeof(pj_dns_parsed_rr));
     }
     unlock();
 
@@ -2360,11 +2386,11 @@ static void action2_1(const pj_dns_parsed_packet *pkt,
     pj_dns_parsed_packet *res;
 
     lock();
-    res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
+    res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
 
-    res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
+    res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
     res->ans = (pj_dns_parsed_rr*) 
-               pj_pool_calloc(pool, 4, sizeof(pj_dns_parsed_rr));
+               pj_pool_calloc(srv_pool, 4, sizeof(pj_dns_parsed_rr));
     unlock();
 
     res->hdr.qdcount = 1;
@@ -2611,10 +2637,10 @@ static void action3_1(const pj_dns_parsed_packet *pkt,
     unsigned i;
 
     lock();
-    res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
+    res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
 
     if (res->q == NULL) {
-        res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
+        res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
     }
     unlock();
 
@@ -2630,7 +2656,8 @@ static void action3_1(const pj_dns_parsed_packet *pkt,
         res->hdr.anscount = SRV_COUNT3;
         lock();
         res->ans = (pj_dns_parsed_rr*) 
-                   pj_pool_calloc(pool, SRV_COUNT3, sizeof(pj_dns_parsed_rr));
+                   pj_pool_calloc(srv_pool, SRV_COUNT3,
+                                  sizeof(pj_dns_parsed_rr));
         unlock();
 
         for (i=0; i<SRV_COUNT3; ++i) {
@@ -2645,7 +2672,7 @@ static void action3_1(const pj_dns_parsed_packet *pkt,
             res->ans[i].rdata.srv.port = (pj_uint16_t)(PORT3+i);
 
             lock();
-            target = (char*)pj_pool_alloc(pool, 16);
+            target = (char*)pj_pool_alloc(srv_pool, 16);
             unlock();
             pj_ansi_snprintf(target, 16, "sip%02d." DOMAIN3, i);
             res->ans[i].rdata.srv.target = pj_str(target);
@@ -2658,7 +2685,8 @@ static void action3_1(const pj_dns_parsed_packet *pkt,
         res->hdr.anscount = A_COUNT3;
         lock();
         res->ans = (pj_dns_parsed_rr*) 
-                   pj_pool_calloc(pool, A_COUNT3, sizeof(pj_dns_parsed_rr));
+                   pj_pool_calloc(srv_pool, A_COUNT3,
+                                  sizeof(pj_dns_parsed_rr));
         unlock();
 
         for (i=0; i<A_COUNT3; ++i) {
@@ -3138,13 +3166,13 @@ static void join_action(const pj_dns_parsed_packet *pkt,
         act = (i == 0 ? join_srv.old_act : join_srv.new_act);
     }
     if (act != ACTION_IGNORE) {
-        res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
-        res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
+        res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
+        res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
         res->hdr.flags = PJ_DNS_SET_QR(1);
         res->hdr.qdcount = 1;
         res->q[0] = pkt->q[0];
         if (act == ACTION_REPLY) {
-            res->ans = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_rr);
+            res->ans = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_rr);
             res->hdr.anscount = 1;
             res->ans[0].name = pkt->q[0].name;
             res->ans[0].type = PJ_DNS_TYPE_A;
@@ -4948,9 +4976,9 @@ static void drop_cb(const pj_dns_parsed_packet *pkt,
     }
 
     lock();
-    res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
-    res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
-    res->ans = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_rr);
+    res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
+    res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
+    res->ans = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_rr);
     unlock();
 
     res->hdr.qdcount = 1;
@@ -5665,7 +5693,7 @@ static int dns_sys_fallback_schedule_test(void)
     sys_reset();
     nogrow = pj_pool_create(mem, "nogrow", 4000, 0, &nogrow_cb);
     PJ_TEST_NOT_NULL(nogrow, NULL, SYS_FAIL(-1360));
-    PJ_TEST_SUCCESS(pj_timer_heap_create(nogrow, 4, &th), NULL,
+    PJ_TEST_SUCCESS(create_timer_heap(nogrow, 4, &th), NULL,
                     SYS_FAIL(-1361));
     PJ_TEST_SUCCESS(pj_dns_resolver_create(mem, NULL, 0, th, ioqueue, &res),
                     NULL, SYS_FAIL(-1362));
@@ -5951,10 +5979,10 @@ static void dual_make_resp(const pj_dns_parsed_packet *pkt,
     unsigned i;
 
     lock();
-    res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
-    res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
+    res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
+    res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
     res->ans = (pj_dns_parsed_rr*)
-               pj_pool_calloc(pool, anscount, sizeof(pj_dns_parsed_rr));
+               pj_pool_calloc(srv_pool, anscount, sizeof(pj_dns_parsed_rr));
     unlock();
 
     res->hdr.flags = PJ_DNS_SET_QR(1);
@@ -6030,6 +6058,7 @@ static int dns_dual_stack_rx_test(void)
     nameservers[1] = pj_str("::1");
 
     pool = pj_pool_create(mem, NULL, 2000, 2000, NULL);
+    srv_pool = pj_pool_create(mem, NULL, 2000, 2000, NULL);
     PJ_TEST_SUCCESS(pj_mutex_create_simple(pool, "resolver_test", &mutex),
                     NULL, return -1000);
     PJ_TEST_SUCCESS(pj_sem_create(pool, NULL, 0, 2, &sem), NULL,
@@ -6062,7 +6091,7 @@ static int dns_dual_stack_rx_test(void)
                         NULL, return -1013);
     }
 
-    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 16, &timer_heap), NULL,
+    PJ_TEST_SUCCESS(create_timer_heap(pool, 16, &timer_heap), NULL,
                     return -1020);
     PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 16, &ioqueue), NULL,
                     return -1021);
@@ -6127,9 +6156,9 @@ static void action4_hold(const pj_dns_parsed_packet *pkt,
     }
 
     lock();
-    res = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_packet);
-    res->q = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_query);
-    res->ans = PJ_POOL_ZALLOC_T(pool, pj_dns_parsed_rr);
+    res = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_packet);
+    res->q = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_query);
+    res->ans = PJ_POOL_ZALLOC_T(srv_pool, pj_dns_parsed_rr);
     unlock();
 
     res->hdr.flags = PJ_DNS_SET_QR(1);
