@@ -2,10 +2,13 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 2.x   | :white_check_mark: |
-| < 2.0  | :x:                |
+| Version | Security fixes |
+| --- | --- |
+| `master` | :white_check_mark: |
+| Latest release, on its `.x` branch (e.g. `2.18.x`) | :white_check_mark: |
+| Older releases | :x: (please upgrade) |
+
+The `.x` branch is the latest release plus backported fixes. Fixed issues are listed in the [security advisories](https://github.com/pjsip/pjproject/security/advisories).
 
 ## Reporting a Vulnerability
 
