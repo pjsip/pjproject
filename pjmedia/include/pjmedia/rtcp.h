@@ -326,7 +326,7 @@ PJ_DECL(void) pjmedia_rtcp_init_stat(pjmedia_rtcp_stat *stat);
  * @param name              Optional name to identify the session (for
  *                          logging purpose).
  * @param clock_rate        Codec clock rate in samples per second.
- * @param samples_per_frame Average number of samples per frame.
+ * @param samples_per_frame Average number of samples per frame, of one channel.
  * @param ssrc              The SSRC used in to identify the session.
  */
 PJ_DECL(void) pjmedia_rtcp_init( pjmedia_rtcp_session *session, 
