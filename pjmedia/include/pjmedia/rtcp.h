@@ -293,8 +293,10 @@ typedef struct pjmedia_rtcp_session_setting
 {
     char            *name;              /**< RTCP session name.         */
     unsigned         clock_rate;        /**< Sequence.                  */
-    unsigned         samples_per_frame; /**< Timestamp.                 */
-    unsigned         dec_samples_per_frame; /**< Timestamp.             */
+    unsigned         samples_per_frame; /**< Samples per frame, of one
+                                             channel.                   */
+    unsigned         dec_samples_per_frame; /**< Samples per decoded frame,
+                                             of one channel.            */
     pj_uint32_t      ssrc;              /**< Sender SSRC.               */
     pj_uint32_t      rtp_ts_base;       /**< Base RTP timestamp.        */
 } pjmedia_rtcp_session_setting;
@@ -324,7 +326,7 @@ PJ_DECL(void) pjmedia_rtcp_init_stat(pjmedia_rtcp_stat *stat);
  * @param name              Optional name to identify the session (for
  *                          logging purpose).
  * @param clock_rate        Codec clock rate in samples per second.
- * @param samples_per_frame Average number of samples per frame.
+ * @param samples_per_frame Average number of samples per frame, of one channel.
  * @param ssrc              The SSRC used in to identify the session.
  */
 PJ_DECL(void) pjmedia_rtcp_init( pjmedia_rtcp_session *session, 
