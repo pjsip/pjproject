@@ -9745,6 +9745,13 @@ static struct {
     int             rep_owner;
     pj_bool_t       rep_owner_armed;
 
+    /* The owner is deleted while its call's user data is passed on */
+    pj_bool_t       own_armed;
+    pjsua_call_id   own_parent;
+    pj_sem_t       *own_start;
+    pj_sem_t       *own_held;
+    pj_sem_t       *own_done;
+
     /* The replaced call's dialog held by a thread that then takes the PJSUA
      * lock, while the INVITE with Replaces is checked or answered; and a
      * second thread polling the events.
@@ -11818,6 +11825,178 @@ on_return:
     return rc;
 }
 
+#if PJ_HAS_SEMAPHORE
+/* Clears the owner as pjsua_call_release_owner() does, once the worker has
+ * had time to block on the mutex that guards it. Nothing tells when it does:
+ * if it takes longer, the test misses a stale owner, but it can't fail
+ * without one.
+ */
+static int th_own_release_thread(void *arg)
+{
+    PJ_UNUSED_ARG(arg);
+
+    pj_sem_wait(g_th.own_start);
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    pj_sem_post(g_th.own_held);
+    pj_thread_sleep(300);
+    pjsua_var.calls[g_th.own_parent].user_data = NULL;
+    pj_sem_post(g_th.own_done);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    return 0;
+}
+
+/* Called right before the library passes on the user data */
+static void th_own_on_pass(void)
+{
+    if (g_th.own_armed) {
+        g_th.own_armed = PJ_FALSE;
+        pj_sem_post(g_th.own_start);
+        pj_sem_wait(g_th.own_held);
+    }
+}
+
+static void th_own_on_replace_request2(pjsua_call_id call_id,
+                                       pjsip_rx_data *rdata,
+                                       int *st_code,
+                                       pj_str_t *st_text,
+                                       pjsua_call_setting *opt)
+{
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(rdata);
+    PJ_UNUSED_ARG(st_code);
+    PJ_UNUSED_ARG(st_text);
+    PJ_UNUSED_ARG(opt);
+    th_own_on_pass();
+}
+
+static void th_own_on_transfer_request(pjsua_call_id call_id,
+                                       const pj_str_t *dst,
+                                       pjsip_status_code *code)
+{
+    PJ_UNUSED_ARG(call_id);
+    PJ_UNUSED_ARG(dst);
+    PJ_UNUSED_ARG(code);
+    th_own_on_pass();
+}
+
+/* Both ends of the new call are confirmed */
+static pj_bool_t th_own_new_call_confirmed(void)
+{
+    unsigned i, cnt = 0;
+
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        if ((int)i != g_th.caller && (int)i != g_th.callee &&
+            pjsua_call_is_active(i) && th_call_confirmed(i))
+        {
+            ++cnt;
+        }
+    }
+    return cnt == 2;
+}
+
+/* A call that replaces another, or is made for its transfer, gets its user
+ * data, but not when the owner is deleted meanwhile: the call would keep a
+ * pointer to the deleted owner.
+ */
+static int th_test_inherit_owner(pj_bool_t transfer, pj_bool_t release,
+                                 int err_base)
+{
+    pj_pool_t *pool = NULL;
+    pj_thread_t *thread = NULL;
+    pj_str_t dst = pj_str(g_th.callee_uri);
+    pj_status_t status;
+    unsigned i, cnt = 0;
+    int rc;
+
+    PJ_LOG(3, (THIS_FILE, "  %s call gets the user data%s",
+               transfer ? "transferred" : "replacing",
+               release ? ", its owner is deleted meanwhile" : ""));
+
+    rc = th_establish_call(err_base);
+    if (rc != 0)
+        goto on_return;
+
+    g_th.own_parent = transfer ? g_th.caller : g_th.callee;
+    pjsua_call_set_user_data(g_th.own_parent, &g_th.rep_owner);
+
+    if (release) {
+        pool = pj_pool_create(&caching_pool.factory, "thown", 1000, 1000,
+                              NULL);
+        if (!pool ||
+            pj_sem_create(pool, "thown", 0, 2, &g_th.own_start) ||
+            pj_sem_create(pool, "thown", 0, 1, &g_th.own_held) ||
+            pj_sem_create(pool, "thown", 0, 1, &g_th.own_done) ||
+            pj_thread_create(pool, "thown", &th_own_release_thread, NULL,
+                             0, 0, &thread) != PJ_SUCCESS)
+        {
+            rc = err_base - 2;
+            goto on_return;
+        }
+        g_th.own_armed = PJ_TRUE;
+    }
+
+    if (transfer) {
+        pjsua_var.ua_cfg.cb.on_call_transfer_request =
+                                                &th_own_on_transfer_request;
+        status = pjsua_call_xfer(g_th.callee, &dst, NULL);
+    } else {
+        pjsua_var.ua_cfg.cb.on_call_replace_request2 =
+                                                &th_own_on_replace_request2;
+        th_save_replaced_dlg_id(g_th.callee);
+        status = th_send_replacing_call(PJ_TRUE);
+    }
+    if (status != PJ_SUCCESS) {
+        rc = err_base - 3;
+        goto on_return;
+    }
+    if (!th_wait(&th_own_new_call_confirmed, TEST_TIMEOUT_MSEC)) {
+        PJ_LOG(1, (THIS_FILE, "    the new call wasn't confirmed"));
+        rc = err_base - 4;
+        goto on_return;
+    }
+    if (release && pj_sem_trywait(g_th.own_done) != PJ_SUCCESS) {
+        PJ_LOG(1, (THIS_FILE, "    the owner wasn't deleted meanwhile"));
+        rc = err_base - 5;
+        goto on_return;
+    }
+
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        if ((int)i != g_th.own_parent &&
+            pjsua_call_get_user_data(i) == &g_th.rep_owner)
+        {
+            ++cnt;
+        }
+    }
+    if (cnt != (release ? 0U : 1U)) {
+        PJ_LOG(1, (THIS_FILE, "    %u new call(s) with the owner, expected "
+                   "%d", cnt, release ? 0 : 1));
+        rc = err_base - 6;
+    }
+
+on_return:
+    if (thread) {
+        pj_sem_post(g_th.own_start);
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    g_th.own_armed = PJ_FALSE;
+    if (g_th.own_start)
+        pj_sem_destroy(g_th.own_start);
+    if (g_th.own_held)
+        pj_sem_destroy(g_th.own_held);
+    if (g_th.own_done)
+        pj_sem_destroy(g_th.own_done);
+    g_th.own_start = g_th.own_held = g_th.own_done = NULL;
+    if (pool)
+        pj_pool_release(pool);
+    pjsua_var.ua_cfg.cb.on_call_transfer_request = NULL;
+    pjsua_var.ua_cfg.cb.on_call_replace_request2 = NULL;
+    g_th.rep_call = PJSUA_INVALID_ID;
+    th_end_calls();
+    return rc;
+}
+#endif  /* PJ_HAS_SEMAPHORE */
+
 /* Final responses to the INVITEs sent by th_send_invite() */
 static void th_invite_tsx_cb(void *token, pjsip_event *e)
 {
@@ -12538,6 +12717,16 @@ int pjsua_stun_wait_test(void)
         rc = th_test_replaces_bye_while_answering(-10160);
     if (rc == 0)
         rc = th_test_replaces_in_locked_wait(-10180);
+#if PJ_HAS_SEMAPHORE
+    if (rc == 0)
+        rc = th_test_inherit_owner(PJ_FALSE, PJ_FALSE, -10210);
+    if (rc == 0)
+        rc = th_test_inherit_owner(PJ_FALSE, PJ_TRUE, -10220);
+    if (rc == 0)
+        rc = th_test_inherit_owner(PJ_TRUE, PJ_FALSE, -10230);
+    if (rc == 0)
+        rc = th_test_inherit_owner(PJ_TRUE, PJ_TRUE, -10240);
+#endif
 
     if (rc == 0) {
         /* Destroys pjsua */
