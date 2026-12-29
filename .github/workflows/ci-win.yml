@@ -242,8 +242,11 @@ jobs:
         cd ..
       shell: powershell
     - name: config site
-      run:
-        cd pjlib/include/pj; cp config_site_test.h config_site.h; Add-Content config_site.h "#define PJ_HAS_SSL_SOCK 1"
+      run: |
+        cd pjlib/include/pj
+        cp config_site_test.h config_site.h
+        Add-Content config_site.h "#define PJ_HAS_SSL_SOCK 1"
+        Add-Content config_site.h "#define PJSIP_TEST_REQUIRE_SHA256_DIGEST 1"
       shell: powershell
     - name: check VsDevCmd.bat
       run: |

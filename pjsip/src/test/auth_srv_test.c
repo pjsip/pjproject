@@ -386,6 +386,11 @@ int auth_srv_test(void)
     PJ_TEST_TRUE(has_sha256, "Schannel builds support SHA-256 Digest",
                  return -280);
 #endif
+#if defined(PJSIP_TEST_REQUIRE_SHA256_DIGEST) && \
+    PJSIP_TEST_REQUIRE_SHA256_DIGEST
+    PJ_TEST_TRUE(has_sha256, "SHA-256 Digest is required by this test build",
+                 return -285);
+#endif
 
     for (i = 0; i < PJ_ARRAY_SIZE(test_cases); ++i) {
         const struct test_case *tc = &test_cases[i];
