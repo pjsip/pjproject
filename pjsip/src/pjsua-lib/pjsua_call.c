@@ -1563,7 +1563,9 @@ static pj_status_t make_call(pjsua_acc_id acc_id,
             med_bracket = PJ_TRUE;
         }
         call->med_acc_gen = acc->gen;
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
         call->med_acc_ip_change = acc->ip_change_cnt;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
         status = pjsua_media_channel_init(call->index, PJSIP_ROLE_UAC,
                                           call->secure_level, dlg->pool,
                                           NULL, NULL, PJ_TRUE,
