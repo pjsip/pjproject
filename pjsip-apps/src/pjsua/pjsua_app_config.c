@@ -317,7 +317,7 @@ static int read_config_file(pj_pool_t *pool, const char *filename,
 {
     int i;
     FILE *fhnd;
-    char line[200];
+    char line[1024];
     int argc = 0;
     char **argv;
     enum { MAX_ARGS = 128 };
@@ -342,12 +342,25 @@ static int read_config_file(pj_pool_t *pool, const char *filename,
         char  cDelimiter;
         pj_size_t   len;
         int token_len;
+        int c;
 
         pj_bzero(line, sizeof(line));
         if (fgets(line, sizeof(line), fhnd) == NULL) break;
 
-        // Trim ending newlines
+        // The buffer may be full with only the newline left to read
         len = strlen(line);
+        if (len == sizeof(line)-1 && line[len-1] != '\n' &&
+            (c = fgetc(fhnd)) != '\n' && c != EOF)
+        {
+            PJ_LOG(1,(THIS_FILE, "Line too long in config file %s "
+                                 "(max %d characters)",
+                      filename, (int)sizeof(line)-2));
+            fflush(stdout);
+            fclose(fhnd);
+            return -1;
+        }
+
+        // Trim ending newlines
         if (len > 0 && line[len-1]=='\n')
             line[--len] = '\0';
         if (len > 0 && line[len-1]=='\r')
@@ -392,6 +405,8 @@ static int read_config_file(pj_pool_t *pool, const char *filename,
             }
 
             *p = cDelimiter;
+            if (*p == '\0')         // the token ended the line
+                break;
         }
     }
 
