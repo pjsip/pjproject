@@ -174,6 +174,10 @@ int test_main(int argc, char *argv[])
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, transport_srtp_test, PJ_TEST_EXCLUSIVE);
 #endif
+#if HAS_TRANSPORT_UDP_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_test, PJ_TEST_EXCLUSIVE);
+#endif
 #if HAS_CODEC_VECTOR_TEST
     /* Run in exclusive mode: creates/destroys a local pjmedia_endpt which
      * sets/clears the global def_codec_mgr. If sdp_neg_test runs
@@ -186,6 +190,10 @@ int test_main(int argc, char *argv[])
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, codec_g711_parse_test, PJ_TEST_EXCLUSIVE);
 #endif
+#if HAS_AMR_MODE_SET_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, codec_amr_mode_set_test, PJ_TEST_EXCLUSIVE);
+#endif
 #if HAS_OPUS_FMTP_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, codec_opus_fmtp_test, PJ_TEST_EXCLUSIVE);
@@ -193,6 +201,10 @@ int test_main(int argc, char *argv[])
 #if HAS_OPUS_PARSE_TEST
     /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
     UT_ADD_TEST(&test_app.ut_app, codec_opus_parse_test, PJ_TEST_EXCLUSIVE);
+#endif
+#if HAS_ILBC_MODE_TEST
+    /* Creates/destroys a local pjmedia_endpt (see codec_test_vectors). */
+    UT_ADD_TEST(&test_app.ut_app, codec_ilbc_mode_test, PJ_TEST_EXCLUSIVE);
 #endif
 
     if (ut_run_tests(&test_app.ut_app, "pjmedia tests", argc, argv)) {

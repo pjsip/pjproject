@@ -86,7 +86,7 @@ struct dshow_dev_info
 {
     pjmedia_vid_dev_info         info;
     unsigned                     dev_id;
-    WCHAR                        display_name[192];
+    WCHAR                       *display_name;  /* Moniker, in dev_pool */
 };
 
 /* Registered capture thread entry */
@@ -284,6 +284,9 @@ static HRESULT get_cap_device(struct dshow_factory *df,
 {
     IBindCtx *pbc;
     HRESULT hr;
+
+    if (!df->dev_info[id].display_name)
+        return E_FAIL;
 
     hr = CreateBindCtx(0, &pbc);
     if (SUCCEEDED (hr)) {
@@ -503,8 +506,12 @@ static pj_status_t dshow_factory_refresh(pjmedia_vid_dev_factory *f)
                     hr = IMoniker_GetDisplayName(moniker, NULL, NULL,
                                                  &wszDisplayName);
                     if (hr == S_OK && wszDisplayName) {
-                        pj_memcpy(ddi->display_name, wszDisplayName,
-                                  (wcslen(wszDisplayName)+1) * sizeof(WCHAR));
+                        pj_size_t size = (wcslen(wszDisplayName) + 1) *
+                                         sizeof(WCHAR);
+
+                        ddi->display_name = (WCHAR*)
+                                            pj_pool_alloc(df->dev_pool, size);
+                        pj_memcpy(ddi->display_name, wszDisplayName, size);
                         CoTaskMemFree(wszDisplayName);
                     }
 
@@ -901,6 +908,18 @@ static pj_status_t create_filter_graph(pjmedia_dir dir,
     hr = IFilterGraph_ConnectDirect(graph->filter_graph, srcpin, sinkpin,
                                     mediatype);
     if (SUCCEEDED(hr)) {
+        if (dir == PJMEDIA_DIR_CAPTURE) {
+            /* With no reference clock, the null renderer passes each sample
+             * on as it arrives instead of waiting for its presentation time.
+             */
+            HRESULT hr2 = IMediaFilter_SetSyncSource(graph->media_filter,
+                                                     NULL);
+            if (FAILED(hr2)) {
+                PJ_LOG(3,(THIS_FILE, "Failed to clear the capture graph's "
+                          "reference clock (hr=0x%lx)", (unsigned long)hr2));
+            }
+        }
+
         if (use_def_size || use_def_fps) {
             pjmedia_format_init_video(&strm->param.fmt, strm->param.fmt.id,
                                       video_info->bmiHeader.biWidth,

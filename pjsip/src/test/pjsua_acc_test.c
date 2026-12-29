@@ -67,6 +67,8 @@
  *      destroying the regc is best-effort: it must not reach
  *      on_reg_started2(), nor must the one pjsua_acc_del() sends, while
  *      an un-REGISTER whose regc stays alive still is.
+ *  16. A 412 to a PUBLISH refresh makes pjsua publish again as new, once.
+ *      A 412 to a PUBLISH that was never accepted is not retried.
  */
 
 #include "test.h"
@@ -107,6 +109,9 @@ static struct {
     pj_bool_t     code_once;    /* code only for the next request */
     unsigned      code_skip;    /* requests answered 200 before code */
     pj_bool_t     drop;         /* don't answer */
+    unsigned      drop_count;   /* don't answer the next requests */
+    unsigned      unreg_count;  /* requests that only remove bindings */
+    pj_bool_t     bound;        /* a binding is left after the last 2xx */
     pj_bool_t     dropped;      /* a request was not answered */
     pj_bool_t     challenge;    /* 401 to a request without credentials */
     const char   *service_route;/* Service-Route in a 2xx, or NULL */
@@ -129,6 +134,7 @@ static pj_bool_t mock_registrar_rx_request(pjsip_rx_data *rdata)
     pjsip_msg *msg = rdata->msg_info.msg;
     pjsip_hdr  hdr_list;
     int        code;
+    pj_bool_t  adds;
 
     if (!is_user_equal(rdata->msg_info.from, TEST_USER))
         return PJ_FALSE;
@@ -143,7 +149,9 @@ static pj_bool_t mock_registrar_rx_request(pjsip_rx_data *rdata)
         return PJ_FALSE;
 
     g_mock_reg.req_count++;
-    if (g_mock_reg.drop) {
+    if (g_mock_reg.drop || g_mock_reg.drop_count) {
+        if (g_mock_reg.drop_count)
+            g_mock_reg.drop_count--;
         g_mock_reg.dropped = PJ_TRUE;
         return PJ_TRUE;
     }
@@ -221,8 +229,11 @@ static pj_bool_t mock_registrar_rx_request(pjsip_rx_data *rdata)
         pjsip_expires_hdr *he = (pjsip_expires_hdr*)
                                 pjsip_msg_find_hdr(msg, PJSIP_H_EXPIRES,
                                                    NULL);
-        if (g_mock_reg.live_host[0] && (!he || he->ivalue))
+        adds = g_mock_reg.live_host[0] && (!he || he->ivalue);
+        if (adds)
             g_mock_reg.reg_count++;
+        else
+            g_mock_reg.unreg_count++;
     }
 
     if (g_mock_reg.received) {
@@ -257,6 +268,8 @@ static pj_bool_t mock_registrar_rx_request(pjsip_rx_data *rdata)
         if (g_mock_reg.code_once)
             g_mock_reg.code = 0;
     }
+    if (code / 100 == 2)
+        g_mock_reg.bound = adds;
     if (code / 100 == 2 && g_mock_reg.service_route) {
         const pj_str_t hname = pj_str("Service-Route");
         pj_str_t hvalue = pj_str((char*)g_mock_reg.service_route);
@@ -1947,6 +1960,316 @@ on_return:
 
 
 /*****************************************************************************
+ * Destroy during a REGISTER
+ *****************************************************************************/
+
+/* pjsua_destroy() while a REGISTER is still unanswered: the account must
+ * be unregistered once that REGISTER completes. With a code, the REGISTER
+ * fails before the destroy instead, and the retry it schedules must not
+ * register again during the destroy. With a received address, the late 2xx
+ * must not make it register a rewritten Contact first.
+ */
+static int destroy_unreg_test(unsigned unreg_timeout, int code,
+                              const char *received, int err_base)
+{
+    pjsua_config           ua_cfg;
+    pjsua_logging_config   log_cfg;
+    pjsua_transport_config tp_cfg;
+    pjsua_transport_id     tp_id;
+    pjsua_transport_info   ti;
+    pjsua_acc_config       acc_cfg;
+    pjsua_acc_id           acc_id;
+    char                   reg_uri[64];
+    pj_time_val            timeout, now;
+    unsigned               reg_count;
+    pj_bool_t              skip = PJ_FALSE;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua acc: destroy during a REGISTER, "
+               "unreg_timeout %u, code %d, received %s", unreg_timeout, code,
+               received ? received : "-"));
+
+    if (pjsua_create() != PJ_SUCCESS)
+        return err_base;
+
+    pjsua_config_default(&ua_cfg);
+    ua_cfg.thread_cnt = 0;
+    pjsua_logging_config_default(&log_cfg);
+    log_cfg.level         = 3;
+    log_cfg.console_level = 3;
+    pjsua_transport_config_default(&tp_cfg);
+
+    if (pjsua_init(&ua_cfg, &log_cfg, NULL) != PJ_SUCCESS ||
+        pjsua_transport_create(PJSIP_TRANSPORT_UDP, &tp_cfg,
+                               &tp_id) != PJ_SUCCESS ||
+        pjsua_start() != PJ_SUCCESS ||
+        pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                    &g_mock_reg.mod) != PJ_SUCCESS)
+    {
+        pjsua_destroy();
+        return err_base - 1;
+    }
+
+    if (pjsua_transport_get_info(tp_id, &ti) != PJ_SUCCESS) {
+        pjsua_destroy();
+        return err_base - 1;
+    }
+    pj_ansi_snprintf(reg_uri, sizeof(reg_uri), "sip:127.0.0.1:%d",
+                     pj_sockaddr_get_port(&ti.local_addr));
+
+    g_mock_reg.received    = received;
+    g_mock_reg.req_count   = 0;
+    g_mock_reg.reg_count   = 0;
+    g_mock_reg.unreg_count = 0;
+    g_mock_reg.bound       = PJ_FALSE;
+    /* Without a code, only the retransmitted REGISTER is answered */
+    g_mock_reg.drop_count  = code ? 0 : 1;
+    /* A retransmission gets the code too */
+    g_mock_reg.code        = code;
+    g_mock_reg.code_once   = PJ_FALSE;
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id           = pj_str("sip:" TEST_USER "@pjsip.org");
+    acc_cfg.reg_uri      = pj_str(reg_uri);
+    acc_cfg.transport_id = tp_id;
+    acc_cfg.unreg_timeout = unreg_timeout;
+    acc_cfg.allow_contact_rewrite = received ? 2 : PJ_FALSE;
+    /* With a code, the retry falls in the pause at the end of the destroy */
+    acc_cfg.reg_first_retry_interval  = 1;
+    acc_cfg.reg_retry_random_interval = 0;
+
+    if (pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id) != PJ_SUCCESS) {
+        g_mock_reg.received = NULL;
+        g_mock_reg.drop_count = 0;
+        g_mock_reg.code = 0;
+        g_mock_reg.code_once = PJ_FALSE;
+        pjsua_destroy();
+        return err_base - 2;
+    }
+    pj_gettickcount(&timeout);
+    timeout.sec += 5;
+    do {
+        pjsua_handle_events(10);
+        pj_gettickcount(&now);
+    } while (g_mock_reg.req_count == 0 && PJ_TIME_VAL_LT(now, timeout));
+    if (code) {
+        pjsua_acc_info ai;
+
+        /* Wait for the failure, then destroy 300 ms later, before the retry */
+        do {
+            pjsua_handle_events(10);
+            pj_gettickcount(&now);
+        } while ((pjsua_acc_get_info(acc_id, &ai) != PJ_SUCCESS ||
+                  ai.status != code) && PJ_TIME_VAL_LT(now, timeout));
+        pj_gettickcount(&timeout);
+        timeout.msec += 300;
+        pj_time_val_normalize(&timeout);
+        do {
+            pjsua_handle_events(10);
+            pj_gettickcount(&now);
+        } while (PJ_TIME_VAL_LT(now, timeout));
+    }
+    if (g_mock_reg.req_count == 0) {
+        PJ_LOG(3, (THIS_FILE, "    error: no request before destroy"));
+        rc = err_base - 3;
+    } else if (!code && g_mock_reg.reg_count != 0) {
+        /* A slow runner has had a retransmission answered already */
+        PJ_LOG(3, (THIS_FILE, "    REGISTER answered before destroy, "
+                   "skipped"));
+        skip = PJ_TRUE;
+    }
+
+    reg_count = g_mock_reg.reg_count;
+
+    pjsua_destroy();
+
+    if (rc == 0 && !skip &&
+        (g_mock_reg.bound ||
+         (code ? (g_mock_reg.unreg_count != 0 ||
+                  g_mock_reg.reg_count != reg_count) :
+                 g_mock_reg.unreg_count == 0)))
+    {
+        PJ_LOG(3, (THIS_FILE, "    error: %u registrations, %u "
+                   "unregistrations at the registrar, %s",
+                   g_mock_reg.reg_count, g_mock_reg.unreg_count,
+                   g_mock_reg.bound ? "still bound" : "not bound"));
+        rc = err_base - 4;
+    }
+    /* The last request is the un-REGISTER */
+    if (rc == 0 && !skip && received &&
+        pj_ansi_strstr(g_mock_reg.last_contact, received))
+    {
+        PJ_LOG(3, (THIS_FILE, "    error: Contact rewritten during destroy: "
+                   "%s", g_mock_reg.last_contact));
+        rc = err_base - 5;
+    }
+    g_mock_reg.received = NULL;
+    g_mock_reg.drop_count = 0;
+    g_mock_reg.code = 0;
+    g_mock_reg.code_once = PJ_FALSE;
+    return rc;
+}
+
+/*****************************************************************************
+ * PUBLISH answered with 412
+ *****************************************************************************/
+
+#define PUB_USER    "pjsua-acc-pub-test"
+
+static pj_bool_t mock_pub_rx_request(pjsip_rx_data *rdata);
+
+static struct {
+    pjsip_module  mod;
+    int           codes[4];     /* answers to the first requests, then 412 */
+    unsigned      count;        /* PUBLISH requests received */
+    pj_bool_t     if_match[4];  /* whether request i had SIP-If-Match */
+} g_mock_pub = {
+    {
+        NULL, NULL,
+        { "mod-pjsua-acc-pub", 17 },
+        -1,
+        PJSIP_MOD_PRIORITY_APPLICATION - 1,
+        NULL, NULL, NULL, NULL,
+        &mock_pub_rx_request,
+        NULL, NULL, NULL, NULL,
+    }
+};
+
+static pj_bool_t mock_pub_rx_request(pjsip_rx_data *rdata)
+{
+    const pj_str_t STR_IF_MATCH = { "SIP-If-Match", 12 };
+    const pj_str_t STR_ETAG = { "SIP-ETag", 8 };
+    pjsip_msg *msg = rdata->msg_info.msg;
+    pjsip_hdr  hdr_list;
+    int        code = 412;
+
+    if (!is_user_equal(rdata->msg_info.from, PUB_USER) ||
+        pjsip_method_cmp(&msg->line.req.method, &pjsip_publish_method) != 0)
+    {
+        return PJ_FALSE;
+    }
+
+    pj_list_init(&hdr_list);
+    if (g_mock_pub.count < PJ_ARRAY_SIZE(g_mock_pub.codes)) {
+        g_mock_pub.if_match[g_mock_pub.count] =
+            pjsip_msg_find_hdr_by_name(msg, &STR_IF_MATCH, NULL) != NULL;
+        if (g_mock_pub.codes[g_mock_pub.count])
+            code = g_mock_pub.codes[g_mock_pub.count];
+    }
+    ++g_mock_pub.count;
+
+    if (code / 100 == 2) {
+        pj_str_t etag = pj_str("pjsua-acc-test-etag");
+
+        pj_list_push_back(&hdr_list,
+                          pjsip_generic_string_hdr_create(
+                              rdata->tp_info.pool, &STR_ETAG, &etag));
+        pj_list_push_back(&hdr_list,
+                          pjsip_expires_hdr_create(rdata->tp_info.pool,
+                                                   TEST_EXPIRES));
+    }
+    pjsip_endpt_respond_stateless(pjsua_get_pjsip_endpt(), rdata, code,
+                                  NULL, &hdr_list, NULL);
+    return PJ_TRUE;
+}
+
+/* Pump events until there are more than max_count PUBLISH requests or
+ * the time is up.
+ */
+static void pump_publish(unsigned max_count, unsigned ms)
+{
+    unsigned elapsed;
+
+    for (elapsed = 0; elapsed < ms && g_mock_pub.count <= max_count;
+         elapsed += 10)
+    {
+        pjsua_handle_events(10);
+    }
+}
+
+/* With refresh, the first PUBLISH is accepted and the modification that
+ * follows, which carries SIP-If-Match, gets 412. Without, every PUBLISH
+ * gets 412.
+ */
+static int publish_412_test(pjsua_transport_id tp_id, int port,
+                            pj_bool_t refresh, int err_base)
+{
+    pjsua_acc_config acc_cfg;
+    pjsua_acc_id     acc_id = PJSUA_INVALID_ID;
+    pjrpid_element   elem;
+    char             id[64];
+    int              rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  412 to %s",
+               refresh? "a PUBLISH refresh" : "every PUBLISH"));
+
+    pj_bzero(&g_mock_pub.codes, sizeof(g_mock_pub.codes));
+    pj_bzero(&g_mock_pub.if_match, sizeof(g_mock_pub.if_match));
+    g_mock_pub.count = 0;
+    if (refresh)
+        g_mock_pub.codes[0] = 200;
+
+    pj_ansi_snprintf(id, sizeof(id), "sip:" PUB_USER "@127.0.0.1:%d", port);
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id = pj_str(id);
+    acc_cfg.transport_id = tp_id;
+    acc_cfg.publish_enabled = PJ_TRUE;
+
+    if (pjsua_acc_add(&acc_cfg, PJ_FALSE, &acc_id) != PJ_SUCCESS) {
+        acc_id = PJSUA_INVALID_ID;
+        rc = err_base - 1;
+        goto on_return;
+    }
+
+    /* The first PUBLISH goes out once the account is online */
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+    pump_publish(10, 1000);
+
+    if (refresh) {
+        if (g_mock_pub.count != 1) {
+            PJ_LOG(3, (THIS_FILE, "    error: %u PUBLISH before the "
+                       "refresh, expecting 1", g_mock_pub.count));
+            rc = err_base - 2;
+            goto on_return;
+        }
+
+        /* Send a modification on the accepted publication */
+        pj_bzero(&elem, sizeof(elem));
+        elem.type = PJRPID_ELEMENT_TYPE_PERSON;
+        elem.activity = PJRPID_ACTIVITY_BUSY;
+        pjsua_acc_set_online_status2(acc_id, PJ_TRUE, &elem);
+        pump_publish(10, 1000);
+
+        /* 200, 412 to the refresh, then a new PUBLISH, which gets 412 */
+        if (g_mock_pub.count != 3) {
+            PJ_LOG(3, (THIS_FILE, "    error: %u PUBLISH, expecting 3",
+                       g_mock_pub.count));
+            rc = err_base - 3;
+            goto on_return;
+        }
+        if (g_mock_pub.if_match[0] || !g_mock_pub.if_match[1] ||
+            g_mock_pub.if_match[2])
+        {
+            PJ_LOG(3, (THIS_FILE, "    error: wrong SIP-If-Match"));
+            rc = err_base - 4;
+            goto on_return;
+        }
+    } else if (g_mock_pub.count != 1) {
+        PJ_LOG(3, (THIS_FILE, "    error: %u PUBLISH, expecting 1",
+                   g_mock_pub.count));
+        rc = err_base - 5;
+        goto on_return;
+    }
+
+on_return:
+    if (acc_id != PJSUA_INVALID_ID)
+        pjsua_acc_del(acc_id);
+    pjsua_handle_events(200);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 
@@ -1958,9 +2281,8 @@ int pjsua_acc_test(void)
     pjsua_transport_id     tp_id;
     pj_uint16_t            port;
     pj_status_t            status;
+    unsigned               t1;
     int rc = 0;
-
-    PJ_LOG(3, (THIS_FILE, "pjsua account Contact rewrite test"));
 
     /* The pjsip test framework's global endpoint owns the tsx layer
      * singleton, which pjsua would try to register on its own endpoint.
@@ -1968,6 +2290,27 @@ int pjsua_acc_test(void)
      */
     pjsip_endpt_destroy(endpt);
     endpt = NULL;
+
+    /* The dropped REGISTER is retransmitted well before the destroy ends */
+    t1 = pjsip_cfg()->tsx.t1;
+    pjsip_tsx_set_timers(200, pjsip_cfg()->tsx.t2, pjsip_cfg()->tsx.t4,
+                         pjsip_cfg()->tsx.td);
+    rc = destroy_unreg_test(5000, 0, NULL, -4300);
+    /* unreg_timeout 0: the wait is at its minimum, 100 ms */
+    if (rc == 0)
+        rc = destroy_unreg_test(0, 0, NULL, -4310);
+    if (rc == 0)
+        rc = destroy_unreg_test(5000, 503, NULL, -4320);
+    if (rc == 0)
+        rc = destroy_unreg_test(5000, 0, "1.2.3.4", -4330);
+    pjsip_tsx_set_timers(t1, pjsip_cfg()->tsx.t2, pjsip_cfg()->tsx.t4,
+                         pjsip_cfg()->tsx.td);
+    if (rc != 0) {
+        restore_test_endpt();
+        return rc;
+    }
+
+    PJ_LOG(3, (THIS_FILE, "pjsua account Contact rewrite test"));
 
     status = pjsua_create();
     if (status != PJ_SUCCESS) {
@@ -2200,6 +2543,17 @@ int pjsua_acc_test(void)
     rc = ipc_send_fail_test(tp_id, (int)port, PJ_TRUE);
     if (rc != 0) goto on_return;
 
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &g_mock_pub.mod);
+    if (status != PJ_SUCCESS) {
+        rc = -4400;
+        goto on_return;
+    }
+    rc = publish_412_test(tp_id, (int)port, PJ_FALSE, -4410);
+    if (rc != 0) goto on_return;
+    rc = publish_412_test(tp_id, (int)port, PJ_TRUE, -4420);
+    if (rc != 0) goto on_return;
+
 #if PJ_HAS_THREADS
     rc = abandon_window_test(tp_id, (int)port, PJ_FALSE);
     if (rc != 0) goto on_return;
@@ -2216,6 +2570,9 @@ int pjsua_acc_test(void)
 #endif
 
 on_return:
+    if (g_mock_pub.mod.id != -1)
+        pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(),
+                                      &g_mock_pub.mod);
     if (g_fail_tx.mod.id != -1)
         pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(),
                                       &g_fail_tx.mod);

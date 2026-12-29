@@ -825,8 +825,8 @@ static pj_status_t codec_open( pjmedia_codec *codec,
         }
 
         /* Decoder mode must be set */
-        PJ_ASSERT_RETURN(dec_fmtp_mode == 20 || dec_fmtp_mode == 30, 
-                         PJMEDIA_CODEC_EINMODE);
+        if (dec_fmtp_mode != 20 && dec_fmtp_mode != 30)
+            return PJMEDIA_CODEC_EINMODE;
 
         /* Get encoder mode */
         for (i = 0; i < attr->setting.enc_fmtp.cnt; ++i) {
@@ -838,8 +838,8 @@ static pj_status_t codec_open( pjmedia_codec *codec,
             }
         }
 
-        PJ_ASSERT_RETURN(enc_fmtp_mode==20 || enc_fmtp_mode==30, 
-                         PJMEDIA_CODEC_EINMODE);
+        if (enc_fmtp_mode != 20 && enc_fmtp_mode != 30)
+            return PJMEDIA_CODEC_EINMODE;
 
         /* Both sides of a bi-directional session MUST use the same "mode" value.
          * In this point, possible values are only 20 or 30, so when encoder and

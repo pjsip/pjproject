@@ -75,7 +75,7 @@ struct udp_transport
     pjsip_rx_data     **rdata;
     int                 is_closing;
     pj_bool_t           is_paused;
-    int                 read_loop_spin;
+    int                 read_loop_spin; /* protected by grp_lock */
 
     /* Group lock to be used by UDP transport and ioqueue key */
     pj_grp_lock_t      *grp_lock;
@@ -127,27 +127,43 @@ static void udp_on_read_complete( pj_ioqueue_key_t *key,
     /* See https://github.com/pjsip/pjproject/issues/1197 */
     enum { MAX_IMMEDIATE_PACKET = 50 };
     pjsip_rx_data_op_key *rdata_op_key = (pjsip_rx_data_op_key*) op_key;
-    pjsip_rx_data *rdata = rdata_op_key->rdata;
-    struct udp_transport *tp = (struct udp_transport*)rdata->tp_info.transport;
+    pjsip_rx_data *rdata;
+    struct udp_transport *tp = (struct udp_transport*)
+                               pj_ioqueue_get_user_data(key);
+    /* tp->grp_lock is reset while callbacks may still run */
+    pj_grp_lock_t *grp_lock = tp->base.grp_lock;
     int i;
     pj_status_t status;
 
-    ++tp->read_loop_spin;
+    pj_grp_lock_acquire(grp_lock);
 
     /* Don't do anything if transport is closing. */
     if (tp->is_closing) {
         tp->is_closing++;
-        goto on_return;
+        pj_grp_lock_release(grp_lock);
+        return;
     }
 
-    /* Don't do anything if transport is being paused. */
-    if (tp->is_paused)
-        goto on_return;
+    /* Don't do anything if transport is being paused, or if this is a late
+     * callback of the key that a restart has replaced: the rdata may already
+     * be in use with the new key.
+     */
+    if (tp->is_paused || key != tp->key) {
+        pj_grp_lock_release(grp_lock);
+        return;
+    }
+
+    ++tp->read_loop_spin;
+    pj_grp_lock_release(grp_lock);
+
+    rdata = rdata_op_key->rdata;
 
     if (-bytes_read == PJ_ESOCKETSTOP) {
 #if 0
         /* Auto restart is disabled, see #2881 */
+        pj_grp_lock_acquire(grp_lock);
         --tp->read_loop_spin;
+        pj_grp_lock_release(grp_lock);
         /* Try to recover by restarting the transport. */
         PJ_LOG(4,(tp->base.obj_name, "Restarting SIP UDP transport"));
         status = pjsip_udp_transport_restart2(
@@ -323,7 +339,9 @@ static void udp_on_read_complete( pj_ioqueue_key_t *key,
     }
 
 on_return:
+    pj_grp_lock_acquire(grp_lock);
     --tp->read_loop_spin;
+    pj_grp_lock_release(grp_lock);
 }
 
 /*
@@ -382,14 +400,18 @@ static pj_status_t udp_send_msg( pjsip_transport *transport,
                                  pjsip_transport_callback callback)
 {
     struct udp_transport *tp = (struct udp_transport*)transport;
+    pj_ioqueue_key_t *key;
     pj_ssize_t size;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(transport && tdata, PJ_EINVAL);
     PJ_ASSERT_RETURN(tdata->op_key.tdata == NULL, PJSIP_EPENDINGTX);
     
-    /* Return error if transport is paused */
-    if (tp->is_paused)
+    /* Return error if transport is paused. The key is read only once, as
+     * a restart in another thread may set it to NULL at any time.
+     */
+    key = tp->key;
+    if (tp->is_paused || !key)
         return PJSIP_ETPNOTAVAIL;
 
     /* Init op key. */
@@ -399,7 +421,7 @@ static pj_status_t udp_send_msg( pjsip_transport *transport,
 
     /* Send to ioqueue! */
     size = tdata->buf.cur - tdata->buf.start;
-    status = pj_ioqueue_sendto(tp->key, (pj_ioqueue_op_key_t*)&tdata->op_key,
+    status = pj_ioqueue_sendto(key, (pj_ioqueue_op_key_t*)&tdata->op_key,
                                tdata->buf.start, &size, 0,
                                rem_addr, addr_len);
 
@@ -832,6 +854,12 @@ static pj_status_t transport_attach( pjsip_endpoint *endpt,
     /* Save pool. */
     tp->base.pool = pool;
 
+    /* The socket is not ours yet. Set it to an invalid handle (zalloc left it
+     * zero, i.e. a valid fd) so that an error before udp_set_socket() does not
+     * make udp_destroy() close fd 0.
+     */
+    tp->sock = PJ_INVALID_SOCKET;
+
     pj_memcpy(tp->base.obj_name, pool->obj_name, PJ_MAX_OBJ_NAME);
 
     /* Init reference counter. */
@@ -1136,7 +1164,9 @@ static pj_status_t udp_pause(pjsip_transport *transport, unsigned option)
      * called by pj_ioqueue_post_completion() it will not try to
      * re-register the rdata.
      */
+    pj_grp_lock_acquire(tp->base.grp_lock);
     tp->is_paused = PJ_TRUE;
+    pj_grp_lock_release(tp->base.grp_lock);
 
     /* Cancel the ioqueue operation. */
     for (i=0; i<(unsigned)tp->rdata_cnt; ++i) {
@@ -1209,19 +1239,23 @@ static pj_status_t udp_restart(pjsip_transport *transport,
                                const pjsip_host_port *a_name)
 {
     struct udp_transport *tp;
+    pj_grp_lock_t *grp_lock;
     pj_status_t status;
     char addr[PJ_INET6_ADDRSTRLEN+10];
-    int i;
+    int i, spin;
 
     /* Flag must be specified */
     PJ_ASSERT_RETURN((option & 0x03) != 0, PJ_EINVAL);
 
     tp = (struct udp_transport*) transport;
+    grp_lock = tp->base.grp_lock;
 
     /* Pause the transport first, so that any active read loop spin will
-     * quit as soon as possible.
+     * quit as soon as possible and no new one starts.
      */
+    pj_grp_lock_acquire(grp_lock);
     tp->is_paused = PJ_TRUE;
+    pj_grp_lock_release(grp_lock);
     
     if (option & PJSIP_UDP_TRANSPORT_DESTROY_SOCKET) {
         char addr_buf[PJ_INET6_ADDRSTRLEN];
@@ -1290,7 +1324,10 @@ static pj_status_t udp_restart(pjsip_transport *transport,
     /* Make sure all udp_on_read_complete() loop spin are stopped */
     do {
         pj_thread_sleep(1);
-    } while (tp->read_loop_spin);
+        pj_grp_lock_acquire(grp_lock);
+        spin = tp->read_loop_spin;
+        pj_grp_lock_release(grp_lock);
+    } while (spin);
 
     /* Re-register new or existing socket to ioqueue. */
     status = register_to_ioqueue(tp);
@@ -1304,13 +1341,21 @@ static pj_status_t udp_restart(pjsip_transport *transport,
                                sizeof(pj_ioqueue_op_key_t));
     }
 
+    /* Resume before the first read: a packet that is already queued may
+     * complete it at once, and the callback stops reading while paused.
+     */
+    pj_grp_lock_acquire(grp_lock);
+    tp->is_paused = PJ_FALSE;
+    pj_grp_lock_release(grp_lock);
+
     /* Restart async read operation. */
     status = start_async_read(tp);
-    if (status != PJ_SUCCESS)
+    if (status != PJ_SUCCESS) {
+        pj_grp_lock_acquire(grp_lock);
+        tp->is_paused = PJ_TRUE;
+        pj_grp_lock_release(grp_lock);
         return status;
-
-    /* Everything has been set up */
-    tp->is_paused = PJ_FALSE;
+    }
 
     PJ_LOG(4, (tp->base.obj_name,
                "SIP UDP transport restarted, published address is %s",

@@ -65,7 +65,8 @@ static const pjsip_hdr_e target_ignored_hdrs[] =
 };
 
 static pj_bool_t is_target_hdr_ignored(const pjsip_dialog *dlg,
-                                       const pj_str_t *hname)
+                                       const pj_str_t *hname,
+                                       const pj_str_t *hvalue)
 {
     const pjsip_parser_const_t *pc = pjsip_parser_const();
     pj_ssize_t j;
@@ -81,6 +82,19 @@ static pj_bool_t is_target_hdr_ignored(const pjsip_dialog *dlg,
     if (hname->slen <= 0 || j < hname->slen) {
         PJ_LOG(4,(dlg->obj_name, "Ignoring a header with an invalid name "
                   "in the target URI"));
+        return PJ_TRUE;
+    }
+
+    /* A CR, LF or NUL in the value may be kept by the header parser,
+     * e.g. in the Call-ID of Replaces, and printed as is.
+     */
+    if (hvalue->slen > 0 &&
+        (pj_memchr(hvalue->ptr, '\r', hvalue->slen) ||
+         pj_memchr(hvalue->ptr, '\n', hvalue->slen) ||
+         pj_memchr(hvalue->ptr, '\0', hvalue->slen)))
+    {
+        PJ_LOG(4,(dlg->obj_name, "Ignoring %.*s header with an invalid "
+                  "value in the target URI", (int)hname->slen, hname->ptr));
         return PJ_TRUE;
     }
 
@@ -304,7 +318,7 @@ PJ_DEF(pj_status_t) pjsip_dlg_create_uac2(
         param = uri->header_param.next;
         while (param != &uri->header_param) {
             if (param->value.ptr &&
-                !is_target_hdr_ignored(dlg, &param->name))
+                !is_target_hdr_ignored(dlg, &param->name, &param->value))
             {
                 pjsip_hdr *hdr;
                 int c;

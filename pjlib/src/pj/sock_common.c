@@ -124,8 +124,10 @@ PJ_DEF(pj_status_t) pj_sockaddr_in_set_str_addr( pj_sockaddr_in *addr,
 {
     PJ_CHECK_STACK();
 
-    PJ_ASSERT_RETURN(!str_addr || str_addr->slen < PJ_MAX_HOSTNAME, 
-                     (addr->sin_addr.s_addr=PJ_INADDR_NONE, PJ_EINVAL));
+    if (str_addr && str_addr->slen >= PJ_MAX_HOSTNAME) {
+        addr->sin_addr.s_addr = PJ_INADDR_NONE;
+        return PJ_ENAMETOOLONG;
+    }
 
     PJ_SOCKADDR_RESET_LEN(addr);
     addr->sin_family = PJ_AF_INET;

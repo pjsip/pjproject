@@ -721,6 +721,7 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
     if (!pj_list_empty(&h->accept_list)) {
 
         struct accept_operation *accept_op;
+        pj_sock_t new_sock;
         pj_bool_t has_lock;
         /* Unregistration clears the callback once the key is unlocked */
         void (*on_accept_complete)(pj_ioqueue_key_t *key,
@@ -744,7 +745,12 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
             rc = pj_sock_getsockname(*accept_op->accept_fd, 
                                      accept_op->local_addr,
                                      accept_op->addrlen);
+            if (rc != PJ_SUCCESS) {
+                pj_sock_close(*accept_op->accept_fd);
+                *accept_op->accept_fd = PJ_INVALID_SOCKET;
+            }
         }
+        new_sock = *accept_op->accept_fd;
 
         /* Unlock; from this point we don't need to hold key's mutex
          * (unless concurrency is disabled, which in this case we should
@@ -760,10 +766,15 @@ static pj_bool_t ioqueue_dispatch_read_event( pj_ioqueue_t *ioqueue,
             has_lock = PJ_TRUE;
         }
 
-        /* Call callback. */
-        if (on_accept_complete && !IS_CLOSING(h)) {
+        /* Call callback, or close the new socket if the key has been
+         * unregistered, as the application does not get it any more.
+         */
+        if (IS_CLOSING(h)) {
+            if (rc == PJ_SUCCESS)
+                pj_sock_close(new_sock);
+        } else if (on_accept_complete) {
             (*on_accept_complete)(h, (pj_ioqueue_op_key_t*)accept_op,
-                                  *accept_op->accept_fd, rc);
+                                  new_sock, rc);
         }
 
         if (has_lock) {

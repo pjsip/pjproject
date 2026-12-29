@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -407,7 +407,11 @@ PJ_DEF(pj_status_t) pjmedia_h264_unpacketize(pjmedia_h264_packetizer *pktz,
         /* Validate bitstream length */
         if (bits_len-*bits_pos < payload_len+pktz->cfg.unpack_nal_start) {
             /* Insufficient bistream buffer, discard this payload */
-            pj_assert(!"Insufficient H.264 bitstream buffer");
+            PJ_LOG(2,(THIS_FILE, "Insufficient H.264 bitstream buffer "
+                      "(required=%lu, size=%lu)",
+                      (unsigned long)(*bits_pos + payload_len +
+                                      pktz->cfg.unpack_nal_start),
+                      (unsigned long)bits_len));
             return PJ_ETOOSMALL;
         }
 
@@ -440,7 +444,10 @@ PJ_DEF(pj_status_t) pjmedia_h264_unpacketize(pjmedia_h264_packetizer *pktz,
         /* Validate bitstream length */
         if (bits_len - *bits_pos < payload_len + 32) {
             /* Insufficient bistream buffer, discard this payload */
-            pj_assert(!"Insufficient H.264 bitstream buffer");
+            PJ_LOG(2,(THIS_FILE, "Insufficient H.264 bitstream buffer "
+                      "(required=%lu, size=%lu)",
+                      (unsigned long)(*bits_pos + payload_len + 32),
+                      (unsigned long)bits_len));
             return PJ_ETOOSMALL;
         }
 
@@ -498,7 +505,11 @@ PJ_DEF(pj_status_t) pjmedia_h264_unpacketize(pjmedia_h264_packetizer *pktz,
         /* Validate bitstream length */
         if (bits_len-*bits_pos < payload_len+pktz->cfg.unpack_nal_start) {
             /* Insufficient bistream buffer, drop this packet */
-            pj_assert(!"Insufficient H.264 bitstream buffer");
+            PJ_LOG(2,(THIS_FILE, "Insufficient H.264 bitstream buffer "
+                      "(required=%lu, size=%lu)",
+                      (unsigned long)(*bits_pos + payload_len +
+                                      pktz->cfg.unpack_nal_start),
+                      (unsigned long)bits_len));
             pktz->unpack_prev_lost = PJ_TRUE;
             return PJ_ETOOSMALL;
         }

@@ -584,12 +584,23 @@ static pj_status_t elem_write(const pj_json_elem *elem,
             char num_buf[65];
             int len;
 
-            if (elem->value.num == (int)elem->value.num)
+            /* JSON has no infinity or NaN, only these give a non-zero here */
+            if (elem->value.num - elem->value.num != 0) {
+                CHECK( st->writer( "null", 4, st->user_data) );
+                break;
+            }
+
+            /* Casting a float outside the int range is undefined */
+            if (elem->value.num >= -2147483648.0f &&
+                elem->value.num < 2147483648.0f &&
+                elem->value.num == (int)elem->value.num)
+            {
                 len = pj_ansi_snprintf(num_buf, sizeof(num_buf), "%d",
                                        (int)elem->value.num);
-            else
+            } else {
                 len = pj_ansi_snprintf(num_buf, sizeof(num_buf), "%f",
                                        (double)elem->value.num);
+            }
 
             if (len < 0 || len >= (int)sizeof(num_buf))
                 return PJ_ETOOBIG;

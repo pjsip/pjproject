@@ -1226,6 +1226,112 @@ on_return:
 }
 
 
+/*
+ * A ConnectionAttempt indication is only meaningful for TCP peers
+ * (RFC 6062). One sent by anyone to the socket of a UDP allocation
+ * must be ignored.
+ */
+static int conn_attempt_udp_test(pj_stun_config *stun_cfg,
+                                 pj_bool_t use_ipv6)
+{
+    struct test_session_cfg test_cfg =
+    {
+        {   /* Client cfg */
+            PJ_FALSE,       /* DNS SRV */
+            0xFFFF          /* Destroy on state */
+        },
+        {   /* Server cfg */
+            0xFFFFFFFF,     /* flags */
+            PJ_TRUE,        /* respond to allocate  */
+            PJ_TRUE         /* respond to refresh   */
+        }
+    };
+    struct test_session *sess;
+    pj_turn_session_info info;
+    pj_pool_t *pool = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_stun_msg *msg;
+    pj_sockaddr peer_addr;
+    pj_uint8_t buf[128];
+    pj_size_t len;
+    pj_ssize_t sent;
+    pj_time_val tstart, now;
+    int rc;
+
+    PJ_LOG(3,("", "  ConnectionAttempt on UDP allocation"));
+
+    set_server_flag(&test_cfg, use_ipv6, PJ_TURN_TP_UDP);
+    rc = create_test_session(stun_cfg, &test_cfg, &sess);
+    if (rc != 0)
+        return rc;
+
+    pj_bzero(&info, sizeof(info));
+    pj_gettimeofday(&tstart);
+    do {
+        poll_events(stun_cfg, 10, PJ_FALSE);
+        if (!sess->turn_sock ||
+            pj_turn_sock_get_info(sess->turn_sock, &info) != PJ_SUCCESS)
+        {
+            break;
+        }
+        pj_gettimeofday(&now);
+    } while (info.state < PJ_TURN_STATE_READY && now.sec - tstart.sec < 60);
+    PJ_TEST_EQ(info.state, PJ_TURN_STATE_READY, "allocation is not READY",
+               {rc = -1310; goto on_return;});
+
+    /* Not sent by the TURN server, and not authenticated */
+    pool = pj_pool_create(mem, "connattempt", 512, 512, NULL);
+    pj_sockaddr_init(GET_AF(use_ipv6), &peer_addr, NULL, 1234);
+    PJ_TEST_SUCCESS(pj_stun_msg_create(pool,
+                                       PJ_STUN_CONNECTION_ATTEMPT_INDICATION,
+                                       PJ_STUN_MAGIC, NULL, &msg),
+                    NULL, {rc = -1320; goto on_return;});
+    PJ_TEST_SUCCESS(pj_stun_msg_add_uint_attr(pool, msg,
+                                              PJ_STUN_ATTR_CONNECTION_ID, 1),
+                    NULL, {rc = -1321; goto on_return;});
+    PJ_TEST_SUCCESS(pj_stun_msg_add_sockaddr_attr(pool, msg,
+                                        PJ_STUN_ATTR_XOR_PEER_ADDR, PJ_TRUE,
+                                        &peer_addr,
+                                        pj_sockaddr_get_len(&peer_addr)),
+                    NULL, {rc = -1322; goto on_return;});
+    PJ_TEST_SUCCESS(pj_stun_msg_encode(msg, buf, sizeof(buf), 0, NULL, &len),
+                    NULL, {rc = -1323; goto on_return;});
+
+    PJ_TEST_SUCCESS(pj_sock_socket(GET_AF(use_ipv6), pj_SOCK_DGRAM(), 0,
+                                   &sock),
+                    NULL, {rc = -1330; goto on_return;});
+    sent = (pj_ssize_t)len;
+    PJ_TEST_SUCCESS(pj_sock_sendto(sock, buf, &sent, 0, &info.mapped_addr,
+                                   pj_sockaddr_get_len(&info.mapped_addr)),
+                    NULL, {rc = -1331; goto on_return;});
+
+    poll_events(stun_cfg, 500, PJ_FALSE);
+
+    PJ_TEST_TRUE(sess->turn_sock != NULL, "TURN socket is gone",
+                 {rc = -1340; goto on_return;});
+    PJ_TEST_SUCCESS(pj_turn_sock_get_info(sess->turn_sock, &info), NULL,
+                    {rc = -1341; goto on_return;});
+    PJ_TEST_EQ(info.state, PJ_TURN_STATE_READY, "allocation is not READY",
+               {rc = -1342; goto on_return;});
+    PJ_TEST_EQ(sess->result.conn_status_cnt, 0, NULL,
+               {rc = -1343; goto on_return;});
+
+on_return:
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (pool)
+        pj_pool_release(pool);
+    if (sess->turn_sock) {
+        sess->destroy_called = PJ_TRUE;
+        pj_turn_sock_destroy(sess->turn_sock);
+        poll_events(stun_cfg, 1000, PJ_FALSE);
+        sess->turn_sock = NULL;
+    }
+    destroy_session(sess);
+    return rc;
+}
+
+
 int turn_sock_test(void *p)
 {
     unsigned n = (int)(intptr_t)p;
@@ -1282,6 +1388,10 @@ int turn_sock_test(void *p)
             if (rc != 0)
                 goto on_return;
         }
+
+        rc = conn_attempt_udp_test(&app_sess.stun_cfg, USE_IPV6);
+        if (rc != 0)
+            goto on_return;
     }
 
     /* Only stream transports can deliver more than one packet in a read */

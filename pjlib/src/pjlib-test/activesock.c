@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -580,6 +580,371 @@ on_return:
     return ret;
 }
 
+/*
+ * Close the active socket while an accepted connection is on its way to the
+ * application. The connection must be closed if the application does not get
+ * it any more, and must stay open if the application has got it.
+ */
+struct accept_close_test
+{
+    pj_pool_t           *pool;
+    pj_ioqueue_t        *ioqueue;
+    pj_activesock_t     *asock;
+    pj_sock_t            client;
+    pj_sock_t            new_sock;
+    int                  cb_count;
+    volatile pj_bool_t   quit;
+
+    /* The ioqueue may keep these until the active socket is closed */
+    pj_ioqueue_op_key_t  send_key;
+    char                 send_data;
+};
+
+typedef pj_bool_t accept_close_cb(pj_activesock_t *asock, pj_sock_t newsock,
+                                  const pj_sockaddr_t *src_addr,
+                                  int src_addr_len);
+
+/* Create the active socket and connect a client, without polling */
+static pj_status_t accept_close_init(struct accept_close_test *st,
+                                     pj_activesock_cfg *cfg,
+                                     accept_close_cb *on_accept)
+{
+    const pj_str_t loopback = { "127.0.0.1", 9 };
+    pj_sock_t listener = PJ_INVALID_SOCKET;
+    pj_sockaddr_in addr;
+    int addr_len = sizeof(addr);
+    pj_activesock_cb cb;
+    pj_status_t status;
+
+    pj_bzero(st, sizeof(*st));
+    st->client = st->new_sock = PJ_INVALID_SOCKET;
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_accept_complete = on_accept;
+    pj_sockaddr_in_init(&addr, &loopback, 0);
+
+    st->pool = pj_pool_create(mem, "close_accept", 512, 512, NULL);
+    if (!st->pool)
+        return PJ_ENOMEM;
+
+    status = pj_ioqueue_create(st->pool, 4, &st->ioqueue);
+    if (status == PJ_SUCCESS)
+        status = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &listener);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = pj_sock_bind(listener, &addr, sizeof(addr));
+    if (status == PJ_SUCCESS)
+        status = pj_sock_getsockname(listener, &addr, &addr_len);
+    if (status == PJ_SUCCESS)
+        status = pj_sock_listen(listener, 5);
+    if (status == PJ_SUCCESS)
+        status = pj_activesock_create(st->pool, listener, pj_SOCK_STREAM(),
+                                      cfg, st->ioqueue, &cb, st, &st->asock);
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(listener);
+        return status;
+    }
+
+    status = pj_activesock_start_accept(st->asock, st->pool);
+    if (status == PJ_SUCCESS)
+        status = pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                &st->client);
+    if (status == PJ_SUCCESS)
+        status = pj_sock_connect(st->client, &addr, sizeof(addr));
+    return status;
+}
+
+static void accept_close_destroy(struct accept_close_test *st)
+{
+    if (st->asock)
+        pj_activesock_close(st->asock);
+    if (st->client != PJ_INVALID_SOCKET)
+        pj_sock_close(st->client);
+    if (st->new_sock != PJ_INVALID_SOCKET)
+        pj_sock_close(st->new_sock);
+    if (st->ioqueue)
+        pj_ioqueue_destroy(st->ioqueue);
+    if (st->pool)
+        pj_pool_release(st->pool);
+}
+
+static pj_bool_t accept_close_on_accept(pj_activesock_t *asock,
+                                        pj_sock_t newsock,
+                                        const pj_sockaddr_t *src_addr,
+                                        int src_addr_len)
+{
+    struct accept_close_test *st;
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    st = (struct accept_close_test*)pj_activesock_get_user_data(asock);
+    st->cb_count++;
+    st->new_sock = newsock;
+    pj_activesock_close(asock);
+    st->asock = NULL;
+
+    return PJ_TRUE;
+}
+
+/* The application keeps its connection when it closes the active socket */
+static int activesock_close_in_accept_test(void)
+{
+    const pj_time_val delay = { 0, 100 };
+    struct accept_close_test state;
+    pj_sockaddr_in addr;
+    int i, addr_len = sizeof(addr), ret = 0;
+
+    PJ_LOG(3, (THIS_FILE, "..activesock close in accept CB test"));
+
+    PJ_TEST_SUCCESS(accept_close_init(&state, NULL, &accept_close_on_accept),
+                    NULL, ERR(-600));
+    for (i = 0; i < 100 && state.cb_count == 0; ++i)
+        pj_ioqueue_poll(state.ioqueue, &delay);
+    PJ_TEST_EQ(state.cb_count, 1, "wrong number of callbacks", ERR(-601));
+    PJ_TEST_SUCCESS(pj_sock_getpeername(state.new_sock, &addr, &addr_len),
+                    "connection of the application has been closed",
+                    ERR(-602));
+
+on_return:
+    accept_close_destroy(&state);
+    return ret;
+}
+
+#if PJ_HAS_THREADS
+/* Nothing is sent, so the client gets readable when it is disconnected */
+static pj_bool_t accept_close_is_closed(pj_sock_t client, long timeout_sec)
+{
+    pj_time_val timeout = { 0, 0 };
+    pj_fd_set_t rset;
+
+    timeout.sec = timeout_sec;
+    PJ_FD_ZERO(&rset);
+    PJ_FD_SET(client, &rset);
+    return pj_sock_select((int)client+1, &rset, NULL, NULL, &timeout) == 1;
+}
+
+static int accept_close_thread(void *arg)
+{
+    struct accept_close_test *st = (struct accept_close_test*)arg;
+
+    pj_activesock_close(st->asock);
+    return 0;
+}
+
+/* Sending fails with PJ_EINVALIDOP as soon as the closing has begun */
+static pj_bool_t accept_close_wait_shutdown(struct accept_close_test *st)
+{
+    unsigned i;
+
+    pj_ioqueue_op_key_init(&st->send_key, sizeof(st->send_key));
+    for (i = 0; i < 1000; ++i) {
+        pj_ssize_t len = sizeof(st->send_data);
+
+        if (pj_activesock_send(st->asock, &st->send_key, &st->send_data, &len,
+                               0) == PJ_EINVALIDOP)
+        {
+            return PJ_TRUE;
+        }
+        pj_thread_sleep(10);
+    }
+    return PJ_FALSE;
+}
+
+/* The accept completes after another thread has begun the closing */
+static int activesock_close_before_accept_test(void)
+{
+    const pj_time_val delay = { 0, 100 };
+    struct accept_close_test state;
+    pj_activesock_cfg cfg;
+    pj_pool_t *pool;
+    pj_grp_lock_t *grp_lock = NULL;
+    pj_thread_t *thread = NULL;
+    pj_bool_t closed = PJ_FALSE;
+    int i, ret = 0;
+
+    PJ_LOG(3, (THIS_FILE, "..activesock close before accept CB test"));
+
+    pool = pj_pool_create(mem, "close_accept_lock", 512, 512, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -610);
+    PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &grp_lock), NULL,
+                    { pj_pool_release(pool); return -611; });
+    pj_grp_lock_add_ref(grp_lock);
+
+    /* This lock stops the other thread inside pj_activesock_close() */
+    pj_grp_lock_acquire(grp_lock);
+
+    pj_activesock_cfg_default(&cfg);
+    cfg.grp_lock = grp_lock;
+    PJ_TEST_SUCCESS(accept_close_init(&state, &cfg, &accept_close_on_accept),
+                    NULL, ERR(-612));
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "close", &accept_close_thread,
+                                     &state, 0, 0, &thread),
+                    NULL, ERR(-613));
+    PJ_TEST_TRUE(accept_close_wait_shutdown(&state),
+                 "active socket is not being closed", ERR(-614));
+
+    /* The listener is still open, so only the accept can close the client */
+    for (i = 0; i < 100 && !closed && state.cb_count == 0; ++i) {
+        pj_ioqueue_poll(state.ioqueue, &delay);
+        closed = accept_close_is_closed(state.client, 0);
+    }
+    PJ_TEST_EQ(state.cb_count, 0, "callback after closing", ERR(-615));
+    PJ_TEST_TRUE(closed, "accepted connection is still open", ERR(-616));
+
+on_return:
+    pj_grp_lock_release(grp_lock);
+    if (thread) {
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+        state.asock = NULL;
+    }
+    pj_grp_lock_dec_ref(grp_lock);
+    accept_close_destroy(&state);
+    pj_pool_release(pool);
+    return ret;
+}
+
+static pj_bool_t accept_close_race_on_accept(pj_activesock_t *asock,
+                                             pj_sock_t newsock,
+                                             const pj_sockaddr_t *src_addr,
+                                             int src_addr_len)
+{
+    PJ_UNUSED_ARG(asock);
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    pj_sock_close(newsock);
+    return PJ_TRUE;
+}
+
+static int accept_close_poll_thread(void *arg)
+{
+    struct accept_close_test *st = (struct accept_close_test*)arg;
+    const pj_time_val delay = { 0, 10 };
+
+    while (!st->quit)
+        pj_ioqueue_poll(st->ioqueue, &delay);
+    return 0;
+}
+
+/* Close while another thread reports the accept, with concurrency allowed.
+ * This hits the critical moments reliably only if PJ_RACE_ME is enabled.
+ */
+static int activesock_close_accept_race_test(void)
+{
+    enum { ROUND_CNT = 100, STEP_CNT = 50, STEP_USEC = 25 };
+    pj_activesock_cfg cfg;
+    int n, ret = 0;
+
+    PJ_LOG(3, (THIS_FILE, "..activesock close and accept race test"));
+
+    if (pj_ansi_strcmp(pj_ioqueue_name(), "iocp") == 0) {
+        /* The IOCP ioqueue itself still leaks a connection in this race */
+        PJ_LOG(3, (THIS_FILE, "...skipped with IOCP"));
+        return 0;
+    }
+    if (!PJTEST_TIME_PASSES_WHEN_BUSY) {
+        /* The wait below would never end */
+        PJ_LOG(3, (THIS_FILE, "...skipped, the clock stops while busy"));
+        return 0;
+    }
+
+    pj_activesock_cfg_default(&cfg);
+    cfg.whole_data = PJ_FALSE;
+    cfg.concurrency = PJ_TRUE;
+
+    for (n = 0; n < ROUND_CNT && ret == 0; ++n) {
+        struct accept_close_test state;
+        pj_thread_t *thread = NULL;
+        pj_timestamp start, now;
+        unsigned step = n % STEP_CNT;
+
+        PJ_TEST_SUCCESS(accept_close_init(&state, &cfg,
+                                          &accept_close_race_on_accept),
+                        NULL, ERR(-620));
+        PJ_TEST_SUCCESS(pj_thread_create(state.pool, "poll",
+                                         &accept_close_poll_thread, &state,
+                                         0, 0, &thread),
+                        NULL, ERR(-621));
+
+        /* Vary the moment of the closing, sleeping is too coarse for this */
+        pj_get_timestamp(&start);
+        do {
+            pj_get_timestamp(&now);
+        } while (pj_elapsed_usec(&start, &now) < step * step * STEP_USEC);
+        pj_activesock_close(state.asock);
+        PJ_TEST_TRUE(accept_close_is_closed(state.client, 5),
+                     "connection is still open", ERR(-622));
+
+on_return:
+        if (thread) {
+            state.quit = PJ_TRUE;
+            pj_thread_join(thread);
+            pj_thread_destroy(thread);
+        }
+        accept_close_destroy(&state);
+    }
+    return ret;
+}
+#endif  /* PJ_HAS_THREADS */
+
+
+/* Operations on a closed active socket must fail gracefully, as it may be
+ * closed by another thread while it is still used in a callback.
+ */
+static int activesock_closed_op_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_activesock_t *asock = NULL;
+    pj_activesock_cb cb;
+    pj_ioqueue_op_key_t op_key;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_ssize_t len;
+    char buf[16];
+    void *readbuf[1];
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "asockclosed", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -300);
+    pj_bzero(&cb, sizeof(cb));
+    pj_ioqueue_op_key_init(&op_key, sizeof(op_key));
+    pj_sockaddr_in_init(&addr, &loopback, 9);
+    readbuf[0] = buf;
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -310; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &sock),
+                    NULL, { rc = -320; goto on_return; });
+    PJ_TEST_SUCCESS(pj_activesock_create(pool, sock, pj_SOCK_STREAM(), NULL,
+                                         ioqueue, &cb, NULL, &asock),
+                    NULL, { pj_sock_close(sock);
+                            rc = -330; goto on_return; });
+    PJ_TEST_SUCCESS(pj_activesock_close(asock), NULL,
+                    { rc = -340; goto on_return; });
+
+    PJ_TEST_EQ(pj_activesock_start_connect(asock, pool, &addr, sizeof(addr)),
+               PJ_EINVALIDOP, NULL, { rc = -350; goto on_return; });
+    PJ_TEST_EQ(pj_activesock_start_read2(asock, pool, sizeof(buf), readbuf,
+                                         0),
+               PJ_EINVALIDOP, NULL, { rc = -360; goto on_return; });
+    PJ_TEST_EQ(pj_activesock_start_recvfrom2(asock, pool, sizeof(buf),
+                                             readbuf, 0),
+               PJ_EINVALIDOP, NULL, { rc = -370; goto on_return; });
+    len = sizeof(buf);
+    PJ_TEST_EQ(pj_activesock_send(asock, &op_key, buf, &len, 0),
+               PJ_EINVALIDOP, NULL, { rc = -380; goto on_return; });
+
+on_return:
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 #endif  /* PJ_HAS_TCP */
 
 int activesock_test(void)
@@ -593,6 +958,20 @@ int activesock_test(void)
         return rc;
 
     if ((rc=activesock_close_send_cb_test()) != 0)
+        return rc;
+
+    if ((rc=activesock_close_in_accept_test()) != 0)
+        return rc;
+
+#if PJ_HAS_THREADS
+    if ((rc=activesock_close_before_accept_test()) != 0)
+        return rc;
+
+    if ((rc=activesock_close_accept_race_test()) != 0)
+        return rc;
+#endif
+
+    if ((rc=activesock_closed_op_test()) != 0)
         return rc;
 #endif
 

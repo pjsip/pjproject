@@ -59,7 +59,7 @@ PJ_DEF(pj_status_t) pj_gethostbyname(const pj_str_t *hostname, pj_hostent *phe)
     struct addrinfo hint, *res = NULL, *ai;
     unsigned i;
 
-    pj_assert(hostname && hostname ->slen < PJ_MAX_HOSTNAME);
+    PJ_ASSERT_RETURN(hostname && phe, PJ_EINVAL);
 
     if (hostname->slen >= PJ_MAX_HOSTNAME)
         return PJ_ENAMETOOLONG;
@@ -107,8 +107,8 @@ PJ_DEF(pj_status_t) pj_gethostbyname(const pj_str_t *hostname, pj_hostent *phe)
     struct hostent *he;
     char copy[PJ_MAX_HOSTNAME];
 
-    pj_assert(hostname && hostname ->slen < PJ_MAX_HOSTNAME);
-    
+    PJ_ASSERT_RETURN(hostname && phe, PJ_EINVAL);
+
     if (hostname->slen >= PJ_MAX_HOSTNAME)
         return PJ_ENAMETOOLONG;
 

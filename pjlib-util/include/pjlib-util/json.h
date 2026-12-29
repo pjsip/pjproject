@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -132,7 +132,8 @@ PJ_DECL(void) pj_json_elem_bool(pj_json_elem *el, pj_str_t *name,
  *
  * @param el            The element.
  * @param name          Name to be given to the element, or NULL.
- * @param val           The value.
+ * @param val           The value. Infinity and NaN cannot be represented in
+ *                      JSON and will be written as null.
  */
 PJ_DECL(void) pj_json_elem_number(pj_json_elem *el, pj_str_t *name,
                                   float val);

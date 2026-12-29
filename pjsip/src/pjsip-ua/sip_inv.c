@@ -511,6 +511,14 @@ static void inv_set_state(pjsip_inv_session *inv, pjsip_inv_state state,
     pj_assert(inv->state != PJSIP_INV_STATE_DISCONNECTED ||
               inv->cause != 0);
 
+    /* A pending redirect can no longer be processed, release the dialog
+     * session that was kept for it.
+     */
+    if (state == PJSIP_INV_STATE_DISCONNECTED && inv->redirect_pending) {
+        inv->redirect_pending = PJ_FALSE;
+        pjsip_dlg_dec_session(inv->dlg, &mod_inv.mod);
+    }
+
     /* Mark the callback as called for this state */
     inv->cb_called |= (1 << state);
 
@@ -1008,6 +1016,13 @@ static void mod_inv_on_tsx_state(pjsip_transaction *tsx, pjsip_event *e)
     {
         cb_called = PJ_TRUE;
         (*mod_inv.cb.on_tsx_state_changed)(inv, tsx, e);
+
+        /* A response sent by the callback may have terminated the
+         * transaction at once, e.g. when it couldn't be sent. That has
+         * been handled already and the transaction has left the dialog.
+         */
+        if (pjsip_tsx_get_dlg(tsx) != dlg)
+            return;
     }
 
     /* Call state handler for the invite session. */
@@ -3522,6 +3537,20 @@ static pj_status_t inv_end_session(pjsip_inv_session *inv,
 
             /* For UAC when session has not been confirmed, create CANCEL. */
 
+            /* Nothing to cancel if the INVITE has been redirected and the
+             * application has not processed the redirect yet.
+             */
+            if (inv->redirect_pending) {
+                pjsip_event usr_event;
+
+                PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
+                inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+                *p_tdata = NULL;
+                pjsip_inv_dec_ref(inv);
+                pj_log_pop_indent();
+                return PJ_SUCCESS;
+            }
+
             /* MUST have the original UAC INVITE transaction. */
             PJ_ASSERT_ON_FAIL(inv->invite_tsx != NULL,
                               { pjsip_inv_dec_ref(inv); return PJ_EBUG; });
@@ -3780,6 +3809,7 @@ static pj_bool_t inv_uac_recurse(pjsip_inv_session *inv, int code,
          * pjsip_inv_process_redirect().
          */
         pjsip_dlg_inc_session(inv->dlg, &mod_inv.mod);
+        inv->redirect_pending = PJ_TRUE;
 
         /* Act on the recursion */
         pjsip_inv_process_redirect(inv, op, e);
@@ -3790,6 +3820,7 @@ static pj_bool_t inv_uac_recurse(pjsip_inv_session *inv, int code,
          * while we're waiting for user confirmation.
          */
         pjsip_dlg_inc_session(inv->dlg, &mod_inv.mod);
+        inv->redirect_pending = PJ_TRUE;
 
         /* Also clear the invite_tsx variable, otherwise when this tsx is
          * terminated, it will also terminate the session.
@@ -3972,6 +4003,15 @@ PJ_DEF(pj_status_t) pjsip_inv_process_redirect( pjsip_inv_session *inv,
     }
 
     pjsip_dlg_inc_lock(inv->dlg);
+
+    /* The redirect may have been processed already, or the session may
+     * have ended while it was pending.
+     */
+    if (!inv->redirect_pending) {
+        pjsip_dlg_dec_lock(inv->dlg);
+        return PJ_EINVALIDOP;
+    }
+    inv->redirect_pending = PJ_FALSE;
 
     /* Decrement session. That's the convention here to prevent the dialog 
      * or session from being destroyed while we're waiting for user
@@ -4289,7 +4329,10 @@ PJ_DEF(pj_status_t) pjsip_inv_update (  pjsip_inv_session *inv,
 #endif
         }
 
-        switch (pjmedia_sdp_neg_get_state(inv->neg)) {
+        /* No negotiator yet when the INVITE was sent without an offer */
+        switch (inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                           PJMEDIA_SDP_NEG_STATE_NULL)
+        {
         case PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER:
             if ((inv->options & PJSIP_INV_SDP_PASSTHROUGH) == 0) {
                 PJ_LOG(4,(inv->dlg->obj_name,
@@ -6207,7 +6250,8 @@ static void inv_on_state_early( pjsip_inv_session *inv, pjsip_event *e)
         int code;
         const pj_str_t *reason;
 
-        if (inv->invite_tsx->role == PJSIP_ROLE_UAC)
+        /* There is no INVITE transaction while a redirect is pending */
+        if (!inv->invite_tsx || inv->invite_tsx->role == PJSIP_ROLE_UAC)
             code = PJSIP_SC_REQUEST_PENDING;
         else
             code = PJSIP_SC_INTERNAL_SERVER_ERROR;
@@ -6291,7 +6335,9 @@ static void inv_on_state_early( pjsip_inv_session *inv, pjsip_event *e)
          */
         inv_respond_incoming_bye(inv, tsx, e->body.tsx_state.src.rdata, e);
 
-        if (inv->invite_tsx->role == PJSIP_ROLE_UAC) {
+        if (!inv->invite_tsx) {
+            /* The INVITE has been answered, e.g. a redirect is pending */
+        } else if (inv->invite_tsx->role == PJSIP_ROLE_UAC) {
             /* Set timer just in case we will never get the final response
              * for INVITE.
              */

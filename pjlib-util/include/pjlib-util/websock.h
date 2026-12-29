@@ -169,7 +169,7 @@ typedef struct pj_websock_param
 
     /**
      * Specify the maximum receive message size in bytes. Incoming messages
-     * larger than this will cause a protocol error.
+     * larger than this are dropped.
      *
      * Default value is PJ_WEBSOCK_MAX_RX_MSG_SIZE (256 KB).
      */
@@ -204,6 +204,25 @@ typedef struct pj_websock_param
      * lifetime with other objects (e.g. a media port).
      */
     pj_grp_lock_t       *grp_lock;
+
+    /**
+     * Specify the credential for wss:// connections: the trusted CA list
+     * used to verify the server and, if the server asks for one, the
+     * client certificate. Create it with e.g.
+     * pj_ssl_cert_load_from_files2() or pj_ssl_cert_load_from_buffer().
+     * Ignored for ws:// connections.
+     *
+     * The server is only verified when pj_ssl_sock_param.verify_peer is
+     * set in \a ssl_param. Some TLS backends, e.g. OpenSSL and Mbed TLS,
+     * don't use the system CA store, so verification fails unless the
+     * trusted CA list is given here.
+     *
+     * The credential is not copied, so it must remain valid until the
+     * WebSocket is destroyed.
+     *
+     * Default value is NULL.
+     */
+    pj_ssl_cert_t       *ssl_cert;
 
 } pj_websock_param;
 
