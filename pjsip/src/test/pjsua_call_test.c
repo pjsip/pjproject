@@ -9747,9 +9747,10 @@ static struct {
 
     /* The owner is deleted while its call's user data is passed on */
     pj_bool_t       own_armed;
-    pj_bool_t       own_start;
-    pj_bool_t       own_held;
     pjsua_call_id   own_parent;
+    pj_sem_t       *own_start;
+    pj_sem_t       *own_held;
+    pj_sem_t       *own_done;
 
     /* The replaced call's dialog held by a thread that then takes the PJSUA
      * lock, while the INVITE with Replaces is checked or answered; and a
@@ -11824,29 +11825,21 @@ on_return:
     return rc;
 }
 
-static pj_bool_t th_own_start(void)
-{
-    return g_th.own_start;
-}
-
-static pj_bool_t th_own_held(void)
-{
-    return g_th.own_held;
-}
-
 /* Clears the owner as pjsua_call_release_owner() does, once the worker has
- * had time to block on the mutex that guards it.
+ * had time to block on the mutex that guards it. Nothing tells when it does:
+ * if it takes longer, the test misses a stale owner, but it can't fail
+ * without one.
  */
 static int th_own_release_thread(void *arg)
 {
     PJ_UNUSED_ARG(arg);
 
-    if (!th_wait(&th_own_start, TEST_TIMEOUT_MSEC))
-        return 0;
+    pj_sem_wait(g_th.own_start);
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    g_th.own_held = PJ_TRUE;
+    pj_sem_post(g_th.own_held);
     pj_thread_sleep(300);
     pjsua_var.calls[g_th.own_parent].user_data = NULL;
+    pj_sem_post(g_th.own_done);
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
     return 0;
 }
@@ -11856,8 +11849,8 @@ static void th_own_on_pass(void)
 {
     if (g_th.own_armed) {
         g_th.own_armed = PJ_FALSE;
-        g_th.own_start = PJ_TRUE;
-        th_wait(&th_own_held, TEST_TIMEOUT_MSEC);
+        pj_sem_post(g_th.own_start);
+        pj_sem_wait(g_th.own_held);
     }
 }
 
@@ -11922,16 +11915,18 @@ static int th_test_inherit_owner(pj_bool_t transfer, pj_bool_t release,
     if (rc != 0)
         goto on_return;
 
-    g_th.own_start = PJ_FALSE;
-    g_th.own_held = PJ_FALSE;
     g_th.own_parent = transfer ? g_th.caller : g_th.callee;
     pjsua_call_set_user_data(g_th.own_parent, &g_th.rep_owner);
 
     if (release) {
         pool = pj_pool_create(&caching_pool.factory, "thown", 1000, 1000,
                               NULL);
-        if (!pool || pj_thread_create(pool, "thown", &th_own_release_thread,
-                                      NULL, 0, 0, &thread) != PJ_SUCCESS)
+        if (!pool ||
+            pj_sem_create(pool, "thown", 0, 2, &g_th.own_start) ||
+            pj_sem_create(pool, "thown", 0, 1, &g_th.own_held) ||
+            pj_sem_create(pool, "thown", 0, 1, &g_th.own_done) ||
+            pj_thread_create(pool, "thown", &th_own_release_thread, NULL,
+                             0, 0, &thread) != PJ_SUCCESS)
         {
             rc = err_base - 2;
             goto on_return;
@@ -11958,7 +11953,8 @@ static int th_test_inherit_owner(pj_bool_t transfer, pj_bool_t release,
         rc = err_base - 4;
         goto on_return;
     }
-    if (release && !g_th.own_held) {
+    if (release && pj_sem_trywait(g_th.own_done) != PJ_SUCCESS) {
+        PJ_LOG(1, (THIS_FILE, "    the owner wasn't deleted meanwhile"));
         rc = err_base - 5;
         goto on_return;
     }
@@ -11977,12 +11973,19 @@ static int th_test_inherit_owner(pj_bool_t transfer, pj_bool_t release,
     }
 
 on_return:
-    g_th.own_armed = PJ_FALSE;
-    g_th.own_start = PJ_TRUE;
     if (thread) {
+        pj_sem_post(g_th.own_start);
         pj_thread_join(thread);
         pj_thread_destroy(thread);
     }
+    g_th.own_armed = PJ_FALSE;
+    if (g_th.own_start)
+        pj_sem_destroy(g_th.own_start);
+    if (g_th.own_held)
+        pj_sem_destroy(g_th.own_held);
+    if (g_th.own_done)
+        pj_sem_destroy(g_th.own_done);
+    g_th.own_start = g_th.own_held = g_th.own_done = NULL;
     if (pool)
         pj_pool_release(pool);
     pjsua_var.ua_cfg.cb.on_call_transfer_request = NULL;
