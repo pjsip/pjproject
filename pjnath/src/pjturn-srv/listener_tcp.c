@@ -255,6 +255,8 @@ struct tcp_transport
     pj_ioqueue_key_t    *key;
     struct recv_op       recv_op;
     pj_ioqueue_op_key_t  send_op;
+    char                 tx_pkt[PJ_TURN_MAX_PKT_LEN +
+                                sizeof(pj_turn_channel_data)];
 };
 
 
@@ -497,9 +499,15 @@ static pj_status_t tcp_sendto(pj_turn_transport *tp,
     pj_grp_lock_acquire(tcp->grp_lock);
     if (tcp->is_destroying) {
         status = PJ_EINVALIDOP;
+    } else if (size > sizeof(tcp->tx_pkt)) {
+        status = PJ_ETOOBIG;
+    } else if (pj_ioqueue_is_pending(tcp->key, &tcp->send_op)) {
+        status = PJ_EBUSY;
     } else {
-        status = pj_ioqueue_send(tcp->key, &tcp->send_op, packet, &length,
-                                 flag);
+        /* The send may complete after the caller's buffer is gone */
+        pj_memcpy(tcp->tx_pkt, packet, size);
+        status = pj_ioqueue_send(tcp->key, &tcp->send_op, tcp->tx_pkt,
+                                 &length, flag);
     }
     pj_grp_lock_release(tcp->grp_lock);
 
