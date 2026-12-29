@@ -1952,12 +1952,12 @@ int pjsua_auth_test(void)
     if (rc != 0) goto on_return;
 
     /* Let unregistration from acc_del settle before next test */
-    pjsua_handle_events(1000);
+    handle_events_for(1000);
 
     if (pjsip_auth_is_algorithm_supported(PJSIP_AUTH_ALGORITHM_SHA256)) {
         rc = deferred_respond_test(tp_id, (int)port, PJ_TRUE);
         if (rc != 0) goto on_return;
-        pjsua_handle_events(1000);
+        handle_events_for(1000);
     }
 
     rc = deferred_respond_creds_test(tp_id, (int)port);
