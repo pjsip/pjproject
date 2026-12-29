@@ -534,6 +534,197 @@ static int round_robin_test(pj_pool_t *pool)
 }
 
 
+/* Transport types that have no transport, but may still be requested by
+ * a URI from the remote: nothing may assert or crash on them, and sending to
+ * them must simply fail.
+ */
+static void unsup_send_cb(pjsip_send_state *send_state, pj_ssize_t sent,
+                          pj_bool_t *cont)
+{
+    *(pj_ssize_t*)send_state->token = sent;
+    *cont = PJ_FALSE;
+}
+
+static int unsup_transport_test(pj_pool_t *pool)
+{
+    static const struct {
+        const char              *uri;
+        pjsip_transport_type_e   type;
+    } param[] = {
+        { "sip:[::1];transport=sctp", PJSIP_TRANSPORT_SCTP },
+        { "sip:[::1];transport=loop", PJSIP_TRANSPORT_LOOP },
+        { "sip:[::1];transport=loop-dgram", PJSIP_TRANSPORT_LOOP_DGRAM }
+    };
+    pjsip_host_info dest;
+    struct result result;
+    pjsip_transport_type_e type;
+    pj_str_t ip6 = pj_str("::1");
+    pj_in6_addr dummy6;
+    pj_bool_t has_ipv6;
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, " unsup_transport_test()"));
+
+    /* Some platforms cannot parse an IPv6 address */
+    has_ipv6 = pj_inet_pton(pj_AF_INET6(), &ip6, &dummy6) == PJ_SUCCESS;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(param); ++i) {
+        pjsip_tx_data *tdata;
+        pjsip_uri *uri;
+        pj_str_t tmp;
+        pj_ssize_t sent = 0;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", param[i].uri));
+
+        /* The type has the properties of its IPv4 type */
+        type = (pjsip_transport_type_e)
+               ((int)param[i].type | PJSIP_TRANSPORT_IPV6);
+        PJ_TEST_EQ(pjsip_transport_get_flag_from_type(type),
+                   pjsip_transport_get_flag_from_type(param[i].type),
+                   NULL, return -200);
+        PJ_TEST_EQ(pjsip_transport_get_default_port_for_type(type),
+                   pjsip_transport_get_default_port_for_type(param[i].type),
+                   NULL, return -201);
+        PJ_TEST_EQ(pj_ansi_strcmp(
+                        pjsip_transport_get_type_name(type),
+                        pjsip_transport_get_type_name(param[i].type)), 0,
+                   NULL, return -202);
+        PJ_TEST_NOT_NULL(pjsip_transport_get_type_desc(type), NULL,
+                         return -203);
+
+        if (!has_ipv6)
+            continue;
+
+        /* Resolve */
+        pj_strdup2_with_null(pool, &tmp, param[i].uri);
+        uri = pjsip_parse_uri(pool, tmp.ptr, tmp.slen, 0);
+        PJ_TEST_NOT_NULL(uri, NULL, return -210);
+        PJ_TEST_SUCCESS(pjsip_get_dest_info(uri, NULL, pool, &dest), NULL,
+                        return -211);
+        PJ_TEST_EQ(dest.type, type, NULL, return -212);
+
+        result.status = 0x12345678;
+        pjsip_endpt_resolve(endpt, pool, &dest, &result, &cb);
+        PJ_TEST_SUCCESS(result.status, NULL, return -213);
+        PJ_TEST_EQ(result.servers.count, 1, NULL, return -214);
+        PJ_TEST_EQ(result.servers.entry[0].type, type, NULL, return -215);
+
+        /* Send */
+        pj_strdup2_with_null(pool, &tmp, param[i].uri);
+        PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt,
+                                                   &pjsip_options_method,
+                                                   &tmp, &tmp, &tmp, NULL,
+                                                   NULL, -1, NULL, &tdata),
+                        NULL, return -220);
+        PJ_TEST_SUCCESS(pjsip_endpt_send_request_stateless(endpt, tdata,
+                                                           &sent,
+                                                           &unsup_send_cb),
+                        NULL, return -221);
+        PJ_TEST_EQ(sent, -PJSIP_EUNSUPTRANSPORT, NULL, return -222);
+    }
+
+    /* Not a transport type at all */
+    type = (pjsip_transport_type_e)(PJSIP_TRANSPORT_IPV6 - 1);
+    PJ_TEST_EQ(pjsip_transport_get_flag_from_type(type), 0, NULL,
+               return -230);
+    PJ_TEST_NOT_NULL(pjsip_transport_get_type_name(type), NULL, return -231);
+
+    if (!has_ipv6)
+        return 0;
+
+    /* Unspecified type with the IPv6 flag, as set for an IPv6 only transport
+     * selector, is a normal unspecified type.
+     */
+    pj_bzero(&dest, sizeof(dest));
+    dest.type = PJSIP_TRANSPORT_IPV6;
+    dest.addr.host = ip6;
+    result.status = 0x12345678;
+    pjsip_endpt_resolve(endpt, pool, &dest, &result, &cb);
+    PJ_TEST_SUCCESS(result.status, NULL, return -240);
+    PJ_TEST_EQ(result.servers.count, 1, NULL, return -241);
+    PJ_TEST_EQ(result.servers.entry[0].type, PJSIP_TRANSPORT_UDP6, NULL,
+               return -242);
+    PJ_TEST_EQ(pj_sockaddr_get_port(&result.servers.entry[0].addr), 5060,
+               NULL, return -243);
+
+    return 0;
+}
+
+
+/* Destination of a request with an IPv6 only transport selector, when the
+ * initial destination is already known, as in a dialog: the initial
+ * destination is only used when the target is not an IPv6 address.
+ */
+static void ip6_only_send_cb(pjsip_send_state *send_state, pj_ssize_t sent,
+                             pj_bool_t *cont)
+{
+    pj_memcpy(send_state->token, &send_state->tdata->dest_info.addr,
+              sizeof(pjsip_server_addresses));
+    PJ_UNUSED_ARG(sent);
+    *cont = PJ_FALSE;
+}
+
+static int ip6_only_dest_test(pj_pool_t *pool)
+{
+    static const struct {
+        const char  *uri;
+        const char  *dest;
+    } param[] = {
+        { "sip:[2001:db8::2]:5070;transport=udp", "2001:db8::2" },
+        { "sip:[2001:db8::2]:5070", "2001:db8::2" },
+        { "sip:192.0.2.2:5070;transport=udp", "2001:db8::1" },
+        { "sip:192.0.2.2:5070", "2001:db8::1" }
+    };
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, " ip6_only_dest_test()"));
+
+    for (i = 0; i < PJ_ARRAY_SIZE(param); ++i) {
+        pjsip_server_addresses servers;
+        pjsip_tx_data *tdata;
+        pjsip_tpselector sel;
+        pj_in6_addr addr;
+        pj_str_t tmp;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", param[i].uri));
+
+        /* Some platforms cannot parse an IPv6 address */
+        pj_strdup2(pool, &tmp, param[i].dest);
+        if (pj_inet_pton(pj_AF_INET6(), &tmp, &addr) != PJ_SUCCESS)
+            return 0;
+
+        pj_strdup2_with_null(pool, &tmp, param[i].uri);
+        PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt,
+                                                   &pjsip_options_method,
+                                                   &tmp, &tmp, &tmp, NULL,
+                                                   NULL, -1, NULL, &tdata),
+                        NULL, return -250);
+
+        pj_bzero(&sel, sizeof(sel));
+        sel.type = PJSIP_TPSELECTOR_IP_VER;
+        sel.u.ip_ver = PJSIP_TPSELECTOR_USE_IPV6_ONLY;
+        PJ_TEST_SUCCESS(pjsip_tx_data_set_transport(tdata, &sel), NULL,
+                        return -251);
+        tdata->dest_info.name = pj_str("2001:db8::1");
+
+        /* There is no IPv6 transport, so nothing is actually sent */
+        pj_bzero(&servers, sizeof(servers));
+        PJ_TEST_SUCCESS(pjsip_endpt_send_request_stateless(
+                            endpt, tdata, &servers, &ip6_only_send_cb),
+                        NULL, return -252);
+        PJ_TEST_EQ(servers.count, 1, NULL, return -253);
+        PJ_TEST_EQ(servers.entry[0].type, PJSIP_TRANSPORT_UDP6, NULL,
+                   return -254);
+        PJ_TEST_EQ(pj_memcmp(&servers.entry[0].addr.ipv6.sin6_addr, &addr,
+                             sizeof(addr)), 0, NULL, return -255);
+        PJ_TEST_EQ(pj_sockaddr_get_port(&servers.entry[0].addr), 5070, NULL,
+                   return -256);
+    }
+
+    return 0;
+}
+
+
 #define C(expr)     status = expr; \
                     if (status != PJ_SUCCESS) app_perror(THIS_FILE, "Error", status);
 
@@ -687,6 +878,23 @@ int resolve_test(void)
         if (status != PJ_SUCCESS)
             return -160;
     }
+
+    /* The same with a transport type that has no transport */
+    {
+        pjsip_server_addresses ref;
+        create_ref(&ref, PJSIP_TRANSPORT_SCTP, "6.6.6.6", 50060);
+        status = test_resolve("SRV resolution with unsupported transport", pool, PJSIP_TRANSPORT_SCTP, "domain.com", 0, &ref);
+        if (status != PJ_SUCCESS)
+            return -165;
+    }
+
+    status = unsup_transport_test(pool);
+    if (status != 0)
+        return status;
+
+    status = ip6_only_dest_test(pool);
+    if (status != 0)
+        return status;
 
 
     /* Round robin/load balance test */
