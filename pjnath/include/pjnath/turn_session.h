@@ -874,7 +874,8 @@ PJ_DECL(pj_status_t) pj_turn_session_bind_channel(pj_turn_session *sess,
  *                      a ChannelData packet.
  * @param pkt_len       The length of the packet.
  * @param parsed_len    Optional argument to receive the number of parsed
- *                      or processed data from the packet.
+ *                      or processed data from the packet. This is set
+ *                      whether or not the packet is accepted.
  *
  * @return              The function may return non-PJ_SUCCESS if it receives
  *                      non-STUN and non-ChannelData packet, or if the

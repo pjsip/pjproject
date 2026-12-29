@@ -940,6 +940,70 @@ on_return:
 
 /////////////////////////////////////////////////////////////////////
 
+/* The number of bytes consumed was reported back to the caller only when the
+ * session accepted the message, so a ChannelData the session rejects, such as
+ * one on a channel that was never bound, left the caller's own guess standing
+ * and whatever followed it in the buffer was discarded. On a stream that puts
+ * the parser out of step with the sender for the rest of the connection.
+ */
+static int chdata_rejected_test(pj_stun_config *stun_cfg,
+                                pj_turn_tp_type tp_type)
+{
+    pj_turn_session_cb cb;
+    pj_turn_session *sess = NULL;
+    pj_uint8_t pkt[16];
+    pj_size_t parsed_len;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3,("", "  ChannelData rejected message test (%s)",
+              (tp_type==PJ_TURN_TP_UDP)?"UDP":
+                (tp_type==PJ_TURN_TP_TCP)?"TCP":"TLS"));
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_send_pkt = &chdata_on_send_pkt;
+
+    status = pj_turn_session_create(stun_cfg, "chdata", pj_AF_INET(),
+                                    tp_type, NULL, &cb, 0, NULL, &sess);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to create TURN session", status);
+        return -440;
+    }
+
+    /* Channel 0x4000 was never bound, so its twelve byte message is rejected.
+     * The four bytes behind it are the start of the next one.
+     */
+    pj_bzero(pkt, sizeof(pkt));
+    pkt[0] = 0x40;
+    pkt[1] = 0x00;
+    pkt[2] = 0x00;
+    pkt[3] = 0x05;
+
+    parsed_len = sizeof(pkt);
+    status = pj_turn_session_on_rx_pkt(sess, pkt, sizeof(pkt), &parsed_len);
+
+    if (status != PJ_ENOTFOUND) {
+        PJ_PERROR(3,("", status,
+                     "    error: expected PJ_ENOTFOUND, status is"));
+        rc = -450;
+        goto on_return;
+    }
+
+    if (parsed_len != 12) {
+        PJ_LOG(3,("", "    error: %u of %u bytes reported as parsed",
+                  (unsigned)parsed_len, (unsigned)sizeof(pkt)));
+        rc = -460;
+    }
+
+on_return:
+    pj_turn_session_destroy(sess, PJ_SUCCESS);
+    poll_events(stun_cfg, 100, PJ_FALSE);
+    return rc;
+}
+
+
+/////////////////////////////////////////////////////////////////////
+
 /* A ChannelData that arrives split inside its four byte padding is not a
  * complete message yet, so a stream client has to hold on to it and wait for
  * the rest. The server sends the first nine of the twelve bytes, and then the
@@ -1622,6 +1686,10 @@ int turn_sock_test(void *p)
     }
 
     rc = chdata_padding_test(&app_sess.stun_cfg, tp_type);
+    if (rc != 0)
+        goto on_return;
+
+    rc = chdata_rejected_test(&app_sess.stun_cfg, tp_type);
     if (rc != 0)
         goto on_return;
 

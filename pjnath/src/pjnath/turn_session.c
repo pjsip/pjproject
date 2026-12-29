@@ -1318,8 +1318,12 @@ PJ_DEF(pj_status_t) pj_turn_session_on_rx_pkt(pj_turn_session *sess,
     prm.pkt = pkt;
     prm.pkt_len = pkt_len;
     status = pj_turn_session_on_rx_pkt2(sess, &prm);
-    if (status == PJ_SUCCESS && parsed_len)
+    if (parsed_len) {
+        /* Report this even when the message is rejected, or a stream caller
+         * discards whatever follows it in the buffer.
+         */
         *parsed_len = prm.parsed_len;
+    }
     return status;
 }
 
