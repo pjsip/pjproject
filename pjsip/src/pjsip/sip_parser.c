@@ -1239,6 +1239,115 @@ parse_headers:
 }
 
 
+/* Copy the string with each line break, and the whitespaces after it, replaced
+ * with a space.
+ */
+static void unfold_string( pj_pool_t *pool, pj_str_t *str)
+{
+    const char *s = str->ptr;
+    const char *end = str->ptr + str->slen;
+    char *dst = (char*) pj_pool_alloc(pool, str->slen);
+
+    str->ptr = dst;
+    while (s < end) {
+        if (IS_NEWLINE(*s)) {
+            *dst++ = ' ';
+            while (s < end && (IS_NEWLINE(*s) || IS_SPACE(*s)))
+                ++s;
+        } else {
+            *dst++ = *s++;
+        }
+    }
+    str->slen = dst - str->ptr;
+}
+
+
+/* Get a quoted string, including its quotes. The scanner must be at the
+ * opening quote. Line folding is the same as a space there (RFC 3261 section
+ * 25.1). A bare CR is not valid, but is also taken as a space instead of
+ * rejecting the message, so that it is never printed back as a line break.
+ */
+static void get_quoted_string( pj_scanner *scanner, pj_pool_t *pool,
+                               char end_quote, pj_str_t *out)
+{
+    char *end = scanner->end;
+    char *start_line = scanner->start_line;
+    char *s;
+    int line = scanner->line;
+    pj_bool_t has_newline = PJ_FALSE;
+
+    for (s = scanner->curptr + 1; s < end && *s != end_quote; ++s) {
+        if (*s == '\\' && s + 1 < end && !IS_NEWLINE(s[1])) {
+            ++s;
+        } else if (*s == '\r') {
+            has_newline = PJ_TRUE;
+        } else if (*s == '\n') {
+            if (s + 1 >= end || !IS_SPACE(s[1])) {
+                on_syntax_error(scanner);
+                return;
+            }
+            has_newline = PJ_TRUE;
+            start_line = s + 1;
+            ++line;
+        }
+    }
+    if (s >= end) {
+        on_syntax_error(scanner);
+        return;
+    }
+    ++s;
+
+    pj_strset3(out, scanner->curptr, s);
+    if (has_newline)
+        unfold_string(pool, out);
+
+    scanner->curptr = s;
+    scanner->start_line = start_line;
+    scanner->line = line;
+    if (scanner->skip_ws)
+        pj_scan_skip_whitespace(scanner);
+}
+
+
+/* Get an unquoted display name, which may be folded. Nothing is taken if it
+ * is not followed by a '<'.
+ */
+static void get_display_name( pj_scanner *scanner, pj_pool_t *pool,
+                              pj_str_t *out)
+{
+    char *end = scanner->end;
+    char *start_line = scanner->start_line;
+    char *s;
+    int line = scanner->line;
+    pj_bool_t has_newline = PJ_FALSE;
+
+    for (s = scanner->curptr; s < end && *s != '<'; ++s) {
+        if (IS_NEWLINE(*s)) {
+            if (*s == '\r' && s + 1 < end && s[1] == '\n')
+                ++s;
+            if (*s != '\n' || s + 1 >= end || !IS_SPACE(s[1]))
+                return;
+            has_newline = PJ_TRUE;
+            start_line = s + 1;
+            ++line;
+        } else if (!pj_cis_match(&pconst.pjsip_DISPLAY_SPEC, *s)) {
+            return;
+        }
+    }
+    if (s >= end)
+        return;
+
+    pj_strset3(out, scanner->curptr, s);
+    if (has_newline)
+        unfold_string(pool, out);
+    pj_strtrim(out);
+
+    scanner->curptr = s;
+    scanner->start_line = start_line;
+    scanner->line = line;
+}
+
+
 /* Parse parameter (pname ["=" pvalue]). */
 static void parse_param_imp( pj_scanner *scanner, pj_pool_t *pool,
                              pj_str_t *pname, pj_str_t *pvalue,
@@ -1262,7 +1371,7 @@ static void parse_param_imp( pj_scanner *scanner, pj_pool_t *pool,
         if (!pj_scan_is_eof(scanner)) {
             /* pvalue can be a quoted string. */
             if (*scanner->curptr == '"') {
-                pj_scan_get_quote( scanner, '"', '"', pvalue);
+                get_quoted_string(scanner, pool, '"', pvalue);
                 if (option & PJSIP_PARSE_REMOVE_QUOTE) {
                     pvalue->ptr++;
                     pvalue->slen -= 2;
@@ -1644,26 +1753,18 @@ static pjsip_name_addr *int_parse_name_addr( pj_scanner *scanner,
     name_addr = pjsip_name_addr_create(pool);
 
     if (*scanner->curptr == '"') {
-        pj_scan_get_quote( scanner, '"', '"', &name_addr->display);
+        get_quoted_string(scanner, pool, '"', &name_addr->display);
         /* Trim the leading and ending quote */
         name_addr->display.ptr++;
         name_addr->display.slen -= 2;
 
     } else if (*scanner->curptr != '<') {
-        int next;
-        pj_str_t dummy;
-
         /* This can be either the start of display name,
          * the start of URL ("sip:", "sips:", "tel:", etc.), or '<' char.
          * We're only interested in display name, because SIP URL
          * will be parser later.
          */
-        next = pj_scan_peek(scanner, &pconst.pjsip_DISPLAY_SPEC, &dummy);
-        if (next == '<') {
-            /* Ok, this is what we're looking for, a display name. */
-            pj_scan_get_until_ch( scanner, '<', &name_addr->display);
-            pj_strtrim(&name_addr->display);
-        }
+        get_display_name(scanner, pool, &name_addr->display);
     }
 
     /* Manually skip whitespace. */
@@ -2179,7 +2280,7 @@ static pjsip_hdr* parse_hdr_retry_after(pjsip_parse_ctx *ctx)
            *scanner->curptr!='\n')
     {
         if (*scanner->curptr=='(') {
-            pj_scan_get_quote(scanner, '(', ')', &hdr->comment);
+            get_quoted_string(scanner, ctx->pool, ')', &hdr->comment);
             /* Trim the leading and ending parens */
             hdr->comment.ptr++;
             hdr->comment.slen -= 2;
