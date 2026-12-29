@@ -1,0 +1,52 @@
+name: Cancel runs of closed PRs
+# Only a newer push to a PR cancels its CI runs (see the concurrency groups
+# of the CI workflows), so the runs of a merged or closed PR stay queued and
+# hold runner slots, notably the scarce macOS ones. On each push to master,
+# e.g. a merge, cancel the runs of every closed PR. A PR run's concurrency
+# group is "<workflow>-refs/pull/<number>/merge", so the active groups tell
+# which PRs still have runs. A merge to a maintenance branch, or a PR closed
+# without merging, is handled at the next push to master. This avoids
+# pull_request_target, which GitHub blocks by default in public repos.
+on:
+  push:
+    branches:
+      - 'master'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Cancel the runs of closed PRs
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+      # Warn on any API error rather than fail and show a red X on the head
+      # of master.
+      run: |
+        groups=$(gh api --paginate \
+          "repos/$REPO/actions/concurrency_groups?per_page=100" \
+          --jq '.concurrency_groups[].group_name' | sort -u) || {
+          echo "::warning::Could not list the concurrency groups"; exit 0; }
+        prs=$(sed -n 's|.*-refs/pull/\([0-9]*\)/merge$|\1|p' <<< "$groups" |
+              sort -un)
+        for pr in $prs; do
+          state=$(gh api "repos/$REPO/pulls/$pr" --jq .state) || {
+            echo "::warning::Could not read the state of #$pr"; continue; }
+          [ "$state" = closed ] || continue
+          grep -- "-refs/pull/$pr/merge\$" <<< "$groups" | while read -r g; do
+            ids=$(gh api "repos/$REPO/actions/concurrency_groups/$(jq -rn \
+              --arg g "$g" '$g|@uri')" --jq '.group_members[].run_id') || {
+              echo "::warning::Could not list the runs of $g"; continue; }
+            for id in $ids; do
+              echo "#$pr is closed: cancelling run $id ($g)"
+              gh run cancel "$id" -R "$REPO" ||
+                echo "::warning::Could not cancel run $id"
+            done
+          done
+        done
