@@ -68,7 +68,7 @@ set(PJSUA_ANDROID_DIR "${_pj_pjsua_dir}/android/app/src/main" CACHE PATH
 )
 
 if(PJSUA_ANDROID_DIR)
-  set(_pj_jni_dir "${PJSUA_ANDROID_DIR}/jniLibs/${ANDROID_ABI}")
+  set(_pj_jni_dir "${PJSUA_ANDROID_DIR}/jniLibs/${CMAKE_ANDROID_ARCH_ABI}")
   set(_pj_java_dir "${PJSUA_ANDROID_DIR}/java/org/pjsip")
   pj_android_cxx_shared(_pj_cxx_shared)
 

@@ -135,7 +135,7 @@ if(ANDROID)
 endif()
 
 if(ANDROID AND PJSUA2_ANDROID_DIR)
-  set(_pj_jni_dir "${PJSUA2_ANDROID_DIR}/jniLibs/${ANDROID_ABI}")
+  set(_pj_jni_dir "${PJSUA2_ANDROID_DIR}/jniLibs/${CMAKE_ANDROID_ARCH_ABI}")
   set(_pj_java_dir "${PJSUA2_ANDROID_DIR}/java/org/pjsip")
   pj_android_cxx_shared(_pj_cxx_shared)
 
