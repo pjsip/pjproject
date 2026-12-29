@@ -237,7 +237,7 @@ PJ_DEF(pj_str_t*) pj_strrtrim( pj_str_t *str )
 PJ_DEF(char*) pj_create_random_string(char *str, pj_size_t len)
 {
     /* An error can't be reported here, but the string is always filled */
-    pj_create_random_string2(str, len);
+    (void)pj_create_random_string2(str, len);
     return str;
 }
 

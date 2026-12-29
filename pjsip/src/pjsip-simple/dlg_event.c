@@ -512,7 +512,9 @@ dlg_event_process_rx_notify(pjsip_dlg_event *dlgev,
     /* If application calls dlgev_get_status(), redirect the call to
      * retrieve the temporary status.
      */
+    pj_mutex_lock(dlgev->mutex);
     dlgev->is_ts_valid = (status == PJ_SUCCESS? PJ_TRUE: PJ_FALSE);
+    pj_mutex_unlock(dlgev->mutex);
 
     if (status != PJ_SUCCESS) {
     /* Unsupported or bad Content-Type */

@@ -960,8 +960,9 @@ PJ_DEF(pj_status_t) pjsua_acc_add( const pjsua_acc_config *cfg,
 
     /* If accounts has registration enabled, start registration */
     if (pjsua_var.acc[id].cfg.reg_uri.slen) {
+        /* A failure is logged, and doesn't undo adding the account */
         if (pjsua_var.acc[id].cfg.register_on_acc_add)
-            pjsua_acc_set_registration(id, PJ_TRUE);
+            (void)pjsua_acc_set_registration(id, PJ_TRUE);
     } else {
         /* Otherwise subscribe to MWI, if it's enabled */
         if (pjsua_var.acc[id].cfg.mwi_enabled)

@@ -276,8 +276,8 @@ void SrtpOpt::readObject(const ContainerNode &node) PJSUA2_THROW(Error)
     ContainerNode keying_node = this_node.readArray("keyings");
     this->keyings.clear();
     while (keying_node.hasUnread()) {
-        unsigned keying;
-        NODE_READ_UNSIGNED      (keying_node, keying);
+        int keying;
+        NODE_READ_INT           (keying_node, keying);
         this->keyings.push_back(keying);
     }
 }
@@ -295,7 +295,7 @@ void SrtpOpt::writeObject(ContainerNode &node) const PJSUA2_THROW(Error)
 
     ContainerNode keying_node = this_node.writeNewArray("keyings");
     for (unsigned i=0; i<this->keyings.size(); ++i) {
-        NODE_WRITE_UNSIGNED     (keying_node, this->keyings[i]);
+        NODE_WRITE_INT          (keying_node, this->keyings[i]);
     }
 }
 

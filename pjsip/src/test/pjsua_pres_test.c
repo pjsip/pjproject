@@ -32,6 +32,8 @@
  *      RPID note: the note of the PIDF NOTIFY must not be kept.
  *   4. A NOTIFY whose body cannot be used must not leave what its parsing
  *      allocated in the subscriber's temporary pool.
+ *   5. Going offline reads the status of the server subscription, which
+ *      has no mutex. The buddy must then see the account offline.
  */
 
 #include "test.h"
@@ -522,6 +524,93 @@ on_return:
 
 
 /*****************************************************************************
+ * Sub-test 5: offline_test
+ *****************************************************************************/
+/* Going offline reads the status of the server subscription, which has no
+ * mutex.
+ */
+static int offline_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    char               bud_uri[64];
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: going offline"));
+
+    pj_bzero(&info, sizeof(info));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -3610;
+
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        pjsua_acc_del(acc_id);
+        return -3620;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE) {
+        rc = -3630;
+        goto on_return;
+    }
+
+    status = pjsua_acc_set_online_status(acc_id, PJ_FALSE);
+    if (status != PJ_SUCCESS) {
+        rc = -3640;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_OFFLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_OFFLINE) {
+        PJ_LOG(3, (THIS_FILE, "    error: the buddy is still online"));
+        rc = -3650;
+    }
+
+on_return:
+    pjsua_buddy_del(buddy_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 int pjsua_pres_test(void)
@@ -604,6 +693,8 @@ int pjsua_pres_test(void)
         rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
     if (rc == 0)
         rc = bad_notify_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = offline_test(tp_id, (int)port);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 
