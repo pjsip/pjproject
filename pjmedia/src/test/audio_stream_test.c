@@ -1208,6 +1208,141 @@ on_return:
 }
 #endif
 
+#if PJMEDIA_HAS_OPUS_CODEC
+/* Opus stereo test.
+ *
+ * Only SILK has frames of 40 and 60 ms, longer than the stream's 20 ms. They
+ * must be decoded, and recovered when a packet is lost, in stereo too, and
+ * the loss period must not count both channels.
+ */
+static int opus_stereo_test(pjmedia_endpt *endpt, unsigned ptime,
+                            pj_uint8_t toc)
+{
+    static const char sdp_str[] =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 96\r\n"
+        "a=rtpmap:96 opus/48000/2\r\n"
+        "a=fmtp:96 stereo=1;sprop-stereo=1\r\n";
+    enum { PKT_CNT = 10, LOST = 5, PAYLOAD = 60 };
+    char lsdp_str[sizeof(sdp_str)], rsdp_str[sizeof(sdp_str)];
+    pj_uint8_t pkt[sizeof(pjmedia_rtp_hdr) + PAYLOAD];
+    pjmedia_rtp_hdr *hdr = (pjmedia_rtp_hdr*)pkt;
+    pj_pool_t *pool;
+    pjmedia_sdp_session *lsdp, *rsdp;
+    pjmedia_stream_info si;
+    pjmedia_loop_tp_setting tp_opt;
+    pjmedia_transport *tp = NULL;
+    pjmedia_stream *stream = NULL;
+    pjmedia_port *port;
+    pjmedia_rtcp_stat stat;
+    pjmedia_jb_state jb;
+    pjmedia_frame frame;
+    unsigned i, j, k, silent = 0;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  Opus stereo, %u ms frames", ptime));
+
+    pool = pj_pool_create(mem, "opusstereo", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -700);
+
+    pj_memcpy(lsdp_str, sdp_str, sizeof(sdp_str));
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, lsdp_str, sizeof(sdp_str)-1,
+                                      &lsdp),
+                    NULL, {rc = -710; goto on_return;});
+    pj_memcpy(rsdp_str, sdp_str, sizeof(sdp_str));
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, rsdp_str, sizeof(sdp_str)-1,
+                                      &rsdp),
+                    NULL, {rc = -720; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt,
+                                                 lsdp, rsdp, 0),
+                    NULL, {rc = -730; goto on_return;});
+    PJ_TEST_EQ(si.fmt.channel_cnt, 2, NULL, {rc = -735; goto on_return;});
+
+    pjmedia_loop_tp_setting_default(&tp_opt);
+    PJ_TEST_SUCCESS(pjmedia_transport_loop_create2(endpt, &tp_opt, &tp),
+                    NULL, {rc = -740; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_create(endpt, pool, &si, tp, NULL,
+                                          &stream),
+                    NULL, {rc = -750; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_start(stream), NULL,
+                    {rc = -760; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_stream_get_port(stream, &port), NULL,
+                    {rc = -770; goto on_return;});
+
+    pj_bzero(&frame, sizeof(frame));
+    frame.buf = pj_pool_zalloc(pool, PJMEDIA_PIA_AVG_FSZ(&port->info));
+
+    /* Pass the soft start, which resets the jitter buffer */
+    for (i = 0; i < PJMEDIA_STREAM_SOFT_START; ++i) {
+        frame.size = PJMEDIA_PIA_AVG_FSZ(&port->info);
+        PJ_TEST_SUCCESS(pjmedia_port_get_frame(port, &frame), NULL,
+                        {rc = -780; goto on_return;});
+    }
+
+    /* One stereo SILK frame, the payload decodes to loud noise */
+    pj_memset(pkt, 0xDD, sizeof(pkt));
+    pj_bzero(hdr, sizeof(*hdr));
+    hdr->v = 2;
+    hdr->pt = 96;
+    hdr->ssrc = pj_htonl(0x1234);
+    pkt[sizeof(*hdr)] = toc;
+
+    for (i = 0; i < PKT_CNT; ++i) {
+        if (i == LOST)
+            continue;
+
+        /* The loop transport gives the packet to the stream */
+        hdr->seq = pj_htons((pj_uint16_t)(1000 + i));
+        hdr->ts = pj_htonl(i * ptime * 48);
+        PJ_TEST_SUCCESS(pjmedia_transport_send_rtp(tp, pkt, sizeof(pkt)),
+                        NULL, {rc = -790; goto on_return;});
+
+        for (j = 0; j < ptime / 20; ++j) {
+            const pj_int16_t *samples = (const pj_int16_t*)frame.buf;
+            unsigned cnt;
+
+            frame.type = PJMEDIA_FRAME_TYPE_AUDIO;
+            frame.size = PJMEDIA_PIA_AVG_FSZ(&port->info);
+            PJ_TEST_SUCCESS(pjmedia_port_get_frame(port, &frame), NULL,
+                            {rc = -800; goto on_return;});
+            cnt = (unsigned)frame.size / sizeof(pj_int16_t);
+            for (k = 0; k < cnt && samples[k] == 0; ++k)
+                ;
+            /* The decoder starts with the second packet */
+            if (i > 0 && k == cnt)
+                ++silent;
+        }
+    }
+    PJ_TEST_EQ(silent, 0, "silent frames", rc = -810);
+
+    /* A frame that can't be decoded or recovered isn't always silent, but the
+     * stream then takes another one from the jitter buffer. It may do so only
+     * for the first packet.
+     */
+    PJ_TEST_SUCCESS(pjmedia_stream_get_stat_jbuf(stream, &jb), NULL,
+                    {rc = -815; goto on_return;});
+    PJ_TEST_LTE(jb.empty, 1, "undecoded frames", rc = -817);
+
+    PJ_TEST_SUCCESS(pjmedia_stream_get_stat(stream, &stat), NULL,
+                    {rc = -820; goto on_return;});
+    PJ_TEST_EQ(stat.rx.loss, 1, NULL, rc = -830);
+    PJ_TEST_EQ(stat.rx.loss_period.max, (int)ptime * 1000, "loss period",
+               rc = -840);
+
+on_return:
+    if (stream)
+        pjmedia_stream_destroy(stream);
+    if (tp)
+        pjmedia_transport_close(tp);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
 int audio_stream_test(void)
 {
     static const struct {
@@ -1297,6 +1432,16 @@ int audio_stream_test(void)
     if (status == PJ_SUCCESS) {
         status = silent_frame_test(endpt, "opus/48000/2", 0,
                                    "Opus first frame");
+        if (status != 0 && rc == 0)
+            rc = status;
+        /* The first byte is for SILK wideband stereo */
+        status = opus_stereo_test(endpt, 20, 0x4C);
+        if (status != 0 && rc == 0)
+            rc = status;
+        status = opus_stereo_test(endpt, 40, 0x54);
+        if (status != 0 && rc == 0)
+            rc = status;
+        status = opus_stereo_test(endpt, 60, 0x5C);
         if (status != 0 && rc == 0)
             rc = status;
         pjmedia_codec_opus_deinit();
