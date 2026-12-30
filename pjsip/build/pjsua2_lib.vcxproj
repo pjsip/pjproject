@@ -697,6 +697,7 @@
     <ClInclude Include="..\include\pjsua2\presence.hpp" />
     <ClInclude Include="..\include\pjsua2\siptypes.hpp" />
     <ClInclude Include="..\include\pjsua2\types.hpp" />
+    <ClInclude Include="..\src\pjsua2\call_guard.hpp" />
     <ClInclude Include="..\src\pjsua2\util.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

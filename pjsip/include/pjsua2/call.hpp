@@ -1585,6 +1585,12 @@ public:
 
 /**
  * Call.
+ *
+ * Callbacks may run on PJSIP worker threads. Unless no other thread can be in
+ * a callback of this object, the application should call detachCallbacks()
+ * before deleting it, including in its own onCallState() on disconnect, and
+ * before Java delete() or C# Dispose(). See detachCallbacks() for the
+ * requirements.
  */
 class Call
 {
@@ -1600,8 +1606,58 @@ public:
      * moment. A call it no longer owns, e.g. a new call that has taken its
      * call ID, is left alone. Unless the library is being or has been
      * destroyed, the media objects returned by getMedia() are freed.
+     *
+     * This doesn't wait for callbacks in progress on other threads. Call
+     * detachCallbacks() first if there may be any.
      */
     virtual ~Call();
+
+    /**
+     * Stop dispatching callbacks to this object for its current call, and
+     * wait for those in progress on other threads to finish. After this
+     * returns, the object can be deleted safely. Repeated calls are safe.
+     * This does nothing if the object has no call. Do not reuse the object
+     * for another call after this.
+     *
+     * There is no timeout: this waits for as long as such a callback runs,
+     * including any time it spends waiting for a lock.
+     *
+     * The call itself is not affected: it is still owned by this object, and
+     * deleting the object still hangs it up. A new Call given in
+     * onCallTransferRequest() or onCallReplaceRequest() keeps getting its
+     * own callbacks.
+     *
+     * A new Call only gets its call with its first callback. Until then,
+     * keep this object, or the new call may fail or be left without an
+     * object, and don't detach or delete the new Call, as that isn't noticed.
+     *
+     * Requests to transfer or replace a detached call are declined.
+     *
+     * Callbacks in progress on the calling thread are not waited for, so
+     * this can be called from this object's own callback. Only delete the
+     * object there in onCallState() with state PJSIP_INV_STATE_DISCONNECTED.
+     * This may also be reported before makeCall() returns, e.g. if hangup()
+     * is called in a callback. Deleting the object in its other callbacks or
+     * states is not supported.
+     * A thread not registered to PJLIB, e.g. a garbage collector's, may also
+     * call this and delete the object.
+     *
+     * Call this while the object is still fully valid, i.e. before deleting
+     * it, or as the first operation in the most-derived destructor. The base
+     * destructor is too late, as derived members are already destroyed.
+     *
+     * Do not hold any application lock that a callback in progress may need.
+     * Two threads which detach each other's Call from inside a callback will
+     * deadlock. The PJSUA lock, if held by the calling thread, is released
+     * during the wait, but not the library's other locks, e.g. those of the
+     * dialog and the media transport, which it may hold inside a callback.
+     * A callback in progress on another thread may need these, e.g. to
+     * answer or hang up, and then fail with a timeout or deadlock. So better
+     * detach outside callbacks, unless no other thread can be in a callback
+     * of this object. Do not call this concurrently with makeCall() of the
+     * same object or with Endpoint::libDestroy().
+     */
+    void detachCallbacks() PJSUA2_THROW(Error);
 
     /**
      * Obtain detail information about this call.
@@ -2605,6 +2661,7 @@ public:
 
 private:
     friend class Endpoint;
+    friend class CallCallbackGuard;
 
     Account             *acc;
     pjsua_call_id        id;
@@ -2618,12 +2675,11 @@ private:
     Call                *replaceChild;
     Call                *parent;
     /* Values returned to pjsua from callbacks, kept valid after them. */
-    string               tmpReason;
-    CallSetting          tmpOpt;
     SrtpCryptoVector     tmpCryptos;
 
     void clearMedias();
     void setChild(Call *new_call, bool replace);
+    static Call *lookupLocked(int call_id);
     void unlinkParent();
     void unlinkChildren();
 };

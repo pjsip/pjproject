@@ -40,6 +40,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\src\pjsua2\call_guard.hpp">
+      <Filter>Source Files</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\pjsua2\util.hpp">
       <Filter>Source Files</Filter>
     </ClInclude>

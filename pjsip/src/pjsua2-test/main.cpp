@@ -106,7 +106,19 @@ int main()
 {
 #if !PJ_HAS_THREADS
     /* Most of the tests need the library's worker or media threads */
-    std::cout << "pjsua2-test skipped: no threads" << std::endl;
+    std::cout << "No threads: running only the tests that don't need them"
+              << std::endl;
+    try {
+        ObjectLifetimeTests objectLifetimeTests;
+
+        /* Detaching must not wait, there is no other thread */
+        objectLifetimeTests.detachInOwnCallback();
+        objectLifetimeTests.detachInNestedCallback();
+        objectLifetimeTests.detachParentBeforeChildStarts();
+    } catch (...) {
+        return 1;
+    }
+
     return 0;
 #endif
 
@@ -165,6 +177,36 @@ int main()
             objectLifetimeTests.deleteCallAfterSlotReuse();
             objectLifetimeTests.deleteAccountAfterSlotReuse();
             objectLifetimeTests.deleteAccountDeletedUnderneath();
+            objectLifetimeTests.detachWaitsForCallback();
+            objectLifetimeTests.detachWithLibraryLocked();
+            objectLifetimeTests.detachFromUnregisteredThread();
+            objectLifetimeTests.detachInOwnCallback();
+            objectLifetimeTests.detachInNestedCallback();
+            objectLifetimeTests.detachParentBeforeChildStarts();
+            objectLifetimeTests.dtmfDigitAfterSlotReuse();
+        }
+
+        {
+            ObjectLifetimeTests transferTests(4);
+
+            transferTests.detachParentOfTransferredCall();
+            transferTests.detachReusedInTransfer();
+            transferTests.deleteBeforeTransferStarts();
+            transferTests.hangupInTransferRequest();
+            transferTests.transferAfterDetach();
+            transferTests.detachInStreamDestroyed();
+        }
+
+        {
+            ObjectLifetimeTests replaceTests(4);
+
+            replaceTests.replaceWithoutOwner();
+        }
+
+        {
+            ObjectLifetimeTests destroyTests;
+
+            destroyTests.deleteParentAfterLibDestroy();
         }
     } catch (...) {
         return 1;

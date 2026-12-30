@@ -32,10 +32,15 @@
  *      and its slot reused by a new account must not touch the new
  *      account, while deleting the new one still deletes its account.
  *   4. The same when the account was deleted without the object.
+ *   5. Call::detachCallbacks() waits for the callbacks in progress on
+ *      other threads, stops new ones and leaves the call to its object.
  */
 
+#include <atomic>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <thread>
 
 #include "object_lifetime.hpp"
 #include <pjsua-lib/pjsua_internal.h>
@@ -78,12 +83,23 @@ public:
     pjsip_inv_state deleteOnState;
     DisconnectHangup hangupOnDisconnect;
     pj_status_t disconnectHangupStatus;
+    std::atomic<int> callbacks;
+    /* Called in onCallState(), returns true if it deleted the call */
+    std::function<bool(TestCall*)> hook;
+    std::function<void(OnCallTransferRequestParam&)> transferHook;
+    std::function<void(OnCallReplaceRequestParam&)> replaceHook;
+    std::function<void()> streamHook;       /* onStreamDestroyed() */
+    std::function<void()> dtmfHook;         /* onDtmfEvent() */
+    int digits;
+    int transferStatus;
+    int lastStatus;
 
     TestCall(Account &acc, int call_id = PJSUA_INVALID_ID)
     : Call(acc, call_id), state(PJSIP_INV_STATE_NULL),
       deleteOnState(PJSIP_INV_STATE_NULL),
       hangupOnDisconnect(DisconnectHangup::Disabled),
-      disconnectHangupStatus(PJ_EUNKNOWN)
+      disconnectHangupStatus(PJ_EUNKNOWN), callbacks(0), digits(0),
+      transferStatus(0), lastStatus(0)
     {}
 
     /* No exceptions here: this runs from a pjsua callback */
@@ -92,8 +108,17 @@ public:
         pjsua_call_info ci;
 
         PJ_UNUSED_ARG(prm);
-        if (pjsua_call_get_info(getId(), &ci) == PJ_SUCCESS)
+        if (pjsua_call_get_info(getId(), &ci) == PJ_SUCCESS) {
             state = ci.state;
+            lastStatus = ci.last_status;
+        }
+        ++callbacks;
+        if (hook) {
+            std::function<bool(TestCall*)> fn = hook;
+
+            if (fn(this))
+                return;
+        }
         if (hangupOnDisconnect != DisconnectHangup::Disabled &&
             state == PJSIP_INV_STATE_DISCONNECTED)
         {
@@ -110,6 +135,52 @@ public:
         }
         if (deleteOnState != PJSIP_INV_STATE_NULL && state == deleteOnState)
             delete this;
+    }
+
+    virtual void onCallTransferRequest(OnCallTransferRequestParam &prm)
+        override
+    {
+        /* A copy, as it may delete the call */
+        std::function<void(OnCallTransferRequestParam&)> fn = transferHook;
+
+        if (fn)
+            fn(prm);
+    }
+
+    virtual void onCallReplaceRequest(OnCallReplaceRequestParam &prm) override
+    {
+        std::function<void(OnCallReplaceRequestParam&)> fn = replaceHook;
+
+        if (fn)
+            fn(prm);
+    }
+
+    virtual void onCallTransferStatus(OnCallTransferStatusParam &prm) override
+    {
+        transferStatus = prm.statusCode;
+    }
+
+    virtual void onStreamDestroyed(OnStreamDestroyedParam &prm) override
+    {
+        /* A copy, as it may delete the call */
+        std::function<void()> fn = streamHook;
+
+        PJ_UNUSED_ARG(prm);
+        if (fn)
+            fn();
+    }
+
+    virtual void onDtmfEvent(OnDtmfEventParam &prm) override
+    {
+        PJ_UNUSED_ARG(prm);
+        if (dtmfHook)
+            dtmfHook();
+    }
+
+    virtual void onDtmfDigit(OnDtmfDigitParam &prm) override
+    {
+        PJ_UNUSED_ARG(prm);
+        ++digits;
     }
 };
 
@@ -170,6 +241,10 @@ static void make_ringing_call(Account &caller, pj_uint16_t port,
     unsigned elapsed = 0;
 
     prm.opt.videoCount = 0;
+    /* Not needed. It takes sockets, which the ioqueue frees with a delay, and
+     * a thread.
+     */
+    prm.opt.textCount = 0;
     g_incoming.reset();
     out.reset(new TestCall(caller));
     out->makeCall("sip:callee@127.0.0.1:" + std::to_string(port), prm);
@@ -185,11 +260,48 @@ static void make_ringing_call(Account &caller, pj_uint16_t port,
 }
 
 
+/* Make a call and answer it */
+static void make_connected_call(Account &caller, pj_uint16_t port,
+                                TestCallPtr &out, TestCallPtr &in)
+{
+    CallOpParam prm(true);
+
+    make_ringing_call(caller, port, out, in);
+    prm.opt.videoCount = 0;
+    prm.statusCode = PJSIP_SC_OK;
+    in->answer(prm);
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+}
+
+static bool wait_incoming()
+{
+    unsigned elapsed = 0;
+
+    while (elapsed < WAIT_MS && !g_incoming) {
+        pjsua_handle_events(50);
+        elapsed += 50;
+    }
+    return g_incoming != NULL;
+}
+
+static bool wait_transfer_status(TestCall *call, int code)
+{
+    unsigned elapsed = 0;
+
+    while (elapsed < WAIT_MS && call->transferStatus != code) {
+        pjsua_handle_events(50);
+        elapsed += 50;
+    }
+    return call->transferStatus == code;
+}
+
+
 /*****************************************************************************
  * ObjectLifetimeTests implementation
  *****************************************************************************/
 
-ObjectLifetimeTests::ObjectLifetimeTests()
+ObjectLifetimeTests::ObjectLifetimeTests(unsigned maxCalls)
     : port(0)
 {
     ep.libCreate();
@@ -199,8 +311,11 @@ ObjectLifetimeTests::ObjectLifetimeTests()
     epCfg.logConfig.consoleLevel = 3;
     epCfg.uaConfig.userAgent = "pjsua2-lifetime-test";
     epCfg.uaConfig.threadCnt = 0;  /* Single-threaded: drive events manually */
-    epCfg.uaConfig.maxCalls = 2;   /* One call takes both slots */
+    epCfg.uaConfig.maxCalls = maxCalls; /* One call takes two slots */
     epCfg.medConfig.threadCnt = 0;
+#if !PJ_HAS_THREADS
+    epCfg.medConfig.hasIoqueue = false; /* It needs a worker thread */
+#endif
     ep.libInit(epCfg);
 
     TransportConfig tcfg;
@@ -208,7 +323,11 @@ ObjectLifetimeTests::ObjectLifetimeTests()
     TransportId tpId = ep.transportCreate(PJSIP_TRANSPORT_UDP, tcfg);
 
     ep.libStart();
+#if PJ_HAS_THREADS
     ep.audDevManager().setNullDev();
+#else
+    ep.audDevManager().setNoDev();      /* The null device needs a thread */
+#endif
 
     {
         pjsua_transport_info ti;
@@ -1183,4 +1302,847 @@ void ObjectLifetimeTests::deleteAccountDeletedUnderneath()
     TEST_ASSERT(!pjsua_acc_is_valid(id));
 
     std::cout << "  deleteAccountDeletedUnderneath: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5: detachWaitsForCallback
+ *
+ * Another thread holds the PJSUA lock, so that a callback blocks after
+ * looking up the Call object and before reaching onCallState().
+ * detachCallbacks() must not return until that callback has finished, and
+ * no callback may be dispatched after that. Deleting the object must still
+ * hang up the call.
+ *****************************************************************************/
+
+/* Dispatch the call's state to its Call object, as PJSUA-LIB does */
+static void dispatch_state(int call_id)
+{
+    pjsip_event e;
+
+    pj_bzero(&e, sizeof(e));
+    (*pjsua_var.ua_cfg.cb.on_call_state)(call_id, &e);
+}
+
+#if PJ_HAS_THREADS
+/* Run it in a new thread registered to PJLIB */
+static std::thread start_thread(std::function<void()> fn)
+{
+    return std::thread([fn]() {
+        pj_thread_desc desc;
+        pj_thread_t *thread;
+
+        pj_bzero(desc, sizeof(desc));
+        if (pj_thread_register("lifetime", desc, &thread) == PJ_SUCCESS) {
+            fn();
+            pj_thread_unregister();
+        }
+    });
+}
+
+static bool wait_until(std::function<bool()> cond)
+{
+    unsigned elapsed = 0;
+
+    while (elapsed < WAIT_MS && !cond()) {
+        pj_thread_sleep(10);
+        elapsed += 10;
+    }
+    return cond();
+}
+
+static bool in_callback(const Call *call)
+{
+    const pjsua_call_cb *cb;
+    bool found = false;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    for (cb = pjsua_var.call_cb_list.next; cb != &pjsua_var.call_cb_list;
+         cb = cb->next)
+    {
+        found = found || cb->owner == call;
+    }
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    return found;
+}
+
+static bool is_detached(int call_id)
+{
+    bool detached;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    detached = pjsua_var.calls[call_id].cb_detached != PJ_FALSE;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    return detached;
+}
+
+/* Detach from a new thread while a callback is blocked by the PJSUA lock */
+static void detach_while_blocked(TestCall *call, bool register_thread)
+{
+    const int id = call->getId();
+    const int before = call->callbacks;
+    std::atomic<bool> locked(false), release(false), returned(false);
+    std::atomic<int> seen(-1);
+    std::atomic<bool> failed(false), left_registered(false);
+    bool entered, waiting, early;
+
+    std::thread holder = start_thread([&]() {
+        PJSUA_LOCK();
+        locked = true;
+        while (!release)
+            pj_thread_sleep(10);
+        PJSUA_UNLOCK();
+    });
+    bool ok = wait_until([&]() { return locked.load(); });
+
+    std::thread dispatcher = start_thread([&]() { dispatch_state(id); });
+    entered = wait_until([&]() { return in_callback(call); });
+
+    std::function<void()> detach = [&]() {
+        try {
+            call->detachCallbacks();
+        } catch (const Error &) {
+            failed = true;
+        }
+        seen = call->callbacks.load();
+        returned = true;
+    };
+    std::thread detacher = register_thread ? start_thread(detach) :
+                           std::thread([&]() {
+                               detach();
+                               left_registered = pj_thread_is_registered() !=
+                                                 PJ_FALSE;
+                           });
+    waiting = wait_until([&]() { return is_detached(id); });
+    pj_thread_sleep(300);
+    early = returned;
+
+    release = true;
+    holder.join();
+    dispatcher.join();
+    detacher.join();
+
+    TEST_ASSERT(ok);
+    TEST_ASSERT(entered);
+    TEST_ASSERT(waiting);
+    TEST_ASSERT(!early);
+    TEST_ASSERT(!failed);
+    TEST_ASSERT(!left_registered);
+    /* The blocked callback was delivered before detaching returned */
+    TEST_ASSERT(seen == before + 1);
+
+    dispatch_state(id);
+    TEST_ASSERT(call->callbacks == before + 1);
+    TEST_ASSERT(pjsua_call_get_user_data(id) == call);
+}
+#endif
+
+void ObjectLifetimeTests::detachWaitsForCallback()
+{
+#if PJ_HAS_THREADS
+    TestCallPtr out, in;
+
+    std::cout << "\n=== CALL TEST: detachWaitsForCallback ===" << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    detach_while_blocked(out.get(), true);
+
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachWaitsForCallback: PASSED\n";
+#endif
+}
+
+
+/*****************************************************************************
+ * Test 5a: detachWithLibraryLocked
+ *
+ * The detaching thread itself holds the PJSUA lock that the callback in
+ * progress is waiting for. It must be released during the wait, and held
+ * again afterwards.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachWithLibraryLocked()
+{
+#if PJ_HAS_THREADS
+    TestCallPtr out, in;
+    bool entered, locked;
+    unsigned level;
+    int id, before, seen;
+
+    std::cout << "\n=== CALL TEST: detachWithLibraryLocked ===" << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    id = out->getId();
+    before = out->callbacks;
+
+    PJSUA_LOCK();
+    PJSUA_LOCK();
+    std::thread dispatcher = start_thread([&]() { dispatch_state(id); });
+    entered = wait_until([&]() { return in_callback(out.get()); });
+    out->detachCallbacks();
+    seen = out->callbacks;
+    locked = PJSUA_LOCK_IS_LOCKED() != PJ_FALSE;
+    level = pjsua_var.mutex_nesting_level;
+    PJSUA_UNLOCK();
+    PJSUA_UNLOCK();
+    dispatcher.join();
+
+    TEST_ASSERT(entered);
+    TEST_ASSERT(seen == before + 1);
+    TEST_ASSERT(locked);
+    TEST_ASSERT(level == 2);
+
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachWithLibraryLocked: PASSED\n";
+#endif
+}
+
+
+/*****************************************************************************
+ * Test 5b: detachFromUnregisteredThread
+ *
+ * The same as test 5 from a thread not registered to PJLIB, such as a
+ * garbage collector's. It must not be left registered.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachFromUnregisteredThread()
+{
+#if PJ_HAS_THREADS
+    TestCallPtr out, in;
+    bool left_registered = true;
+
+    std::cout << "\n=== CALL TEST: detachFromUnregisteredThread ==="
+              << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    detach_while_blocked(out.get(), false);
+
+    /* Delete it there as well, which hangs up the call */
+    std::thread([&]() {
+        out.reset();
+        left_registered = pj_thread_is_registered() != PJ_FALSE;
+    }).join();
+    TEST_ASSERT(!left_registered);
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachFromUnregisteredThread: PASSED\n";
+#endif
+}
+
+
+/*****************************************************************************
+ * Test 5c: detachInOwnCallback
+ *
+ * A Call object detaches and deletes itself in its own callback, when the
+ * call is disconnected and while it is still up. It must not wait for the
+ * callback it is in, and the live call must still be hung up. The call may
+ * also be disconnected inside makeCall(), which must not use the object then.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachInOwnCallback()
+{
+    std::cout << "\n=== CALL TEST: detachInOwnCallback ===" << std::endl;
+
+    for (pjsip_inv_state state : {PJSIP_INV_STATE_DISCONNECTED,
+                                  PJSIP_INV_STATE_CONFIRMED})
+    {
+        TestCallPtr out, in;
+        CallOpParam prm(true);
+        bool deleted = false;
+        int id;
+
+        make_ringing_call(*callerAcc, port, out, in);
+        id = out->getId();
+        out->hook = [state, &deleted](TestCall *call) {
+            if (call->state != state)
+                return false;
+            call->detachCallbacks();
+            delete call;
+            deleted = true;
+            return true;
+        };
+        out.release();
+
+        if (state == PJSIP_INV_STATE_DISCONNECTED) {
+            prm.statusCode = PJSIP_SC_BUSY_HERE;
+            in->hangup(prm);
+        } else {
+            prm.statusCode = PJSIP_SC_OK;
+            in->answer(prm);
+        }
+        TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+        TEST_ASSERT(wait_no_calls());
+        TEST_ASSERT(deleted);
+        TEST_ASSERT(pjsua_call_get_user_data(id) == NULL);
+    }
+
+    /* Hang up on CALLING, i.e. inside makeCall(), which still succeeds */
+    for (bool del : {false, true}) {
+        TestCallPtr call(new TestCall(*callerAcc));
+        CallOpParam prm(true);
+        bool in_make_call = true, disconnected = false;
+
+        call->hook = [&, del](TestCall *c) {
+            if (c->state == PJSIP_INV_STATE_CALLING) {
+                c->hangup(CallOpParam(true));
+                return del;
+            }
+            if (c->state != PJSIP_INV_STATE_DISCONNECTED)
+                return false;
+            disconnected = in_make_call;
+            if (del) {
+                c->detachCallbacks();
+                call.reset();
+            }
+            return del;
+        };
+        prm.opt.videoCount = 0;
+        prm.opt.textCount = 0;
+        call->makeCall("sip:callee@127.0.0.1:" + std::to_string(port), prm);
+        in_make_call = false;
+        TEST_ASSERT(disconnected);
+        TEST_ASSERT(!call == del);
+        TEST_ASSERT(del || call->getId() != PJSUA_INVALID_ID);
+        TEST_ASSERT(wait_no_calls());
+        g_incoming.reset();
+    }
+
+    std::cout << "  detachInOwnCallback: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5d: detachInNestedCallback
+ *
+ * Detaching in a callback dispatched from inside another callback of the
+ * same object must not wait for either, and must stop further ones.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachInNestedCallback()
+{
+    TestCallPtr out, in;
+    int id, before, depth = 0;
+
+    std::cout << "\n=== CALL TEST: detachInNestedCallback ===" << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    id = out->getId();
+    before = out->callbacks;
+    out->hook = [id, &depth](TestCall *call) {
+        if (++depth == 1) {
+            dispatch_state(id);
+            /* Detached by the nested callback, not delivered */
+            dispatch_state(id);
+        } else {
+            call->detachCallbacks();
+        }
+        return false;
+    };
+    dispatch_state(id);
+    TEST_ASSERT(depth == 2);
+    TEST_ASSERT(out->callbacks == before + 2);
+
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachInNestedCallback: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5e: detachParentBeforeChildStarts
+ *
+ * The new call of a transfer refers to the old Call object until its first
+ * callback. Detaching the old object at that point must not stop the
+ * callbacks of the new object.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachParentBeforeChildStarts()
+{
+    TestCallPtr out, in, child;
+    pj_str_t dst = pj_str((char*)"sip:callee@127.0.0.1");
+    pjsip_status_code code = PJSIP_SC_ACCEPTED;
+    pjsua_call_setting opt;
+    int id, before, child_callbacks, child_id;
+
+    std::cout << "\n=== CALL TEST: detachParentBeforeChildStarts ==="
+              << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    id = in->getId();
+    out->transferHook = [&](OnCallTransferRequestParam &tprm) {
+        child.reset(new TestCall(*callerAcc));
+        tprm.newCall = child.get();
+        out->detachCallbacks();
+    };
+    pjsua_call_setting_default(&opt);
+    (*pjsua_var.ua_cfg.cb.on_call_transfer_request2)(out->getId(), &dst,
+                                                     &code, &opt);
+    before = out->callbacks;
+
+    /* Let the callee's slot stand for the new call, not looked up yet */
+    pjsua_call_set_user_data(id, out.get());
+    pjsua_var.calls[id].owner_seen = PJ_FALSE;
+    out->detachCallbacks();
+    dispatch_state(id);
+    child_callbacks = child ? child->callbacks.load() : -1;
+    child_id = child ? child->getId() : PJSUA_INVALID_ID;
+
+    pjsua_call_set_user_data(id, in.get());
+
+    TEST_ASSERT(child_callbacks == 1);
+    TEST_ASSERT(child_id == id);
+    TEST_ASSERT(out->getId() != id);
+    TEST_ASSERT(out->callbacks == before);
+
+    child.reset();
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachParentBeforeChildStarts: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5f: detachParentOfTransferredCall
+ *
+ * A Call object accepts a transfer with a new Call object and detaches
+ * itself. The new object must still get its callbacks, also after the old
+ * one is deleted, which hangs up only the old call.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachParentOfTransferredCall()
+{
+    TestCallPtr out, in, child, target;
+    CallOpParam prm(true);
+    unsigned elapsed = 0;
+    int before;
+
+    std::cout << "\n=== CALL TEST: detachParentOfTransferredCall ==="
+              << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    prm.opt.videoCount = 0;
+    prm.statusCode = PJSIP_SC_OK;
+    in->answer(prm);
+    TEST_ASSERT(wait_state(out.get(), PJSIP_INV_STATE_CONFIRMED));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_CONFIRMED));
+
+    before = out->callbacks;
+    out->transferHook = [&](OnCallTransferRequestParam &tprm) {
+        child.reset(new TestCall(*callerAcc));
+        tprm.newCall = child.get();
+        out->detachCallbacks();
+    };
+    in->xfer("sip:callee@127.0.0.1:" + std::to_string(port),
+             CallOpParam(true));
+    while (elapsed < WAIT_MS && !g_incoming) {
+        pjsua_handle_events(50);
+        elapsed += 50;
+    }
+    target = PJSUA2_MOVE(g_incoming);
+    TEST_ASSERT(target);
+    TEST_ASSERT(child);
+    TEST_ASSERT(wait_state(child.get(), PJSIP_INV_STATE_EARLY));
+    TEST_ASSERT(child->getId() != out->getId());
+
+    dispatch_state(out->getId());
+    TEST_ASSERT(out->callbacks == before);
+
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    target->answer(prm);
+    TEST_ASSERT(wait_state(child.get(), PJSIP_INV_STATE_CONFIRMED));
+
+    child.reset();
+    TEST_ASSERT(wait_state(target.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachParentOfTransferredCall: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5g: detachReusedInTransfer
+ *
+ * The Call accepts a transfer without giving a new Call, and is detached.
+ * The new call takes it as owner, and must be detached as well.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachReusedInTransfer()
+{
+    TestCallPtr out, in, target;
+    int id, before;
+
+    std::cout << "\n=== CALL TEST: detachReusedInTransfer ===" << std::endl;
+
+    make_connected_call(*callerAcc, port, out, in);
+    id = out->getId();
+    before = out->callbacks;
+    out->transferHook = [&](OnCallTransferRequestParam &) {
+        out->detachCallbacks();
+    };
+    in->xfer("sip:callee@127.0.0.1:" + std::to_string(port),
+             CallOpParam(true));
+    TEST_ASSERT(wait_incoming());
+    target = PJSUA2_MOVE(g_incoming);
+    /* The transferor is told that the new call rings */
+    TEST_ASSERT(wait_transfer_status(in.get(), PJSIP_SC_RINGING));
+    TEST_ASSERT(out->callbacks == before);
+    TEST_ASSERT(out->getId() == id);
+
+    /* Nor when the new call is looked up, which the old one's may undo */
+    int new_id = PJSUA_INVALID_ID;
+    for (int i = 0; i < (int)pjsua_var.ua_cfg.max_calls; ++i) {
+        if (i != id && pjsua_call_get_user_data(i) == out.get())
+            new_id = i;
+    }
+    TEST_ASSERT(new_id != PJSUA_INVALID_ID);
+    dispatch_state(new_id);
+    TEST_ASSERT(out->callbacks == before);
+    TEST_ASSERT(out->getId() == id);
+
+    out.reset();
+    target.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  detachReusedInTransfer: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5h: deleteBeforeTransferStarts
+ *
+ * The Call is detached and deleted by another thread after it has accepted a
+ * transfer, while the new call waits for the PJSUA lock to start. The new
+ * call goes ahead without an owner: it must not get the deleted object, and
+ * must have a copy of the Call-ID the object gave. The same if the
+ * application has hung up the call before.
+ *****************************************************************************/
+void ObjectLifetimeTests::deleteBeforeTransferStarts()
+{
+#if PJ_HAS_THREADS
+    std::cout << "\n=== CALL TEST: deleteBeforeTransferStarts ==="
+              << std::endl;
+
+    for (bool hangup : {false, true}) {
+        TestCallPtr out, in, child, target;
+        std::atomic<bool> accepting(false), locked(false), deleted(false);
+        /* Allocated, and short enough for CallInfo */
+        const string call_id(100, 'x');
+        bool ok = false, started;
+        const void *gone;
+
+        make_connected_call(*callerAcc, port, out, in);
+        gone = out.get();
+        out->transferHook = [&](OnCallTransferRequestParam &tprm) {
+            child.reset(new TestCall(*callerAcc));
+            tprm.newCall = child.get();
+            tprm.opt.customCallId = call_id;
+            if (hangup)
+                out->hangup(CallOpParam(true));
+            accepting = true;
+            ok = wait_until([&]() { return locked.load(); });
+        };
+        std::thread deleter = start_thread([&]() {
+            const Call *call = out.get();
+
+            wait_until([&]() { return accepting.load(); });
+            PJSUA_LOCK();
+            locked = true;
+            if (wait_until([&]() { return !in_callback(call); })) {
+                out->detachCallbacks();
+                out.reset();
+                deleted = true;
+            }
+            PJSUA_UNLOCK();
+        });
+        in->xfer("sip:callee@127.0.0.1:" + std::to_string(port),
+                 CallOpParam(true));
+        started = wait_incoming();
+        deleter.join();
+        TEST_ASSERT(ok);
+        TEST_ASSERT(deleted);
+        TEST_ASSERT(started);
+        target = PJSUA2_MOVE(g_incoming);
+        TEST_ASSERT(target->getInfo().callIdString == call_id);
+        for (unsigned i = 0; i < pjsua_var.ua_cfg.max_calls; ++i)
+            TEST_ASSERT(pjsua_call_get_user_data(i) != gone);
+        TEST_ASSERT(child->getId() == PJSUA_INVALID_ID);
+
+        target.reset();
+        TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+        in.reset();
+        TEST_ASSERT(wait_no_calls());
+    }
+
+    std::cout << "  deleteBeforeTransferStarts: PASSED\n";
+#endif
+}
+
+
+/*****************************************************************************
+ * Test 5i: hangupInTransferRequest
+ *
+ * The application hangs up the call in onCallTransferRequest(), and deletes
+ * the object in onCallState(), but accepts the transfer. The dispatcher must
+ * not use the object after the callback, and declines the transfer.
+ *****************************************************************************/
+void ObjectLifetimeTests::hangupInTransferRequest()
+{
+    std::cout << "\n=== CALL TEST: hangupInTransferRequest ===" << std::endl;
+
+    TestCallPtr out, in, child;
+    TestCall *call;
+    bool requested = false;
+
+    make_connected_call(*callerAcc, port, out, in);
+    call = out.get();
+    call->transferHook = [&](OnCallTransferRequestParam &tprm) {
+        child.reset(new TestCall(*callerAcc));
+        tprm.newCall = child.get();
+        tprm.opt.customCallId = string(200, 'x');
+        requested = true;
+        call->hangup(CallOpParam(true));
+    };
+    call->deleteOnState = PJSIP_INV_STATE_DISCONNECTED;
+    out.release();
+    in->xfer("sip:callee@127.0.0.1:" + std::to_string(port),
+             CallOpParam(true));
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+    TEST_ASSERT(requested);
+    TEST_ASSERT(!g_incoming);
+    TEST_ASSERT(child->getId() == PJSUA_INVALID_ID);
+
+    std::cout << "  hangupInTransferRequest: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5j: transferAfterDetach
+ *
+ * A request to transfer a detached call is declined.
+ *****************************************************************************/
+void ObjectLifetimeTests::transferAfterDetach()
+{
+    TestCallPtr out, in;
+
+    std::cout << "\n=== CALL TEST: transferAfterDetach ===" << std::endl;
+
+    make_connected_call(*callerAcc, port, out, in);
+    out->detachCallbacks();
+    in->xfer("sip:callee@127.0.0.1:" + std::to_string(port),
+             CallOpParam(true));
+    TEST_ASSERT(wait_transfer_status(in.get(), PJSIP_SC_DECLINE));
+
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+    TEST_ASSERT(!g_incoming);
+
+    std::cout << "  transferAfterDetach: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5k: detachInStreamDestroyed
+ *
+ * On disconnect, onStreamDestroyed() is followed by onCallState(), unless
+ * the call was detached in the former. The two are usually dispatched
+ * separately, but in one go if a stream is still up. The object may also be
+ * deleted in the former.
+ *****************************************************************************/
+void ObjectLifetimeTests::detachInStreamDestroyed()
+{
+    std::cout << "\n=== CALL TEST: detachInStreamDestroyed ===" << std::endl;
+
+    for (int i = 0; i < 6; ++i) {
+        const bool detach = (i % 3) != 0, del = (i % 3) == 2;
+        const bool stream_up = i >= 3;
+        TestCallPtr out, in;
+        int before, streams = 0;
+
+        make_connected_call(*callerAcc, port, out, in);
+        before = out->callbacks;
+        out->streamHook = [&]() {
+            ++streams;
+            if (detach)
+                out->detachCallbacks();
+            if (del)
+                out.reset();
+        };
+        if (stream_up) {
+            const int id = out->getId();
+            pjsip_inv_session *inv = pjsua_var.calls[id].inv;
+
+            /* PJSUA-LIB stops the streams first, so fake the state */
+            inv->state = PJSIP_INV_STATE_DISCONNECTED;
+            dispatch_state(id);
+            inv->state = PJSIP_INV_STATE_CONFIRMED;
+        } else {
+            in->hangup(CallOpParam(true));
+            TEST_ASSERT(wait_no_calls());
+        }
+        TEST_ASSERT(streams == 1);
+        TEST_ASSERT(!out == del);
+        TEST_ASSERT(del || out->callbacks == before + (detach ? 0 : 1));
+
+        if (stream_up) {
+            if (out)
+                out->streamHook = NULL;
+            in->hangup(CallOpParam(true));
+            TEST_ASSERT(wait_no_calls());
+        }
+    }
+
+    std::cout << "  detachInStreamDestroyed: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5l: dtmfDigitAfterSlotReuse
+ *
+ * onDtmfDigit() follows onDtmfEvent(), but not when the call's slot has got
+ * another object in the meantime.
+ *****************************************************************************/
+void ObjectLifetimeTests::dtmfDigitAfterSlotReuse()
+{
+    TestCallPtr out, in, other;
+    pjsua_dtmf_event event;
+    int id;
+
+    std::cout << "\n=== CALL TEST: dtmfDigitAfterSlotReuse ===" << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    id = out->getId();
+    pj_bzero(&event, sizeof(event));
+    event.method = PJSUA_DTMF_METHOD_RFC2833;
+    event.digit = '1';
+
+    (*pjsua_var.ua_cfg.cb.on_dtmf_event)(id, &event);
+    TEST_ASSERT(out->digits == 1);
+
+    /* This takes over the call */
+    out->dtmfHook = [&]() { other.reset(new TestCall(*callerAcc, id)); };
+    (*pjsua_var.ua_cfg.cb.on_dtmf_event)(id, &event);
+    pjsua_call_set_user_data(id, out.get());
+    TEST_ASSERT(out->digits == 1);
+    TEST_ASSERT(other->digits == 0);
+
+    other.reset();
+    out.reset();
+    TEST_ASSERT(wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED));
+    TEST_ASSERT(wait_no_calls());
+
+    std::cout << "  dtmfDigitAfterSlotReuse: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5m: replaceWithoutOwner
+ *
+ * A request to replace a call is declined if the call is detached, or if the
+ * application hangs it up in onCallReplaceRequest() and deletes the object in
+ * onCallState(). In the latter, the dispatcher must not use the object after
+ * the callback.
+ *****************************************************************************/
+void ObjectLifetimeTests::replaceWithoutOwner()
+{
+    enum { DETACHED, HANGUP_DELETE, NUM_CASES };
+
+    std::cout << "\n=== CALL TEST: replaceWithoutOwner ===" << std::endl;
+
+    for (int i = 0; i < NUM_CASES; ++i) {
+        TestCallPtr out, in, child, replacing;
+        TestCall *call;
+        CallOpParam prm(true);
+        SipHeader hdr;
+        const pjsip_dialog *dlg;
+        bool requested = false;
+
+        make_connected_call(*callerAcc, port, out, in);
+        call = in.get();
+        call->replaceHook = [&](OnCallReplaceRequestParam &rprm) {
+            child.reset(new TestCall(*calleeAcc));
+            rprm.newCall = child.get();
+            requested = true;
+            call->hangup(CallOpParam(true));
+        };
+
+        dlg = pjsua_var.calls[in->getId()].inv->dlg;
+        hdr.hName = "Replaces";
+        hdr.hValue = string(dlg->call_id->id.ptr, dlg->call_id->id.slen) +
+                     ";to-tag=" + string(dlg->local.info->tag.ptr,
+                                         dlg->local.info->tag.slen) +
+                     ";from-tag=" + string(dlg->remote.info->tag.ptr,
+                                           dlg->remote.info->tag.slen);
+        prm.txOption.headers.push_back(hdr);
+        prm.opt.videoCount = 0;
+        prm.opt.textCount = 0;
+
+        if (i == DETACHED) {
+            call->detachCallbacks();
+        } else if (i == HANGUP_DELETE) {
+            call->deleteOnState = PJSIP_INV_STATE_DISCONNECTED;
+            in.release();
+        }
+
+        replacing.reset(new TestCall(*callerAcc));
+        replacing->makeCall("sip:callee@127.0.0.1:" + std::to_string(port),
+                            prm);
+        TEST_ASSERT(wait_state(replacing.get(),
+                               PJSIP_INV_STATE_DISCONNECTED));
+        TEST_ASSERT(replacing->lastStatus == PJSIP_SC_DECLINE);
+        TEST_ASSERT(requested == (i != DETACHED));
+        TEST_ASSERT(!child || child->getId() == PJSUA_INVALID_ID);
+        TEST_ASSERT(!g_incoming);
+
+        out.reset();
+        in.reset();
+        TEST_ASSERT(wait_no_calls());
+    }
+
+    std::cout << "  replaceWithoutOwner: PASSED\n";
+}
+
+
+/*****************************************************************************
+ * Test 5n: deleteParentAfterLibDestroy
+ *
+ * A Call that has a call, and the new Call given in its transfer, are deleted
+ * after the library is destroyed. The former returns before the hangup, but
+ * must still remove its link to the latter, which is deleted after it.
+ *****************************************************************************/
+void ObjectLifetimeTests::deleteParentAfterLibDestroy()
+{
+    TestCallPtr out, in, child;
+    pj_str_t dst = pj_str((char*)"sip:callee@127.0.0.1");
+    pjsip_status_code code = PJSIP_SC_ACCEPTED;
+    pjsua_call_setting opt;
+
+    std::cout << "\n=== CALL TEST: deleteParentAfterLibDestroy ==="
+              << std::endl;
+
+    make_ringing_call(*callerAcc, port, out, in);
+    out->transferHook = [&](OnCallTransferRequestParam &tprm) {
+        child.reset(new TestCall(*callerAcc));
+        tprm.newCall = child.get();
+    };
+    pjsua_call_setting_default(&opt);
+    (*pjsua_var.ua_cfg.cb.on_call_transfer_request2)(out->getId(), &dst,
+                                                     &code, &opt);
+    TEST_ASSERT(child);
+
+    ep.libDestroy();
+    TEST_ASSERT(!pjsua_var.call_owner_mutex);
+    TEST_ASSERT(out->getId() != PJSUA_INVALID_ID);
+    out.reset();
+    child.reset();
+    in.reset();
+
+    std::cout << "  deleteParentAfterLibDestroy: PASSED\n";
 }

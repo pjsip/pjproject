@@ -27,7 +27,7 @@ using namespace pj;
 class ObjectLifetimeTests
 {
 public:
-    ObjectLifetimeTests();
+    ObjectLifetimeTests(unsigned maxCalls = 2);
     ObjectLifetimeTests(const ObjectLifetimeTests&) = delete;
     ObjectLifetimeTests& operator=(const ObjectLifetimeTests&) = delete;
     ~ObjectLifetimeTests();
@@ -51,6 +51,23 @@ public:
     void deleteCallAfterSlotReuse();
     void deleteAccountAfterSlotReuse();
     void deleteAccountDeletedUnderneath();
+    void detachWaitsForCallback();
+    void detachWithLibraryLocked();
+    void detachFromUnregisteredThread();
+    void detachInOwnCallback();
+    void detachInNestedCallback();
+    void detachParentBeforeChildStarts();
+    void detachInStreamDestroyed();
+    void dtmfDigitAfterSlotReuse();
+    /* Destroys the library, so the last test of its instance */
+    void deleteParentAfterLibDestroy();
+    /* These need maxCalls of 4 */
+    void detachParentOfTransferredCall();
+    void detachReusedInTransfer();
+    void deleteBeforeTransferStarts();
+    void hangupInTransferRequest();
+    void transferAfterDetach();
+    void replaceWithoutOwner();
 
 private:
     Endpoint ep;

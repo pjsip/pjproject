@@ -1294,12 +1294,14 @@ PJ_DEF(pj_status_t) pjsua_call_make_call(pjsua_acc_id acc_id,
 
 /* Give a call the user data of the call it replaces or was transferred from.
  * It is read and stored in one step: once the owner is deleted, see
- * pjsua_call_release_owner(), no call may still get it.
+ * pjsua_call_release_owner(), no call may still get it. The call's callbacks
+ * are detached if its parent's are, see Call::detachCallbacks().
  */
 static void inherit_user_data(pjsua_call *call, const pjsua_call *parent)
 {
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    call->user_data = parent->user_data;
+    pjsua_call_change_owner(call, parent->user_data);
+    call->cb_detached = parent->cb_detached;
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 }
 
@@ -3603,9 +3605,7 @@ PJ_DEF(pj_status_t) pjsua_call_set_user_data( pjsua_call_id call_id,
                      PJ_EINVAL);
     call = &pjsua_var.calls[call_id];
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    if (user_data && user_data != call->user_data)
-        call->hangup_owner = NULL;
-    call->user_data = user_data;
+    pjsua_call_change_owner(call, user_data);
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
     return PJ_SUCCESS;
