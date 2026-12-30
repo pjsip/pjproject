@@ -4050,6 +4050,193 @@ on_return:
 }
 #endif
 
+enum
+{
+    FAIL_CLOSE_NEWSOCK,         /* close the new socket in the callback   */
+    FAIL_CLOSE_LISTENER,        /* close the listener in the callback     */
+    FAIL_CLOSE_LISTENER_EARLY   /* close the listener before the callback */
+};
+
+struct accept_fail_test
+{
+    int         mode;
+    unsigned    failed_cnt;
+    pj_bool_t   serv_closed;
+};
+
+static pj_bool_t accept_fail_on_accept(pj_ssl_sock_t *ssock,
+                                       pj_ssl_sock_t *newsock,
+                                       const pj_sockaddr_t *src_addr,
+                                       int src_addr_len,
+                                       pj_status_t accept_status)
+{
+    struct accept_fail_test *t = (struct accept_fail_test*)
+                                 pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    if (accept_status == PJ_SUCCESS || !newsock)
+        return PJ_FALSE;
+
+    ++t->failed_cnt;
+    if (t->mode == FAIL_CLOSE_NEWSOCK) {
+        pj_ssl_sock_close(newsock);
+    } else if (t->mode == FAIL_CLOSE_LISTENER) {
+        t->serv_closed = PJ_TRUE;
+        pj_ssl_sock_close(ssock);
+    }
+    return PJ_FALSE;
+}
+
+/* Close the accepted socket or the listener when a handshake fails */
+static int close_on_accept_fail_test(int mode, pj_bool_t with_grp_lock)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *serv = NULL;
+    pj_sock_t cli = PJ_INVALID_SOCKET;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_sockaddr addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    char junk[] = "GET / HTTP/1.0\r\n\r\n";
+    pj_ssize_t len = sizeof(junk) - 1;
+    struct accept_fail_test t;
+    unsigned i;
+    int rc = 0;
+
+    pj_bzero(&t, sizeof(t));
+    t.mode = mode;
+
+    pool = pj_pool_create(mem, "sslaccfail", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -960);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -961; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &accept_fail_on_accept;
+    param.ioqueue = ioqueue;
+    param.user_data = &t;
+    if (with_grp_lock) {
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &param.grp_lock),
+                        NULL, { rc = -962; goto on_return; });
+    }
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -963; goto on_return; });
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
+    /* Without a certificate, Schannel uses a self-signed one */
+    {
+        pj_str_t ca_file = pj_str(CERT_CA_FILE);
+        pj_str_t cert_file = pj_str(CERT_FILE);
+        pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+        pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+        pj_ssl_cert_t *cert = NULL;
+
+        PJ_TEST_SUCCESS(pj_ssl_cert_load_from_files(pool, &ca_file,
+                                                    &cert_file,
+                                                    &privkey_file,
+                                                    &privkey_pass, &cert),
+                        NULL, { rc = -964; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ssl_sock_set_certificate(serv, pool, cert), NULL,
+                        { rc = -965; goto on_return; });
+    }
+#endif
+
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_accept(serv, pool, &addr,
+                                             pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -966; goto on_return; });
+    pj_ssl_sock_get_info(serv, &info);
+
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &cli),
+                    NULL, { rc = -967; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_connect(cli, &info.local_addr,
+                                    pj_sockaddr_get_len(&info.local_addr)),
+                    NULL, { rc = -968; goto on_return; });
+
+    if (mode == FAIL_CLOSE_LISTENER_EARLY) {
+        /* Let the listener accept the connection first */
+        for (i = 0; i < 20; ++i) {
+            pj_time_val delay = {0, 10};
+            pj_ioqueue_poll(ioqueue, &delay);
+        }
+        t.serv_closed = PJ_TRUE;
+        pj_ssl_sock_close(serv);
+    }
+
+    PJ_TEST_SUCCESS(pj_sock_send(cli, junk, &len, 0), NULL,
+                    { rc = -969; goto on_return; });
+
+    for (i = 0; i < 1000 && t.failed_cnt == 0; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(ioqueue, &delay);
+    }
+    PJ_TEST_EQ(t.failed_cnt, 1, NULL, rc = -970);
+
+on_return:
+    if (cli != PJ_INVALID_SOCKET)
+        pj_sock_close(cli);
+    if (serv && !t.serv_closed)
+        pj_ssl_sock_close(serv);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
+/* A listener can be started again after a failure, e.g. on a used port */
+static int start_accept_retry_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *serv = NULL;
+    pj_sock_t busy = PJ_INVALID_SOCKET;
+    pj_ssl_sock_param param;
+    pj_sockaddr addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    int addr_len = sizeof(addr);
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "sslretry", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -980);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -981; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &busy),
+                    NULL, { rc = -982; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(busy, &addr, pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -983; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_listen(busy, 1), NULL,
+                    { rc = -984; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(busy, &addr, &addr_len), NULL,
+                    { rc = -985; goto on_return; });
+
+    pj_ssl_sock_param_default(&param);
+    param.ioqueue = ioqueue;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -986; goto on_return; });
+    PJ_TEST_NEQ(pj_ssl_sock_start_accept(serv, pool, &addr,
+                                         pj_sockaddr_get_len(&addr)),
+                PJ_SUCCESS, NULL, { rc = -987; goto on_return; });
+    pj_sockaddr_set_port(&addr, 0);
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_accept(serv, pool, &addr,
+                                             pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -988; goto on_return; });
+
+on_return:
+    if (serv)
+        pj_ssl_sock_close(serv);
+    if (busy != PJ_INVALID_SOCKET)
+        pj_sock_close(busy);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -4282,6 +4469,26 @@ int ssl_sock_test(void)
         ret = close_in_read_test(PJ_TRUE);
     if (ret != 0)
         return ret;
+
+    PJ_LOG(3,("", "..start accept retry test"));
+    ret = start_accept_retry_test();
+    if (ret != 0)
+        return ret;
+
+    PJ_LOG(3,("", "..close on accept failure test"));
+    {
+        int mode;
+
+        for (mode = FAIL_CLOSE_NEWSOCK; mode <= FAIL_CLOSE_LISTENER_EARLY;
+             ++mode)
+        {
+            ret = close_on_accept_fail_test(mode, PJ_FALSE);
+            if (ret == 0)
+                ret = close_on_accept_fail_test(mode, PJ_TRUE);
+            if (ret != 0)
+                return ret;
+        }
+    }
 
 #if WITH_BENCHMARK
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_MBEDTLS)
