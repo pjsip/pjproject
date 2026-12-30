@@ -279,12 +279,29 @@ static pjmedia_sdp_session *create_sdp(pj_pool_t *pool, const char *body)
 }
 
 /**************** INVITE SESSION CALLBACKS ******************/
+/* State of inv_restart_test() */
+static struct restart_test_t
+{
+    pj_bool_t           active;
+    unsigned            invite_cnt;         /* INVITEs received         */
+    unsigned            update_cnt;         /* Caller's media updates   */
+    unsigned            offer_cnt;          /* Offers the caller got    */
+    pjsip_dialog       *callee_dlg[2];      /* Bare dialogs             */
+    pjsip_tx_data      *final;              /* To the first INVITE      */
+    pjsip_transaction  *callee_tsx;         /* Of the first INVITE      */
+} restart;
+
 static void on_rx_offer(pjsip_inv_session *inv,
                         const pjmedia_sdp_session *offer)
 {
     pjmedia_sdp_session *sdp;
 
     PJ_UNUSED_ARG(offer);
+
+    if (restart.active) {
+        restart.offer_cnt++;
+        return;
+    }
 
     sdp = create_sdp(inv->dlg->pool, oa_sdp[inv_test.oa_index].answer);
     pjsip_inv_set_sdp_answer(inv, sdp);
@@ -344,6 +361,11 @@ static void on_media_update(pjsip_inv_session *inv_ses,
     pj_bool_t round_done;
 
     PJ_UNUSED_ARG(status);
+
+    if (restart.active) {
+        restart.update_cnt++;
+        return;
+    }
 
     /* Caller and callee may be updated by different threads */
     pj_mutex_lock(oa_mutex);
@@ -596,6 +618,59 @@ static pj_bool_t ack_fail_on_rx_invite(pjsip_rx_data *rdata)
     return PJ_TRUE;
 }
 
+/* Callee of inv_refresh_before_ack_test(). For the first call, answer 200
+ * with a Contact that the caller can't route its ACK to, and make the caller
+ * the refresher. For the second, the caller has made the callee the
+ * refresher and its ACK is dropped.
+ */
+static pj_bool_t refresh_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pj_bool_t uac_refresher = (inv_test.uac != NULL);
+    pj_str_t contact = uac_refresher ? pj_str("<tel:+15550100>") :
+                                       contact_uri;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact, &dlg),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata,
+                                         create_sdp(rdata->tp_info.pool,
+                                                    oa_sdp[0].answer),
+                                         uac_refresher ? 0 :
+                                            PJSIP_INV_SUPPORT_TIMER,
+                                         &inv_test.uas),
+                    NULL, {pjsip_dlg_dec_lock(dlg); return PJ_TRUE;});
+    pjsip_inv_add_ref(inv_test.uas);
+    pjsip_dlg_dec_lock(dlg);
+
+    PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas, rdata, 200, NULL,
+                                             NULL, &tdata),
+                    NULL, return PJ_TRUE);
+    if (uac_refresher) {
+        pjsip_sess_expires_hdr *se;
+        pjsip_allow_hdr *allow;
+
+        se = pjsip_sess_expires_hdr_create(tdata->pool);
+        se->sess_expires = 90;
+        se->refresher = pj_str("uac");
+        pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)se);
+
+        /* Without UPDATE, the refresh is a re-INVITE */
+        allow = (pjsip_allow_hdr*)pjsip_msg_find_hdr(tdata->msg,
+                                                     PJSIP_H_ALLOW, NULL);
+        if (!allow) {
+            allow = pjsip_allow_hdr_create(tdata->pool);
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)allow);
+        }
+        allow->count = 0;
+        allow->values[allow->count++] = pj_str("INVITE");
+    }
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                    return PJ_TRUE);
+    return PJ_TRUE;
+}
+
 /* State of inv_no_neg_test(). The caller is a bare dialog, so that it can
  * send requests that its own invite session would not send.
  */
@@ -805,6 +880,8 @@ static pjsip_redirect_op on_redirected(pjsip_inv_session *inv,
     PJ_UNUSED_ARG(target);
     PJ_UNUSED_ARG(e);
 
+    if (restart.active)
+        return PJSIP_REDIRECT_ACCEPT;
     if (!redirect.pending)
         return PJSIP_REDIRECT_STOP;
 
@@ -860,6 +937,73 @@ static void redirect_on_req_result(void *token, pjsip_event *e)
         redirect.req_code = e->body.tsx_state.tsx->status_code;
 }
 
+/* Callee of inv_restart_test(): answer the first INVITE with a 183 with SDP,
+ * and prepare a 302 or 401 for the test to send. Answer the next one 200.
+ */
+static pj_bool_t restart_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pj_bool_t first = (restart.invite_cnt == 0);
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    if (restart.invite_cnt >= PJ_ARRAY_SIZE(restart.callee_dlg))
+        return PJ_FALSE;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    pjsip_dlg_inc_session(dlg, &mod_inv_oa_test);
+    restart.callee_dlg[restart.invite_cnt] = dlg;
+
+    if (first) {
+        restart.callee_tsx = pjsip_rdata_get_tsx(rdata);
+        if (is_user_equal(rdata->msg_info.from, "inv_restart_302_test")) {
+            pjsip_contact_hdr *contact;
+
+            PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, 302, NULL,
+                                                      &tdata),
+                            NULL, goto on_return);
+            contact = pjsip_contact_hdr_create(tdata->pool);
+            contact->uri = (pjsip_uri*)
+                           pjsip_uri_clone(tdata->pool,
+                                           rdata->msg_info.msg->
+                                                line.req.uri);
+            ((pjsip_sip_uri*)pjsip_uri_get_uri(contact->uri))->user =
+                                                    pj_str("redirected");
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)contact);
+        } else {
+            pjsip_www_authenticate_hdr *hdr;
+
+            PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, 401, NULL,
+                                                      &tdata),
+                            NULL, goto on_return);
+            hdr = pjsip_www_authenticate_hdr_create(tdata->pool);
+            hdr->scheme = pj_str("Digest");
+            hdr->challenge.digest.realm = pj_str("test");
+            hdr->challenge.digest.nonce = pj_str("0123456789abcdef");
+            hdr->challenge.digest.algorithm = pj_str("MD5");
+            pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)hdr);
+        }
+        restart.final = tdata;
+    }
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_response(dlg, rdata, first ? 183 : 200,
+                                              NULL, &tdata),
+                    NULL, goto on_return);
+    pjsip_create_sdp_body(tdata->pool,
+                          create_sdp(tdata->pool, oa_sdp[0].answer),
+                          &tdata->msg->body);
+    PJ_TEST_SUCCESS(pjsip_dlg_send_response(dlg, pjsip_rdata_get_tsx(rdata),
+                                            tdata),
+                    NULL, goto on_return);
+
+on_return:
+    restart.invite_cnt++;
+    pjsip_dlg_dec_lock(dlg);
+    return PJ_TRUE;
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     if (rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
@@ -872,6 +1016,9 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_ack_fail_test"))
             return ack_fail_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_refresh_test"))
+            return refresh_on_rx_invite(rdata);
 
         if (is_user_equal(rdata->msg_info.from, "inv_late_auth_test"))
             return late_auth_on_rx_invite(rdata);
@@ -887,6 +1034,12 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 
         if (is_user_equal(rdata->msg_info.from, "inv_redirect_test"))
             return redirect_on_rx_invite(rdata);
+
+        if (is_user_equal(rdata->msg_info.from, "inv_restart_302_test") ||
+            is_user_equal(rdata->msg_info.from, "inv_restart_401_test"))
+        {
+            return restart_on_rx_invite(rdata);
+        }
 
         if (!is_user_equal(rdata->msg_info.from, "inv_offer_answer_test"))
             return PJ_FALSE;
@@ -1265,6 +1418,18 @@ static pj_bool_t log_on_rx_msg(pjsip_rx_data *rdata)
 {
     pjsip_msg *msg = rdata->msg_info.msg;
     char info[80];
+
+    /* Drop the ACK, which a dialog without usage sends by itself, and the BYE
+     * for the missing ACK, so that the callee keeps waiting.
+     */
+    if (msg->type == PJSIP_REQUEST_MSG &&
+        ((msg->line.req.method.id == PJSIP_ACK_METHOD &&
+          is_user_equal(rdata->msg_info.from, "inv_refresh_test")) ||
+         (msg->line.req.method.id == PJSIP_BYE_METHOD &&
+          is_user_equal(rdata->msg_info.to, "inv_refresh_test"))))
+    {
+        return PJ_TRUE;
+    }
 
     if (is_user_equal(rdata->msg_info.from, "inv_late_auth_test"))
         return late_auth_on_rx_msg(rdata);
@@ -1684,6 +1849,106 @@ static int inv_ack_send_fail_test(void)
                             PJ_FALSE);
     }
     flush_events(100);
+
+    return rc;
+}
+
+/*
+ * A session refresh with re-INVITE that is due while the ACK has not been
+ * sent (caller) or received (callee) must wait rather than trip an assertion.
+ */
+static int inv_refresh_before_ack_test(void)
+{
+    pj_str_t local = pj_str("sip:inv_refresh_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    pjsip_inv_session *uac = NULL, *uas = NULL;
+    pjsip_dialog *dlg, *caller_dlg = NULL;
+    pjsip_sess_expires_hdr *se;
+    pjsip_tx_data *tdata;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  session refresh due before the ACK"));
+
+    pj_bzero(&inv_test, sizeof(inv_test));
+
+    /* The caller is the refresher, and can't send its ACK */
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
+                                         &target, &target, &dlg),
+                    NULL, return -550);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg,
+                                         create_sdp(dlg->pool,
+                                                    oa_sdp[0].offer),
+                                         PJSIP_INV_SUPPORT_TIMER,
+                                         &inv_test.uac),
+                    NULL, return -551);
+    uac = inv_test.uac;
+    pjsip_inv_add_ref(uac);
+    PJ_TEST_SUCCESS(pjsip_timer_init_session(uac, NULL), NULL,
+                    { rc = -552; goto on_return; });
+    PJ_TEST_SUCCESS(pjsip_inv_invite(uac, &tdata), NULL,
+                    { rc = -553; goto on_return; });
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(uac, tdata), NULL,
+                    { rc = -554; goto on_return; });
+    WAIT_UNTIL(uac->state >= PJSIP_INV_STATE_CONNECTING, MAX_WAIT_TIME);
+    PJ_TEST_EQ(uac->state, PJSIP_INV_STATE_CONNECTING, NULL,
+               { rc = -555; goto on_return; });
+
+    /* This callee is no longer needed, and must not send a BYE */
+    pjsip_inv_terminate(inv_test.uas, PJSIP_SC_REQUEST_TERMINATED, PJ_FALSE);
+    pjsip_inv_dec_ref(inv_test.uas);
+    pj_bzero(&inv_test, sizeof(inv_test));
+
+    /* The callee is the refresher. The caller is a bare dialog, which doesn't
+     * send an Allow header with UPDATE.
+     */
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                         &contact_uri, &target, &target,
+                                         &caller_dlg),
+                    NULL, { rc = -560; goto on_return; });
+    pjsip_dlg_inc_session(caller_dlg, &mod_inv_oa_test);
+    PJ_TEST_SUCCESS(pjsip_dlg_create_request(caller_dlg,
+                                             &pjsip_invite_method, -1,
+                                             &tdata),
+                    NULL, { rc = -561; goto on_return; });
+    PJ_TEST_SUCCESS(pjsip_create_sdp_body(tdata->pool,
+                                          create_sdp(tdata->pool,
+                                                     oa_sdp[0].offer),
+                                          &tdata->msg->body),
+                    NULL, { pjsip_tx_data_dec_ref(tdata);
+                            rc = -562; goto on_return; });
+    se = pjsip_sess_expires_hdr_create(tdata->pool);
+    se->sess_expires = 90;
+    se->refresher = pj_str("uas");
+    pjsip_msg_add_hdr(tdata->msg, (pjsip_hdr*)se);
+    PJ_TEST_SUCCESS(pjsip_dlg_send_request(caller_dlg, tdata, -1, NULL),
+                    NULL, { rc = -563; goto on_return; });
+    WAIT_UNTIL(inv_test.uas &&
+               inv_test.uas->state >= PJSIP_INV_STATE_CONNECTING,
+               MAX_WAIT_TIME);
+    uas = inv_test.uas;
+    PJ_TEST_NOT_NULL(uas, NULL, { rc = -564; goto on_return; });
+    PJ_TEST_EQ(uas->state, PJSIP_INV_STATE_CONNECTING, NULL,
+               { rc = -565; goto on_return; });
+
+    /* The refreshes are due after half of Session-Expires (45 s) */
+    flush_events(50000);
+    PJ_TEST_EQ(uac->state, PJSIP_INV_STATE_CONNECTING, "caller", rc = -570);
+    PJ_TEST_EQ(uas->state, PJSIP_INV_STATE_CONNECTING, "callee", rc = -571);
+
+on_return:
+    if (uac) {
+        pjsip_inv_terminate(uac, PJSIP_SC_REQUEST_TERMINATED, PJ_FALSE);
+        pjsip_inv_dec_ref(uac);
+    }
+    if (inv_test.uas) {
+        pjsip_inv_terminate(inv_test.uas, PJSIP_SC_REQUEST_TERMINATED,
+                            PJ_FALSE);
+        pjsip_inv_dec_ref(inv_test.uas);
+    }
+    if (caller_dlg)
+        pjsip_dlg_dec_session(caller_dlg, &mod_inv_oa_test);
+    flush_events(100);
+    pj_bzero(&inv_test, sizeof(inv_test));
 
     return rc;
 }
@@ -2573,6 +2838,109 @@ on_error:
     return rc;
 }
 
+/*
+ * The callee answers the offer in a 183, and then redirects or challenges the
+ * INVITE. The caller sends its offer again, so the SDP in the 200 that
+ * follows, here with more media lines than the offer, is an answer.
+ */
+static int inv_restart_test(void)
+{
+    char *locals[] = { "sip:inv_restart_302_test@127.0.0.1",
+                       "sip:inv_restart_401_test@127.0.0.1" };
+    unsigned i, j;
+    int rc = 0;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(locals) && rc == 0; ++i) {
+        pj_str_t local = pj_str(locals[i]);
+        pj_str_t target = contact_uri;
+        const pjmedia_sdp_session *sdp = NULL;
+        pjsip_cred_info cred;
+        pjsip_dialog *dlg;
+        pjsip_tx_data *tdata;
+
+        PJ_LOG(3,(THIS_FILE, "  %s after early media",
+                  (i == 0 ? "redirection" : "challenge")));
+
+        pj_bzero(&inv_test, sizeof(inv_test));
+        pj_bzero(&restart, sizeof(restart));
+        restart.active = PJ_TRUE;
+
+        PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                             &local, &target, &target, &dlg),
+                        NULL, return -1100);
+        pj_bzero(&cred, sizeof(cred));
+        cred.realm = pj_str("*");
+        cred.scheme = pj_str("digest");
+        cred.username = pj_str("user");
+        cred.data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
+        cred.data = pj_str("password");
+        pjsip_auth_clt_set_credentials(&dlg->auth_sess, 1, &cred);
+
+        PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg,
+                                             create_sdp(dlg->pool,
+                                                        oa_sdp[0].offer),
+                                             0, &inv_test.uac),
+                        NULL, return -1101);
+        pjsip_inv_add_ref(inv_test.uac);
+        PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), NULL,
+                        { rc = -1110; goto on_error; });
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -1111; goto on_error; });
+
+        WAIT_UNTIL(restart.invite_cnt == 1 && restart.update_cnt == 1 &&
+                   inv_test.uac->state == PJSIP_INV_STATE_EARLY,
+                   MAX_WAIT_TIME);
+        PJ_TEST_EQ(restart.update_cnt, 1, "no early media",
+                   { rc = -1120; goto on_error; });
+        PJ_TEST_NOT_NULL(restart.final, NULL,
+                         { rc = -1121; goto on_error; });
+
+        tdata = restart.final;
+        restart.final = NULL;
+        PJ_TEST_SUCCESS(pjsip_dlg_send_response(restart.callee_dlg[0],
+                                                restart.callee_tsx, tdata),
+                        NULL, { rc = -1122; goto on_error; });
+
+        WAIT_UNTIL(inv_test.uac->state == PJSIP_INV_STATE_CONFIRMED,
+                   MAX_WAIT_TIME);
+        pjsip_dlg_inc_lock(dlg);
+        pjsip_dlg_dec_lock(dlg);
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_CONFIRMED,
+                   "call not confirmed", { rc = -1130; goto on_error; });
+        PJ_TEST_EQ(restart.invite_cnt, 2, NULL,
+                   { rc = -1131; goto on_error; });
+        PJ_TEST_EQ(restart.offer_cnt, 0, "answer was taken as an offer",
+                   { rc = -1132; goto on_error; });
+        PJ_TEST_EQ(restart.update_cnt, 2, "answer was not negotiated",
+                   { rc = -1133; goto on_error; });
+        PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(inv_test.uac->neg,
+                                                         &sdp),
+                        NULL, { rc = -1134; goto on_error; });
+        PJ_TEST_EQ(sdp->media_count, 1, NULL,
+                   { rc = -1135; goto on_error; });
+
+on_error:
+        if (restart.final)
+            pjsip_tx_data_dec_ref(restart.final);
+        if (inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED) {
+            pjsip_inv_terminate(inv_test.uac, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        }
+        pjsip_inv_dec_ref(inv_test.uac);
+        inv_test.uac = NULL;
+        flush_events(100);
+        for (j = 0; j < PJ_ARRAY_SIZE(restart.callee_dlg); ++j) {
+            if (restart.callee_dlg[j]) {
+                pjsip_dlg_dec_session(restart.callee_dlg[j],
+                                      &mod_inv_oa_test);
+            }
+        }
+        restart.active = PJ_FALSE;
+    }
+
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -2649,6 +3017,10 @@ int inv_offer_answer_test(void)
     if (rc != 0)
         goto on_return;
 
+    rc = inv_refresh_before_ack_test();
+    if (rc != 0)
+        goto on_return;
+
     rc = inv_late_auth_test();
     if (rc != 0)
         goto on_return;
@@ -2666,6 +3038,10 @@ int inv_offer_answer_test(void)
         goto on_return;
 
     rc = inv_redirect_pending_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_restart_test();
     if (rc != 0)
         goto on_return;
 

@@ -581,6 +581,159 @@ static int check_truncations(void)
     return failed;
 }
 
+/* Send a packet to the server and wait for its reply. */
+static int server_exchange(pj_ioqueue_t *ioqueue, pj_sock_t sock,
+                           const pj_sockaddr *srv_addr,
+                           const pj_uint8_t *req, unsigned req_len,
+                           pj_pool_t *pool, pj_dns_parsed_packet **p_reply)
+{
+    pj_uint8_t buf[1500];
+    pj_ssize_t len = req_len;
+    unsigned i;
+
+    PJ_TEST_SUCCESS(pj_sock_sendto(sock, req, &len, 0, srv_addr,
+                                   pj_sockaddr_get_len(srv_addr)),
+                    NULL, return -1);
+
+    for (i = 0; i < 500; ++i) {
+        pj_time_val poll_delay = {0, 10};
+        pj_time_val no_wait = {0, 0};
+        pj_fd_set_t rset;
+
+        pj_ioqueue_poll(ioqueue, &poll_delay);
+
+        PJ_FD_ZERO(&rset);
+        PJ_FD_SET(sock, &rset);
+        if (pj_sock_select((int)sock+1, &rset, NULL, NULL, &no_wait) > 0) {
+            len = sizeof(buf);
+            PJ_TEST_SUCCESS(pj_sock_recv(sock, buf, &len, 0), NULL,
+                            return -2);
+            PJ_TEST_SUCCESS(pj_dns_parse_packet(pool, buf, (unsigned)len,
+                                                p_reply),
+                            NULL, return -3);
+            PJ_TEST_EQ(PJ_DNS_GET_QR((*p_reply)->hdr.flags), 1, NULL,
+                       return -4);
+            PJ_TEST_EQ((*p_reply)->hdr.id, (req[0] << 8) | req[1], NULL,
+                       return -5);
+            return 0;
+        }
+    }
+
+    PJ_LOG(1,(THIS_FILE, "No reply from the DNS server"));
+    return -6;
+}
+
+/* The DNS server must survive malformed and unusual queries. */
+static int check_server_queries(void)
+{
+    static const pj_uint8_t no_question[] = {
+        0x00,0x01, 0x01,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00
+    };
+    static const pj_uint8_t two_questions[] = {
+        0x00,0x02, 0x01,0x00, 0x00,0x02, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+        0x01,'a',0x00, 0x00,0x01, 0x00,0x01,
+        0x01,'b',0x00, 0x00,0x01, 0x00,0x01
+    };
+    static const pj_uint8_t chaos_class[] = {
+        0x00,0x03, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+        0x01,'a',0x00, 0x00,0x01, 0x00,0x03
+    };
+    static const pj_uint8_t dangling_cname[] = {
+        0x00,0x04, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+        0x01,'d',0x00, 0x00,0x05, 0x00,0x01
+    };
+    static const pj_uint8_t good_cname[] = {
+        0x00,0x05, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+        0x01,'c',0x00, 0x00,0x05, 0x00,0x01
+    };
+    static const pj_uint8_t good_a[] = {
+        0x00,0x06, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+        0x01,'a',0x00, 0x00,0x01, 0x00,0x01
+    };
+    pj_str_t name_a = pj_str("a"), name_c = pj_str("c");
+    pj_str_t name_d = pj_str("d"), name_none = pj_str("none");
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_dns_server *srv = NULL;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sockaddr addr;
+    pj_in_addr ip;
+    pj_dns_parsed_rr rr[3];
+    pj_dns_parsed_packet *reply;
+    int failed = 0;
+
+    pool = pj_pool_create(mem, "dnssrvtest", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return 1);
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    {++failed; goto on_return;});
+    PJ_TEST_SUCCESS(pj_dns_server_create(mem, ioqueue, pj_AF_INET(), 0, 0,
+                                         &srv),
+                    NULL, {++failed; goto on_return;});
+    PJ_TEST_SUCCESS(pj_dns_server_get_addr(srv, &addr), NULL,
+                    {++failed; goto on_return;});
+    PJ_TEST_SUCCESS(pj_sockaddr_set_str_addr(pj_AF_INET(), &addr, &loopback),
+                    NULL, {++failed; goto on_return;});
+
+    ip = pj_inet_addr2("10.0.0.1");
+    pj_dns_init_a_rr(&rr[0], &name_a, PJ_DNS_CLASS_IN, 60, &ip);
+    pj_dns_init_cname_rr(&rr[1], &name_c, PJ_DNS_CLASS_IN, 60, &name_a);
+    pj_dns_init_cname_rr(&rr[2], &name_d, PJ_DNS_CLASS_IN, 60, &name_none);
+    PJ_TEST_SUCCESS(pj_dns_server_add_rec(srv, 3, rr), NULL,
+                    {++failed; goto on_return;});
+
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
+                    NULL, {++failed; goto on_return;});
+
+#define EXCHANGE(pkt) \
+    PJ_TEST_EQ(server_exchange(ioqueue, sock, &addr, pkt, sizeof(pkt), \
+                               pool, &reply), \
+               0, #pkt, {++failed; goto on_return;})
+
+    EXCHANGE(no_question);
+    PJ_TEST_EQ(PJ_DNS_GET_RCODE(reply->hdr.flags), PJ_DNS_RCODE_FORMERR,
+               NULL, ++failed);
+    PJ_TEST_EQ(reply->hdr.qdcount, 0, NULL, ++failed);
+
+    EXCHANGE(two_questions);
+    PJ_TEST_EQ(PJ_DNS_GET_RCODE(reply->hdr.flags), PJ_DNS_RCODE_FORMERR,
+               NULL, ++failed);
+
+    EXCHANGE(chaos_class);
+    PJ_TEST_EQ(PJ_DNS_GET_RCODE(reply->hdr.flags), PJ_DNS_RCODE_NOTIMPL,
+               NULL, ++failed);
+
+    EXCHANGE(dangling_cname);
+    PJ_TEST_EQ(PJ_DNS_GET_RCODE(reply->hdr.flags), 0, NULL, ++failed);
+    PJ_TEST_EQ(reply->hdr.anscount, 1, NULL, ++failed);
+
+    EXCHANGE(good_cname);
+    PJ_TEST_EQ(reply->hdr.anscount, 2, NULL,
+               {++failed; goto on_return;});
+    PJ_TEST_EQ(reply->ans[0].type, PJ_DNS_TYPE_CNAME, NULL, ++failed);
+    PJ_TEST_EQ(reply->ans[1].type, PJ_DNS_TYPE_A, NULL, ++failed);
+    PJ_TEST_EQ(pj_strcmp(&reply->ans[1].name, &name_a), 0, NULL, ++failed);
+
+    EXCHANGE(good_a);
+    PJ_TEST_EQ(reply->hdr.anscount, 1, NULL,
+               {++failed; goto on_return;});
+    PJ_TEST_EQ(reply->ans[0].rdata.a.ip_addr.s_addr, ip.s_addr, NULL,
+               ++failed);
+
+#undef EXCHANGE
+
+on_return:
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (srv)
+        pj_dns_server_destroy(srv);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return failed;
+}
+
 int dns_packet_test(void)
 {
     int failed = 0;
@@ -590,6 +743,7 @@ int dns_packet_test(void)
     failed += check_name_boundaries();
     failed += check_rdata_compression_target();
     failed += check_truncations();
+    failed += check_server_queries();
 
     return failed ? -failed : 0;
 }

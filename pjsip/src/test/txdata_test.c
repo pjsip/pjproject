@@ -1005,7 +1005,8 @@ int txdata_dest_name_test(void)
           "<sips:p.example;maddr=m.example>", NULL,
           "m.example", "p.example" },
         /* With an IPv6 only selector, the initial destination replaces
-         * another host, but not the maddr of the same destination.
+         * another host that has no IPv6 address, but not the maddr of the
+         * same destination.
          */
         { "sips:bob@a.example;maddr=m.example", NULL, "a.example",
           "m.example", "a.example" },

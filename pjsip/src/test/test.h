@@ -179,6 +179,7 @@ int transport_tcp_test(void);
 int transport_tcp_keep_alive_test(void);
 int transport_rx_overflow_test(void);
 int resolve_test(void);
+int ip6_only_name_test(void);
 int srv_failover_test(void);
 int regc_test(void);
 int auth_async_test(void);

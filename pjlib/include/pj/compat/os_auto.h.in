@@ -70,6 +70,7 @@
 #undef PJ_HAS_STDLIB_H
 #undef PJ_HAS_STRING_H
 #undef PJ_HAS_STRINGS_H
+#undef PJ_HAS_POLL_H
 #undef PJ_HAS_SYS_IOCTL_H
 #undef PJ_HAS_SYS_SELECT_H
 #undef PJ_HAS_SYS_SOCKET_H

@@ -295,6 +295,10 @@ struct pjsua_call
     pjsua_msg_data      *hangup_msg_data;/**< Hangup message data.          */
     pj_bool_t            owner_released;/**< Owner is gone, hang up.        */
     const void          *hangup_owner; /**< Owner before DISCONNECTED.    */
+    pj_bool_t            replacing; /**< Incoming call that replaces
+                                         another one.                       */
+    pj_bool_t            owner_seen;/**< PJSUA2 has looked up the owner,
+                                         under call_owner_mutex.            */
     pj_str_t             siprec_metadata;/** siprec metadata in body        */
     unsigned             siprec_metadata_cap;
                                     /**< Allocated size of siprec_metadata */

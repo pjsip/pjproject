@@ -1015,31 +1015,45 @@ static pj_status_t tp_attach          (pjmedia_transport *tp,
     /* "Attach" the application: */
 
     rem_addr_len = sizeof(pj_sockaddr);
-    pj_sock_getsockname(udp->rtp_sock, &sock_addr, &rem_addr_len);
+    status = pj_sock_getsockname(udp->rtp_sock, &sock_addr, &rem_addr_len);
+    if (status != PJ_SUCCESS) {
+        pj_perror(3, tp->name, status, "Failed to get RTP socket address");
+        /* Only the address family is used below */
+        sock_addr.addr.sa_family = udp->rtp_addr_name.addr.sa_family;
+    }
 
     /* Synthesize address, if necessary. */
     status = pj_sockaddr_synthesize(sock_addr.addr.sa_family,
                                     &remote_addr, rem_addr);
     if (status != PJ_SUCCESS) {
-        pj_perror(3, tp->name, status, "Failed to synthesize the correct"
+        /* E.g. an IPv6 address for an IPv4 socket */
+        pj_perror(3, tp->name, status, "Failed to synthesize the correct "
                                        "IP address for RTP");
+        pj_ioqueue_unlock_key(udp->rtcp_key);
+        pj_ioqueue_unlock_key(udp->rtp_key);
+        return status;
     }
     rem_addr_len = pj_sockaddr_get_len(&remote_addr);
 
     /* Copy remote RTP address */
     pj_memcpy(&udp->rem_rtp_addr, &remote_addr, rem_addr_len);
 
-    /* Copy remote RTP address, if one is specified. */
+    /* Copy remote RTCP address, if one is specified and usable. */
     rtcp_addr = (const pj_sockaddr*) rem_rtcp;
     if (rtcp_addr && pj_sockaddr_has_addr(rtcp_addr)) {
         status = pj_sockaddr_synthesize(sock_addr.addr.sa_family,
                                         &remote_rtcp, rem_rtcp);
         if (status != PJ_SUCCESS) {
-            pj_perror(3, tp->name, status, "Failed to synthesize the correct"
+            pj_perror(3, tp->name, status, "Failed to synthesize the correct "
                                            "IP address for RTCP");
+            rtcp_addr = NULL;
         }
-        pj_memcpy(&udp->rem_rtcp_addr, &remote_rtcp, rem_addr_len);
+    } else {
+        rtcp_addr = NULL;
+    }
 
+    if (rtcp_addr) {
+        pj_memcpy(&udp->rem_rtcp_addr, &remote_rtcp, rem_addr_len);
     } else {
         unsigned rtcp_port;
 

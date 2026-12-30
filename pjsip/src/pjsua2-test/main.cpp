@@ -30,6 +30,8 @@ using namespace pj;
 void audioMediaPortTest();
 void callReplaceRejectReasonTest();
 void callTransferCustomCallIdTest();
+void callDeletedNewCallTest();
+void callCustomCallIdLifetimeTest();
 
 /* The default conference thread priority must survive a save and reload */
 static void configPersistenceTest()
@@ -113,6 +115,8 @@ int main()
         audioMediaPortTest();
         callReplaceRejectReasonTest();
         callTransferCustomCallIdTest();
+        callDeletedNewCallTest();
+        callCustomCallIdLifetimeTest();
 
         {
             InstantMessagingTests instantMessagingTests;

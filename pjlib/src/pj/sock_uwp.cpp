@@ -15,6 +15,12 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
  */
+
+/*
+ * DEPRECATED: this UWP backend is unmaintained, is not compiled by any of the
+ * provided build systems, and has known object lifetime issues. Do not use it;
+ * UWP builds use ioqueue_select.c and sock_bsd.c instead.
+ */
 #include <pj/assert.h>
 #include <pj/errno.h>
 #include <pj/math.h>
