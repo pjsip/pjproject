@@ -1396,9 +1396,8 @@ static pj_status_t and_media_codec_decode(pjmedia_codec *codec,
                                            buf_info.index,
                                            &input_size);
     if (input_buf == 0) {
-        PJ_LOG(4,(THIS_FILE, "Decoder getInputBuffer failed "
-                  "return input_buf=%d, index=%d size=%lu", *input_buf,
-                  buf_info.index, (unsigned long)input_size));
+        PJ_LOG(4,(THIS_FILE, "Decoder getInputBuffer failed, index=%d",
+                  buf_info.index));
         goto on_return;
     }
 
