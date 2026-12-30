@@ -1547,19 +1547,23 @@ static void ip6_only_resolver_callback(
 {
     struct ip6_only_query *query = (struct ip6_only_query*) token;
     pjsip_send_state *stateless_data = query->send_state;
-    /* When cancelled, the DNS resolver is being destroyed */
-    pj_bool_t done = (status == PJ_ECANCELLED);
+    pjsip_server_addresses ip6_addr;
     unsigned i;
 
+    /* There may be IPv4 addresses too, e.g. from an external resolver or
+     * without PJ_HAS_IPV6, which the transport selector doesn't accept.
+     */
+    ip6_addr.count = 0;
     if (status == PJ_SUCCESS && addr) {
-        /* It may have IPv4 addresses only, e.g. without PJ_HAS_IPV6 */
-        for (i = 0; i < addr->count && !done; ++i) {
-            done = (addr->entry[i].addr.addr.sa_family == pj_AF_INET6());
+        for (i = 0; i < addr->count; ++i) {
+            if (addr->entry[i].addr.addr.sa_family == pj_AF_INET6())
+                ip6_addr.entry[ip6_addr.count++] = addr->entry[i];
         }
     }
 
-    if (done) {
-        stateless_send_resolver_callback(status, stateless_data, addr);
+    /* When cancelled, the DNS resolver is being destroyed */
+    if (ip6_addr.count || status == PJ_ECANCELLED) {
+        stateless_send_resolver_callback(status, stateless_data, &ip6_addr);
         return;
     }
 

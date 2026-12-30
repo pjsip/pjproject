@@ -786,20 +786,21 @@ static void name_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
 
 struct name_result
 {
-    unsigned                cb_cnt;
-    pj_ssize_t              sent;
-    pjsip_server_addresses  servers;
+    unsigned                    cb_cnt;
+    pj_ssize_t                  sent;
+    pjsip_server_address_record server;     /* The address tried */
 };
 
 static void name_send_cb(pjsip_send_state *send_state, pj_ssize_t sent,
                          pj_bool_t *cont)
 {
     struct name_result *res = (struct name_result*)send_state->token;
+    const pjsip_tx_data *tdata = send_state->tdata;
 
     ++res->cb_cnt;
     res->sent = sent;
-    pj_memcpy(&res->servers, &send_state->tdata->dest_info.addr,
-              sizeof(res->servers));
+    if (tdata->dest_info.addr.count)
+        res->server = tdata->dest_info.addr.entry[tdata->dest_info.cur_addr];
     *cont = PJ_FALSE;
 }
 
@@ -812,7 +813,7 @@ static int ip6_only_name_cases(pj_pool_t *pool)
         unsigned     lookup_cnt;
         pj_status_t  status;        /* Without destination */
     } param[] = {
-        /* The name has an IPv6 address: use it */
+        /* The name has an IPv6 address: use only that */
         { "sip:ip6.test:5070;transport=udp", "2001:db8::1", "2001:db8::3", 1,
           0 },
         { "sip:ip6.test:5070", "2001:db8::1", "2001:db8::3", 1, 0 },
@@ -838,9 +839,7 @@ static int ip6_only_name_cases(pj_pool_t *pool)
         pjsip_tx_data *tdata;
         pjsip_tpselector sel;
         pj_in6_addr addr;
-        pj_bool_t found = PJ_FALSE;
         pj_str_t tmp;
-        unsigned j;
 
         PJ_LOG(3,(THIS_FILE, "  %s, initial dest %s", param[i].uri,
                   param[i].initial_dest));
@@ -876,15 +875,9 @@ static int ip6_only_name_cases(pj_pool_t *pool)
         pj_strdup2(pool, &tmp, param[i].dest);
         PJ_TEST_SUCCESS(pj_inet_pton(pj_AF_INET6(), &tmp, &addr), NULL,
                         return -406);
-        for (j = 0; j < res.servers.count; ++j) {
-            const pjsip_server_address_record *e = &res.servers.entry[j];
-            if (e->type == PJSIP_TRANSPORT_UDP6 &&
-                pj_memcmp(&e->addr.ipv6.sin6_addr, &addr, sizeof(addr)) == 0)
-            {
-                found = PJ_TRUE;
-            }
-        }
-        PJ_TEST_TRUE(found, NULL, return -407);
+        PJ_TEST_EQ(res.server.type, PJSIP_TRANSPORT_UDP6, NULL, return -407);
+        PJ_TEST_EQ(pj_memcmp(&res.server.addr.ipv6.sin6_addr, &addr,
+                             sizeof(addr)), 0, NULL, return -408);
     }
 
     return 0;
@@ -897,6 +890,7 @@ int ip6_only_name_test(void)
 {
     static pjsip_ext_resolver ext = { &name_resolve };
     pj_str_t ip6 = pj_str("2001:db8::1");
+    pj_dns_resolver *prev_res;
     pj_in6_addr addr;
     pj_pool_t *pool;
     int rc;
@@ -907,12 +901,23 @@ int ip6_only_name_test(void)
 
     pool = pjsip_endpt_create_pool(endpt, NULL, 4000, 4000);
     PJ_TEST_NOT_NULL(pool, NULL, return -410);
+
+    /* Detach the endpoint's resolver, so the external one doesn't destroy
+     * it, and put it back at the end.
+     */
+    prev_res = pjsip_endpt_get_resolver(endpt);
+    if (prev_res)
+        pjsip_endpt_set_resolver(endpt, NULL);
+
     PJ_TEST_SUCCESS(pjsip_endpt_set_ext_resolver(endpt, &ext), NULL,
-                    { pjsip_endpt_release_pool(endpt, pool); return -411; });
+                    { rc = -411; goto on_return; });
 
     rc = ip6_only_name_cases(pool);
 
+on_return:
     pjsip_endpt_set_ext_resolver(endpt, NULL);
+    if (prev_res)
+        pjsip_endpt_set_resolver(endpt, prev_res);
     pjsip_endpt_release_pool(endpt, pool);
     return rc;
 }
