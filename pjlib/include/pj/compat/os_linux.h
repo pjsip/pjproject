@@ -42,6 +42,7 @@
 #define PJ_HAS_STDLIB_H             1
 #define PJ_HAS_STRING_H             1
 #define PJ_HAS_STRINGS_H            1
+#define PJ_HAS_POLL_H               1
 #define PJ_HAS_SYS_IOCTL_H          1
 #define PJ_HAS_SYS_SELECT_H         1
 #define PJ_HAS_SYS_SOCKET_H         1
