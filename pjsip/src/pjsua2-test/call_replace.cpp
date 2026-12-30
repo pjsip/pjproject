@@ -894,3 +894,170 @@ void callDeletedNewCallTest()
     deletedInCallbackTest(true);
     transferAndReplaceTest();
 }
+
+/* Sets a custom Call-ID in the callbacks, which only an outgoing call uses */
+static struct {
+    bool confirmed;
+    bool replaced;
+    bool txOffer;
+    bool deleteOnRefer;     /* Delete the Call once it responds to REFER */
+    bool deleted;
+} cid;
+
+class CustomIdAccount;
+
+class CustomIdCall : public Call
+{
+public:
+    CustomIdAccount &myAcc;
+
+    CustomIdCall(CustomIdAccount &acc, int call_id = PJSUA_INVALID_ID);
+
+    virtual void onCallState(OnCallStateParam &prm) override
+    {
+        PJ_UNUSED_ARG(prm);
+        if (getInfo().state == PJSIP_INV_STATE_CONFIRMED)
+            cid.confirmed = true;
+    }
+
+    virtual void onCallTxOffer(OnCallTxOfferParam &prm) override
+    {
+        prm.opt.customCallId = XFER_CALL_ID;
+        /* Rejected, so the call returns to its previous setting */
+        prm.opt.audioCount = PJSUA_MAX_CALL_MEDIA + 1;
+        cid.txOffer = true;
+    }
+
+    virtual void onCallReplaced(OnCallReplacedParam &prm) override
+    {
+        PJ_UNUSED_ARG(prm);
+        cid.replaced = true;
+    }
+
+    virtual void onCallTransferRequest(OnCallTransferRequestParam &prm)
+    override;
+    virtual void onCallReplaceRequest(OnCallReplaceRequestParam &prm) override;
+    virtual void onCallTsxState(OnCallTsxStateParam &prm) override;
+};
+
+class CustomIdAccount : public Account
+{
+public:
+    std::unique_ptr<Call> call;
+    std::unique_ptr<Call> newCall;
+
+    virtual void onIncomingCall(OnIncomingCallParam &iprm) override
+    {
+        call.reset(new CustomIdCall(*this, iprm.callId));
+        CallOpParam prm;
+        prm.statusCode = PJSIP_SC_OK;
+        call->answer(prm);
+    }
+};
+
+CustomIdCall::CustomIdCall(CustomIdAccount &acc, int call_id)
+: Call(acc, call_id), myAcc(acc)
+{
+}
+
+void CustomIdCall::onCallTransferRequest(OnCallTransferRequestParam &prm)
+{
+    prm.opt.customCallId = XFER_CALL_ID;
+    myAcc.newCall.reset(new CustomIdCall(myAcc));
+    prm.newCall = myAcc.newCall.get();
+}
+
+void CustomIdCall::onCallReplaceRequest(OnCallReplaceRequestParam &prm)
+{
+    prm.opt.customCallId = XFER_CALL_ID;
+    myAcc.newCall.reset(new CustomIdCall(myAcc));
+    prm.newCall = myAcc.newCall.get();
+}
+
+void CustomIdCall::onCallTsxState(OnCallTsxStateParam &prm)
+{
+    const SipTransaction &tsx = prm.e.body.tsxState.tsx;
+
+    if (cid.deleteOnRefer && tsx.method == "REFER" &&
+        tsx.role == PJSIP_ROLE_UAS && tsx.statusCode/100 == 2)
+    {
+        cid.deleteOnRefer = false;
+        cid.deleted = true;
+        myAcc.call.reset();     /* Deletes this */
+    }
+}
+
+/* The Call that the custom Call-ID came from is deleted while, or after, the
+ * new call is made. The call's setting must not refer to it either way.
+ */
+void callCustomCallIdLifetimeTest()
+{
+    Endpoint ep;
+    st = {};
+    cid = {};
+
+    std::string host = startEndpoint(ep);
+
+    {
+        AccountConfig cfg;
+        cfg.idUri = "sip:target" + host;
+        TargetAccount target;
+        target.create(cfg);
+
+        cfg.idUri = "sip:callee" + host;
+        CustomIdAccount callee;
+        callee.create(cfg);
+
+        cfg.idUri = "sip:caller" + host;
+        Account caller;
+        caller.create(cfg);
+
+        CallerCall callA(caller, false);
+        CallOpParam op(true);
+        op.opt.videoCount = 0;
+        callA.makeCall("sip:callee" + host, op);
+        TEST_ASSERT(waitFor(ep, cid.confirmed));
+
+        CallerCall callB(caller, true);
+        makeReplacingCall(callB, callA, "sip:callee" + host);
+        TEST_ASSERT(waitFor(ep, cid.replaced));
+        pollEvents(ep, 500);
+        callee.call.reset();
+        TEST_ASSERT(callee.newCall->isActive());
+        TEST_ASSERT(callee.newCall->getInfo().setting.customCallId.empty());
+        std::cout << "Custom Call-ID set for a replacing call: PASSED"
+                  << std::endl;
+
+        /* A re-INVITE without SDP makes the callee send an offer */
+        CallOpParam opR(true);
+        opR.opt.videoCount = 0;
+        opR.opt.flag = PJSUA_CALL_NO_SDP_OFFER;
+        callB.reinvite(opR);
+        TEST_ASSERT(waitFor(ep, cid.txOffer));
+        TEST_ASSERT(callee.newCall->getInfo().setting.customCallId.empty());
+        TEST_ASSERT(callee.newCall->getInfo().setting.audioCount == 1);
+        std::cout << "Custom Call-ID set for a failed offer: PASSED"
+                  << std::endl;
+
+        ep.hangupAllCalls();
+        pollEvents(ep, 500);
+
+        cid.confirmed = false;
+        CallerCall callC(caller, false);
+        callC.makeCall("sip:callee" + host, op);
+        TEST_ASSERT(waitFor(ep, cid.confirmed));
+        cid.deleteOnRefer = true;
+        CallOpParam opX(true);
+        callC.xfer("sip:target" + host, opX);
+        TEST_ASSERT(waitFor(ep, st.targetIncoming));
+        TEST_ASSERT(cid.deleted);
+        TEST_ASSERT(st.targetCallId == XFER_CALL_ID);
+        std::cout << "Custom Call-ID of a transfer whose Call is deleted: "
+                     "PASSED" << std::endl;
+
+        ep.hangupAllCalls();
+        pollEvents(ep, 500);
+    }
+
+    ep.libDestroy();
+}
