@@ -4188,6 +4188,7 @@ static int close_in_handshake_test(void)
     pj_sockaddr addr, listen_addr;
     pj_ssl_sock_info info;
     pj_str_t loopback = pj_str("127.0.0.1");
+    pj_lock_t *lock;
     pj_uint32_t handshake_usec = 0;
     unsigned i;
     pj_status_t status;
@@ -4208,6 +4209,11 @@ static int close_in_handshake_test(void)
         PJ_TEST_SUCCESS(pj_timer_heap_create(pool, MAX_HANDLES,
                                              &side[i].timer),
                         NULL, { rc = -811; goto on_return; });
+        /* Apple SSL events of both sides may be handled by either thread */
+        PJ_TEST_SUCCESS(pj_lock_create_recursive_mutex(pool, "sslclose",
+                                                       &lock),
+                        NULL, { rc = -812; goto on_return; });
+        pj_timer_heap_set_lock(side[i].timer, lock, PJ_TRUE);
     }
 
     pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
