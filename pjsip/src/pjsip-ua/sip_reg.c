@@ -1271,8 +1271,11 @@ static pj_uint32_t calculate_response_expiration(const pjsip_regc *regc,
         expiration = 0;
     }
 
-    /* Must have expiration value by now */
-    pj_assert(expiration != NOEXP);
+    /* The largest value is reserved for "not specified", so don't return it
+     * when it comes from the registrar.
+     */
+    if (expiration == NOEXP)
+        expiration = NOEXP - 1;
 
     return expiration;
 }
