@@ -1631,7 +1631,11 @@ public:
      * keep this object, or the new call may fail or be left without an
      * object, and don't detach or delete the new Call, as that isn't noticed.
      *
-     * Requests to transfer or replace a detached call are declined.
+     * Requests to transfer or replace a detached call are declined, also
+     * when it is detached during onCallTransferRequest() or
+     * onCallReplaceRequest() without giving a new Call. If such a request
+     * was accepted just before, and no new Call takes its new call, deleting
+     * this object hangs that call up too.
      *
      * Callbacks in progress on the calling thread are not waited for, so
      * this can be called from this object's own callback. Only delete the

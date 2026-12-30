@@ -606,9 +606,30 @@ static bool is_owner_gone(pjsua_call_id call_id, const void *owner)
     return gone;
 }
 
+/* Whether the owner's callbacks for the call are detached. Also after the
+ * call was hung up, when the owner is the hangup owner.
+ */
+static bool is_detached(pjsua_call_id call_id, const void *owner)
+{
+    const pjsua_call *call = &pjsua_var.calls[call_id];
+    bool detached;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    detached = call->cb_detached &&
+               (call->user_data == owner || call->hangup_owner == owner);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return detached;
+}
+
 bool CallCallbackGuard::isCallGone(int call_id) const
 {
     return is_owner_gone(call_id, cb.owner);
+}
+
+bool CallCallbackGuard::isCallDetached(int call_id) const
+{
+    return is_detached(call_id, cb.owner);
 }
 
 /* Call::lookup(), counting the callback under the same lock */
@@ -1450,17 +1471,6 @@ void Call::processMediaUpdate(OnCallMediaStateParam &prm)
 }
 
 /* Whether the call's callbacks to this owner are detached */
-static bool is_detached(pjsua_call_id call_id, const void *owner)
-{
-    const pjsua_call *call = &pjsua_var.calls[call_id];
-    bool detached;
-
-    pj_mutex_lock(pjsua_var.call_owner_mutex);
-    detached = (call->user_data == owner && call->cb_detached);
-    pj_mutex_unlock(pjsua_var.call_owner_mutex);
-
-    return detached;
-}
 
 void Call::processStateChange(OnCallStateParam &prm)
 {

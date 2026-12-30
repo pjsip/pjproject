@@ -48,6 +48,11 @@ public:
      */
     bool isCallGone(int call_id) const;
 
+    /* Whether the callbacks of the Call returned by lookup() have been
+     * detached since, e.g. by its callback or by another thread.
+     */
+    bool isCallDetached(int call_id) const;
+
 private:
     CallCallbackGuard(const CallCallbackGuard &);
     CallCallbackGuard &operator=(const CallCallbackGuard &);

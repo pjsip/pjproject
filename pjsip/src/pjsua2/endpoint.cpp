@@ -1890,7 +1890,13 @@ void Endpoint::on_call_transfer_request2(pjsua_call_id call_id,
     
     *code = prm.statusCode;
     *opt = getCallSetting(prm.opt, pool);
-    if (guard.isCallGone(call_id)) {
+    /* Deleted, or detached during the callback without a new Call: nothing
+     * would own the new call, as a detached Call doesn't take it.
+     */
+    if (guard.isCallGone(call_id) ||
+        (*code/100 <= 2 && (!prm.newCall || prm.newCall == call) &&
+         guard.isCallDetached(call_id)))
+    {
         *code = PJSIP_SC_DECLINE;
         return;
     }
@@ -1970,7 +1976,11 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
     const pj_str_t reason = str2Pj(prm.reason);
     pj_strdup(rdata->tp_info.pool, st_text, &reason);
     *opt = getCallSetting(prm.opt);
-    if (guard.isCallGone(call_id)) {
+    /* As in on_call_transfer_request2() */
+    if (guard.isCallGone(call_id) ||
+        (*st_code < 300 && (!prm.newCall || prm.newCall == call) &&
+         guard.isCallDetached(call_id)))
+    {
         *st_code = PJSIP_SC_DECLINE;
         return;
     }

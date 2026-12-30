@@ -4879,6 +4879,7 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
     pjsua_call *call;
     pj_bool_t hangup;
     pj_bool_t released = PJ_FALSE;
+    pj_bool_t hangup_other[PJSUA_MAX_CALLS];
     unsigned i;
 
     PJ_ASSERT_RETURN(owner, PJ_EINVAL);
@@ -4905,19 +4906,33 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
 
     /* The owner is going away: another call may still refer to it, e.g. one
      * that replaces this call takes its user data until the application
-     * gives it its own. Such a call is left without owner, not hung up.
+     * gives it its own. Such a call is left without owner, not hung up,
+     * unless it was taken from a detached owner, e.g. by a transfer accepted
+     * while the owner was being detached: no owner can take it any more.
      */
     for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
         pjsua_call *other = &pjsua_var.calls[i];
 
+        hangup_other[i] = PJ_FALSE;
         if ((int)i == call_id)
             continue;
-        if (other->user_data == owner)
+        if (other->user_data == owner) {
             other->user_data = NULL;
+            if (other->cb_detached && hangup) {
+                other->owner_released = PJ_TRUE;
+                hangup_other[i] = PJ_TRUE;
+            }
+        }
         if (other->hangup_owner == owner)
             other->hangup_owner = NULL;
     }
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    /* Without waiting, a busy call is retried later */
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        if (hangup_other[i])
+            hangup_released_call(i, PJ_TRUE);
+    }
 
     if (released && hangup_released_call(call_id, PJ_FALSE) == PJ_ETIMEDOUT)
         return PJ_ETIMEDOUT;
