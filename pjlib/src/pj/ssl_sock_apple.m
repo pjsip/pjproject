@@ -65,6 +65,34 @@
  * to be polled by ioqueue polling thread(s).
  */
 
+/* A dispatch block waiting for its event to be processed. */
+typedef struct sync_wait
+{
+    PJ_DECL_LIST_MEMBER(struct sync_wait);
+
+    dispatch_semaphore_t sem;
+    struct event_t      *event_item;    /* Gets the result of the event */
+    pj_bool_t            aborted;
+} sync_wait;
+
+/* Tells dispatch blocks whether their socket is still valid. Blocks retain
+ * it, so it can outlive the socket. Protected by the event manager lock.
+ */
+@interface PJAppleSSLGuard : NSObject
+{
+@public
+    pj_bool_t   closed;         /* No more events                   */
+    pj_bool_t   destroyed;      /* Socket must not be accessed      */
+    pj_bool_t   destroy_later;  /* The event poll destroys socket   */
+    unsigned    busy;           /* Blocks now accessing the socket  */
+    unsigned    polled;         /* Events now being processed       */
+    sync_wait   wait_list;      /* Blocks waiting for their event   */
+}
+@end
+
+@implementation PJAppleSSLGuard
+@end
+
 /* Secure socket structure definition. */
 typedef struct applessl_sock_t {
     pj_ssl_sock_t               base;
@@ -75,6 +103,7 @@ typedef struct applessl_sock_t {
     nw_connection_state_t       con_state;
     dispatch_queue_t            queue;
     dispatch_semaphore_t        ev_semaphore;
+    PJAppleSSLGuard            *guard;
 
     SecTrustRef                 trust;
     tls_ciphersuite_t           cipher;
@@ -105,7 +134,9 @@ typedef struct event_t
 
     event_id             type;
     pj_ssl_sock_t       *ssock;
-    pj_bool_t            async;
+    PJAppleSSLGuard     *guard;
+    sync_wait           *wait;          /* NULL if async */
+    nw_connection_t      newconn;       /* Retained, for EVENT_ACCEPT only */
 
     union
     {
@@ -126,6 +157,12 @@ typedef struct event_t
         {
             pj_status_t          status;
         } handshake_ev;
+
+        struct
+        {
+            SecTrustRef          trust;
+            pj_uint32_t          verify_status;     /* Result */
+        } verify_ev;
 
         struct
         {
@@ -153,6 +190,17 @@ typedef struct event_manager
 
 static event_manager *event_mgr = NULL;
 
+/* Release what an event holds. The type may have been set to discard. */
+static void release_event(event_t *event)
+{
+    if (event->newconn) {
+        nw_release(event->newconn);
+        event->newconn = nil;
+    }
+    [event->guard release];
+    event->guard = nil;
+}
+
 #if SSL_DEBUG
 static pj_thread_desc queue_th_desc;
 static pj_thread_t *queue_th;
@@ -164,7 +212,9 @@ static pj_thread_t *queue_th;
  *******************************************************************
  */
 
-static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert);
+static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert,
+                               SecTrustRef trust,
+                               pj_uint32_t *p_verify_status);
 
 static void event_manager_destroy()
 {
@@ -181,6 +231,7 @@ static void event_manager_destroy()
     while (!pj_list_empty(&mgr->event_list)) {
         event_t *event = mgr->event_list.next;
         pj_list_erase(event);
+        release_event(event);
         free(event);
     }
     
@@ -209,15 +260,131 @@ static pj_status_t event_manager_create()
     return PJ_SUCCESS;
 }
 
+/* Start accessing the socket from a dispatch block. If this returns false,
+ * the socket has been destroyed.
+ */
+static pj_bool_t guard_enter(PJAppleSSLGuard *guard)
+{
+    event_manager *mgr = event_mgr;
+    pj_bool_t valid;
+
+    if (!mgr)
+        return PJ_FALSE;
+
+    [mgr->lock lock];
+    valid = !guard->destroyed;
+    if (valid)
+        guard->busy++;
+    [mgr->lock unlock];
+
+    return valid;
+}
+
+static void guard_leave(PJAppleSSLGuard *guard)
+{
+    event_manager *mgr = event_mgr;
+
+    if (!mgr)
+        return;
+
+    [mgr->lock lock];
+    guard->busy--;
+    [mgr->lock unlock];
+}
+
+/* Resume a waiting block. Must be called with the event manager lock held. */
+static void end_wait(sync_wait *wait, pj_bool_t aborted)
+{
+    pj_list_erase(wait);
+    wait->aborted = aborted;
+    dispatch_semaphore_signal(wait->sem);
+}
+
+/* Stop events of a socket being closed, and resume its waiting blocks. The
+ * socket must do this before releasing its own group lock reference.
+ */
+static void guard_close(PJAppleSSLGuard *guard)
+{
+    [event_mgr->lock lock];
+    guard->closed = PJ_TRUE;
+    while (!pj_list_empty(&guard->wait_list))
+        end_wait(guard->wait_list.next, PJ_TRUE);
+    [event_mgr->lock unlock];
+}
+
+/* Called when closing a socket without a group lock. If its events are being
+ * processed, let the event poll destroy it when they are finished.
+ */
+static pj_bool_t network_defer_destroy(pj_ssl_sock_t *ssock)
+{
+    PJAppleSSLGuard *guard = ((applessl_sock_t *)ssock)->guard;
+    pj_bool_t defer;
+
+    [event_mgr->lock lock];
+    defer = guard->polled > 0;
+    guard->destroy_later = defer;
+    [event_mgr->lock unlock];
+
+    return defer;
+}
+
+/* Get the connection, which another thread may close, with a reference. */
+static nw_connection_t copy_connection(applessl_sock_t *assock)
+{
+    nw_connection_t connection;
+
+    [event_mgr->lock lock];
+    connection = assock->connection;
+    if (connection)
+        nw_retain(connection);
+    [event_mgr->lock unlock];
+
+    return connection;
+}
+
+static void set_trust(applessl_sock_t *assock, SecTrustRef trust)
+{
+    SecTrustRef old_trust;
+
+    CFRetain(trust);
+    [event_mgr->lock lock];
+    old_trust = assock->trust;
+    assock->trust = trust;
+    [event_mgr->lock unlock];
+    if (old_trust)
+        CFRelease(old_trust);
+}
+
+/* Wait until no block is accessing the socket, and reject later ones. */
+static void guard_destroy(PJAppleSSLGuard *guard)
+{
+    for (;;) {
+        unsigned busy;
+
+        [event_mgr->lock lock];
+        guard->destroyed = PJ_TRUE;
+        busy = guard->busy;
+        [event_mgr->lock unlock];
+
+        if (busy == 0)
+            break;
+        pj_thread_sleep(1);
+    }
+}
+
 /* Post event to the event manager. If the event is posted
  * synchronously, the function will wait until the event is processed.
+ * It returns PJ_EGONE if the socket is closed, before or during the wait,
+ * otherwise event_item contains the result.
  */
 static pj_status_t event_manager_post_event(pj_ssl_sock_t *ssock,
                                             event_t *event_item,
                                             pj_bool_t async)
 {
     event_manager *mgr = event_mgr;
+    PJAppleSSLGuard *guard = ((applessl_sock_t *)ssock)->guard;
     event_t *event;
+    sync_wait wait;
 
 #if SSL_DEBUG
     if (!pj_thread_is_registered()) {
@@ -227,14 +394,25 @@ static pj_status_t event_manager_post_event(pj_ssl_sock_t *ssock,
     PJ_LOG(3, (THIS_FILE, "Posting event %p %d", ssock, event_item->type));
 #endif
 
-    if (ssock->is_closing || !ssock->pool || !mgr)
+    if (!mgr)
         return PJ_EGONE;
 
-#if SSL_DEBUG
-    PJ_LOG(3,(THIS_FILE, "Post event success %p %d",ssock, event_item->type));
-#endif
-    
+    if (!async) {
+        wait.event_item = event_item;
+        wait.aborted = PJ_FALSE;
+        wait.sem = dispatch_semaphore_create(0);
+        if (!wait.sem)
+            return PJ_EGONE;
+    }
+
     [mgr->lock lock];
+
+    if (guard->closed || ssock->is_closing) {
+        [mgr->lock unlock];
+        if (!async)
+            dispatch_release(wait.sem);
+        return PJ_EGONE;
+    }
 
     if (pj_list_empty(&mgr->free_event_list)) {
         event = malloc(sizeof(event_t));
@@ -245,14 +423,33 @@ static pj_status_t event_manager_post_event(pj_ssl_sock_t *ssock,
     
     pj_memcpy(event, event_item, sizeof(event_t));
     event->ssock = ssock;
-    event->async = async;
+    event->guard = [guard retain];
+    event->wait = async? NULL: &wait;
+    event->newconn = nil;
+    if (event->type == EVENT_ACCEPT) {
+        event->newconn = event->body.accept_ev.newconn;
+        nw_retain(event->newconn);
+    }
+    if (!async)
+        pj_list_push_back(&guard->wait_list, &wait);
     pj_list_push_back(&mgr->event_list, event);
     
     [mgr->lock unlock];
+
+#if SSL_DEBUG
+    PJ_LOG(3,(THIS_FILE, "Post event success %p %d",ssock, event_item->type));
+#endif
     
     if (!async) {
-        dispatch_semaphore_wait(((applessl_sock_t *)ssock)->ev_semaphore,
-                                DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_wait(wait.sem, DISPATCH_TIME_FOREVER);
+
+        /* Make sure that end_wait() is done with it */
+        [mgr->lock lock];
+        [mgr->lock unlock];
+        dispatch_release(wait.sem);
+
+        if (wait.aborted)
+            return PJ_EGONE;
     }
 
     return PJ_SUCCESS;
@@ -271,12 +468,11 @@ static void event_manager_remove_events(pj_ssl_sock_t *ssock)
         event = event->next;
         if (event_->ssock == ssock) {
             pj_list_erase(event_);
-            /* If not async, signal the waiting socket */
-            if (!event_->async) {
-                applessl_sock_t * assock;
-                assock = (applessl_sock_t *)event_->ssock;
-                dispatch_semaphore_signal(assock->ev_semaphore);
-            }
+            /* If not async, resume the waiting block */
+            if (event_->wait && !event_->guard->closed)
+                end_wait(event_->wait, PJ_TRUE);
+            release_event(event_);
+            pj_list_push_back(&event_mgr->free_event_list, event_);
         }
     }
     [event_mgr->lock unlock];
@@ -291,7 +487,9 @@ pj_status_t ssl_network_event_poll()
         pj_ssl_sock_t *ssock;
         applessl_sock_t * assock;
         event_t *event;
-        pj_bool_t ret = PJ_TRUE, add_ref = PJ_FALSE;
+        PJAppleSSLGuard *guard;
+        nw_connection_t newconn;
+        pj_bool_t ret = PJ_TRUE, add_ref = PJ_FALSE, destroy;
         
         [event_mgr->lock lock];
         /* Check again, this time by holding the lock */
@@ -302,28 +500,31 @@ pj_status_t ssl_network_event_poll()
         event = event_mgr->event_list.next;
         ssock = event->ssock;
         assock = (applessl_sock_t *)ssock;
+        guard = event->guard;
         pj_list_erase(event);
 
-        if (ssock->is_closing || !ssock->pool ||
+        /* If the guard is closed, ssock may have been destroyed */
+        if (guard->closed || ssock->is_closing || !ssock->pool ||
             (!ssock->is_server && !assock->connection) ||
             (ssock->is_server && !assock->listener && !assock->connection))
         {
             PJ_LOG(3, (THIS_FILE, "Warning: Discarding SSL event type %d of "
                        "a closing socket %p", event->type, ssock));
             event->type = EVENT_DISCARD;
-        } else if (ssock->param.grp_lock) {
-            if (pj_grp_lock_get_ref(ssock->param.grp_lock) > 0) {
-                /* Prevent ssock from being destroyed while
-                 * we are calling the callback.
-                 */
-                add_ref = PJ_TRUE;
-                pj_grp_lock_add_ref(ssock->param.grp_lock);
-            } else {
-                PJ_LOG(3, (THIS_FILE, "Warning: Discarding SSL event type %d "
-                           " of a destroyed socket %p", event->type, ssock));
-                event->type = EVENT_DISCARD;
-            }
+        } else if (event->type == EVENT_VERIFY_CERT) {
+            /* The waiting block may be resumed while we are using it */
+            CFRetain(event->body.verify_ev.trust);
         }
+
+        if (event->type != EVENT_DISCARD && ssock->param.grp_lock) {
+            /* Prevent ssock from being destroyed while we are calling the
+             * callback. As the guard is not closed, ssock still has its own
+             * reference, so the group lock is valid.
+             */
+            add_ref = PJ_TRUE;
+            pj_grp_lock_add_ref(ssock->param.grp_lock);
+        }
+        guard->polled++;
 
         [event_mgr->lock unlock];
 
@@ -341,7 +542,14 @@ pj_status_t ssl_network_event_poll()
                     event->body.connect_ev.status);
                 break;
             case EVENT_VERIFY_CERT:
-                verify_cert(assock, event->ssock->cert);
+                verify_cert(assock, ssock->cert, event->body.verify_ev.trust,
+                            &event->body.verify_ev.verify_status);
+                CFRelease(event->body.verify_ev.trust);
+                /* For a listener, this is only for the new connection */
+                if (!assock->listener) {
+                    ssock->verify_status |=
+                                    event->body.verify_ev.verify_status;
+                }
                 break;
             case EVENT_HANDSHAKE_COMPLETE:
                 event->ssock->ssl_state = SSL_STATE_ESTABLISHED;
@@ -364,18 +572,35 @@ pj_status_t ssl_network_event_poll()
                 break;
         }
 
-        /* If not async and not destroyed, signal the waiting socket */
-        if (event->type != EVENT_DISCARD && ret && !event->async && ret) {
-            dispatch_semaphore_signal(assock->ev_semaphore);
-        }
-        
-        /* Put the event into the free list to be reused */
         [event_mgr->lock lock];
-        if (add_ref) {
-            pj_grp_lock_dec_ref(ssock->param.grp_lock);
+        /* If not async, resume the waiting block. This has been done if the
+         * guard is closed.
+         */
+        if (event->wait && !guard->closed) {
+            event->wait->event_item->body = event->body;
+            end_wait(event->wait, event->type == EVENT_DISCARD || !ret);
         }
+
+        /* Put the event into the free list to be reused */
+        newconn = event->newconn;
         pj_list_push_back(&event_mgr->free_event_list, event);
-        [event_mgr->lock unlock];       
+
+        guard->polled--;
+        destroy = guard->destroy_later && guard->polled == 0;
+        if (destroy)
+            guard->destroy_later = PJ_FALSE;
+        [event_mgr->lock unlock];
+
+        [guard release];
+        if (newconn)
+            nw_release(newconn);
+
+        if (destroy)
+            ssl_on_destroy(ssock);
+
+        /* This may destroy ssock, which acquires the event manager lock */
+        if (add_ref)
+            pj_grp_lock_dec_ref(ssock->param.grp_lock);
     }
 
     return 0;
@@ -630,15 +855,18 @@ static pj_uint32_t verify_without_name(SecTrustRef trust)
     return verify_status;
 }
 
-static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
+static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert,
+                               SecTrustRef trust,
+                               pj_uint32_t *p_verify_status)
 {
     CFDataRef ca_data = NULL;
-    SecTrustRef trust = assock->trust;
     bool result;
     CFErrorRef error = NULL;
     pj_status_t status = PJ_SUCCESS;
     OSStatus err = noErr;
-    
+
+    *p_verify_status = 0;
+
     if (trust && cert && cert->CA_file.slen) {
         status = create_data_from_file(&ca_data, &cert->CA_file,
                                        (cert->CA_path.slen? &cert->CA_path:
@@ -717,9 +945,22 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             CFRelease(name);
     }
 
+    /* A client certificate needs a client policy, the default one is for a
+     * server certificate.
+     */
+    if (trust && assock->base.is_server) {
+        SecPolicyRef policy = SecPolicyCreateSSL(false, NULL);
+
+        if (policy) {
+            err = SecTrustSetPolicies(trust, policy);
+            CFRelease(policy);
+            if (err != noErr)
+                pj_status_from_err(assock, "SetPolicies", err);
+        }
+    }
+
     result = SecTrustEvaluateWithError(trust, &error);
     if (!result) {
-        pj_ssl_sock_t *ssock = &assock->base;
         pj_uint32_t verify_status = trust_error_to_verify_status(error);
         SecTrustResultType trust_result;
 
@@ -742,19 +983,19 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
             verify_status |= verify_without_name(trust);
 
         if (verify_status) {
-            ssock->verify_status |= verify_status;
+            *p_verify_status |= verify_status;
         } else if (SecTrustGetTrustResult(trust, &trust_result) == noErr) {
 #if SSL_DEBUG
             PJ_LOG(3, (THIS_FILE, "SSL trust evaluation: %d", trust_result));
 #endif
             switch (trust_result) {
                 case kSecTrustResultInvalid:
-                    ssock->verify_status |= PJ_SSL_CERT_EINVALID_FORMAT;
+                    *p_verify_status |= PJ_SSL_CERT_EINVALID_FORMAT;
                     break;
 
                 case kSecTrustResultDeny:
                 case kSecTrustResultFatalTrustFailure:
-                    ssock->verify_status |= PJ_SSL_CERT_EUNTRUSTED;
+                    *p_verify_status |= PJ_SSL_CERT_EUNTRUSTED;
                     break;
 
                 /* An expired or a not yet valid certificate has its own
@@ -762,7 +1003,7 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
                  */
                 case kSecTrustResultRecoverableTrustFailure:
                 case kSecTrustResultOtherError:
-                    ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
+                    *p_verify_status |= PJ_SSL_CERT_EUNKNOWN;
                     break;
 
                 default:
@@ -778,8 +1019,8 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert)
     }
 
 on_return:
-    if (status != PJ_SUCCESS && assock->base.verify_status == 0)
-        assock->base.verify_status |= PJ_SSL_CERT_EUNKNOWN;
+    if (status != PJ_SUCCESS && *p_verify_status == 0)
+        *p_verify_status = PJ_SSL_CERT_EUNKNOWN;
 
     return status;
 }
@@ -800,17 +1041,21 @@ static pj_status_t network_send(pj_ssl_sock_t *ssock,
 {
     PJ_UNUSED_ARG(flags);
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
+    PJAppleSSLGuard *guard = assock->guard;
+    nw_connection_t connection = copy_connection(assock);
     dispatch_data_t content;
 
-    if (!assock->connection)
+    if (!connection)
         return PJ_EGONE;
     
     content = dispatch_data_create(data, *size, assock->queue,
                                    DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    if (!content)
+    if (!content) {
+        nw_release(connection);
         return PJ_ENOMEM;
+    }
 
-    nw_connection_send(assock->connection, content,
+    nw_connection_send(connection, content,
                        NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true,
                        ^(nw_error_t error)
     {
@@ -834,9 +1079,13 @@ static pj_status_t network_send(pj_ssl_sock_t *ssock,
             event.body.data_sent_ev.sent = dispatch_data_get_size(content);
         }
 
+        if (!guard_enter(guard))
+            return;
         event_manager_post_event(ssock, &event, PJ_TRUE);
+        guard_leave(guard);
     });
     dispatch_release(content);
+    nw_release(connection);
     
     return PJ_EPENDING;
 }
@@ -848,13 +1097,15 @@ static pj_status_t network_start_read(pj_ssl_sock_t *ssock,
                                       pj_uint32_t flags)
 {
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
+    PJAppleSSLGuard *guard = assock->guard;
+    nw_connection_t connection = copy_connection(assock);
     unsigned i;
 
-    if (!assock->connection)
+    if (!connection)
         return PJ_EGONE;
 
     for (i = 0; i < async_count; i++) {
-        nw_connection_receive(assock->connection, 1, buff_size,
+        nw_connection_receive(connection, 1, buff_size,
             ^(dispatch_data_t content, nw_content_context_t context,
               bool is_complete, nw_error_t error)
         {
@@ -880,6 +1131,9 @@ static pj_status_t network_start_read(pj_ssl_sock_t *ssock,
                 }
             }
 
+            if (!guard_enter(guard))
+                return;
+
             dispatch_block_t schedule_next_receive = 
             ^{
                 /* If there was no error in receiving, request more data. */
@@ -890,7 +1144,9 @@ static pj_status_t network_start_read(pj_ssl_sock_t *ssock,
             };
 
             if (content) {
-                dispatch_data_apply(content, 
+                bool processed;
+
+                processed = dispatch_data_apply(content,
                     ^(dispatch_data_t region, size_t offset,
                       const void *buffer, size_t inSize)
                 {
@@ -909,12 +1165,14 @@ static pj_status_t network_start_read(pj_ssl_sock_t *ssock,
                     event.body.data_read_ev.status = status;
                     event.body.data_read_ev.remainder = 0;
 
-                    event_manager_post_event(ssock, &event, PJ_FALSE);
-
-                    return (bool)true;
+                    return (bool)(event_manager_post_event(ssock, &event,
+                                                           PJ_FALSE) ==
+                                  PJ_SUCCESS);
                 });
                 
-                schedule_next_receive();
+                /* Stop reading if the socket is closed */
+                if (processed)
+                    schedule_next_receive();
 
             } else {
                 if (status != PJ_SUCCESS) {
@@ -932,8 +1190,11 @@ static pj_status_t network_start_read(pj_ssl_sock_t *ssock,
             
                 schedule_next_receive();
             }
+
+            guard_leave(guard);
         });
     }
+    nw_release(connection);
         
     return PJ_SUCCESS;
 }
@@ -944,11 +1205,17 @@ static pj_status_t network_get_localaddr(pj_ssl_sock_t *ssock,
                                          int *namelen)
 {
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
+    nw_connection_t connection;
     nw_path_t path;
     nw_endpoint_t endpoint;
     const struct sockaddr *address;
     
-    path = nw_connection_copy_current_path(assock->connection);
+    connection = copy_connection(assock);
+    if (!connection)
+        return PJ_EINVALIDOP;
+
+    path = nw_connection_copy_current_path(connection);
+    nw_release(connection);
     if (!path)
         return PJ_EINVALIDOP;
     
@@ -973,6 +1240,7 @@ static pj_status_t network_create_params(pj_ssl_sock_t * ssock,
                                          nw_parameters_t *p_params)
 {
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
+    PJAppleSSLGuard *guard = assock->guard;
     char ip_addr[PJ_INET6_ADDRSTRLEN];
     unsigned port;
     char port_str[PJ_INET6_ADDRSTRLEN];
@@ -1077,8 +1345,23 @@ static pj_status_t network_create_params(pj_ssl_sock_t * ssock,
             ^(sec_protocol_metadata_t metadata,
               sec_protocol_challenge_complete_t complete)
         {
+            sec_identity_t identity;
+
             PJ_UNUSED_ARG(metadata);
-            complete(assock->identity);
+            if (!guard_enter(guard)) {
+                complete(nil);
+                return;
+            }
+            [event_mgr->lock lock];
+            identity = assock->identity;
+            if (identity)
+                sec_retain(identity);
+            [event_mgr->lock unlock];
+            guard_leave(guard);
+
+            complete(identity);
+            if (identity)
+                sec_release(identity);
         }, assock->queue);
         
         sec_protocol_options_set_verify_block(sec_options,
@@ -1088,42 +1371,75 @@ static pj_status_t network_create_params(pj_ssl_sock_t * ssock,
             event_t event;
             pj_status_t status;
             bool result = true;
+            SecTrustRef trust;
 
-            assock->trust = trust_ref? sec_trust_copy_ref(trust_ref): nil;
+            if (!guard_enter(guard)) {
+                complete(false);
+                return;
+            }
 
-            assock->cipher =
-              sec_protocol_metadata_get_negotiated_tls_ciphersuite(metadata);
+            /* For server, ssock is the listener, which all the connections
+             * share, so don't store anything in it. The accepted socket
+             * verifies its certificate once connected, so only verify here
+             * if the handshake must fail.
+             */
+            if (ssock->is_server && !ssock->param.verify_peer) {
+                guard_leave(guard);
+                complete(true);
+                return;
+            }
+
+            trust = trust_ref? sec_trust_copy_ref(trust_ref): nil;
+            if (!trust) {
+                guard_leave(guard);
+                complete(false);
+                return;
+            }
+
+            if (!ssock->is_server) {
+                set_trust(assock, trust);
+                assock->cipher =
+                    sec_protocol_metadata_get_negotiated_tls_ciphersuite(
+                                                                metadata);
+            }
 
             /* For client, call on_connect_complete() callback first. */
             if (!ssock->is_server && ssock->ssl_state == SSL_STATE_NULL) {
-                if (!assock->connection)
+                status = PJ_EGONE;
+                if (assock->connection) {
+                    event.type = EVENT_CONNECT;
+                    event.body.connect_ev.status = PJ_SUCCESS;
+                    status = event_manager_post_event(ssock, &event,
+                                                      PJ_FALSE);
+                }
+                if (status == PJ_EGONE) {
+                    guard_leave(guard);
+                    CFRelease(trust);
                     complete(false);
-
-                event.type = EVENT_CONNECT;
-                event.body.connect_ev.status = PJ_SUCCESS;
-                status = event_manager_post_event(ssock, &event, PJ_FALSE);
-                if (status == PJ_EGONE)
-                    complete(false);
-            }
-
-            event.type = EVENT_VERIFY_CERT;
-            status = event_manager_post_event(ssock, &event, PJ_FALSE);
-            if (status == PJ_EGONE)
-                complete(false);
-
-            /* Check the result of cert verification. */
-            if (ssock->verify_status != PJ_SSL_CERT_ESUCCESS) {
-                if (ssock->param.verify_peer) {
-                    /* Verification failed. */
-                    result = false;
-                } else {
-                    /* When verification is not requested just return ok here,
-                     * however application can still get the verification status.
-                     */
-                    result = true;
+                    return;
                 }
             }
 
+            event.type = EVENT_VERIFY_CERT;
+            event.body.verify_ev.trust = trust;
+            status = event_manager_post_event(ssock, &event, PJ_FALSE);
+            CFRelease(trust);
+            if (status == PJ_EGONE) {
+                guard_leave(guard);
+                complete(false);
+                return;
+            }
+
+            /* When verification is not requested just return ok here,
+             * however application can still get the verification status.
+             */
+            if (event.body.verify_ev.verify_status != PJ_SSL_CERT_ESUCCESS &&
+                ssock->param.verify_peer)
+            {
+                result = false;
+            }
+
+            guard_leave(guard);
             complete(result);
         }, assock->queue);
 
@@ -1188,13 +1504,69 @@ static pj_status_t network_create_params(pj_ssl_sock_t * ssock,
     return PJ_SUCCESS;
 }
 
+/* Verify the client certificate of an accepted connection, if any. This is
+ * called from a dispatch block.
+ */
+static pj_status_t verify_client_cert(pj_ssl_sock_t *ssock,
+                                      sec_protocol_metadata_t meta)
+{
+    CFMutableArrayRef certs;
+    SecPolicyRef policy;
+    SecTrustRef trust = NULL;
+    event_t event;
+    pj_status_t status;
+
+    certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (!certs)
+        return PJ_ENOMEM;
+
+    sec_protocol_metadata_access_peer_certificate_chain(meta,
+        ^(sec_certificate_t certificate)
+    {
+        SecCertificateRef cert = sec_certificate_copy_ref(certificate);
+
+        if (cert) {
+            CFArrayAppendValue(certs, cert);
+            CFRelease(cert);
+        }
+    });
+
+    if (CFArrayGetCount(certs) == 0) {
+        CFRelease(certs);
+        return ssock->param.require_client_cert? PJ_EEOF: PJ_SUCCESS;
+    }
+
+    policy = SecPolicyCreateSSL(false, NULL);
+    if (policy) {
+        SecTrustCreateWithCertificates(certs, policy, &trust);
+        CFRelease(policy);
+    }
+    CFRelease(certs);
+    if (!trust)
+        return PJ_ENOMEM;
+
+    set_trust((applessl_sock_t *)ssock, trust);
+
+    event.type = EVENT_VERIFY_CERT;
+    event.body.verify_ev.trust = trust;
+    status = event_manager_post_event(ssock, &event, PJ_FALSE);
+    CFRelease(trust);
+
+    return status;
+}
+
 /* Setup assock's connection state callback and start the connection */
 static pj_status_t network_setup_connection(pj_ssl_sock_t *ssock,
-                                            void *connection)
+                                            void *newconn)
 {
+    nw_connection_t connection = (nw_connection_t)newconn;
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
-    assock->connection = (nw_connection_t)connection;
+    PJAppleSSLGuard *guard = assock->guard;
     pj_status_t status;
+
+    /* Released in close_connection() */
+    nw_retain(connection);
+    assock->connection = connection;
 
     /* Initialize input circular buffer */
     status = circ_init(ssock->pool->factory, &ssock->ssl_read_buf, 8192);
@@ -1206,14 +1578,18 @@ static pj_status_t network_setup_connection(pj_ssl_sock_t *ssock,
     if (status != PJ_SUCCESS)
         return status;
 
-    nw_connection_set_queue(assock->connection, assock->queue);
+    nw_connection_set_queue(connection, assock->queue);
 
     assock->con_state = nw_connection_state_invalid;
-    nw_connection_set_state_changed_handler(assock->connection,
+    nw_connection_set_state_changed_handler(connection,
         ^(nw_connection_state_t state, nw_error_t error)
     {
         pj_status_t status = PJ_SUCCESS;
         pj_bool_t call_cb = PJ_FALSE;
+
+        if (!guard_enter(guard))
+            return;
+
 #if SSL_DEBUG
         if (!pj_thread_is_registered()) {
             pj_bzero(queue_th_desc, sizeof(pj_thread_desc));
@@ -1243,12 +1619,7 @@ static pj_status_t network_setup_connection(pj_ssl_sock_t *ssock,
                 assock->cipher =
                     sec_protocol_metadata_get_negotiated_tls_ciphersuite(meta);
 
-                if (ssock->param.require_client_cert &&
-                    !sec_protocol_metadata_access_peer_certificate_chain(
-                        meta, ^(sec_certificate_t certificate) {} ))
-                {
-                    status = PJ_EEOF;
-                }
+                status = verify_client_cert(ssock, meta);
                 nw_release(tls_def);
                 nw_release(prot_meta);
                 nw_release(meta);
@@ -1274,12 +1645,30 @@ static pj_status_t network_setup_connection(pj_ssl_sock_t *ssock,
             }
         }
 
-        assock->con_state = state;
+        /* Another handler may have reported a later state while this one was
+         * waiting. close_connection() waits for the cancelled state.
+         */
+        [event_mgr->lock lock];
+        if (assock->con_state != nw_connection_state_cancelled)
+            assock->con_state = state;
+        [event_mgr->lock unlock];
+        guard_leave(guard);
     });
 
-    nw_connection_start(assock->connection);
-    
     return PJ_SUCCESS;
+}
+
+/* Start the connection set up by network_setup_connection(). The socket may
+ * be closed by another thread at any time after this.
+ */
+static void network_start_connection(pj_ssl_sock_t *ssock)
+{
+    nw_connection_t connection = copy_connection((applessl_sock_t *)ssock);
+
+    if (connection) {
+        nw_connection_start(connection);
+        nw_release(connection);
+    }
 }
 
 static pj_status_t network_start_accept(pj_ssl_sock_t *ssock,
@@ -1289,6 +1678,7 @@ static pj_status_t network_start_accept(pj_ssl_sock_t *ssock,
                                         const pj_ssl_sock_param *newsock_param)
 {
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
+    PJAppleSSLGuard *guard = assock->guard;
     pj_status_t status;
     nw_parameters_t parameters = NULL;
 
@@ -1305,14 +1695,15 @@ static pj_status_t network_start_accept(pj_ssl_sock_t *ssock,
     }
 
     nw_listener_set_queue(assock->listener, assock->queue);
-    /* Hold a reference until cancelled */
-    nw_retain(assock->listener);
 
     assock->lis_state = nw_listener_state_invalid;
     nw_listener_set_state_changed_handler(assock->listener, 
         ^(nw_listener_state_t state, nw_error_t error)
     {
         errno = error ? nw_error_get_error_code(error) : 0;
+
+        if (!guard_enter(guard))
+            return;
 
         if (state == nw_listener_state_failed) {
             warn("listener failed\n");
@@ -1329,6 +1720,7 @@ static pj_status_t network_start_accept(pj_ssl_sock_t *ssock,
             // assock->listener = nil;
         }
         assock->lis_state = state;
+        guard_leave(guard);
     });
 
     nw_listener_set_new_connection_handler(assock->listener,
@@ -1346,8 +1738,10 @@ static pj_status_t network_start_accept(pj_ssl_sock_t *ssock,
         event.body.accept_ev.src_addr_len = pj_sockaddr_get_addr_len(address);
         event.body.accept_ev.status = PJ_SUCCESS;
         
-        nw_retain(connection);
-        event_manager_post_event(ssock, &event, PJ_TRUE);
+        if (guard_enter(guard)) {
+            event_manager_post_event(ssock, &event, PJ_TRUE);
+            guard_leave(guard);
+        }
         
         nw_release(endpoint);
     });
@@ -1424,10 +1818,8 @@ static pj_status_t network_start_connect(pj_ssl_sock_t *ssock,
         return PJ_EINVALIDOP;
     }
 
-    /* Hold a reference until cancelled */
-    nw_retain(connection);
-
     status = network_setup_connection(ssock, connection);
+    nw_release(connection);
     if (status != PJ_SUCCESS)
         return status;
     
@@ -1437,6 +1829,8 @@ static pj_status_t network_start_connect(pj_ssl_sock_t *ssock,
     /* Update local address */
     ssock->addr_len = addr_len;
     pj_sockaddr_cp(&ssock->local_addr, localaddr);
+
+    network_start_connection(ssock);
     
     return PJ_EPENDING;
 }
@@ -1461,7 +1855,10 @@ static pj_ssl_sock_t *ssl_alloc(pj_pool_t *pool)
     assock->queue = dispatch_queue_create("ssl_queue",
                                           DISPATCH_QUEUE_CONCURRENT);
     assock->ev_semaphore = dispatch_semaphore_create(0);    
-    if (!assock->queue || !assock->ev_semaphore) {
+    assock->guard = [[PJAppleSSLGuard alloc] init];
+    if (assock->guard)
+        pj_list_init(&assock->guard->wait_list);
+    if (!assock->queue || !assock->ev_semaphore || !assock->guard) {
         ssl_destroy(&assock->base);
         return NULL;
     }
@@ -1485,25 +1882,34 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
 
 static void close_connection(applessl_sock_t *assock)
 {
-    if (assock->connection) {
+    nw_connection_t conn;
+    pj_bool_t closed;
+
+    [event_mgr->lock lock];
+    conn = assock->connection;
+    assock->connection = nil;
+    closed = assock->guard && assock->guard->closed;
+    [event_mgr->lock unlock];
+
+    if (conn) {
         unsigned i;
-        nw_connection_t conn = assock->connection;
-        
-        assock->connection = nil;
+
         nw_connection_force_cancel(conn);
 
         /* We need to wait until the connection is at cancelled state,
          * otherwise events will still be delivered even though we
-         * already force cancel and release the connection.
+         * already force cancel and release the connection. If the socket is
+         * closed, the guard already discards them. Don't wait then, as a
+         * connection reset by the peer may take seconds to be cancelled.
          */
-        for (i = 0; i < 40; i++) {
+        for (i = 0; !closed && i < 40; i++) {
             if (assock->con_state == nw_connection_state_cancelled) break;
             pj_thread_sleep(50);
         }
 
         event_manager_remove_events(&assock->base);
 
-        if (assock->con_state != nw_connection_state_cancelled) {
+        if (!closed && assock->con_state != nw_connection_state_cancelled) {
             PJ_LOG(3, (THIS_FILE, "Warning: Failed to cancel SSL connection "
                                   "%p %d", assock, assock->con_state));
         }
@@ -1518,26 +1924,38 @@ static void close_connection(applessl_sock_t *assock)
     }
 }
 
+static void release_certs(applessl_sock_t *assock)
+{
+    sec_identity_t identity;
+    SecTrustRef trust;
+
+    [event_mgr->lock lock];
+    identity = assock->identity;
+    assock->identity = nil;
+    trust = assock->trust;
+    assock->trust = nil;
+    [event_mgr->lock unlock];
+
+    if (identity)
+        sec_release(identity);
+    if (trust)
+        CFRelease(trust);
+}
+
 /* Close sockets */
 static void ssl_close_sockets(pj_ssl_sock_t *ssock)
 {
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
 
-    if (assock->identity) {
-        nw_release(assock->identity);
-        assock->identity = nil;
-    }
-
-    if (assock->trust) {
-        nw_release(assock->trust);
-        assock->trust = nil;
-    }
+    if (ssock->is_closing)
+        guard_close(assock->guard);
 
     /* This can happen when pj_ssl_sock_create() fails. */
     if (!ssock->write_mutex)
         return;
 
     pj_lock_acquire(ssock->write_mutex);
+    release_certs(assock);
     close_connection(assock);
     pj_lock_release(ssock->write_mutex);
 }
@@ -1546,6 +1964,9 @@ static void ssl_close_sockets(pj_ssl_sock_t *ssock)
 static void ssl_destroy(pj_ssl_sock_t *ssock)
 {
     applessl_sock_t *assock = (applessl_sock_t *)ssock;
+
+    if (assock->guard)
+        guard_close(assock->guard);
 
     close_connection(assock);
 
@@ -1569,11 +1990,12 @@ static void ssl_destroy(pj_ssl_sock_t *ssock)
 
     event_manager_remove_events(ssock);
 
-    /* Important: if we are called from a blocking dispatch block,
-     * we need to signal it before destroying ourselves.
-     */
-    if (assock->ev_semaphore) {
-        dispatch_semaphore_signal(assock->ev_semaphore);
+    /* Important: dispatch blocks may still be accessing us. */
+    if (assock->guard) {
+        guard_destroy(assock->guard);
+        release_certs(assock);
+        [assock->guard release];
+        assock->guard = nil;
     }
 
     if (assock->queue) {

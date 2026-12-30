@@ -1788,6 +1788,9 @@ PJ_DECL(pj_status_t) pj_ssl_sock_start_recvfrom2(pj_ssl_sock_t *ssock,
  *                      queued data, see \a send_buffer_size. The callback
  *                      \a on_data_sent() will be called when data is actually
  *                      sent. Any other return value indicates error condition.
+ *                      The callback of an earlier delayed send may be called
+ *                      from within this function. If it closes the socket
+ *                      before the new data is sent, PJ_EGONE is returned.
  */
 PJ_DECL(pj_status_t) pj_ssl_sock_send(pj_ssl_sock_t *ssock,
                                       pj_ioqueue_op_key_t *send_key,

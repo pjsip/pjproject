@@ -507,9 +507,9 @@ static int get_ip_addr_ver(const pj_str_t *host)
 /*
  * Internal:
  * determine if an IPv6 address is an IPv4-mapped address
- * (::ffff:x.x.x.x).
+ * (::ffff:x.x.x.x). Also used by sip_util.c.
  */
-static pj_bool_t is_ipv4_mapped(const pj_in6_addr *a)
+pj_bool_t pjsip_is_ipv4_mapped(const pj_in6_addr *a)
 {
     static const pj_uint8_t prefix[12] =
         {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
@@ -657,7 +657,7 @@ PJ_DEF(void) pjsip_resolve( pjsip_resolver_t *resolver,
                      */
                     if (status2 == PJ_SUCCESS && count > 0 &&
                         ai[0].ai_addr.addr.sa_family == pj_AF_INET6() &&
-                        !is_ipv4_mapped(&ai[0].ai_addr.ipv6.sin6_addr))
+                        !pjsip_is_ipv4_mapped(&ai[0].ai_addr.ipv6.sin6_addr))
                     {
                         pj_sockaddr_init(pj_AF_INET6(),
                                          &svr_addr.entry[0].addr,

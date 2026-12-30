@@ -122,12 +122,10 @@ typedef struct pjsip_parse_ctx
  *     instead of just returning NULL. 
  *     When exception is thrown, the return value is ignored.
  *   - It must read the header separator after finished reading the header
- *     body. The separator types are described below, and if they don't exist,
- *     exception must be thrown. Header separator can be a:
- *      - newline, such as when the header is part of a SIP message.
- *      - ampersand, such as when the header is part of an URI.
- *      - for the last header, these separator is optional since parsing
- *        can be terminated when seeing EOF.
+ *     body, for example with #pjsip_parse_end_hdr_imp(). The separator is a
+ *     newline (CRLF or LF, but not a bare CR), and if it doesn't exist,
+ *     exception must be thrown. For the last header, the separator is
+ *     optional since parsing can be terminated when seeing EOF.
  */
 typedef pjsip_hdr* (pjsip_parse_hdr_func)(pjsip_parse_ctx *context);
 

@@ -283,6 +283,15 @@ typedef struct cli_telnet_sess
     telnet_recv_buf         *rcmd;
     unsigned char           buf[CLI_TELNET_BUF_SIZE + MAX_CUT_MSG_LEN];
     unsigned                buf_len;
+
+    /* Session-owned buffer holding the data currently handed to the
+     * ioqueue. pj_activesock_send() does not copy the buffer, so the data
+     * must outlive the asynchronous send; see telnet_sess_send().
+     */
+    char                    *sbuf;
+    unsigned                 sbuf_cap;
+    pj_bool_t                sending;
+    pj_bool_t                is_closing;
 } cli_telnet_sess;
 
 typedef struct cli_telnet_fe
@@ -1114,7 +1123,10 @@ static pj_bool_t handle_return(cli_telnet_sess *sess)
     pj_cli_exec_info info;
 
     send_return_key(sess);
+    /* The history shares sess->pool with the send buffer. */
+    pj_mutex_lock(sess->smutex);
     insert_history(sess, (char *)&sess->rcmd->rbuf);
+    pj_mutex_unlock(sess->smutex);
 
     pool = pj_pool_create(sess->pool->factory, "handle_return",
                           PJ_CLI_TELNET_POOL_SIZE, PJ_CLI_TELNET_POOL_INC,
@@ -1300,6 +1312,33 @@ PJ_DEF(void) pj_cli_telnet_cfg_default(pj_cli_telnet_cfg *param)
 
 #if PJ_HAS_TCP
 
+/* Make sure the session send buffer can hold at least len bytes. It is
+ * grown from the session pool and reused. Only one send is outstanding on
+ * the session at a time (guarded by sess->sending), so a single buffer is
+ * enough. Growth is bounded because every send originates from a
+ * fixed-size caller buffer. Must be called with sess->smutex held.
+ */
+static pj_status_t telnet_sess_ensure_sbuf(cli_telnet_sess *sess,
+                                           unsigned len)
+{
+    if (len > sess->sbuf_cap) {
+        unsigned newcap = sess->sbuf_cap ? sess->sbuf_cap
+                                         : CLI_TELNET_BUF_SIZE;
+        char *newbuf;
+
+        while (newcap < len)
+            newcap *= 2;
+
+        newbuf = (char *)pj_pool_alloc(sess->pool, newcap);
+        if (!newbuf)
+            return PJ_ENOMEM;
+
+        sess->sbuf = newbuf;
+        sess->sbuf_cap = newcap;
+    }
+    return PJ_SUCCESS;
+}
+
 /*
  * Send a message to a telnet session
  */
@@ -1315,17 +1354,51 @@ static pj_status_t telnet_sess_send(cli_telnet_sess *sess,
 
     pj_mutex_lock(sess->smutex);
 
-    if (sess->buf_len == 0)
-        status = pj_activesock_send(sess->asock, &sess->op_key,
-                                    str->ptr, &sz, 0);
-    /* If we cannot send now, append it at the end of the buffer
-     * to be sent later.
+    /* Try to send immediately only when no send is in flight and nothing
+     * is queued. The data is first copied into the session-owned sbuf:
+     * pj_activesock_send() does not copy the buffer but keeps the pointer
+     * until the send completes, which under TCP send backpressure happens
+     * asynchronously (PJ_EPENDING). The strings passed here are often
+     * backed by a temporary pool or a stack buffer that the caller frees
+     * as soon as this function returns, so the ioqueue must not be left
+     * holding a pointer into them.
      */
-    if (sess->buf_len > 0 ||
-        (status != PJ_SUCCESS && status != PJ_EPENDING))
-    {
-        int clen = (int)sz;
+    if (!sess->sending && sess->buf_len == 0) {
+        if (telnet_sess_ensure_sbuf(sess, (unsigned)sz) != PJ_SUCCESS) {
+            pj_mutex_unlock(sess->smutex);
+            return PJ_ENOMEM;
+        }
+        pj_memcpy(sess->sbuf, str->ptr, sz);
+        status = pj_activesock_send(sess->asock, &sess->op_key,
+                                    sess->sbuf, &sz, 0);
 
+        if (status == PJ_EPENDING)
+            sess->sending = PJ_TRUE;
+
+        if (status == PJ_SUCCESS || status == PJ_EPENDING) {
+            pj_status_t ret = PJ_SUCCESS;
+
+            if (status == PJ_SUCCESS && sz < str->slen)
+                ret = PJ_CLI_ETELNETLOST;
+
+            pj_mutex_unlock(sess->smutex);
+            return ret;
+        }
+        /* Hard error: fall through and buffer so a later send completion
+         * can retry, as the original code did.
+         */
+    }
+
+    /* A send is already in flight, data is already queued, or the
+     * immediate send failed: append to the pending buffer to be sent later
+     * from telnet_sess_on_data_sent(). Oversized data is truncated with a
+     * marker, as before.
+     */
+    {
+        int clen;
+
+        sz = str->slen;
+        clen = (int)sz;
         if (sess->buf_len + clen > CLI_TELNET_BUF_SIZE)
             clen = CLI_TELNET_BUF_SIZE - sess->buf_len;
         if (clen > 0)
@@ -1338,9 +1411,6 @@ static pj_status_t telnet_sess_send(cli_telnet_sess *sess,
                                             CLI_TELNET_BUF_SIZE));
         } else
             sess->buf_len += clen;
-    } else if (status == PJ_SUCCESS && sz < str->slen) {
-        pj_mutex_unlock(sess->smutex);
-        return PJ_CLI_ETELNETLOST;
     }
 
     pj_mutex_unlock(sess->smutex);
@@ -1428,6 +1498,7 @@ static void telnet_sess_destroy(pj_cli_sess *sess)
     pj_mutex_unlock(mutex);
 
     pj_mutex_lock(tsess->smutex);
+    tsess->is_closing = PJ_TRUE;
     pj_mutex_unlock(tsess->smutex);
     pj_activesock_close(tsess->asock);
     pj_mutex_destroy(tsess->smutex);
@@ -1520,6 +1591,10 @@ static pj_bool_t telnet_sess_on_data_sent(pj_activesock_t *asock,
 
     PJ_UNUSED_ARG(op_key);
 
+    /* Closing the socket cancels the pending send and calls this callback */
+    if (sess->is_closing)
+        return PJ_FALSE;
+
     if (sent <= 0) {
         TRACE_((THIS_FILE, "Error On data send"));
         pj_cli_sess_end_session(&sess->base);
@@ -1527,6 +1602,9 @@ static pj_bool_t telnet_sess_on_data_sent(pj_activesock_t *asock,
     }
 
     pj_mutex_lock(sess->smutex);
+
+    /* The send on sess->sbuf has completed; sbuf is free to reuse. */
+    sess->sending = PJ_FALSE;
 
     if (sess->buf_len) {
         int len = sess->buf_len;

@@ -235,6 +235,8 @@ static int print_name(pj_uint8_t *pkt, int size,
     }
 
     if (i != tab->count) {
+        if (size < 2)
+            return -1;
         write16(p, (pj_uint16_t)(tab->a[i].pos | (0xc0 << 8)));
         return 2;
     } else {
@@ -416,11 +418,11 @@ static int print_packet(const pj_dns_parsed_packet *rec, pj_uint8_t *pkt,
         /* Set type */
         write16(p+0, (pj_uint16_t)rec->q[i].type);
 
-        /* Set class (IN=1) */
-        pj_assert(rec->q[i].dnsclass == 1);
+        /* Set class */
         write16(p+2, rec->q[i].dnsclass);
 
         p += 4;
+        size -= 4;
     }
 
     /* Print answers */
@@ -490,14 +492,16 @@ static pj_bool_t on_data_recvfrom(pj_activesock_t *asock,
     /* Init answer */
     pj_bzero(&ans, sizeof(ans));
     ans.hdr.id = req->hdr.id;
-    ans.hdr.qdcount = 1;
-    ans.q = (pj_dns_parsed_query*) PJ_POOL_ALLOC_T(pool, pj_dns_parsed_query);
-    pj_memcpy(ans.q, req->q, sizeof(pj_dns_parsed_query));
 
+    /* req->q is NULL when there is no question */
     if (req->hdr.qdcount != 1) {
         ans.hdr.flags = PJ_DNS_SET_RCODE(PJ_DNS_RCODE_FORMERR);
         goto send_pkt;
     }
+
+    ans.hdr.qdcount = 1;
+    ans.q = (pj_dns_parsed_query*) PJ_POOL_ALLOC_T(pool, pj_dns_parsed_query);
+    pj_memcpy(ans.q, req->q, sizeof(pj_dns_parsed_query));
 
     if (req->q[0].dnsclass != PJ_DNS_CLASS_IN) {
         ans.hdr.flags = PJ_DNS_SET_RCODE(PJ_DNS_RCODE_NOTIMPL);
@@ -542,13 +546,16 @@ static pj_bool_t on_data_recvfrom(pj_activesock_t *asock,
         ++ans.hdr.anscount;
     }
 
-    /* For each CNAME entry, add A entry */
+    /* For each CNAME entry, add the A entry of its target, if any */
     for (i=0; i<ans.hdr.anscount && ans.hdr.anscount < MAX_ANS; ++i) {
         if (ans.ans[i].type == PJ_DNS_TYPE_CNAME) {
             struct rr *r;
 
             r = find_rr(srv, ans.ans[i].dnsclass, PJ_DNS_TYPE_A,
-                        &ans.ans[i].name);
+                        &ans.ans[i].rdata.cname.name);
+            if (!r)
+                continue;
+
             pj_memcpy(&ans.ans[ans.hdr.anscount], &r->rec,
                               sizeof(pj_dns_parsed_rr));
             ++ans.hdr.anscount;

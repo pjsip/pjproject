@@ -385,10 +385,10 @@ on_return:
 
 /*
  * Invalid response scenario: when server returns no MAPPED-ADDRESS or
- * XOR-MAPPED-ADDRESS attribute.
+ * XOR-MAPPED-ADDRESS attribute, or one with an unspecified address.
  */
 static int missing_attr_test(pj_stun_config *cfg, pj_bool_t destroy_on_err, 
-                             pj_bool_t use_ipv6)
+                             pj_bool_t zero_addr, pj_bool_t use_ipv6)
 {
     struct stun_srv *srv;
     struct stun_client *client;
@@ -397,19 +397,23 @@ static int missing_attr_test(pj_stun_config *cfg, pj_bool_t destroy_on_err,
     int i, ret = 0;
     pj_status_t status;
 
-    PJ_LOG(3,(THIS_FILE, "  missing attribute test [%d] - (%s)", 
+    PJ_LOG(3,(THIS_FILE, "  %s test [%d] - (%s)",
+           zero_addr? "unspecified mapped address" : "missing attribute",
            destroy_on_err, (use_ipv6)?"IPv6":"IPv4"));
 
     status =  create_client(cfg, &client, destroy_on_err, use_ipv6, NULL);
     if (status != PJ_SUCCESS)
         return -110;
 
-    status = create_server(client->pool, cfg->ioqueue, RESPOND_STUN, use_ipv6, 
-                           &srv);
+    status = create_server(client->pool, cfg->ioqueue,
+                           RESPOND_STUN | (zero_addr? WITH_XOR_MAPPED : 0),
+                           use_ipv6, &srv);
     if (status != PJ_SUCCESS) {
         destroy_client(client);
         return -120;
     }
+    if (zero_addr)
+        srv->ip_to_send = (use_ipv6)?pj_str("::"):pj_str("0.0.0.0");
     srv_addr = (use_ipv6)?pj_str("::1"):pj_str("127.0.0.1");
 
     status = pj_stun_sock_start(client->sock, &srv_addr, 
@@ -453,7 +457,7 @@ on_return:
         handle_events(cfg, 100);
 
     if ((ret == 0) && use_ipv6)
-        ret = missing_attr_test(cfg, destroy_on_err, 0);
+        ret = missing_attr_test(cfg, destroy_on_err, zero_addr, 0);
 
     return ret;
 }
@@ -991,8 +995,14 @@ int stun_sock_test(void)
     DO_TEST(timeout_test(&app_sess.stun_cfg, PJ_FALSE, USE_IPV6));
     DO_TEST(timeout_test(&app_sess.stun_cfg, PJ_TRUE, USE_IPV6));
 
-    DO_TEST(missing_attr_test(&app_sess.stun_cfg, PJ_FALSE, USE_IPV6));
-    DO_TEST(missing_attr_test(&app_sess.stun_cfg, PJ_TRUE, USE_IPV6));
+    DO_TEST(missing_attr_test(&app_sess.stun_cfg, PJ_FALSE, PJ_FALSE,
+                              USE_IPV6));
+    DO_TEST(missing_attr_test(&app_sess.stun_cfg, PJ_TRUE, PJ_FALSE,
+                              USE_IPV6));
+    DO_TEST(missing_attr_test(&app_sess.stun_cfg, PJ_FALSE, PJ_TRUE,
+                              USE_IPV6));
+    DO_TEST(missing_attr_test(&app_sess.stun_cfg, PJ_TRUE, PJ_TRUE,
+                              USE_IPV6));
 
     DO_TEST(keep_alive_test(&app_sess.stun_cfg, USE_IPV6));
 
