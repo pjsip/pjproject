@@ -2467,6 +2467,16 @@ static pj_status_t transport_attach2  (pjmedia_transport *tp,
     pj_memcpy(&tp_ice->remote_rtcp, &att_param->rem_rtcp, att_param->addr_len);
     tp_ice->addr_len = att_param->addr_len;
 
+    /* The RTCP address is not set when the remote address is unspecified,
+     * e.g. on call hold with 0.0.0.0. Guess it from the RTP address then, as
+     * the UDP transport does.
+     */
+    if (tp_ice->remote_rtcp.addr.sa_family == 0) {
+        tp_ice->remote_rtcp = tp_ice->remote_rtp;
+        pj_sockaddr_set_port(&tp_ice->remote_rtcp, (pj_uint16_t)
+                             (pj_sockaddr_get_port(&tp_ice->remote_rtp) + 1));
+    }
+
     /* Init source RTP & RTCP addresses and counter */
     tp_ice->rtp_src_addr = tp_ice->remote_rtp;
     pj_bzero(&tp_ice->rtcp_src_addr, sizeof(tp_ice->rtcp_src_addr));
