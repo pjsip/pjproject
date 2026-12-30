@@ -503,6 +503,7 @@ int test_main(int argc, char *argv[])
 
 #if INCLUDE_RESOLVE_TEST
     UT_ADD_TEST(&test_app.ut_app, resolve_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, ip6_only_name_test, PJ_TEST_EXCLUSIVE);
 #endif
 
     /* Exclusive, as it changes the resolver and the transaction timers */
