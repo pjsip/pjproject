@@ -624,8 +624,9 @@ struct pjsip_tx_data
     struct
     {
         /** Server name, which a TLS server certificate is verified with.
-         *  For a request, this is the host of the target URI, not its
-         *  maddr parameter.
+         *  For a request, this is the initial destination of the dialog
+         *  if there is one, otherwise the host of the target URI (not its
+         *  maddr parameter).
          */
         pj_str_t                 name;
 
