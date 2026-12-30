@@ -117,6 +117,11 @@ static pj_str_t evsub_state_names[] =
 /* Number of seconds to send SUBSCRIBE before the actual expiration */
 #define TIME_UAC_REFRESH        PJSIP_EVSUB_TIME_UAC_REFRESH
 
+/* Maximum value for the refresh timer in seconds (one year), so that adding
+ * it to the current time doesn't overflow a 32-bit long.
+ */
+#define MAX_REFRESH_SEC         (365 * 24 * 3600)
+
 /* Time to wait for the final NOTIFY after sending unsubscription */
 #define TIME_UAC_TERMINATE      PJSIP_EVSUB_TIME_UAC_TERMINATE
 
@@ -536,6 +541,9 @@ static void set_timer( pjsip_evsub *sub, int timer_id,
 
         PJ_ASSERT_ON_FAIL(timer_id>TIMER_TYPE_NONE && timer_id<TIMER_TYPE_MAX,
                           return);
+
+        if (timer_id == TIMER_TYPE_UAC_REFRESH && seconds > MAX_REFRESH_SEC)
+            seconds = MAX_REFRESH_SEC;
 
         timeout.sec = seconds;
         timeout.msec = 0;

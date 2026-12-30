@@ -1202,10 +1202,10 @@ typedef struct pj_ssl_sock_param
     /**
      * Optional group lock to be assigned to the ioqueue key.
      *
-     * Note that when a secure socket listener is configured with a group
-     * lock, any new secure socket of an accepted incoming connection
+     * Note that any new secure socket of an accepted incoming connection
      * will have its own group lock created automatically by the library,
-     * this group lock can be queried via pj_ssl_sock_get_info() in the info
+     * and so will a secure socket listener that is not configured with one.
+     * This group lock can be queried via pj_ssl_sock_get_info() in the info
      * field pj_ssl_sock_info::grp_lock.
      */
     pj_grp_lock_t *grp_lock;
@@ -1788,6 +1788,9 @@ PJ_DECL(pj_status_t) pj_ssl_sock_start_recvfrom2(pj_ssl_sock_t *ssock,
  *                      queued data, see \a send_buffer_size. The callback
  *                      \a on_data_sent() will be called when data is actually
  *                      sent. Any other return value indicates error condition.
+ *                      The callback of an earlier delayed send may be called
+ *                      from within this function. If it closes the socket
+ *                      before the new data is sent, PJ_EGONE is returned.
  */
 PJ_DECL(pj_status_t) pj_ssl_sock_send(pj_ssl_sock_t *ssock,
                                       pj_ioqueue_op_key_t *send_key,

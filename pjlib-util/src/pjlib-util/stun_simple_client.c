@@ -26,6 +26,16 @@
 #include <pj/sock_select.h>
 #include <pj/string.h>
 
+/* select() can't watch a descriptor numbered FD_SETSIZE (normally 1024) or
+ * higher, so use poll() where it is available.
+ */
+#if defined(PJ_HAS_POLL_H) && PJ_HAS_POLL_H != 0
+#   include <poll.h>
+#   define STUN_USE_POLL    1
+#else
+#   define STUN_USE_POLL    0
+#endif
+
 
 enum { MAX_REQUEST = 4 };
 static int stun_timer[] = {500, 500, 500, 500 };
@@ -63,7 +73,12 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
     const pj_str_t *srv1, *srv2;
     int port1, port2;
     pj_sockaddr srv_addr[2];
-    int i, send_cnt = 0, nfds;
+    int i, send_cnt = 0;
+#if STUN_USE_POLL
+    struct pollfd *pfds;
+#else
+    int nfds;
+#endif
     pj_pool_t *pool;
     struct query_rec {
         struct {
@@ -106,6 +121,18 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
         status = PJ_ENOMEM;
         goto on_error;
     }
+
+#if STUN_USE_POLL
+    pfds = (struct pollfd*) pj_pool_calloc(pool, sock_cnt, sizeof(*pfds));
+    if (!pfds) {
+        status = PJ_ENOMEM;
+        goto on_error;
+    }
+    for (i=0; i<sock_cnt; ++i) {
+        pfds[i].fd = (int)sock[i];
+        pfds[i].events = POLLIN;
+    }
+#endif
 
     TRACE_((THIS_FILE, "  Memory allocated."));
 
@@ -163,7 +190,9 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
 
     TRACE_((THIS_FILE, "  Done initialization."));
 
-#if defined(PJ_SELECT_NEEDS_NFDS) && PJ_SELECT_NEEDS_NFDS!=0
+#if STUN_USE_POLL
+    /* No nfds, poll() takes the descriptors themselves. */
+#elif defined(PJ_SELECT_NEEDS_NFDS) && PJ_SELECT_NEEDS_NFDS!=0
     nfds = -1;
     for (i=0; i<sock_cnt; ++i) {
         if (sock[i] > nfds) {
@@ -177,10 +206,12 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
     /* Main retransmission loop. */
     for (send_cnt=0; send_cnt<MAX_REQUEST; ++send_cnt) {
         pj_time_val next_tx, now;
-        pj_fd_set_t r;
         int select_rc;
+#if !STUN_USE_POLL
+        pj_fd_set_t r;
 
         PJ_FD_ZERO(&r);
+#endif
 
         /* Send messages to servers that has not given us response. */
         for (i=0; i<sock_cnt && status==PJ_SUCCESS; ++i) {
@@ -229,12 +260,18 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
             timeout = next_tx;
             PJ_TIME_VAL_SUB(timeout, now);
 
+#if STUN_USE_POLL
+            select_rc = poll(pfds, (nfds_t)sock_cnt,
+                             (int)PJ_TIME_VAL_MSEC(timeout));
+            TRACE_((THIS_FILE, "  poll() rc=%d", select_rc));
+#else
             for (i=0; i<sock_cnt; ++i) {
                 PJ_FD_SET(sock[i], &r);
             }
 
             select_rc = pj_sock_select(nfds+1, &r, NULL, NULL, &timeout);
             TRACE_((THIS_FILE, "  select() rc=%d", select_rc));
+#endif
             if (select_rc < 1)
                 continue;
 
@@ -247,8 +284,14 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
                 pjstun_mapped_addr_attr *attr;
                 char recv_buf[128];
 
+#if STUN_USE_POLL
+                /* Any event, an error is reported by recvfrom() below */
+                if (pfds[i].revents == 0)
+                    continue;
+#else
                 if (!PJ_FD_ISSET(sock[i], &r))
                     continue;
+#endif
 
                 len = sizeof(recv_buf);
                 status = pj_sock_recvfrom( sock[i], recv_buf, 
@@ -305,7 +348,9 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
                 }
 
                 if (srv_idx < 0) {
-                    status = PJLIB_UTIL_ESTUNINVALIDID;
+                    /* Not for us, the real response may still arrive */
+                    PJ_LOG(4,(THIS_FILE, "STUN message with unknown "
+                                         "transaction ID ignored"));
                     continue;
                 }
 

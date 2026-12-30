@@ -130,6 +130,7 @@ struct pj_ssl_sock_t
     pj_bool_t             handshake_done;
 
     pj_bool_t             is_closing;
+    pj_bool_t             own_grp_lock;
     unsigned long         last_err;
 
     pj_sock_t             sock;
@@ -219,6 +220,11 @@ static void io_read(pj_ssl_sock_t *ssock, circ_buf_t *cb,
                     pj_uint8_t *dst, pj_size_t len);
 static pj_status_t io_write(pj_ssl_sock_t *ssock, circ_buf_t *cb,
                             const pj_uint8_t *src, pj_size_t len);
+
+/* Internal status: a callback has ended the use of the socket, which may have
+ * been destroyed. Not PJ_EGONE, which backends return for other errors.
+ */
+#define SSL_SOCK_GONE   (-PJ_EGONE)
 
 static ssl_send_op_t* alloc_send_op(pj_ssl_sock_t *ssock, pj_size_t enc_len);
 static void free_send_op(pj_ssl_sock_t *ssock, ssl_send_op_t *op);
@@ -338,9 +344,11 @@ static pj_status_t network_start_connect(pj_ssl_sock_t *ssock,
                        pj_ssl_start_connect_param *connect_param);
 static pj_status_t network_setup_connection(pj_ssl_sock_t *ssock,
                                             void *connection);
+static void network_start_connection(pj_ssl_sock_t *ssock);
 static pj_status_t network_get_localaddr(pj_ssl_sock_t *ssock,
                                          pj_sockaddr_t *addr,
                                          int *namelen);
+static pj_bool_t network_defer_destroy(pj_ssl_sock_t *ssock);
 
 #endif
 

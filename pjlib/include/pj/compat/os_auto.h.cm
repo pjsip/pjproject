@@ -73,6 +73,7 @@
 #cmakedefine01 PJ_HAS_STDLIB_H
 #cmakedefine01 PJ_HAS_STRING_H
 #cmakedefine01 PJ_HAS_STRINGS_H
+#cmakedefine01 PJ_HAS_POLL_H
 #cmakedefine01 PJ_HAS_SYS_IOCTL_H
 #cmakedefine01 PJ_HAS_SYS_SELECT_H
 #cmakedefine01 PJ_HAS_SYS_SOCKET_H
