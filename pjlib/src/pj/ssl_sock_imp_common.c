@@ -1867,6 +1867,12 @@ PJ_DEF(pj_status_t) pj_ssl_sock_close(pj_ssl_sock_t *ssock)
         ssock->timer.id = TIMER_NONE;
     }
 
+    /* Wait for pj_ssl_sock_start_connect2() in another thread */
+    if (ssock->write_mutex) {
+        pj_lock_acquire(ssock->write_mutex);
+        pj_lock_release(ssock->write_mutex);
+    }
+
     ssl_reset_sock_state(ssock);
 
     /* Fire error callbacks for pending sends synchronously, while
@@ -2546,6 +2552,26 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect(pj_ssl_sock_t *ssock,
     return pj_ssl_sock_start_connect2(ssock, &param);
 }
 
+static void start_handshake_timer(pj_ssl_sock_t *ssock)
+{
+    pj_status_t status;
+
+    if (!ssock->param.timer_heap ||
+        (ssock->param.timeout.sec == 0 && ssock->param.timeout.msec == 0))
+    {
+        return;
+    }
+
+    pj_assert(ssock->timer.id == TIMER_NONE);
+    status = pj_timer_heap_schedule_w_grp_lock(ssock->param.timer_heap,
+                                               &ssock->timer,
+                                               &ssock->param.timeout,
+                                               TIMER_HANDSHAKE_TIMEOUT,
+                                               ssock->param.grp_lock);
+    if (status != PJ_SUCCESS)
+        ssock->timer.id = TIMER_NONE;
+}
+
 PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
                                pj_ssl_sock_t *ssock,
                                pj_ssl_start_connect_param *connect_param)
@@ -2555,9 +2581,21 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
     status = network_start_connect(ssock, connect_param);
     if (status != PJ_EPENDING)
         goto on_error;
+
+    ssock->is_server = PJ_FALSE;
+    start_handshake_timer(ssock);
+
+    /* Start it only now, as a failure is only reported when handshaking,
+     * and may destroy ssock once write_mutex is released.
+     */
+    pj_lock_acquire(ssock->write_mutex);
+    ssock->ssl_state = SSL_STATE_HANDSHAKING;
+    network_start_connection(ssock);
+    pj_lock_release(ssock->write_mutex);
 #else
     pj_activesock_cb asock_cb;
     pj_activesock_cfg asock_cfg;
+    pj_grp_lock_t *grp_lock;
     
     pj_pool_t *pool = connect_param->pool;
     const pj_sockaddr_t *localaddr = connect_param->localaddr;
@@ -2635,8 +2673,39 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
     /* Save remote address */
     pj_sockaddr_cp(&ssock->rem_addr, remaddr);
 
+    /* Finish the setup before starting the connect. Once it is pending,
+     * a failure reported in another thread may make the application
+     * close the socket, which only write_mutex holds back. The group
+     * lock goes first, as the ioqueue key uses it.
+     */
+    ssock->is_server = PJ_FALSE;
+    start_handshake_timer(ssock);
+
+    grp_lock = ssock->param.grp_lock;
+    if (grp_lock)
+        pj_grp_lock_acquire(grp_lock);
+    pj_lock_acquire(ssock->write_mutex);
+
     status = pj_activesock_start_connect(ssock->asock, pool, remaddr,
                                          addr_len);
+
+    if (status == PJ_EPENDING) {
+        /* Update local address */
+        ssock->addr_len = addr_len;
+        pj_sock_getsockname(ssock->sock, &ssock->local_addr,
+                            &ssock->addr_len);
+        /* Note that we may not get an IP address here. This can
+         * happen for example on Windows, where getsockname()
+         * would return 0.0.0.0 if socket has just started the
+         * async connect. In this case, just leave the local
+         * address with 0.0.0.0 for now; it will be updated
+         * once the socket is established.
+         */
+    }
+
+    pj_lock_release(ssock->write_mutex);
+    if (grp_lock)
+        pj_grp_lock_release(grp_lock);
 
     if (status == PJ_SUCCESS) {
         /* Synchronous connect completion. The callback handles
@@ -2650,52 +2719,15 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
         goto on_error;
     }
 
-    /* Update local address */
-    ssock->addr_len = addr_len;
-    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr,
-                                 &ssock->addr_len);
-    /* Note that we may not get an IP address here. This can
-     * happen for example on Windows, where getsockname()
-     * would return 0.0.0.0 if socket has just started the
-     * async connect. In this case, just leave the local
-     * address with 0.0.0.0 for now; it will be updated
-     * once the socket is established.
-     */
-
-#endif
-
-    /* Start timer */
-    if (ssock->param.timer_heap &&
-        (ssock->param.timeout.sec != 0 || ssock->param.timeout.msec != 0))
-    {
-        pj_assert(ssock->timer.id == TIMER_NONE);
-        status = pj_timer_heap_schedule_w_grp_lock(ssock->param.timer_heap,
-                                                   &ssock->timer,
-                                                   &ssock->param.timeout,
-                                                   TIMER_HANDSHAKE_TIMEOUT,
-                                                   ssock->param.grp_lock);
-        if (status != PJ_SUCCESS) {
-            ssock->timer.id = TIMER_NONE;
-            status = PJ_SUCCESS;
-        }
-    }
-
-    /* Update SSL state */
-    ssock->is_server = PJ_FALSE;
-
-#ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
-    /* Start it only now, as a failure is only reported when handshaking,
-     * and may destroy ssock once write_mutex is released.
-     */
-    pj_lock_acquire(ssock->write_mutex);
-    ssock->ssl_state = SSL_STATE_HANDSHAKING;
-    network_start_connection(ssock);
-    pj_lock_release(ssock->write_mutex);
 #endif
 
     return PJ_EPENDING;
 
 on_error:
+    if (ssock->timer.id != TIMER_NONE) {
+        pj_timer_heap_cancel(ssock->param.timer_heap, &ssock->timer);
+        ssock->timer.id = TIMER_NONE;
+    }
     ssl_reset_sock_state(ssock);
     return status;
 }
