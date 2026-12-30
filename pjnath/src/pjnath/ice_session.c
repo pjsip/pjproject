@@ -3867,9 +3867,13 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
         }
     }
     if (msg_data == NULL) {
-        pj_assert(!"Invalid transport ID");
+        /* With trickle ICE a TURN socket may receive data before its
+         * candidate has been added.
+         */
+        LOG5((ice->obj_name, "Ignored packet from unknown transport %d",
+              transport_id));
         pj_grp_lock_release(ice->grp_lock);
-        return PJ_EINVAL;
+        return PJ_EINVALIDOP;
     }
 
     /* Don't check fingerprint. We only need to distinguish STUN and non-STUN
