@@ -1026,9 +1026,8 @@ static pj_status_t tp_attach          (pjmedia_transport *tp,
     status = pj_sockaddr_synthesize(sock_addr.addr.sa_family,
                                     &remote_addr, rem_addr);
     if (status != PJ_SUCCESS) {
-        pj_perror(3, tp->name, status, "Failed to synthesize the correct "
+        pj_perror(3, tp->name, status, "Failed to synthesize the correct"
                                        "IP address for RTP");
-        pj_sockaddr_cp(&remote_addr, rem_addr);
     }
     rem_addr_len = pj_sockaddr_get_len(&remote_addr);
 
@@ -1041,11 +1040,10 @@ static pj_status_t tp_attach          (pjmedia_transport *tp,
         status = pj_sockaddr_synthesize(sock_addr.addr.sa_family,
                                         &remote_rtcp, rem_rtcp);
         if (status != PJ_SUCCESS) {
-            pj_perror(3, tp->name, status, "Failed to synthesize the correct "
+            pj_perror(3, tp->name, status, "Failed to synthesize the correct"
                                            "IP address for RTCP");
-            pj_sockaddr_cp(&remote_rtcp, rem_rtcp);
         }
-        pj_sockaddr_cp(&udp->rem_rtcp_addr, &remote_rtcp);
+        pj_memcpy(&udp->rem_rtcp_addr, &remote_rtcp, rem_addr_len);
 
     } else {
         unsigned rtcp_port;
