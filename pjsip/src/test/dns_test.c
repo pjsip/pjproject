@@ -742,6 +742,8 @@ static void name_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
         { "dual.test", "192.0.2.4", "2001:db8::4", PJ_SUCCESS },
         /* As from the built-in resolver without PJ_HAS_IPV6 */
         { "ip4.test", "192.0.2.5", NULL, PJ_SUCCESS },
+        /* As from getaddrinfo() on macOS/iOS for an IPv4 only name */
+        { "mapped.test", NULL, "::ffff:192.0.2.6", PJ_SUCCESS },
         { "none.test", NULL, NULL, PJ_ERESOLVE },
         { "cancel.test", NULL, NULL, PJ_ECANCELLED },
         { "2001:db8::1", NULL, "2001:db8::1", PJ_SUCCESS }
@@ -822,6 +824,7 @@ static int ip6_only_name_cases(pj_pool_t *pool)
         { "sip:ip4.test:5070;transport=udp", "2001:db8::1", "2001:db8::1", 2,
           0 },
         { "sip:ip4.test:5070", "2001:db8::1", "2001:db8::1", 2, 0 },
+        { "sip:mapped.test:5070", "2001:db8::1", "2001:db8::1", 2, 0 },
         { "sip:none.test:5070", "2001:db8::1", "2001:db8::1", 2, 0 },
         /* Not a name: use the initial destination without a lookup */
         { "sip:192.0.2.5:5070", "2001:db8::1", "2001:db8::1", 1, 0 },

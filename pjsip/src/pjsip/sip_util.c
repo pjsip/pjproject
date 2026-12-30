@@ -1530,6 +1530,9 @@ stateless_send_resolver_callback( pj_status_t status,
     stateless_send_transport_cb( stateless_data, tdata, -PJ_EPENDING);
 }
 
+/* In sip_resolve.c */
+pj_bool_t pjsip_is_ipv4_mapped(const pj_in6_addr *a);
+
 /* Resolution of a host name for an IPv6 only transport selector. */
 struct ip6_only_query
 {
@@ -1552,12 +1555,18 @@ static void ip6_only_resolver_callback(
 
     /* There may be IPv4 addresses too, e.g. from an external resolver or
      * without PJ_HAS_IPV6, which the transport selector doesn't accept.
+     * And getaddrinfo() may return IPv4-mapped ones, e.g. on macOS/iOS.
      */
     ip6_addr.count = 0;
     if (status == PJ_SUCCESS && addr) {
         for (i = 0; i < addr->count; ++i) {
-            if (addr->entry[i].addr.addr.sa_family == pj_AF_INET6())
+            const pj_sockaddr *a = &addr->entry[i].addr;
+
+            if (a->addr.sa_family == pj_AF_INET6() &&
+                !pjsip_is_ipv4_mapped(&a->ipv6.sin6_addr))
+            {
                 ip6_addr.entry[ip6_addr.count++] = addr->entry[i];
+            }
         }
     }
 
