@@ -4011,6 +4011,66 @@ static int sdp_neg_dup_dyn_pt_test(pj_pool_t *pool)
     return sdp_neg_dup_dyn_pt_answerer_test(pool);
 }
 
+/*
+ * An answer that leaves out a media line of the offer: the lines after it
+ * must still be paired with the lines they were negotiated with.
+ */
+static int sdp_neg_missing_answer_media_test(pj_pool_t *pool)
+{
+    char offer_str[] =
+        "v=0\r\n"
+        "o=- 0 0 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\n"
+        "m=video 4002 RTP/AVP 34\r\n"
+        "m=audio 4004 RTP/AVP 8\r\n";
+    char answer_str[] =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.2\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.2\r\n"
+        "t=0 0\r\n"
+        "m=audio 5000 RTP/AVP 0\r\n"
+        "m=audio 5004 RTP/AVP 0 8\r\n";
+    pjmedia_sdp_session *offer, *answer;
+    const pjmedia_sdp_session *local, *remote;
+    pjmedia_sdp_neg *neg;
+
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, offer_str,
+                                      pj_ansi_strlen(offer_str), &offer),
+                    NULL, return -5000);
+    PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, answer_str,
+                                      pj_ansi_strlen(answer_str), &answer),
+                    NULL, return -5005);
+    PJ_TEST_SUCCESS(pjmedia_sdp_neg_create_w_local_offer(pool, offer, &neg),
+                    NULL, return -5010);
+    PJ_TEST_SUCCESS(pjmedia_sdp_neg_set_remote_answer(pool, neg, answer),
+                    NULL, return -5015);
+    PJ_TEST_SUCCESS(pjmedia_sdp_neg_negotiate(pool, neg, 0), NULL,
+                    return -5020);
+    PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_local(neg, &local), NULL,
+                    return -5025);
+    PJ_TEST_SUCCESS(pjmedia_sdp_neg_get_active_remote(neg, &remote), NULL,
+                    return -5030);
+
+    PJ_TEST_EQ(local->media_count, 3, NULL, return -5035);
+    PJ_TEST_EQ(remote->media_count, 3, NULL, return -5040);
+    PJ_TEST_EQ(local->media[1]->desc.port, 0, NULL, return -5045);
+    PJ_TEST_EQ(remote->media[1]->desc.port, 0, NULL, return -5050);
+    PJ_TEST_EQ(pj_strcmp2(&remote->media[1]->desc.media, "video"), 0, NULL,
+               return -5055);
+    PJ_TEST_EQ(local->media[2]->desc.port, 4004, NULL, return -5060);
+    PJ_TEST_EQ(remote->media[2]->desc.port, 5004, NULL, return -5065);
+
+    /* Only the common format is left in both */
+    PJ_TEST_EQ(remote->media[2]->desc.fmt_count, 1, NULL, return -5070);
+    PJ_TEST_EQ(pj_strcmp2(&remote->media[2]->desc.fmt[0], "8"), 0, NULL,
+               return -5075);
+    return 0;
+}
+
 int sdp_neg_test()
 {
     unsigned i;
@@ -4185,6 +4245,21 @@ int sdp_neg_test()
 
         PJ_LOG(3,(THIS_FILE, "  sdp_neg_bad_rtpmap_answer_test"));
         status = sdp_neg_bad_rtpmap_answer_test(pool);
+        pj_pool_release(pool);
+
+        if (status != 0)
+            return status;
+    }
+
+    {
+        pj_pool_t *pool;
+
+        pool = pj_pool_create(mem, "sdp_neg_missing_answ", 4000, 4000, NULL);
+        if (!pool)
+            return PJ_ENOMEM;
+
+        PJ_LOG(3,(THIS_FILE, "  sdp_neg_missing_answer_media_test"));
+        status = sdp_neg_missing_answer_media_test(pool);
         pj_pool_release(pool);
 
         if (status != 0)
