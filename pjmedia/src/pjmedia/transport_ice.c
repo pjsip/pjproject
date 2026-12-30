@@ -467,8 +467,12 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_update(
     pj_status_t status;
 
     PJ_ASSERT_RETURN(tp_ice && tp_ice->ice_st, PJ_EINVAL);
-    PJ_ASSERT_RETURN(tp_ice->trickle_ice != PJ_ICE_SESS_TRICKLE_DISABLED,
-                     PJ_EINVALIDOP);
+
+    /* A transport created after the call is confirmed doesn't use trickle ICE,
+     * even when the call does.
+     */
+    if (tp_ice->trickle_ice == PJ_ICE_SESS_TRICKLE_DISABLED)
+        return PJ_EINVALIDOP;
 
     /* ICE may have been stopped, e.g: on ICE mismatch in the remote offer */
     if (!pj_ice_strans_has_sess(tp_ice->ice_st))
