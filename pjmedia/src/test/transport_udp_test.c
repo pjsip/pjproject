@@ -180,6 +180,66 @@ on_return:
     return rc;
 }
 
+/* The remote address may be IPv6 while the socket is IPv4, as an SDP can have
+ * an IPv6 address of type IP4. Such an RTP address must be refused, and such
+ * an RTCP address replaced with the one derived from the RTP address.
+ */
+static int attach_wrong_family(test_state *state)
+{
+    enum { PAYLOAD = START_COUNT + 1 };
+    pj_str_t addr = pj_str("127.0.0.1");
+    pj_str_t addr6 = pj_str("::1");
+    pjmedia_transport *tp = NULL;
+    pjmedia_transport_info info;
+    pj_sockaddr rem6;
+    pj_int32_t payload = PAYLOAD;
+    pj_status_t status = PJ_EUNKNOWN;
+    unsigned i;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pj_sockaddr_init(pj_AF_INET6(), &rem6, &addr6, 4000),
+                    NULL, return 200);
+    for (i = 0; i < 20 && status != PJ_SUCCESS; ++i) {
+        int port = 40000 + (pj_rand() % 10000) * 2;
+        status = pjmedia_transport_udp_create2(state->endpt, "udptest", &addr,
+                                               port, 0, &tp);
+    }
+    PJ_TEST_SUCCESS(status, "create transport", return 210);
+
+    pjmedia_transport_info_init(&info);
+    PJ_TEST_SUCCESS(pjmedia_transport_get_info(tp, &info), NULL,
+                    {rc = 220; goto on_return;});
+
+    status = pjmedia_transport_attach(tp, state, &rem6, &rem6,
+                                      pj_sockaddr_get_len(&rem6),
+                                      &on_rx_rtp, &on_rx_rtcp);
+    PJ_TEST_NEQ(status, PJ_SUCCESS, "IPv6 RTP address accepted",
+                {rc = 230; goto on_return;});
+
+    PJ_TEST_SUCCESS(pjmedia_transport_attach(tp, state,
+                                             &info.sock_info.rtp_addr_name,
+                                             &rem6, sizeof(pj_sockaddr_in),
+                                             &on_rx_rtp, &on_rx_rtcp),
+                    NULL, {rc = 240; goto on_return;});
+    PJ_TEST_SUCCESS(pjmedia_transport_media_start(tp, NULL, NULL, NULL, 0),
+                    NULL, {rc = 250; goto on_detach;});
+
+    /* The transport's own RTCP port follows its RTP port */
+    PJ_TEST_SUCCESS(pjmedia_transport_send_rtcp(tp, &payload,
+                                                sizeof(payload)),
+                    NULL, {rc = 260; goto on_detach;});
+    PJ_TEST_TRUE(wait_packet(state->rtcp_start, payload),
+                 "RTCP not sent to the derived address",
+                 {rc = 270; goto on_detach;});
+
+on_detach:
+    pjmedia_transport_media_stop(tp);
+    pjmedia_transport_detach(tp, state);
+on_return:
+    pjmedia_transport_close(tp);
+    return rc;
+}
+
 int transport_udp_test(void)
 {
     pj_pool_t *pool = NULL;
@@ -207,6 +267,8 @@ int transport_udp_test(void)
                     NULL, {rc = 7; goto on_return;});
 
     rc = restart_transport(&state, sock);
+    if (rc == 0)
+        rc = attach_wrong_family(&state);
 
 on_return:
     if (thread) {
