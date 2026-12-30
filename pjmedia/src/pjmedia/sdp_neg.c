@@ -1213,6 +1213,21 @@ static pj_status_t process_answer(pj_pool_t *pool,
 
         /* If media type is mismatched, just disable the media. */
         if (status == PJMEDIA_SDPNEG_EINVANSMEDIA) {
+            pjmedia_sdp_media *am;
+
+            /* Keep the media index of the answer the same as of the offer,
+             * otherwise the following media will be used with an answer
+             * media that has not been negotiated.
+             */
+            am = sdp_media_clone_deactivate(pool, offer->media[omi],
+                                            offer->media[omi], offer);
+            if (answer->media_count == PJMEDIA_MAX_SDP_MEDIA)
+                --answer->media_count;
+            pj_array_insert(answer->media, sizeof(answer->media[0]),
+                            answer->media_count, ami, &am);
+            ++answer->media_count;
+            ++ami;
+
             pjmedia_sdp_media_deactivate(pool, offer->media[omi]);
             continue;
         }
