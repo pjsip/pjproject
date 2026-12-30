@@ -3037,6 +3037,13 @@ int ice_rx_data_stop_test(void)
                                   pj_sockaddr_get_len(&addr), &cand_id);
     if (status != PJ_SUCCESS) { rc = -23; goto on_return; }
 
+    /* With trickle ICE, a transport may receive data before its candidate is
+     * added. It must be ignored.
+     */
+    status = pj_ice_sess_on_rx_pkt(s.ice, 1, WVP_TP_ID + 1, pkt, sizeof(pkt),
+                                   &src, pj_sockaddr_get_len(&src));
+    if (status == PJ_SUCCESS || s.rx_cnt != 0) { rc = -26; goto on_return; }
+
     status = pj_ice_sess_on_rx_pkt(s.ice, 1, WVP_TP_ID, pkt, sizeof(pkt),
                                    &src, pj_sockaddr_get_len(&src));
     if (status != PJ_SUCCESS) { rc = -24; goto on_return; }
