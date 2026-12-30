@@ -164,6 +164,7 @@ int msg_err_test(void);
 int multipart_test(void);
 int txdata_test(void);
 int txdata_dest_name_test(void);
+int txdata_raw_dest_name_test(void);
 int tsx_bench(void);
 int tsx_destroy_test(void);
 int transport_udp_test(void);

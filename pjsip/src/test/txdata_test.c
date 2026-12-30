@@ -959,6 +959,26 @@ static void fail_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
     (*cb)(PJ_ERESOLVE, token, NULL);
 }
 
+/* Set an external resolver, or restore the previous one when it is NULL. The
+ * DNS resolver is detached meanwhile, as an external one would destroy it.
+ */
+static pj_status_t swap_resolver(pjsip_ext_resolver *ext_res)
+{
+    static pj_dns_resolver *prev_res;
+
+    if (ext_res) {
+        prev_res = pjsip_endpt_get_resolver(endpt);
+        if (prev_res)
+            pjsip_endpt_set_resolver(endpt, NULL);
+        return pjsip_endpt_set_ext_resolver(endpt, ext_res);
+    }
+
+    pjsip_endpt_set_ext_resolver(endpt, NULL);
+    if (prev_res)
+        pjsip_endpt_set_resolver(endpt, prev_res);
+    return PJ_SUCCESS;
+}
+
 /* The maddr parameter tells where to send a request, but the server is
  * authenticated with the host of the URI.
  */
@@ -996,8 +1016,8 @@ int txdata_dest_name_test(void)
     unsigned i;
     int rc = 0;
 
-    PJ_TEST_SUCCESS(pjsip_endpt_set_ext_resolver(endpt, &resolver), NULL,
-                    return -300);
+    PJ_TEST_SUCCESS(swap_resolver(&resolver), NULL,
+                    {swap_resolver(NULL); return -300;});
 
     for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
         pjsip_tx_data *tdata;
@@ -1048,7 +1068,184 @@ int txdata_dest_name_test(void)
         pjsip_tx_data_dec_ref(tdata);
     }
 
-    pjsip_endpt_set_ext_resolver(endpt, NULL);
+    swap_resolver(NULL);
+    return rc;
+}
+
+/* A TLS factory and transport that only record what they are used for */
+static struct fake_tls
+{
+    pjsip_transport *tp[4];
+    unsigned         created;
+    unsigned         sent;
+    unsigned         destroyed;
+    pjsip_transport *last_tp;   /* The transport last sent with */
+} fake_tls;
+
+static pj_status_t fake_tls_send_msg(pjsip_transport *tp,
+                                     pjsip_tx_data *tdata,
+                                     const pj_sockaddr_t *rem_addr,
+                                     int addr_len, void *token,
+                                     pjsip_transport_callback callback)
+{
+    PJ_UNUSED_ARG(tdata);
+    PJ_UNUSED_ARG(rem_addr);
+    PJ_UNUSED_ARG(addr_len);
+    PJ_UNUSED_ARG(token);
+    PJ_UNUSED_ARG(callback);
+
+    fake_tls.last_tp = tp;
+    ++fake_tls.sent;
+    return PJ_SUCCESS;
+}
+
+static pj_status_t fake_tls_destroy(pjsip_transport *tp)
+{
+    ++fake_tls.destroyed;
+    pj_lock_destroy(tp->lock);
+    pj_atomic_destroy(tp->ref_cnt);
+    pjsip_endpt_release_pool(tp->endpt, tp->pool);
+    return PJ_SUCCESS;
+}
+
+static pj_status_t fake_tls_create(pjsip_tpfactory *factory,
+                                   pjsip_tpmgr *mgr, pjsip_endpoint *ept,
+                                   const pj_sockaddr *rem_addr, int addr_len,
+                                   pjsip_tx_data *tdata,
+                                   pjsip_transport **p_tp)
+{
+    pj_pool_t *pool;
+    pjsip_transport *tp;
+    pj_status_t status;
+
+    if (fake_tls.created == PJ_ARRAY_SIZE(fake_tls.tp))
+        return PJ_ETOOMANY;
+
+    pool = pjsip_endpt_create_pool(ept, "faketls", 1000, 1000);
+    if (!pool)
+        return PJ_ENOMEM;
+
+    tp = PJ_POOL_ZALLOC_T(pool, pjsip_transport);
+    pj_ansi_strxcpy(tp->obj_name, "faketls", sizeof(tp->obj_name));
+    tp->pool = pool;
+    tp->key.type = factory->type;
+    pj_memcpy(&tp->key.rem_addr, rem_addr, addr_len);
+    tp->addr_len = addr_len;
+    tp->type_name = factory->type_name;
+    tp->info = factory->info;
+    tp->flag = factory->flag;
+    tp->dir = PJSIP_TP_DIR_OUTGOING;
+    if (tdata)
+        pj_strdup(pool, &tp->remote_name.host, &tdata->dest_info.name);
+    tp->endpt = ept;
+    tp->tpmgr = mgr;
+    tp->send_msg = &fake_tls_send_msg;
+    tp->destroy = &fake_tls_destroy;
+
+    status = pj_atomic_create(pool, 0, &tp->ref_cnt);
+    if (status == PJ_SUCCESS)
+        status = pj_lock_create_recursive_mutex(pool, "faketls", &tp->lock);
+    if (status == PJ_SUCCESS)
+        status = pjsip_transport_register(mgr, tp);
+    if (status != PJ_SUCCESS) {
+        if (tp->lock)
+            pj_lock_destroy(tp->lock);
+        if (tp->ref_cnt)
+            pj_atomic_destroy(tp->ref_cnt);
+        pjsip_endpt_release_pool(ept, pool);
+        return status;
+    }
+
+    fake_tls.tp[fake_tls.created++] = tp;
+    *p_tp = tp;
+    return PJ_SUCCESS;
+}
+
+/* Resolve every host to the same TLS address */
+static void same_addr_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                              const pjsip_host_info *target, void *token,
+                              pjsip_resolver_callback *cb)
+{
+    pjsip_server_addresses addr;
+
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(target);
+
+    pj_bzero(&addr, sizeof(addr));
+    held_query_add_addr(&addr, PJSIP_TRANSPORT_TLS);
+    (*cb)(PJ_SUCCESS, token, &addr);
+}
+
+static void on_raw_sent(void *token, pjsip_tx_data *tdata, pj_ssize_t sent)
+{
+    PJ_UNUSED_ARG(tdata);
+    *(pj_ssize_t*)token = sent;
+}
+
+/* A raw send uses a TLS connection for the host of its URI only */
+int txdata_raw_dest_name_test(void)
+{
+    static pjsip_ext_resolver resolver = { &same_addr_resolve };
+    static const struct {
+        const char *uri;
+        const char *name;       /* Expected server name of the connection */
+        unsigned    created;    /* Expected number of connections so far */
+    } cases[] = {
+        { "sips:a.example;maddr=m.example", "a.example", 1 },
+        { "sips:a.example", "a.example", 1 },
+        { "sips:b.example;maddr=m.example", "b.example", 2 },
+        { "sips:m.example", "m.example", 3 },
+    };
+    pjsip_tpmgr *mgr = pjsip_endpt_get_tpmgr(endpt);
+    pjsip_tpfactory factory;
+    pjsip_tpselector sel;
+    unsigned i;
+    int rc = 0;
+
+    pj_bzero(&fake_tls, sizeof(fake_tls));
+    pj_bzero(&factory, sizeof(factory));
+    pj_ansi_strxcpy(factory.obj_name, "faketls", sizeof(factory.obj_name));
+    factory.type = PJSIP_TRANSPORT_TLS;
+    factory.type_name = "TLS";
+    factory.info = "fake TLS";
+    factory.flag = pjsip_transport_get_flag_from_type(PJSIP_TRANSPORT_TLS);
+    factory.create_transport2 = &fake_tls_create;
+
+    /* Not to use any other TLS factory */
+    pj_bzero(&sel, sizeof(sel));
+    sel.type = PJSIP_TPSELECTOR_LISTENER;
+    sel.u.listener = &factory;
+
+    PJ_TEST_SUCCESS(swap_resolver(&resolver), NULL,
+                    {swap_resolver(NULL); return -400;});
+    PJ_TEST_SUCCESS(pjsip_tpmgr_register_tpfactory(mgr, &factory), NULL,
+                    {swap_resolver(NULL); return -410;});
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
+        pj_str_t uri = pj_str((char*)cases[i].uri);
+        pj_ssize_t sent = 0;
+
+        PJ_TEST_SUCCESS(pjsip_endpt_send_raw_to_uri(endpt, &uri, &sel, "test",
+                                                    4, &sent, &on_raw_sent),
+                        cases[i].uri, {rc = -420; break;});
+        PJ_TEST_EQ(sent, 4, cases[i].uri, {rc = -430; break;});
+        PJ_TEST_EQ(fake_tls.sent, i + 1, cases[i].uri, {rc = -440; break;});
+        PJ_TEST_EQ(fake_tls.created, cases[i].created, cases[i].uri,
+                   rc = -450);
+        PJ_TEST_EQ(pj_strcmp2(&fake_tls.last_tp->remote_name.host,
+                              cases[i].name), 0,
+                   cases[i].uri, rc = -460);
+    }
+
+    for (i = 0; i < fake_tls.created; ++i)
+        pjsip_transport_shutdown(fake_tls.tp[i]);
+    for (i = 0; i < 250 && fake_tls.destroyed < fake_tls.created; ++i)
+        flush_events(20);
+    PJ_TEST_EQ(fake_tls.destroyed, fake_tls.created, NULL, rc = -470);
+
+    pjsip_tpmgr_unregister_tpfactory(mgr, &factory);
+    swap_resolver(NULL);
     return rc;
 }
 
