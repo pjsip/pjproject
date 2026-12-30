@@ -2976,3 +2976,153 @@ int ice_use_cand_role_test(void)
     pj_log_pop_indent();
     return rc;
 }
+
+
+/*
+ * A check for component 2 arrives before the answer, and the answer then has
+ * component 1 only. The check must be ignored when the checks start.
+ */
+struct early_comp_test
+{
+    pj_ice_sess *peer;
+    char         pkt[1500];
+    pj_size_t    pkt_len;       /* Check of the peer for component 2 */
+};
+
+static pj_status_t early_comp_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
+                                        unsigned transport_id,
+                                        const void *pkt, pj_size_t size,
+                                        const pj_sockaddr_t *dst_addr,
+                                        unsigned dst_addr_len)
+{
+    struct early_comp_test *t = (struct early_comp_test*) ice->user_data;
+
+    PJ_UNUSED_ARG(transport_id);
+    PJ_UNUSED_ARG(dst_addr);
+    PJ_UNUSED_ARG(dst_addr_len);
+
+    if (ice == t->peer && comp_id == 2 && t->pkt_len == 0 &&
+        size <= sizeof(t->pkt))
+    {
+        pj_memcpy(t->pkt, pkt, size);
+        t->pkt_len = size;
+    }
+    return PJ_SUCCESS;
+}
+
+static void early_comp_on_ice_complete(pj_ice_sess *ice, pj_status_t status)
+{
+    PJ_UNUSED_ARG(ice);
+    PJ_UNUSED_ARG(status);
+}
+
+int ice_early_check_comp_test(void)
+{
+    app_sess_t app_sess;
+    struct early_comp_test t;
+    pj_ice_sess *victim = NULL;
+    pj_ice_sess_cb cb;
+    pj_ice_sess_cand rcand[2];
+    pj_sockaddr vaddr[2], paddr[2];
+    pj_str_t vufrag, pufrag, pass, ip;
+    pj_str_t fnd[2];
+    pj_time_val stop, now;
+    unsigned i, cand_id;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "ICE early check for a component not in the answer"));
+    pj_log_push_indent();
+
+    PJ_TEST_SUCCESS(create_stun_config(&app_sess), NULL,
+                    { pj_log_pop_indent(); return -10; });
+
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_tx_pkt = &early_comp_on_tx_pkt;
+    cb.on_ice_complete = &early_comp_on_ice_complete;
+    cb.on_rx_data = &wvp_on_rx_data;
+
+    vufrag = pj_str((char*)"earlyUA1");
+    pufrag = pj_str((char*)"earlyUA2");
+    pass = pj_str((char*)"0123456789012345678901");
+    ip = pj_str((char*)"127.0.0.1");
+    /* Different foundations, so that both components are checked at once */
+    fnd[0] = pj_str((char*)"H1");
+    fnd[1] = pj_str((char*)"H2");
+
+    PJ_TEST_SUCCESS(pj_ice_sess_create(&app_sess.stun_cfg, "earlyUA1",
+                                       PJ_ICE_SESS_ROLE_CONTROLLING, 2, &cb,
+                                       &vufrag, &pass, NULL, &victim),
+                    NULL, { rc = -20; goto on_return; });
+    victim->user_data = &t;
+    PJ_TEST_SUCCESS(pj_ice_sess_create(&app_sess.stun_cfg, "earlyUA2",
+                                       PJ_ICE_SESS_ROLE_CONTROLLED, 2, &cb,
+                                       &pufrag, &pass, NULL, &t.peer),
+                    NULL, { rc = -21; goto on_return; });
+    t.peer->user_data = &t;
+
+    for (i=0; i<2; ++i) {
+        pj_sockaddr_init(pj_AF_INET(), &vaddr[i], &ip,
+                         (pj_uint16_t)(34801 + i));
+        pj_sockaddr_init(pj_AF_INET(), &paddr[i], &ip,
+                         (pj_uint16_t)(34901 + i));
+        PJ_TEST_SUCCESS(pj_ice_sess_add_cand(victim, i+1, 1,
+                                             PJ_ICE_CAND_TYPE_HOST, 65535,
+                                             &fnd[i], &vaddr[i], &vaddr[i],
+                                             NULL,
+                                             pj_sockaddr_get_len(&vaddr[i]),
+                                             &cand_id),
+                        NULL, { rc = -22; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ice_sess_add_cand(t.peer, i+1, 1,
+                                             PJ_ICE_CAND_TYPE_HOST, 65535,
+                                             &fnd[i], &paddr[i], &paddr[i],
+                                             NULL,
+                                             pj_sockaddr_get_len(&paddr[i]),
+                                             &cand_id),
+                        NULL, { rc = -23; goto on_return; });
+    }
+
+    /* The peer has the offer and starts its checks */
+    pj_memcpy(rcand, victim->lcand, sizeof(rcand));
+    PJ_TEST_SUCCESS(pj_ice_sess_create_check_list(t.peer, &vufrag, &pass, 2,
+                                                  rcand),
+                    NULL, { rc = -30; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ice_sess_start_check(t.peer), NULL,
+                    { rc = -31; goto on_return; });
+    pj_gettimeofday(&stop);
+    stop.sec += 5;
+    do {
+        pj_timer_heap_poll(app_sess.stun_cfg.timer_heap, NULL);
+        pj_thread_sleep(1);
+        pj_gettimeofday(&now);
+    } while (t.pkt_len == 0 && PJ_TIME_VAL_LT(now, stop));
+    PJ_TEST_GT(t.pkt_len, 0, "no check for component 2",
+               { rc = -32; goto on_return; });
+
+    PJ_TEST_SUCCESS(pj_ice_sess_on_rx_pkt(victim, 2, 1, t.pkt, t.pkt_len,
+                                          &paddr[1],
+                                          pj_sockaddr_get_len(&paddr[1])),
+                    NULL, { rc = -40; goto on_return; });
+    PJ_TEST_TRUE(!pj_list_empty(&victim->early_check), "check is not saved",
+                 { rc = -41; goto on_return; });
+
+    /* The answer has component 1 only */
+    pj_memcpy(rcand, t.peer->lcand, sizeof(rcand));
+    PJ_TEST_SUCCESS(pj_ice_sess_create_check_list(victim, &pufrag, &pass, 1,
+                                                  rcand),
+                    NULL, { rc = -50; goto on_return; });
+    PJ_TEST_EQ(victim->comp_cnt, 1, NULL, { rc = -51; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ice_sess_start_check(victim), NULL,
+                    { rc = -52; goto on_return; });
+    PJ_TEST_EQ(victim->clist.count, 1, "check added for component 2",
+               { rc = -53; goto on_return; });
+
+on_return:
+    if (victim)
+        pj_ice_sess_destroy(victim);
+    if (t.peer)
+        pj_ice_sess_destroy(t.peer);
+    destroy_stun_config(&app_sess);
+    pj_log_pop_indent();
+    return rc;
+}
