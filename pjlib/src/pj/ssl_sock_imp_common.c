@@ -2499,6 +2499,15 @@ pj_ssl_sock_start_accept2(pj_ssl_sock_t *ssock,
     if (status != PJ_SUCCESS)
         goto on_error;
 
+    /* Set local address now, as a connection may be accepted in another
+     * thread as soon as accept is started.
+     */
+    ssock->addr_len = addr_len;
+    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr,
+                                 &ssock->addr_len);
+    if (status != PJ_SUCCESS)
+        pj_sockaddr_cp(&ssock->local_addr, localaddr);
+
     /* Start listening to the address */
     status = pj_sock_listen(ssock->sock, PJ_SOMAXCONN);
     if (status != PJ_SUCCESS)
@@ -2533,13 +2542,6 @@ pj_ssl_sock_start_accept2(pj_ssl_sock_t *ssock,
     status = pj_activesock_start_accept(ssock->asock, pool);
     if (status != PJ_SUCCESS)
         goto on_error;
-
-    /* Update local address */
-    ssock->addr_len = addr_len;
-    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr, 
-                                 &ssock->addr_len);
-    if (status != PJ_SUCCESS)
-        pj_sockaddr_cp(&ssock->local_addr, localaddr);
 #endif
 
     return PJ_SUCCESS;
