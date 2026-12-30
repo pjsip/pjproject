@@ -943,6 +943,115 @@ static int sips_route_transport_test(void)
     return 0;
 }
 
+/* The host that a request is resolved with */
+static char resolved_buf[64];
+static pj_str_t resolved_host;
+
+static void fail_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                         const pjsip_host_info *target, void *token,
+                         pjsip_resolver_callback *cb)
+{
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+
+    resolved_host.ptr = resolved_buf;
+    pj_strncpy(&resolved_host, &target->addr.host, sizeof(resolved_buf));
+    (*cb)(PJ_ERESOLVE, token, NULL);
+}
+
+/* The maddr parameter tells where to send a request, but the server is
+ * authenticated with the host of the URI.
+ */
+int txdata_dest_name_test(void)
+{
+    static pjsip_ext_resolver resolver = { &fail_resolve };
+    static const struct {
+        const char *target;
+        const char *route;
+        const char *initial_dest;   /* As set by the dialog */
+        const char *host;           /* Expected host to resolve */
+        const char *name;           /* Expected server name */
+    } cases[] = {
+        { "sips:bob@a.example", NULL, NULL, "a.example", "a.example" },
+        { "sips:bob@a.example;maddr=m.example", NULL, NULL,
+          "m.example", "a.example" },
+        { "sip:bob@a.example;transport=tls;maddr=m.example", NULL, NULL,
+          "m.example", "a.example" },
+        { "sips:bob@a.example;maddr=n.example",
+          "<sips:p.example;lr;maddr=m.example>", NULL,
+          "m.example", "p.example" },
+        /* Strict route */
+        { "sips:bob@a.example;maddr=n.example",
+          "<sips:p.example;maddr=m.example>", NULL,
+          "m.example", "p.example" },
+        /* With an IPv6 only selector, the initial destination replaces
+         * another host, but not the maddr of the same destination.
+         */
+        { "sips:bob@a.example;maddr=m.example", NULL, "a.example",
+          "m.example", "a.example" },
+        { "sips:bob@b.example", NULL, "a.example",
+          "a.example", "a.example" },
+    };
+    pj_str_t hname = { "Route", 5 };
+    unsigned i;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjsip_endpt_set_ext_resolver(endpt, &resolver), NULL,
+                    return -300);
+
+    for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
+        pjsip_tx_data *tdata;
+        pj_str_t target, from;
+        pj_status_t status;
+
+        target = pj_str((char*)cases[i].target);
+        from = pj_str("sips:alice@example.com");
+        PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt,
+                                                   &pjsip_options_method,
+                                                   &target, &from, &target,
+                                                   NULL, NULL, 10, NULL,
+                                                   &tdata),
+                        cases[i].target, {rc = -310; break;});
+        /* To check it after the request fails */
+        pjsip_tx_data_add_ref(tdata);
+
+        if (cases[i].route) {
+            char line[64];
+            pjsip_hdr *route;
+
+            pj_ansi_snprintf(line, sizeof(line), "%s\r\n", cases[i].route);
+            route = (pjsip_hdr*)pjsip_parse_hdr(tdata->pool, &hname, line,
+                                                pj_ansi_strlen(line), NULL);
+            PJ_TEST_NOT_NULL(route, cases[i].route, rc = -320);
+            if (route)
+                pjsip_msg_add_hdr(tdata->msg, route);
+        }
+        if (cases[i].initial_dest) {
+            pjsip_tpselector sel;
+
+            tdata->dest_info.name = pj_str((char*)cases[i].initial_dest);
+            pj_bzero(&sel, sizeof(sel));
+            sel.type = PJSIP_TPSELECTOR_IP_VER;
+            sel.u.ip_ver = PJSIP_TPSELECTOR_USE_IPV6_ONLY;
+            pjsip_tx_data_set_transport(tdata, &sel);
+        }
+
+        resolved_host.slen = 0;
+        status = pjsip_endpt_send_request_stateless(endpt, tdata, NULL, NULL);
+        PJ_TEST_SUCCESS(status, cases[i].target, rc = -330);
+        if (status != PJ_SUCCESS)
+            pjsip_tx_data_dec_ref(tdata);
+        PJ_TEST_EQ(pj_strcmp2(&resolved_host, cases[i].host), 0,
+                   cases[i].target, rc = -340);
+        PJ_TEST_EQ(pj_strcmp2(&tdata->dest_info.name, cases[i].name), 0,
+                   cases[i].target, rc = -350);
+        pjsip_tx_data_dec_ref(tdata);
+    }
+
+    pjsip_endpt_set_ext_resolver(endpt, NULL);
+    return rc;
+}
+
 int txdata_test(void)
 {
     enum { REPEAT = 4 };

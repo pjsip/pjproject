@@ -477,6 +477,8 @@ int test_main(int argc, char *argv[])
 
 #if INCLUDE_TXDATA_TEST
     UT_ADD_TEST(&test_app.ut_app, txdata_test, 0);
+    /* Exclusive, as it changes the resolver */
+    UT_ADD_TEST(&test_app.ut_app, txdata_dest_name_test, PJ_TEST_EXCLUSIVE);
 #endif
 
 #if INCLUDE_AUTH_SRV_TEST
