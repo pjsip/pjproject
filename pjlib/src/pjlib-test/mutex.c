@@ -310,6 +310,7 @@ static int event_test(pj_pool_t *pool)
 struct rwmutex_test_data
 {
     pj_rwmutex_t    *mutex;
+    pj_atomic_t     *reading;       /* Reader has locked            */
     pj_atomic_t     *writing;       /* Writer is about to lock      */
     pj_atomic_t     *done;          /* Number of finished threads   */
 };
@@ -319,6 +320,7 @@ static int rwmutex_reader_thread(void *arg)
     struct rwmutex_test_data *d = (struct rwmutex_test_data*)arg;
 
     pj_rwmutex_lock_read(d->mutex);
+    pj_atomic_set(d->reading, 1);
 
     /* Let the writer wait for the mutex, then lock it again */
     while (pj_atomic_get(d->writing) == 0)
@@ -347,9 +349,10 @@ static int rwmutex_writer_thread(void *arg)
 static int rwmutex_test(pj_pool_t *pool)
 {
     struct rwmutex_test_data *d;
-    pj_thread_t *reader, *writer;
+    pj_thread_t *reader = NULL, *writer = NULL;
     pj_status_t status;
     unsigned i;
+    int rc = 0;
 
     PJ_LOG(3,("", "...testing rwmutex"));
 
@@ -359,57 +362,67 @@ static int rwmutex_test(pj_pool_t *pool)
         app_perror("...error: pj_rwmutex_create()", status);
         return -201;
     }
-    if (pj_atomic_create(pool, 0, &d->writing) != PJ_SUCCESS ||
+    if (pj_atomic_create(pool, 0, &d->reading) != PJ_SUCCESS ||
+        pj_atomic_create(pool, 0, &d->writing) != PJ_SUCCESS ||
         pj_atomic_create(pool, 0, &d->done) != PJ_SUCCESS)
     {
-        return -203;
+        rc = -203;
+        goto on_return;
     }
 
-    /* Lock for reading first, so that the writer has to wait */
-    status = pj_rwmutex_lock_read(d->mutex);
-    if (status != PJ_SUCCESS) {
-        app_perror("...error: pj_rwmutex_lock_read()", status);
-        return -205;
-    }
     status = pj_thread_create(pool, "rwreader", &rwmutex_reader_thread, d,
                               0, 0, &reader);
     if (status != PJ_SUCCESS) {
         app_perror("...error: pj_thread_create()", status);
-        return -207;
+        rc = -205;
+        goto on_return;
     }
-    pj_thread_sleep(100);
+
+    /* The writer must find the mutex locked */
+    while (pj_atomic_get(d->reading) == 0)
+        pj_thread_sleep(10);
+
     status = pj_thread_create(pool, "rwwriter", &rwmutex_writer_thread, d,
                               0, 0, &writer);
     if (status != PJ_SUCCESS) {
         app_perror("...error: pj_thread_create()", status);
-        return -209;
+        /* Let the reader finish */
+        pj_atomic_set(d->writing, 1);
+        rc = -207;
+        goto on_return;
     }
-    while (pj_atomic_get(d->writing) == 0)
-        pj_thread_sleep(10);
-    pj_rwmutex_unlock_read(d->mutex);
 
     for (i = 0; i < 1000 && pj_atomic_get(d->done) < 2; ++i)
         pj_thread_sleep(10);
     if (pj_atomic_get(d->done) < 2) {
-        /* Don't join, the threads are stuck */
+        /* Don't join or clean up, the threads are stuck */
         PJ_LOG(3,("", "...error: reader deadlocks with a waiting writer"));
-        return -211;
+        return -209;
     }
 
-    pj_thread_join(reader);
-    pj_thread_destroy(reader);
-    pj_thread_join(writer);
-    pj_thread_destroy(writer);
-    pj_atomic_destroy(d->writing);
-    pj_atomic_destroy(d->done);
+on_return:
+    if (reader) {
+        pj_thread_join(reader);
+        pj_thread_destroy(reader);
+    }
+    if (writer) {
+        pj_thread_join(writer);
+        pj_thread_destroy(writer);
+    }
+    if (d->reading)
+        pj_atomic_destroy(d->reading);
+    if (d->writing)
+        pj_atomic_destroy(d->writing);
+    if (d->done)
+        pj_atomic_destroy(d->done);
 
     status = pj_rwmutex_destroy(d->mutex);
-    if (status != PJ_SUCCESS) {
+    if (status != PJ_SUCCESS && rc == 0) {
         app_perror("...error: pj_rwmutex_destroy()", status);
-        return -213;
+        rc = -211;
     }
 
-    return 0;
+    return rc;
 }
 
 
