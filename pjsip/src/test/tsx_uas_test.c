@@ -1741,7 +1741,7 @@ static int tsx_transport_failure_test(unsigned tid)
         }
     }
 
-    pjsip_endpt_stop_handle_events(endpt);
+    stop_handle_events();
 
     return 0;
 }
