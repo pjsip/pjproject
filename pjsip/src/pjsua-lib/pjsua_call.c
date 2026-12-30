@@ -8132,6 +8132,7 @@ static void pjsua_call_on_create_offer(pjsip_inv_session *inv,
                                        pjmedia_sdp_session **offer)
 {
     pjsua_call *call;
+    pjsua_call_setting opt;
     pj_status_t status;
     unsigned mi;
 
@@ -8187,16 +8188,15 @@ static void pjsua_call_on_create_offer(pjsip_inv_session *inv,
 #endif
 
     pjsua_call_cleanup_flag(&call->opt);
+    opt = call->opt;
 
     if (pjsua_var.ua_cfg.cb.on_call_tx_offer) {
-        (*pjsua_var.ua_cfg.cb.on_call_tx_offer)(call->index, NULL,
-                                                &call->opt);
-        clear_custom_call_id(call);
+        (*pjsua_var.ua_cfg.cb.on_call_tx_offer)(call->index, NULL, &opt);
     }
 
     /* We may need to re-initialize media before creating SDP */
     if (call->med_prov_cnt == 0 || pjsua_var.ua_cfg.cb.on_call_tx_offer) {
-        status = apply_call_setting(call, &call->opt, NULL);
+        status = apply_call_setting(call, &opt, NULL);
         if (status != PJ_SUCCESS)
             goto on_return;
     }

@@ -1035,6 +1035,7 @@ void callCustomCallIdLifetimeTest()
         callB.reinvite(opR);
         TEST_ASSERT(waitFor(ep, cid.txOffer));
         TEST_ASSERT(callee.newCall->getInfo().setting.customCallId.empty());
+        TEST_ASSERT(callee.newCall->getInfo().setting.audioCount == 1);
         std::cout << "Custom Call-ID set for a failed offer: PASSED"
                   << std::endl;
 
