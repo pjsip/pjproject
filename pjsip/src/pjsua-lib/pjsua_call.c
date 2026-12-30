@@ -7219,7 +7219,12 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
     }
 
     /* Validate media count in the generated answer */
-    pj_assert(answer->media_count == offer->media_count);
+    if (answer->media_count != offer->media_count) {
+        PJ_LOG(3,(THIS_FILE, "Call %d: unable to answer an offer with %u "
+                  "media, the call has %u", call->index, offer->media_count,
+                  answer->media_count));
+        goto on_return;
+    }
 
     /* Check if offer's conn address is zero */
     for (i = 0; i < answer->media_count; ++i) {
