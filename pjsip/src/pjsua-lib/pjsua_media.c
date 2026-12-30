@@ -4753,7 +4753,15 @@ pj_status_t pjsua_media_channel_update(pjsua_call_id call_id,
     /* Call media count must be at least equal to SDP media. Note that
      * it may not be equal when remote removed any SDP media line.
      */
-    pj_assert(call->med_prov_cnt >= local_sdp->media_count);
+    if (call->med_prov_cnt < local_sdp->media_count) {
+        /* The provisional media is gone when an earlier SDP negotiation of
+         * the same INVITE has failed.
+         */
+        PJ_LOG(3,(THIS_FILE, "Call %d: no media for the SDP (%u < %u)",
+                  call_id, call->med_prov_cnt, local_sdp->media_count));
+        status = PJMEDIA_SDPNEG_EINSTATE;
+        goto on_error;
+    }
 
     /* Reset audio_idx first */
     call->audio_idx = -1;
