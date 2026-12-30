@@ -4703,6 +4703,74 @@ on_return:
 }
 #endif
 
+static pj_bool_t refused_on_connect(pj_ssl_sock_t *ssock, pj_status_t status)
+{
+    pj_status_t *result = (pj_status_t*)pj_ssl_sock_get_user_data(ssock);
+
+    *result = status;
+    return PJ_FALSE;
+}
+
+/* A refused connection must be reported without a handshake timeout */
+static int refused_connect_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *cli = NULL;
+    pj_ssl_sock_param param;
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sockaddr addr, rem_addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_status_t status, result = PJ_EPENDING;
+    int i, addr_len = sizeof(rem_addr);
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "sslrefused", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -960);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -961; goto on_return; });
+
+    /* Get a port that nobody listens to */
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &sock),
+                    NULL, { rc = -962; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -963; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &rem_addr, &addr_len),
+                    NULL, { rc = -964; goto on_return; });
+    pj_sock_close(sock);
+    sock = PJ_INVALID_SOCKET;
+
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_connect_complete = &refused_on_connect;
+    param.ioqueue = ioqueue;
+    param.user_data = &result;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &cli), NULL,
+                    { rc = -965; goto on_return; });
+    status = pj_ssl_sock_start_connect(cli, pool, &addr, &rem_addr,
+                                       pj_sockaddr_get_len(&addr));
+
+    /* It may also fail immediately */
+    if (status != PJ_EPENDING)
+        result = status;
+    for (i = 0; i < 1000 && result == PJ_EPENDING; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(ioqueue, &delay);
+    }
+    PJ_TEST_NEQ(result, PJ_EPENDING, NULL, { rc = -966; goto on_return; });
+    PJ_TEST_NEQ(result, PJ_SUCCESS, NULL, rc = -967);
+
+on_return:
+    if (cli)
+        pj_ssl_sock_close(cli);
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -4962,6 +5030,11 @@ int ssl_sock_test(void)
     if (ret != 0)
         return ret;
 #endif
+
+    PJ_LOG(3,("", "..refused connection test"));
+    ret = refused_connect_test();
+    if (ret != 0)
+        return ret;
 
     PJ_LOG(3,("", "..close in accept callback test"));
     ret = close_in_accept_test(PJ_FALSE);

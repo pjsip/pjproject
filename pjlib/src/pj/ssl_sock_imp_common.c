@@ -2683,6 +2683,16 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
     /* Update SSL state */
     ssock->is_server = PJ_FALSE;
 
+#ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
+    /* Start it only now, as a failure is only reported when handshaking,
+     * and may destroy ssock once write_mutex is released.
+     */
+    pj_lock_acquire(ssock->write_mutex);
+    ssock->ssl_state = SSL_STATE_HANDSHAKING;
+    network_start_connection(ssock);
+    pj_lock_release(ssock->write_mutex);
+#endif
+
     return PJ_EPENDING;
 
 on_error:

@@ -1403,8 +1403,10 @@ static pj_status_t network_create_params(pj_ssl_sock_t * ssock,
                                                                 metadata);
             }
 
-            /* For client, call on_connect_complete() callback first. */
-            if (!ssock->is_server && ssock->ssl_state == SSL_STATE_NULL) {
+            /* For client, call ssock_on_connect_complete() first, which
+             * allocates the read buffer.
+             */
+            if (!ssock->is_server && !ssock->asock_rbuf) {
                 status = PJ_EGONE;
                 if (assock->connection) {
                     event.type = EVENT_CONNECT;
@@ -1830,8 +1832,6 @@ static pj_status_t network_start_connect(pj_ssl_sock_t *ssock,
     ssock->addr_len = addr_len;
     pj_sockaddr_cp(&ssock->local_addr, localaddr);
 
-    network_start_connection(ssock);
-    
     return PJ_EPENDING;
 }
 
