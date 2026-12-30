@@ -4433,6 +4433,39 @@ on_return:
     return rc;
 }
 
+/* Get the info of a socket that has no local address yet. */
+static int info_unbound_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *ssock = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    int ret = 0;
+
+    pool = pj_pool_create(mem, "sslinfo", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -10);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { ret = -20; goto on_return; });
+
+    pj_ssl_sock_param_default(&param);
+    param.ioqueue = ioqueue;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &ssock), NULL,
+                    { ret = -30; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_get_info(ssock, &info), NULL,
+                    { ret = -40; goto on_return; });
+    PJ_TEST_EQ(info.established, PJ_FALSE, NULL, ret = -50);
+    PJ_TEST_EQ(info.local_addr.addr.sa_family, 0, NULL, ret = -60);
+
+on_return:
+    if (ssock)
+        pj_ssl_sock_close(ssock);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return ret;
+}
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -4445,6 +4478,11 @@ int ssl_sock_test(void)
 
     PJ_LOG(3,("", "..certificate name verification test"));
     ret = cert_verify_name_test();
+    if (ret != 0)
+        return ret;
+
+    PJ_LOG(3,("", "..get info of an unbound socket test"));
+    ret = info_unbound_test();
     if (ret != 0)
         return ret;
 

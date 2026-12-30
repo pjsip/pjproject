@@ -1884,8 +1884,9 @@ PJ_DEF(pj_status_t) pj_ssl_sock_get_info (pj_ssl_sock_t *ssock,
     /* Protocol */
     info->proto = ssock->param.proto;
 
-    /* Local address */
-    pj_sockaddr_cp(&info->local_addr, &ssock->local_addr);
+    /* Local address, unset until the socket is bound */
+    if (ssock->local_addr.addr.sa_family != 0)
+        pj_sockaddr_cp(&info->local_addr, &ssock->local_addr);
 
     /* Certificates info */
     info->local_cert_info = &ssock->local_cert_info;
@@ -2533,6 +2534,15 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
 
     if (status != PJ_SUCCESS)
         goto on_error;
+
+    /* Set local address now, as connect may complete, or fail, in another
+     * thread before it is updated below.
+     */
+    ssock->addr_len = addr_len;
+    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr,
+                                 &ssock->addr_len);
+    if (status != PJ_SUCCESS)
+        pj_sockaddr_cp(&ssock->local_addr, localaddr);
 
     /* Create active socket */
     pj_activesock_cfg_default(&asock_cfg);

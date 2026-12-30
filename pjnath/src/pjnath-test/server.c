@@ -313,22 +313,20 @@ pj_status_t create_test_server(pj_stun_config *stun_cfg,
 
             status = pj_ssl_sock_create(pool, &ssl_param, &ssock_serv);
             if (status != PJ_SUCCESS) {
-                if (ssock_serv)
-                    pj_ssl_sock_close(ssock_serv);
+                destroy_test_server(test_srv);
+                RETURN_ERROR(status);
             }
+            test_srv->ssl_srv_sock = ssock_serv;
 
 #if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
             status = pj_ssl_cert_load_from_files(pool, &ca_file, &cert_file, 
                                                  &privkey_file, &privkey_pass,
                                                  &cert);
+            if (status == PJ_SUCCESS)
+                status = pj_ssl_sock_set_certificate(ssock_serv, pool, cert);
             if (status != PJ_SUCCESS) {
-                if (ssock_serv)
-                    pj_ssl_sock_close(ssock_serv);
-            }
-            status = pj_ssl_sock_set_certificate(ssock_serv, pool, cert);
-            if (status != PJ_SUCCESS) {
-                if (ssock_serv)
-                    pj_ssl_sock_close(ssock_serv);
+                destroy_test_server(test_srv);
+                RETURN_ERROR(status);
             }
 #else
             /* Schannel backend currently can only load certificates from
@@ -341,13 +339,13 @@ pj_status_t create_test_server(pj_stun_config *stun_cfg,
             PJ_UNUSED_ARG(privkey_pass);
             PJ_UNUSED_ARG(cert);
 #endif
-            test_srv->ssl_srv_sock = ssock_serv;
-
             status = pj_ssl_sock_start_accept(ssock_serv, pool, &turn_bound_addr, 
                                              pj_sockaddr_get_len(&turn_bound_addr));
 
             /* Can only get local address after start_accept() */
-            if (pj_ssl_sock_get_info(ssock_serv, &ssock_info)==PJ_SUCCESS) {
+            if (status == PJ_SUCCESS &&
+                pj_ssl_sock_get_info(ssock_serv, &ssock_info)==PJ_SUCCESS)
+            {
                 test_srv->turn_server_port = 
                             pj_sockaddr_get_port(&ssock_info.local_addr);
             }
