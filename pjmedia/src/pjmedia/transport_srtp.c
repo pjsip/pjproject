@@ -2257,27 +2257,26 @@ static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
      *       keying must do verification on remote SDP first (e.g: keying
      *       is being used) before touching local SDP.
      */
-    for (i=0; i < srtp->keying_cnt; ) {
+    /* Keep only the first keying method that encodes. media_create() already
+     * trims to one as offerer, but a media whose earlier offer was rejected
+     * after media_create() ran as answerer may still hold the full count here.
+     */
+    while (srtp->keying_cnt) {
         pj_status_t st;
-        st = pjmedia_transport_encode_sdp(srtp->keying[i], sdp_pool,
+        st = pjmedia_transport_encode_sdp(srtp->keying[0], sdp_pool,
                                           sdp_local, sdp_remote,
                                           media_index);
-        if (st != PJ_SUCCESS) {
-            /* This keying method returns error, remove it */
-            pj_array_erase(srtp->keying, sizeof(srtp->keying[0]),
-                           srtp->keying_cnt, i);
-            srtp->keying_cnt--;
-            keying_status = st;
-            continue;
-        } else if (!srtp->offerer_side) {
-            /* Answer with one keying only */
-            srtp->keying[0] = srtp->keying[i];
-            srtp->keying_cnt = 1;
+        if (st == PJ_SUCCESS)
             break;
-        }
 
-        i++;
+        /* This keying method returns error, remove it */
+        pj_array_erase(srtp->keying, sizeof(srtp->keying[0]),
+                       srtp->keying_cnt, 0);
+        srtp->keying_cnt--;
+        keying_status = st;
     }
+    if (srtp->keying_cnt)
+        srtp->keying_cnt = 1;
 
     /* All keying method failed to process remote SDP? */
     if (srtp->keying_cnt == 0) {

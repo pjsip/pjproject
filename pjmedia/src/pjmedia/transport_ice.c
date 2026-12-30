@@ -1969,6 +1969,12 @@ static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
         if (rem_sdp) {
             status = create_initial_answer(tp_ice, sdp_pool, sdp_local, 
                                            rem_sdp, media_index);
+        } else if (pj_ice_strans_has_sess(tp_ice->ice_st) == PJ_FALSE) {
+            /* The ICE session is gone when an offer received earlier for this
+             * new media could not be answered, so offer it without ICE.
+             */
+            status = encode_no_ice_in_sdp(tp_ice, sdp_pool, sdp_local, NULL,
+                                          media_index);
         } else {
             status = create_initial_offer(tp_ice, sdp_pool, sdp_local,
                                           media_index);
