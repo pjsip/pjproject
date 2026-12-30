@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -973,7 +973,9 @@ PJ_DECL(pj_status_t) pj_rwmutex_create(pj_pool_t *pool, const char *name,
                                        pj_rwmutex_t **mutex);
 
 /**
- * Lock the mutex for reading.
+ * Lock the mutex for reading. A waiting writer doesn't block new readers, so
+ * a thread that already holds the mutex for reading may lock it for reading
+ * again.
  *
  * @param mutex     The mutex.
  * @return          PJ_SUCCESS on success, or the error code.
