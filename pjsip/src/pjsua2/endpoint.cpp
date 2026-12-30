@@ -1856,14 +1856,14 @@ void Endpoint::on_call_transfer_request2(pjsua_call_id call_id,
             /* We don't manage (e.g: create, delete) the call child,
              * so let's just override any existing child.
              */
-            call->child = prm.newCall;
-            call->child->id = PJSUA_INVALID_ID;
+            call->setChild(prm.newCall, false);
 
             /* The newCall shares the same user_data as the parent call,
              * the next Call::lookup(new_call_id) will assign the call ID
              * and update user_data for the newCall.
              */
         } else {
+            call->setChild(NULL, false);
             PJ_LOG(3,(THIS_FILE,
                       "Warning: application reuses Call instance in "
                       "call transfer (call ID:%d)", call_id));
@@ -1918,7 +1918,9 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
     *st_text = str2Pj(call->tmpReason);
     call->tmpOpt = prm.opt;
     *opt = call->tmpOpt.toPj();
-    if (prm.newCall && prm.newCall != call) {
+    if (*st_code >= 300) {
+        /* Rejected, there is no new call */
+    } else if (prm.newCall && prm.newCall != call) {
         /* Sanity checks */
         pj_assert(prm.newCall->id == PJSUA_INVALID_ID);
         pj_assert(prm.newCall->acc == call->acc);
@@ -1926,14 +1928,14 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
         /* We don't manage (e.g: create, delete) the call child,
          * so let's just override any existing child.
          */
-        call->child = prm.newCall;
-        call->child->id = PJSUA_INVALID_ID;
+        call->setChild(prm.newCall, true);
 
         /* The newCall shares the same user_data as the parent call,
          * the next Call::lookup(new_call_id) will assign the call ID
          * and update user_data for the newCall.
          */
     } else {
+        call->setChild(NULL, true);
         PJ_LOG(3,(THIS_FILE,
                   "Warning: application has not created new Call instance "
                   "for call replace request (call ID:%d)", call_id));
