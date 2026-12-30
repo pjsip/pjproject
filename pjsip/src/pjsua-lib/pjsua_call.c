@@ -5787,6 +5787,14 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
         return PJ_EINVALIDOP;
     }
 
+    /* Wait for CONFIRMED too when the ACK has not been sent or received,
+     * a re-INVITE is not allowed yet.
+     */
+    if (inv->state == PJSIP_INV_STATE_CONNECTING) {
+        call->reinv_pending = PJ_TRUE;
+        return PJ_EPENDING;
+    }
+
     if (inv->state == PJSIP_INV_STATE_EARLY) {
         if (pjsip_dlg_remote_has_cap(inv->dlg, PJSIP_H_ALLOW, NULL,
                 &ST_UPDATE) == PJSIP_DIALOG_CAP_SUPPORTED &&
