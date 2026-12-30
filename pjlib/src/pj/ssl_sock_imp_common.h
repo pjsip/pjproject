@@ -130,6 +130,7 @@ struct pj_ssl_sock_t
     pj_bool_t             handshake_done;
 
     pj_bool_t             is_closing;
+    pj_bool_t             own_grp_lock;
     unsigned long         last_err;
 
     pj_sock_t             sock;
