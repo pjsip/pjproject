@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -16,6 +16,11 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
  */
+#include "test.h"
+#include <pjlib.h>
+#include <pjlib-util.h>
+
+#define THIS_FILE   "stun.c"
 
 static int decode_test(void)
 {
@@ -108,11 +113,155 @@ static int auth_test(void)
 }
 
 
+#if PJ_HAS_THREADS
+
+/* A STUN server on loopback, sending stray messages before each response */
+struct stray_srv
+{
+    pj_sock_t   sock;
+    pj_bool_t   quit;
+};
+
+static int stray_srv_thread(void *arg)
+{
+    struct stray_srv *srv = (struct stray_srv*)arg;
+
+    while (!srv->quit) {
+        struct {
+            pjstun_msg_hdr          hdr;
+            pjstun_mapped_addr_attr attr;
+        } pkt;
+        pj_fd_set_t rset;
+        pj_time_val timeout = { 0, 100 };
+        pj_sockaddr_in src;
+        int srclen = sizeof(src);
+        pj_ssize_t len = sizeof(pkt);
+
+        PJ_FD_ZERO(&rset);
+        PJ_FD_SET(srv->sock, &rset);
+        if (pj_sock_select((int)srv->sock+1, &rset, NULL, NULL,
+                           &timeout) < 1)
+        {
+            continue;
+        }
+
+        if (pj_sock_recvfrom(srv->sock, &pkt, &len, 0, &src, &srclen) !=
+                PJ_SUCCESS || len < (pj_ssize_t)sizeof(pkt.hdr))
+        {
+            continue;
+        }
+
+        /* Stray request, with another transaction ID */
+        pkt.hdr.type = pj_htons(PJSTUN_BINDING_REQUEST);
+        pkt.hdr.length = 0;
+        pkt.hdr.tsx[3] ^= 0xFFFFFFFF;
+        len = sizeof(pkt.hdr);
+        pj_sock_sendto(srv->sock, &pkt, &len, 0, &src, srclen);
+
+        /* Stray response, with a wrong address */
+        pkt.hdr.type = pj_htons(PJSTUN_BINDING_RESPONSE);
+        pkt.hdr.length = pj_htons(sizeof(pkt.attr));
+        pj_bzero(&pkt.attr, sizeof(pkt.attr));
+        pkt.attr.hdr.type = pj_htons(PJSTUN_ATTR_MAPPED_ADDR);
+        pkt.attr.hdr.length = pj_htons(sizeof(pkt.attr) -
+                                       sizeof(pkt.attr.hdr));
+        pkt.attr.family = 1;
+        pkt.attr.port = pj_htons(1);
+        pkt.attr.addr = pj_htonl(0x01020304);
+        len = sizeof(pkt);
+        pj_sock_sendto(srv->sock, &pkt, &len, 0, &src, srclen);
+
+        /* The real response */
+        pkt.hdr.tsx[3] ^= 0xFFFFFFFF;
+        pkt.attr.port = src.sin_port;
+        pkt.attr.addr = src.sin_addr.s_addr;
+        len = sizeof(pkt);
+        pj_sock_sendto(srv->sock, &pkt, &len, 0, &src, srclen);
+    }
+    return 0;
+}
+
+/* Messages with unknown transaction ID must not fail the query */
+static int stray_msg_test(void)
+{
+    struct stray_srv srv;
+    pj_str_t srv_ip = pj_str("127.0.0.1");
+    pj_sock_t sock = PJ_INVALID_SOCKET;
+    pj_sockaddr_in addr, mapped;
+    pjstun_setting opt;
+    pj_thread_t *thread = NULL;
+    pj_pool_t *pool;
+    int len;
+    int rc = 0;
+
+    pj_bzero(&srv, sizeof(srv));
+    srv.sock = PJ_INVALID_SOCKET;
+
+    PJ_TEST_NOT_NULL(pool = pj_pool_create(mem, "stunstray", 1000, 1000,
+                                           NULL),
+                     NULL, return -10);
+
+    pj_sockaddr_in_init(&addr, &srv_ip, 0);
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0,
+                                   &srv.sock),
+                    NULL, { rc = -20; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(srv.sock, &addr, sizeof(addr)), NULL,
+                    { rc = -30; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &sock),
+                    NULL, { rc = -40; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_bind(sock, &addr, sizeof(addr)), NULL,
+                    { rc = -50; goto on_return; });
+
+    len = sizeof(addr);
+    PJ_TEST_SUCCESS(pj_sock_getsockname(srv.sock, &addr, &len), NULL,
+                    { rc = -60; goto on_return; });
+    pj_bzero(&opt, sizeof(opt));
+    opt.af = pj_AF_INET();
+    opt.srv1 = opt.srv2 = srv_ip;
+    opt.port1 = opt.port2 = pj_ntohs(addr.sin_port);
+
+    PJ_TEST_SUCCESS(pj_thread_create(pool, "stunstray", &stray_srv_thread,
+                                     &srv, 0, 0, &thread),
+                    NULL, { rc = -70; goto on_return; });
+
+    PJ_TEST_SUCCESS(pjstun_get_mapped_addr2(mem, &opt, 1, &sock, &mapped),
+                    "stray STUN message not ignored",
+                    { rc = -80; goto on_return; });
+
+    len = sizeof(addr);
+    PJ_TEST_SUCCESS(pj_sock_getsockname(sock, &addr, &len), NULL,
+                    { rc = -90; goto on_return; });
+    PJ_TEST_EQ(mapped.sin_port, addr.sin_port, NULL,
+               { rc = -100; goto on_return; });
+    PJ_TEST_EQ(mapped.sin_addr.s_addr, addr.sin_addr.s_addr, NULL,
+               { rc = -110; goto on_return; });
+
+on_return:
+    if (thread) {
+        srv.quit = PJ_TRUE;
+        pj_thread_join(thread);
+        pj_thread_destroy(thread);
+    }
+    if (sock != PJ_INVALID_SOCKET)
+        pj_sock_close(sock);
+    if (srv.sock != PJ_INVALID_SOCKET)
+        pj_sock_close(srv.sock);
+    pj_pool_release(pool);
+    return rc;
+}
+
+#endif  /* PJ_HAS_THREADS */
+
+
 int stun_test(void)
 {
     decode_verify();
     decode_test();
     auth_test();
+#if PJ_HAS_THREADS
+    return stray_msg_test();
+#else
     return 0;
+#endif
 }
 

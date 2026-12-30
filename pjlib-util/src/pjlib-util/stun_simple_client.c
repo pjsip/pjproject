@@ -305,7 +305,9 @@ PJ_DEF(pj_status_t) pjstun_get_mapped_addr2(pj_pool_factory *pf,
                 }
 
                 if (srv_idx < 0) {
-                    status = PJLIB_UTIL_ESTUNINVALIDID;
+                    /* Not for us, the real response may still arrive */
+                    PJ_LOG(4,(THIS_FILE, "STUN message with unknown "
+                                         "transaction ID ignored"));
                     continue;
                 }
 
