@@ -394,7 +394,7 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
 
         /* As refresher, reshedule the refresh request on the following:
          *  - must not send re-INVITE if another INVITE or SDP negotiation
-         *    is in progress.
+         *    is in progress, or the ACK has not been sent or received.
          *  - must not send UPDATE with SDP if SDP negotiation is in progress
          */
         pjmedia_sdp_neg_state neg_state = PJMEDIA_SDP_NEG_STATE_NULL;
@@ -409,6 +409,7 @@ static void timer_cb(pj_timer_heap_t *timer_heap, struct pj_timer_entry *entry)
 
         if ( (!inv->timer->use_update && (
                         inv->invite_tsx != NULL ||
+                        inv->state != PJSIP_INV_STATE_CONFIRMED ||
                         neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
              )
              ||
