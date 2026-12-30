@@ -175,6 +175,9 @@ PJ_DECL(pjsip_module*) pjsip_tsx_layer_instance(void);
  * endpoint is destroyed, so it can only be initialized again on a new
  * endpoint.
  *
+ * Remaining transactions are terminated, and their on_tsx_state() callback
+ * must not send a SIP message, as this may deadlock.
+ *
  * @return          PJ_SUCCESS on success.
  */
 PJ_DECL(pj_status_t) pjsip_tsx_layer_destroy(void);

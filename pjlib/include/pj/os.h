@@ -983,7 +983,8 @@ PJ_DECL(pj_status_t) pj_rwmutex_create(pj_pool_t *pool, const char *name,
 PJ_DECL(pj_status_t) pj_rwmutex_lock_read(pj_rwmutex_t *mutex);
 
 /**
- * Lock the mutex for writing.
+ * Lock the mutex for writing. The thread that holds it must not lock it again,
+ * for reading or writing, as this may deadlock.
  *
  * @param mutex     The mutex.
  * @return          PJ_SUCCESS on success, or the error code.
