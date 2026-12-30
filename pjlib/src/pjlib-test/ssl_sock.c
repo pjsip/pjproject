@@ -4492,7 +4492,9 @@ static pj_bool_t read_close_on_connect(pj_ssl_sock_t *ssock,
 
     if (status == PJ_SUCCESS) {
         pj_ioqueue_op_key_init(&send_key, sizeof(send_key));
-        pj_ssl_sock_send(ssock, &send_key, "hello", &len, 0);
+        status = pj_ssl_sock_send(ssock, &send_key, "hello", &len, 0);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING)
+            app_perror("...ERROR pj_ssl_sock_send()", status);
     }
     return PJ_TRUE;
 }
