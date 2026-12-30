@@ -343,9 +343,11 @@ static pj_status_t network_start_connect(pj_ssl_sock_t *ssock,
                        pj_ssl_start_connect_param *connect_param);
 static pj_status_t network_setup_connection(pj_ssl_sock_t *ssock,
                                             void *connection);
+static void network_start_connection(pj_ssl_sock_t *ssock);
 static pj_status_t network_get_localaddr(pj_ssl_sock_t *ssock,
                                          pj_sockaddr_t *addr,
                                          int *namelen);
+static pj_bool_t network_defer_destroy(pj_ssl_sock_t *ssock);
 
 #endif
 
