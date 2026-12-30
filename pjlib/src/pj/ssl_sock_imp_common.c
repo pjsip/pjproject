@@ -315,15 +315,16 @@ static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
     return ssock->param.verify_peer? PJ_EINVAL : PJ_SUCCESS;
 }
 
-/* Update the certificates info after a handshake, unless the application has
- * closed the socket in another thread, which resets the SSL state.
+/* Update the certificates info after a handshake, unless another thread has
+ * reset the SSL state, e.g. the application closed the socket or the peer
+ * disconnected.
  */
 static pj_status_t update_certs_info_if_open(pj_ssl_sock_t *ssock)
 {
     pj_status_t status = PJ_ECANCELLED;
 
     pj_lock_acquire(ssock->write_mutex);
-    if (!ssock->is_closing) {
+    if (!ssock->is_closing && ssock->ssl_state == SSL_STATE_ESTABLISHED) {
         ssl_update_certs_info(ssock);
         status = PJ_SUCCESS;
     }
@@ -1446,7 +1447,6 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
                                        PJ_IOQUEUE_ALWAYS_ASYNC);
     if (status != PJ_SUCCESS)
         goto on_return;
-#endif
 
     /* Update local address */
     status = get_localaddr(ssock, &ssock->local_addr, &ssock->addr_len);
@@ -1456,6 +1456,7 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
          */
         pj_sockaddr_cp(&ssock->local_addr, &ssock_parent->local_addr);
     }
+#endif
 
     /* Start handshake timer */
     if (ssock->param.timer_heap && (ssock->param.timeout.sec != 0 ||
@@ -1484,6 +1485,17 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
     pj_lock_acquire(ssock->write_mutex);
     ssock->ssl_state = SSL_STATE_HANDSHAKING;
     ssl_set_state(ssock, PJ_TRUE);
+#ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
+    /* Start it only now, as a failure is only reported when handshaking.
+     * The local address is only available after this.
+     */
+    network_start_connection(ssock);
+    if (get_localaddr(ssock, &ssock->local_addr, &ssock->addr_len) !=
+        PJ_SUCCESS)
+    {
+        pj_sockaddr_cp(&ssock->local_addr, &ssock_parent->local_addr);
+    }
+#endif
     status = ssl_do_handshake_and_flush(ssock);
     pj_lock_release(ssock->write_mutex);
 
@@ -1873,6 +1885,10 @@ PJ_DEF(pj_status_t) pj_ssl_sock_close(pj_ssl_sock_t *ssock)
     if (ssock->param.grp_lock) {
         pj_grp_lock_dec_ref(ssock->param.grp_lock);
     } else {
+#ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
+        if (network_defer_destroy(ssock))
+            return PJ_SUCCESS;
+#endif
         ssl_on_destroy(ssock);
     }
 
