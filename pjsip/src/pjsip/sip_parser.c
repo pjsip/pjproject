@@ -1975,28 +1975,42 @@ static void parse_generic_string_hdr( pjsip_generic_string_hdr *hdr,
                                       pjsip_parse_ctx *ctx)
 {
     pj_scanner *scanner = ctx->scanner;
+    pj_size_t capacity = 0;
 
     hdr->hvalue.slen = 0;
 
     /* header may be mangled hence the loop */
     while (pj_cis_match(&pconst.pjsip_NOT_NEWLINE, *scanner->curptr)) {
-        pj_str_t next, tmp;
+        pj_str_t fraction;
 
-        pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &hdr->hvalue);
+        pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &fraction);
+
+        if (hdr->hvalue.slen == 0) {
+            hdr->hvalue = fraction;
+        } else {
+            /* mangled, append the fraction to what was parsed so far. The
+             * buffer grows geometrically, so that a value split in many
+             * fractions costs linear time.
+             */
+            pj_size_t len = hdr->hvalue.slen + 1 + fraction.slen;
+
+            if (len + 1 > capacity) {
+                char *buf;
+
+                capacity = 2 * (len + 1);
+                buf = (char*) pj_pool_alloc(ctx->pool, capacity);
+                pj_memcpy(buf, hdr->hvalue.ptr, hdr->hvalue.slen);
+                hdr->hvalue.ptr = buf;
+            }
+            hdr->hvalue.ptr[hdr->hvalue.slen] = ' ';
+            pj_memcpy(hdr->hvalue.ptr + hdr->hvalue.slen + 1,
+                      fraction.ptr, fraction.slen);
+            hdr->hvalue.ptr[len] = '\0';
+            hdr->hvalue.slen = len;
+        }
+
         if (pj_scan_is_eof(scanner) || IS_NEWLINE(*scanner->curptr))
             break;
-        /* mangled, get next fraction */
-        pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &next);
-        /* concatenate */
-        tmp.ptr = (char*)pj_pool_alloc(ctx->pool, 
-                                       hdr->hvalue.slen + next.slen + 2);
-        tmp.slen = 0;
-        pj_strcpy(&tmp, &hdr->hvalue);
-        pj_strcat2(&tmp, " ");
-        pj_strcat(&tmp, &next);
-        tmp.ptr[tmp.slen] = '\0';
-
-        hdr->hvalue = tmp;
     }
 
     parse_hdr_end(scanner);

@@ -2809,6 +2809,12 @@ static int folded_string_test(void)
           "Contact: \"Foo\" <sip:u@example.com>" },
         { "Contact: Foo\r\n Bar\n\t Baz <sip:u@example.com>",
           "Contact: \"Foo Bar Baz\" <sip:u@example.com>" },
+        { "X-Custom: a\r\n b",
+          "X-Custom: a b" },
+        { "X-Custom: a\r\n b\r\n c",
+          "X-Custom: a b c" },
+        { "X-Custom: a\r\n b\n\t c\r\n d\r\n e",
+          "X-Custom: a b c d e" },
         /* Bare CR */
         { "Contact: \"a\rX-Foo: 1\" <sip:u@example.com>",
           "Contact: \"a X-Foo: 1\" <sip:u@example.com>" },
