@@ -546,8 +546,33 @@ PoolGuard::PoolGuard(const char *name, const char *operation)
     }
 }
 
+/* Guards the links between Calls. The mutex is gone while the library isn't
+ * running, and a thread that isn't registered can't lock it: it may only
+ * delete a Call that was never used.
+ */
+class CallLinkLock
+{
+public:
+    CallLinkLock() : mutex(pjsua_var.call_owner_mutex)
+    {
+        if (mutex && !pj_thread_is_registered())
+            mutex = NULL;
+        if (mutex)
+            pj_mutex_lock(mutex);
+    }
+    ~CallLinkLock()
+    {
+        if (mutex)
+            pj_mutex_unlock(mutex);
+    }
+
+private:
+    pj_mutex_t *mutex;
+};
+
 Call::Call(Account& account, int call_id)
-: acc(&account), id(call_id), userData(NULL), child(NULL)
+: acc(&account), id(call_id), userData(NULL), xferChild(NULL),
+  replaceChild(NULL), parent(NULL)
 {
     if (call_id != PJSUA_INVALID_ID)
         pjsua_call_set_user_data(call_id, this);
@@ -556,15 +581,34 @@ Call::Call(Account& account, int call_id)
 Call::~Call()
 {
     pjsua_state state;
+    pjsua_call_id call_id;
 
-    if (id == PJSUA_INVALID_ID)
+    /* Once unlinked, this can't get a call from lookup() anymore, and has
+     * the ID if it just did.
+     */
+    {
+        CallLinkLock lock;
+
+        unlinkParent();
+        call_id = id;
+        if (call_id == PJSUA_INVALID_ID)
+            unlinkChildren();
+    }
+
+    if (call_id == PJSUA_INVALID_ID)
         return;
 
     /* Remove reference to this instance from PJSUA library, and hangup the
      * call if it is still active. A call that has reused the slot is left
      * alone.
      */
-    pjsua_call_release_owner(id, this);
+    pjsua_call_release_owner(call_id, this);
+
+    /* A callback that was running until then may have set a child */
+    {
+        CallLinkLock lock;
+        unlinkChildren();
+    }
 
     /* The call's disconnection won't reach this object to clear them */
     state = pjsua_get_state();
@@ -603,20 +647,74 @@ int Call::getId() const
 
 Call *Call::lookup(int call_id)
 {
-    Call *call = (Call*)pjsua_call_get_user_data(call_id);
-    if (call && call_id != call->id) {
-        if (call->child && call->child->id == PJSUA_INVALID_ID) {
-            /* This must be a new call from call transfer or call replace
-             * which initially shares user_data with its parent (so the
-             * user_data points to its parent's Call instance).
-             * Let's update its user_data to its own Call instance.
-             */
-            call = call->child;
-            pjsua_call_set_user_data(call_id, call);
+    PJ_ASSERT_RETURN(call_id>=0 && call_id<(int)pjsua_var.ua_cfg.max_calls,
+                     NULL);
+
+    /* In one step, as either Call may be deleted by another thread */
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+
+    pjsua_call *pj_call = &pjsua_var.calls[call_id];
+    Call *call = (Call*)pj_call->user_data;
+    if (call) {
+        /* A new call from call transfer or call replace initially shares
+         * user_data with its parent (so the user_data points to its parent's
+         * Call instance). The first time it is seen, update its user_data to
+         * its own Call instance, if the application has given one.
+         */
+        if (call_id != call->id && !pj_call->owner_seen) {
+            Call *new_call = pj_call->replacing ? call->replaceChild
+                                                : call->xferChild;
+
+            if (new_call && new_call->id == PJSUA_INVALID_ID) {
+                new_call->unlinkParent();
+                pj_call->hangup_owner = NULL;
+                pj_call->user_data = new_call;
+                call = new_call;
+            }
         }
+        pj_call->owner_seen = PJ_TRUE;
         call->id = call_id;
     }
+
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
     return call;
+}
+
+/* Set the new Call given by the application, or NULL if none. */
+void Call::setChild(Call *new_call, bool replace)
+{
+    CallLinkLock lock;
+    Call *&child = replace ? replaceChild : xferChild;
+
+    if (child)
+        child->unlinkParent();
+    if (new_call) {
+        new_call->unlinkParent();
+        new_call->parent = this;
+        new_call->id = PJSUA_INVALID_ID;
+        child = new_call;
+    }
+}
+
+/* Remove the links between this and its parent, with the mutex held. */
+void Call::unlinkParent()
+{
+    if (!parent)
+        return;
+    if (parent->xferChild == this)
+        parent->xferChild = NULL;
+    if (parent->replaceChild == this)
+        parent->replaceChild = NULL;
+    parent = NULL;
+}
+
+/* Remove the links between this and its children, with the mutex held. */
+void Call::unlinkChildren()
+{
+    if (xferChild)
+        xferChild->unlinkParent();
+    if (replaceChild)
+        replaceChild->unlinkParent();
 }
 
 bool Call::hasMedia() const
@@ -799,6 +897,14 @@ void Call::makeCall(const string &dst_uri, const CallOpParam &prm)
     op_param.sdp = param.sdp;
     op_param.user_data = this;
     op_param.msg_data = param.p_msg_data;
+
+    /* An unused new Call must not take this call */
+    {
+        CallLinkLock lock;
+        unlinkParent();
+        unlinkChildren();
+    }
+
     PJSUA2_CHECK_EXPR( pjsua_call_make_call2(acc->getId(), &pj_dst_uri,
                                              &op_param, &id) );
 }
