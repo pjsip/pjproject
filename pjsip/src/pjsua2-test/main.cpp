@@ -28,6 +28,7 @@ void audioMediaPortTest();
 void callReplaceRejectReasonTest();
 void callTransferCustomCallIdTest();
 void callDeletedNewCallTest();
+void callCustomCallIdLifetimeTest();
 
 int main()
 {
@@ -42,6 +43,7 @@ int main()
         callReplaceRejectReasonTest();
         callTransferCustomCallIdTest();
         callDeletedNewCallTest();
+        callCustomCallIdLifetimeTest();
 
         {
             InstantMessagingTests instantMessagingTests;

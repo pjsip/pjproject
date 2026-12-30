@@ -896,6 +896,14 @@ pj_status_t pjsua_call_validate_initial_local_offer(
                                             PJ_SUCCESS;
 }
 
+/* The custom Call-ID is only used by make_call() and its string belongs to
+ * the application, so the call must not keep it.
+ */
+static void clear_custom_call_id(pjsua_call *call)
+{
+    pj_bzero(&call->opt.custom_call_id, sizeof(call->opt.custom_call_id));
+}
+
 static pj_status_t apply_call_setting(pjsua_call *call,
                                       const pjsua_call_setting *opt,
                                       const pjmedia_sdp_session *rem_sdp)
@@ -939,8 +947,7 @@ static pj_status_t apply_call_setting(pjsua_call *call,
         pjsua_call_cleanup_flag(&call->opt);
     } else {
         call->opt = *opt;
-        /* Only used by pjsua_call_make_call(), the call must not keep it */
-        pj_bzero(&call->opt.custom_call_id, sizeof(call->opt.custom_call_id));
+        clear_custom_call_id(call);
     }
     if (media_app_managed)
         call->opt.flag |= PJSUA_CALL_MEDIA_APP_MANAGED;
@@ -2267,6 +2274,7 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
                                                          rdata,
                                                          &st_code, &st_text,
                                                          &call->opt);
+            clear_custom_call_id(call);
         }
 
         /* Must specify final response */
@@ -7512,6 +7520,7 @@ static void pjsua_call_on_create_offer(pjsip_inv_session *inv,
                                        pjmedia_sdp_session **offer)
 {
     pjsua_call *call;
+    pjsua_call_setting opt;
     pj_status_t status;
     unsigned mi;
 
@@ -7567,15 +7576,15 @@ static void pjsua_call_on_create_offer(pjsip_inv_session *inv,
 #endif
 
     pjsua_call_cleanup_flag(&call->opt);
+    opt = call->opt;
 
     if (pjsua_var.ua_cfg.cb.on_call_tx_offer) {
-        (*pjsua_var.ua_cfg.cb.on_call_tx_offer)(call->index, NULL,
-                                                &call->opt);
+        (*pjsua_var.ua_cfg.cb.on_call_tx_offer)(call->index, NULL, &opt);
     }
 
     /* We may need to re-initialize media before creating SDP */
     if (call->med_prov_cnt == 0 || pjsua_var.ua_cfg.cb.on_call_tx_offer) {
-        status = apply_call_setting(call, &call->opt, NULL);
+        status = apply_call_setting(call, &opt, NULL);
         if (status != PJ_SUCCESS)
             goto on_return;
     }
@@ -7923,6 +7932,12 @@ static void on_call_transferred( pjsip_inv_session *inv,
         pjsip_dlg_respond( inv->dlg, rdata, code, NULL, NULL, NULL);
         goto on_return;
     }
+
+    /* The application may free it before make_call() copies it, e.g. in a
+     * callback for the response or NOTIFY sent below.
+     */
+    tmp = call_opt.custom_call_id;
+    pj_strdup(rdata->tp_info.pool, &call_opt.custom_call_id, &tmp);
 
     PJ_LOG(3,(THIS_FILE, "Call to %.*s is being transferred to %.*s",
               (int)inv->dlg->remote.info_str.slen,
