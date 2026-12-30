@@ -30,7 +30,9 @@ cmake_dependent_option(PJLIB_WITH_LIBUUID
 # Enable SSL support with the selected implementation backend. auto takes the
 # first of OpenSSL, GnuTLS and MbedTLS found, as autoconf; none (or empty)
 # disables SSL, as --disable-ssl. A library backend asked for by name that is
-# not found or cannot be linked stops the configure.
+# not found or cannot be linked stops the configure. darwin uses Secure
+# Transport, which Apple deprecated in macOS 10.15 and iOS 13.0: prefer apple
+# (Network framework).
 pj_option(PJLIB_WITH_SSL "Enable SSL support"
   DEFAULT auto
   ALLOWED_VALUES auto none openssl gnutls mbedtls darwin apple schannel
