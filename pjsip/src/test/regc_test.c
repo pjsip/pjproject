@@ -2012,10 +2012,12 @@ on_return:
 }
 
 /* The registrar may grant an expiration that matches
- * PJSIP_REGC_EXPIRATION_NOT_SPECIFIED.
+ * PJSIP_REGC_EXPIRATION_NOT_SPECIFIED. The refresh must be scheduled within a
+ * year, also when an earlier response granted the same.
  */
 static int max_expires_test(const pj_str_t *registrar_uri)
 {
+    enum { MAX_REFRESH_SEC = 365 * 24 * 3600 };
     struct registrar_cfg server_cfg =
         /* respond  code  auth      contact  exp_prm expires     more_contacts */
         { PJ_TRUE,  200,  PJ_FALSE, EXACT,   0,      0xFFFFFFFF, {NULL, 0}};
@@ -2023,13 +2025,12 @@ static int max_expires_test(const pj_str_t *registrar_uri)
     pj_str_t contact = pj_str("<sip:c@C>");
     pjsip_regc *regc = NULL;
     pjsip_tx_data *tdata;
-    unsigned i;
+    unsigned i, round;
     int ret = 0;
 
     PJ_LOG(3,(THIS_FILE, "  largest expiration granted"));
 
     pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
-    pj_bzero(&client_result, sizeof(client_result));
 
     PJ_TEST_SUCCESS(pjsip_regc_create(endpt, &client_result, &client_cb,
                                       &regc),
@@ -2037,17 +2038,26 @@ static int max_expires_test(const pj_str_t *registrar_uri)
     PJ_TEST_SUCCESS(pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1,
                                     &contact, 60),
                     NULL, { ret = -1041; goto on_return; });
-    PJ_TEST_SUCCESS(pjsip_regc_register(regc, PJ_FALSE, &tdata), NULL,
-                    { ret = -1042; goto on_return; });
-    PJ_TEST_SUCCESS(pjsip_regc_send(regc, tdata), NULL,
-                    { ret = -1043; goto on_return; });
-    for (i=0; i<50 && !client_result.done; ++i)
-        flush_events(100);
-    PJ_TEST_TRUE(client_result.done, NULL, { ret = -1044; goto on_return; });
-    PJ_TEST_EQ(client_result.code, 200, NULL,
-               { ret = -1045; goto on_return; });
-    PJ_TEST_EQ(client_result.expiration, 0xFFFFFFFE, NULL,
-               { ret = -1046; goto on_return; });
+
+    for (round=0; round<2; ++round) {
+        pj_bzero(&client_result, sizeof(client_result));
+        PJ_TEST_SUCCESS(pjsip_regc_register(regc, PJ_TRUE, &tdata), NULL,
+                        { ret = -1042; goto on_return; });
+        PJ_TEST_SUCCESS(pjsip_regc_send(regc, tdata), NULL,
+                        { ret = -1043; goto on_return; });
+        for (i=0; i<50 && !client_result.done; ++i)
+            flush_events(100);
+        PJ_TEST_TRUE(client_result.done, NULL,
+                     { ret = -1044; goto on_return; });
+        PJ_TEST_EQ(client_result.code, 200, NULL,
+                   { ret = -1045; goto on_return; });
+        PJ_TEST_EQ(client_result.expiration, 0xFFFFFFFE, NULL,
+                   { ret = -1046; goto on_return; });
+        PJ_TEST_GT(client_result.next_reg, MAX_REFRESH_SEC / 2,
+                   "refresh is too early", { ret = -1047; goto on_return; });
+        PJ_TEST_LTE(client_result.next_reg, MAX_REFRESH_SEC,
+                    "refresh is too late", { ret = -1048; goto on_return; });
+    }
 
 on_return:
     pjsip_regc_destroy(regc);

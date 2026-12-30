@@ -1263,7 +1263,10 @@ static pj_status_t and_media_codec_encode(pjmedia_codec *codec,
         {
             PJ_LOG(4,(THIS_FILE, "Encoder failed to get input Buffer[%d]",
                       buf_info.index));
-            goto on_return;
+            /* Still take an output: the codec offers no input buffer while
+             * too many outputs are waiting.
+             */
+            goto get_output;
         }
         input_size = samples_per_frame << 1;
         input_buf = AMediaCodec_getInputBuffer(codec_data->enc,
@@ -1291,6 +1294,7 @@ static pj_status_t and_media_codec_encode(pjmedia_codec *codec,
             goto on_return;
         }
 
+get_output:
         pj_bzero(&buf_info, sizeof(buf_info));
         queue = codec_data->enc_avail_output_buf;
         if (pj_atomic_queue_get(queue, &buf_info) != PJ_SUCCESS ||
@@ -1384,16 +1388,16 @@ static pj_status_t and_media_codec_decode(pjmedia_codec *codec,
     {
         PJ_LOG(4,(THIS_FILE, "Decoder failed to get input Buffer[%d]",
                  buf_info.index));
-        goto on_return;
+        /* Still take an output, as in and_media_codec_encode() */
+        goto get_output;
     }
 
     input_buf = AMediaCodec_getInputBuffer(codec_data->dec,
                                            buf_info.index,
                                            &input_size);
     if (input_buf == 0) {
-        PJ_LOG(4,(THIS_FILE, "Decoder getInputBuffer failed "
-                  "return input_buf=%d, index=%d size=%lu", *input_buf,
-                  buf_info.index, (unsigned long)input_size));
+        PJ_LOG(4,(THIS_FILE, "Decoder getInputBuffer failed, index=%d",
+                  buf_info.index));
         goto on_return;
     }
 
@@ -1417,6 +1421,7 @@ static pj_status_t and_media_codec_decode(pjmedia_codec *codec,
         goto on_return;
     }
 
+get_output:
     pj_bzero(&buf_info, sizeof(buf_info));
     queue = codec_data->dec_avail_output_buf;
     if (pj_atomic_queue_get(queue, &buf_info) != PJ_SUCCESS ||

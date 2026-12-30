@@ -404,7 +404,11 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
     if (ssock->is_server) {
         pj_ssl_sock_t *parent;
         pj_grp_lock_t *parent_grp_lock = ssock->parent->param.grp_lock;
+        pj_grp_lock_t *grp_lock = ssock->param.grp_lock;
         pj_bool_t ret = PJ_TRUE;
+
+        /* The application may close the new socket in the callback */
+        pj_grp_lock_add_ref(grp_lock);
 
         if (status != PJ_SUCCESS) {
             /* Handshake failed in accepting, destroy our self silently. */
@@ -433,10 +437,8 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             }
 
             /* Decrement ref count of parent */
-            if (ssock->parent->param.grp_lock) {
-                pj_grp_lock_dec_ref(ssock->parent->param.grp_lock);
-                ssock->parent = NULL;
-            }
+            ssock->parent = NULL;
+            pj_grp_lock_dec_ref(parent_grp_lock);
 
             /* Originally, this is a workaround for ticket #985. However,
              * a race condition may occur in multiple worker threads
@@ -479,16 +481,13 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             }
 #endif
 
+            pj_grp_lock_dec_ref(grp_lock);
             return PJ_FALSE;
         }
 
-        /* Reset parent, as we don't need it anymore. Do it before the
-         * callback, which may close the new socket: without a group lock,
-         * that destroys it immediately.
-         */
+        /* Reset parent, as we don't need it anymore */
         parent = ssock->parent;
-        if (parent_grp_lock)
-            ssock->parent = NULL;
+        ssock->parent = NULL;
 
         /* Notify application the newly accepted SSL socket */
         if (ssock->param.cb.on_accept_complete2) {
@@ -503,10 +502,9 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
         }
 
         /* Decrement ref count of parent */
-        if (parent_grp_lock)
-            pj_grp_lock_dec_ref(parent_grp_lock);
+        pj_grp_lock_dec_ref(parent_grp_lock);
 
-        if (ret == PJ_FALSE)
+        if (pj_grp_lock_dec_ref(grp_lock) == PJ_EGONE || ret == PJ_FALSE)
             return PJ_FALSE;
     }
 
@@ -1291,6 +1289,29 @@ static pj_status_t get_localaddr(pj_ssl_sock_t *ssock,
 }
 
 
+/* Create a group lock for a socket that was not given any */
+static pj_status_t create_own_grp_lock(pj_ssl_sock_t *ssock)
+{
+    pj_grp_lock_t *glock;
+    pj_status_t status;
+
+    status = pj_grp_lock_create(ssock->pool, NULL, &glock);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    pj_grp_lock_add_ref(glock);
+    status = pj_grp_lock_add_handler(glock, ssock->pool, ssock,
+                                     ssl_on_destroy);
+    if (status != PJ_SUCCESS) {
+        pj_grp_lock_dec_ref(glock);
+        return status;
+    }
+
+    ssock->param.grp_lock = glock;
+    ssock->own_grp_lock = PJ_TRUE;
+    return PJ_SUCCESS;
+}
+
 static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
                                            pj_sock_t newsock,
                                            void *newconn,
@@ -1330,13 +1351,20 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
     if (status != PJ_SUCCESS)
         goto on_return;
 
+    ssock->sock = newsock;
+
+    status = create_own_grp_lock(ssock);
+    if (status != PJ_SUCCESS) {
+        pj_ssl_sock_close(ssock);
+        ssock = NULL;
+        goto on_return;
+    }
+
     /* Set parent and add ref count (avoid parent destroy during handshake) */
     ssock->parent = ssock_parent;
-    if (ssock->parent->param.grp_lock)
-        pj_grp_lock_add_ref(ssock->parent->param.grp_lock);
+    pj_grp_lock_add_ref(ssock->parent->param.grp_lock);
 
     /* Update new SSL socket attributes */
-    ssock->sock = newsock;
     ssock->is_server = PJ_TRUE;
     if (ssock_parent->cert) {
         status = pj_ssl_sock_set_certificate(ssock, ssock->pool, 
@@ -1378,22 +1406,6 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
             status = PJ_ENOMEM;
             goto on_return;
         }
-    }
-
-    /* If listener socket has group lock, automatically create group lock
-     * for the new socket.
-     */
-    if (ssock_parent->param.grp_lock) {
-        pj_grp_lock_t *glock;
-
-        status = pj_grp_lock_create(ssock->pool, NULL, &glock);
-        if (status != PJ_SUCCESS)
-            goto on_return;
-
-        pj_grp_lock_add_ref(glock);
-        ssock->param.grp_lock = glock;
-        pj_grp_lock_add_handler(ssock->param.grp_lock, ssock->pool, ssock,
-                                ssl_on_destroy);
     }
 
 #ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
@@ -2414,12 +2426,22 @@ pj_ssl_sock_start_accept2(pj_ssl_sock_t *ssock,
 
     PJ_ASSERT_RETURN(ssock && pool && localaddr && addr_len, PJ_EINVAL);
 
-    /* Verify new socket parameters */
-    if (newsock_param->grp_lock != ssock->param.grp_lock ||
+    /* Verify new socket parameters. newsock_param may be ssock->param, which
+     * has the listener's own group lock when a failed start is retried.
+     */
+    if ((newsock_param->grp_lock != ssock->param.grp_lock &&
+         (newsock_param->grp_lock || !ssock->own_grp_lock)) ||
         newsock_param->sock_af != ssock->param.sock_af ||
         newsock_param->sock_type != ssock->param.sock_type)
     {
         return PJ_EINVAL;
+    }
+
+    /* Accepted sockets hold a reference to the listener */
+    if (!ssock->param.grp_lock) {
+        status = create_own_grp_lock(ssock);
+        if (status != PJ_SUCCESS)
+            return status;
     }
 
     ssock->is_server = PJ_TRUE;
