@@ -16,6 +16,11 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+/* This backend uses Secure Transport, which Apple deprecated in macOS 10.15
+ * and iOS 13.0. Prefer the Network framework backend (ssl_sock_apple.m,
+ * PJ_SSL_SOCK_IMP_APPLE).
+ */
+
 #include <pj/ssl_sock.h>
 #include <pj/activesock.h>
 #include <pj/compat/socket.h>
