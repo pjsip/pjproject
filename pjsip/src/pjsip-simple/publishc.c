@@ -29,6 +29,7 @@
 #include <pj/guid.h>
 #include <pj/log.h>
 #include <pj/os.h>
+#include <pj/math.h>
 #include <pj/pool.h>
 #include <pj/rand.h>
 #include <pj/string.h>
@@ -42,6 +43,12 @@
  * If the calculated expiry for the refresh timer falls below this; it will be clamped to this value.
  */
 #define MIN_REFRESH_MSEC        500
+
+/* Maximum value for the refresh timer in seconds (one year), so that adding
+ * it to the current time doesn't overflow a 32-bit long.
+ */
+#define MAX_REFRESH_SEC         (365 * 24 * 3600)
+
 #define THIS_FILE               "publishc.c"
 
 
@@ -964,10 +971,11 @@ static void tsx_callback(void *token, pjsip_event *event)
 
                 /* prevent underflow in case the remote answers with an unexpectedly low expiry value */
                 if (expiration > DELAY_BEFORE_REFRESH) {
-                    delay.sec = expiration - DELAY_BEFORE_REFRESH;
+                    delay.sec = PJ_MIN(expiration - DELAY_BEFORE_REFRESH,
+                                       MAX_REFRESH_SEC);
                 }
                 if (pubc->expires != PJSIP_PUBC_EXPIRATION_NOT_SPECIFIED && 
-                    delay.sec > (pj_int32_t)pubc->expires) 
+                    (pj_uint32_t)delay.sec > pubc->expires)
                 {
                     delay.sec = pubc->expires;
                 }
