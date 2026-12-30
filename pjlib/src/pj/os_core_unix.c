@@ -2272,7 +2272,9 @@ PJ_DEF(pj_status_t) pj_sem_wait(pj_sem_t *sem)
 #if defined(PJ_SEMAPHORE_USE_DISPATCH_SEM) && PJ_SEMAPHORE_USE_DISPATCH_SEM != 0
     result = dispatch_semaphore_wait(sem->sem, DISPATCH_TIME_FOREVER);
 #else
-    result = sem_wait( sem->sem );
+    do {
+        result = sem_wait( sem->sem );
+    } while (result != 0 && errno == EINTR);
 #endif
 
     if (result == 0) {
