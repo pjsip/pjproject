@@ -866,7 +866,10 @@ static void sess_on_request_complete(pj_stun_session *sess,
                                         0);
     }
 
-    if (mapped_attr == NULL) {
+    /* An unspecified address (0.0.0.0 or ::) can't be used either */
+    if (mapped_attr == NULL ||
+        !pj_sockaddr_has_addr(&mapped_attr->sockaddr))
+    {
         resched = sess_fail(stun_sock, op, PJNATH_ESTUNNOMAPPEDADDR);
         goto on_return;
     }
