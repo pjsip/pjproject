@@ -2591,13 +2591,22 @@ private:
     pjsua_call_id        id;
     Token                userData;
     std::vector<Media *> medias;
-    Call                *child;     /* New outgoing call in call transfer.  */
+    /* The new Call given by the application in call transfer and in call
+     * replace, until its call is known, and the reverse. These, and the ID
+     * while it is set, are guarded by pjsua_var.call_owner_mutex.
+     */
+    Call                *xferChild;
+    Call                *replaceChild;
+    Call                *parent;
     /* Values returned to pjsua from callbacks, kept valid after them. */
     string               tmpReason;
     CallSetting          tmpOpt;
     SrtpCryptoVector     tmpCryptos;
 
     void clearMedias();
+    void setChild(Call *new_call, bool replace);
+    void unlinkParent();
+    void unlinkChildren();
 };
 
 /**

@@ -2245,6 +2245,8 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
         /* Get the replaced call instance */
         replaced_call = (pjsua_call*) replaced_dlg->mod_data[pjsua_var.mod.id];
 
+        call->replacing = PJ_TRUE;
+
         /* Copy call setting from the replaced call */
         call->opt = replaced_call->opt;
         pjsua_call_cleanup_flag(&call->opt);

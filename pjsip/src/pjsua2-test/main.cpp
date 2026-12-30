@@ -27,6 +27,7 @@ using namespace pj;
 void audioMediaPortTest();
 void callReplaceRejectReasonTest();
 void callTransferCustomCallIdTest();
+void callDeletedNewCallTest();
 
 int main()
 {
@@ -40,6 +41,7 @@ int main()
         audioMediaPortTest();
         callReplaceRejectReasonTest();
         callTransferCustomCallIdTest();
+        callDeletedNewCallTest();
 
         {
             InstantMessagingTests instantMessagingTests;
