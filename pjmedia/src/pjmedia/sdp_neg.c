@@ -1749,6 +1749,13 @@ static pj_status_t match_offer(pj_pool_t *pool,
         return PJMEDIA_SDPNEG_NOANSUNKNOWN;
     }
 
+    /* An offer may have telephone-event or redundancy formats only. Don't
+     * accept the media without any format if they don't match either.
+     */
+    if (pt_answer_count == 0) {
+        return PJMEDIA_SDPNEG_NOANSCODEC;
+    }
+
     /* Seems like everything is in order. */
 
     /* Match offer's redundancy level. */
