@@ -43,6 +43,11 @@
  */
 #define MIN_REFRESH_MSEC        500
 
+/* Maximum value for the refresh timer in seconds (one year), so that adding
+ * it to the current time doesn't overflow a 32-bit long.
+ */
+#define MAX_REFRESH_SEC         (365 * 24 * 3600)
+
 /* Maximum number of consecutive 423 responses retried automatically */
 #define MAX_423_RETRY           3
 
@@ -1017,12 +1022,15 @@ static void schedule_registration ( pjsip_regc *regc, pj_uint32_t expiration )
         pj_timer_heap_cancel_if_active(pjsip_endpt_get_timer_heap(regc->endpt),
                                        &regc->timer, 0);
 
+        if (expiration > MAX_REFRESH_SEC)
+            expiration = MAX_REFRESH_SEC;
+
         /* prevent underflow in case the remote answers with an unexpectedly low Expires field */
         if (expiration > regc->delay_before_refresh) {
             delay.sec = expiration - regc->delay_before_refresh;
         }
         if (regc->expires != PJSIP_REGC_EXPIRATION_NOT_SPECIFIED && 
-            delay.sec > (pj_int32_t)regc->expires) {
+            (pj_uint32_t)delay.sec > regc->expires) {
             delay.sec = regc->expires;
         }
         if (delay.sec < DELAY_BEFORE_REFRESH) {
