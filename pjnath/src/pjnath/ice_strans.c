@@ -2063,6 +2063,43 @@ PJ_DEF(pj_status_t) pj_ice_strans_sendto2(pj_ice_strans *ice_st,
                      dst_addr_len, PJ_TRUE, PJ_FALSE);
 }
 
+/* Activate channel binding for the remote address, for more efficient data
+ * transfer using TURN.
+ */
+static pj_status_t turn_bind_channel(pj_ice_strans *ice_st,
+                                     pj_ice_strans_comp *comp,
+                                     unsigned tp_idx,
+                                     const pj_sockaddr *rem_addr)
+{
+    enum {
+        msg_disable_ind = 0xFFFF & ~(PJ_STUN_SESS_LOG_TX_IND |
+                                     PJ_STUN_SESS_LOG_RX_IND)
+    };
+    pj_turn_sock *turn_sock = comp->turn[tp_idx].sock;
+    pj_turn_session_info info;
+    pj_status_t status;
+
+    /* The allocation may have ended since the pair became valid */
+    if (!turn_sock ||
+        pj_turn_sock_get_info(turn_sock, &info) != PJ_SUCCESS ||
+        info.state != PJ_TURN_STATE_READY)
+    {
+        return PJ_EINVALIDOP;
+    }
+
+    status = pj_turn_sock_bind_channel(turn_sock, rem_addr,
+                                       sizeof(*rem_addr));
+
+    /* Disable logging for Send/Data indications */
+    PJ_LOG(5,(ice_st->obj_name,
+              "Disabling STUN Indication logging for component %d",
+              comp->comp_id));
+    pj_turn_sock_set_log(turn_sock, msg_disable_ind);
+    comp->turn[tp_idx].log_off = PJ_TRUE;
+
+    return status;
+}
+
 static void on_valid_pair(pj_ice_sess *ice)
 {
     pj_time_val t;
@@ -2079,10 +2116,6 @@ static void on_valid_pair(pj_ice_sess *ice)
 
     if (cb.on_valid_pair) {
         unsigned i;
-        enum {
-            msg_disable_ind = 0xFFFF & ~(PJ_STUN_SESS_LOG_TX_IND |
-                                         PJ_STUN_SESS_LOG_RX_IND)
-        };
 
         PJ_LOG(4,
                (ice_st->obj_name, "First ICE candidate nominated in %ds:%03d",
@@ -2103,21 +2136,8 @@ static void on_valid_pair(pj_ice_sess *ice)
                 pj_sockaddr_print(&check->rcand->addr, rip, sizeof(rip), 3);
 
                 if (tp_typ == TP_TURN) {
-                    /* Activate channel binding for the remote address
-                     * for more efficient data transfer using TURN.
-                     */
-                    status = pj_turn_sock_bind_channel(
-                            comp->turn[tp_idx].sock, &check->rcand->addr,
-                            sizeof(check->rcand->addr));
-
-                    /* Disable logging for Send/Data indications */
-                    PJ_LOG(5, (ice_st->obj_name,
-                               "Disabling STUN Indication logging for "
-                               "component %d",
-                               i + 1));
-                    pj_turn_sock_set_log(comp->turn[tp_idx].sock,
-                                         msg_disable_ind);
-                    comp->turn[tp_idx].log_off = PJ_TRUE;
+                    status = turn_bind_channel(ice_st, comp, tp_idx,
+                                               &check->rcand->addr);
                 }
 
                 PJ_LOG(4, (ice_st->obj_name,
@@ -2168,11 +2188,6 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
                          msec/1000, msec%1000));
         } else {
             unsigned i;
-            enum {
-                msg_disable_ind = 0xFFFF &
-                                  ~(PJ_STUN_SESS_LOG_TX_IND|
-                                    PJ_STUN_SESS_LOG_RX_IND)
-            };
 
             PJ_LOG(4,(ice_st->obj_name,
                       "ICE negotiation success after %ds:%03d",
@@ -2195,21 +2210,8 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
                                       sizeof(rip), 3);
 
                     if (tp_typ == TP_TURN) {
-                        /* Activate channel binding for the remote address
-                         * for more efficient data transfer using TURN.
-                         */
-                        status = pj_turn_sock_bind_channel(
-                                        comp->turn[tp_idx].sock,
-                                        &check->rcand->addr,
-                                        sizeof(check->rcand->addr));
-
-                        /* Disable logging for Send/Data indications */
-                        PJ_LOG(5,(ice_st->obj_name,
-                                  "Disabling STUN Indication logging for "
-                                  "component %d", i+1));
-                        pj_turn_sock_set_log(comp->turn[tp_idx].sock,
-                                             msg_disable_ind);
-                        comp->turn[tp_idx].log_off = PJ_TRUE;
+                        status = turn_bind_channel(ice_st, comp, tp_idx,
+                                                   &check->rcand->addr);
                     }
 
                     PJ_LOG(4,(ice_st->obj_name, " Comp %d: "
@@ -2850,7 +2852,11 @@ static void turn_on_state(pj_turn_sock *turn_sock, pj_turn_state_t old_state,
         /* Update candidate */
         pj_sockaddr_cp(&cand->addr, &rel_info.relay_addr);
         pj_sockaddr_cp(&cand->base_addr, &rel_info.relay_addr);
-        pj_sockaddr_cp(&cand->rel_addr, &rel_info.mapped_addr);
+        /* The mapped address is missing if the server didn't send it */
+        if (pj_sockaddr_has_addr(&rel_info.mapped_addr))
+            pj_sockaddr_cp(&cand->rel_addr, &rel_info.mapped_addr);
+        else
+            pj_sockaddr_cp(&cand->rel_addr, &rel_info.relay_addr);
         pj_ice_calc_foundation(comp->ice_st->pool, &cand->foundation,
                                PJ_ICE_CAND_TYPE_RELAYED,
                                &rel_info.relay_addr);
