@@ -163,6 +163,7 @@ static pjsip_name_addr *
 static void*        int_parse_other_uri(pj_scanner *scanner, 
                                         pj_pool_t *pool,
                                         pj_bool_t parse_params);
+static void         get_newline( pj_scanner *scanner );
 static void         parse_hdr_end( pj_scanner *scanner );
 
 static pjsip_hdr*   parse_hdr_accept( pjsip_parse_ctx *ctx );
@@ -1143,14 +1144,14 @@ parse_headers:
             /* Parse until EOF or an empty line is found. */
         } while (!pj_scan_is_eof(scanner) && !IS_NEWLINE(*scanner->curptr));
         
-        parsing_headers = PJ_FALSE;
-
         /* If empty line is found, eat it. */
         if (!pj_scan_is_eof(scanner)) {
             if (IS_NEWLINE(*scanner->curptr)) {
-                pj_scan_get_newline(scanner);
+                get_newline(scanner);
             }
         }
+
+        parsing_headers = PJ_FALSE;
 
         /* If we have Content-Type header, treat the rest of the message 
          * as body.
@@ -1836,7 +1837,7 @@ static void int_parse_req_line( pj_scanner *scanner, pj_pool_t *pool,
 
     req_line->uri = int_parse_uri(scanner, pool, PJ_TRUE);
     parse_sip_version(scanner);
-    pj_scan_get_newline( scanner );
+    get_newline( scanner );
 }
 
 /* Parse status line. */
@@ -1853,7 +1854,7 @@ static void int_parse_status_line( pj_scanner *scanner,
         pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &status_line->reason);
     else
         status_line->reason.slen=0, status_line->reason.ptr=NULL;
-    pj_scan_get_newline( scanner );
+    get_newline( scanner );
 }
 
 
@@ -1887,16 +1888,25 @@ PJ_DEF(pj_status_t) pjsip_parse_status_line( char *buf, pj_size_t size,
 }
 
 
+/* Get a line break. A bare CR is not one, other SIP elements may see it as
+ * part of the line. It is only accepted at the end of the input.
+ */
+static void get_newline( pj_scanner *scanner )
+{
+    if (scanner->curptr + 1 < scanner->end &&
+        scanner->curptr[0] == '\r' && scanner->curptr[1] != '\n')
+    {
+        on_syntax_error(scanner);
+        return;
+    }
+    pj_scan_get_newline(scanner);
+}
+
 /* Parse ending of header. */
 static void parse_hdr_end( pj_scanner *scanner )
 {
-    if (pj_scan_is_eof(scanner)) {
-        ;   /* Do nothing. */
-    } else if (*scanner->curptr == '&') {
-        pj_scan_get_char(scanner);
-    } else {
-        pj_scan_get_newline(scanner);
-    }
+    if (!pj_scan_is_eof(scanner))
+        get_newline(scanner);
 }
 
 /* Parse ending of header. */
@@ -2162,6 +2172,9 @@ static pjsip_hdr* parse_hdr_content_type( pjsip_parse_ctx *ctx )
     
     /* Parse media type and subtype. */
     pj_scan_get(scanner, &pconst.pjsip_TOKEN_SPEC, &hdr->media.type);
+    /* Check before reading it, it may be a line break */
+    if (*scanner->curptr != '/')
+        on_syntax_error(scanner);
     pj_scan_get_char(scanner);
     pj_scan_get(scanner, &pconst.pjsip_TOKEN_SPEC, &hdr->media.subtype);
 
@@ -2523,9 +2536,10 @@ static pjsip_hdr* parse_hdr_via( pjsip_parse_ctx *ctx )
         int_parse_via_param(hdr, scanner, ctx->pool);
 
         if (*scanner->curptr == '(') {
-            pj_scan_get_char(scanner);
-            pj_scan_get_until_ch( scanner, ')', &hdr->comment);
-            pj_scan_get_char( scanner );
+            get_quoted_string(scanner, ctx->pool, ')', &hdr->comment);
+            /* Trim the leading and ending parens */
+            hdr->comment.ptr++;
+            hdr->comment.slen -= 2;
         }
 
         if (*scanner->curptr != ',')
@@ -2663,7 +2677,7 @@ retry_parse:
         /* If empty line is found, eat it. */
         if (!pj_scan_is_eof(&scanner)) {
             if (IS_NEWLINE(*scanner.curptr)) {
-                pj_scan_get_newline(&scanner);
+                get_newline(&scanner);
             }
         }
     }

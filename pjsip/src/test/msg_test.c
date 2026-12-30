@@ -52,23 +52,23 @@ struct test_msg
 {
     /* 'Normal' message with all headers. */
     "INVITE sip:user@foo SIP/2.0\n"
-    "from: Hi I'm Joe <sip:joe.user@bar.otherdomain.com>;tag=123457890123456\r"
+    "from: Hi I'm Joe <sip:joe.user@bar.otherdomain.com>;tag=123457890123456\r\n"
     "To: Fellow User <sip:user@foo.bar.domain.com>\r\n"
     "Call-ID: 12345678901234567890@bar\r\n"
     "Content-Length: 0\r\n"
     "CSeq: 123456 INVITE\n"
     "Contact: <sip:joe@bar> ; q=0.5;expires=3600,sip:user@host;q=0.500\r"
     "  ,sip:user2@host2\n"
-    "Content-Type: text/html ; charset=ISO-8859-4\r"
+    "Content-Type: text/html ; charset=ISO-8859-4\r\n"
     "Route: <sip:bigbox3.site3.atlanta.com;lr>,\r\n"
-    "  <sip:server10.biloxi.com;lr>\r"
+    "  <sip:server10.biloxi.com;lr>\r\n"
     "Record-Route: <sip:server10.biloxi.com>,\r\n" /* multiple routes+folding*/
     "  <sip:bigbox3.site3.atlanta.com;lr>\n"
     "v: SIP/2.0/SCTP bigbox3.site3.atlanta.com;branch=z9hG4bK77ef4c230\n"
     "Via: SIP/2.0/UDP pc33.atlanta.com;branch=z9hG4bKnashds8\n" /* folding. */
     " ;received=192.0.2.1\r\n"
     "Via: SIP/2.0/UDP 10.2.1.1, SIP/2.0/TCP 192.168.1.1\n"
-    "Organization: \r"
+    "Organization: \r\n"
     "Max-Forwards: 70\n"
     "X-Header: \r\n"        /* empty header */
     "P-Associated-URI:\r\n" /* empty header without space */
@@ -2757,6 +2757,153 @@ static int folded_string_test(void)
 }
 
 
+/*
+ * A header field ends at a line break only, not at an ampersand or a bare CR,
+ * and so do the start line and the header part of the message.
+ */
+static int hdr_end_test(void)
+{
+#define HIDDEN  "From: <sip:hidden@example.com>;tag=1"
+    static const struct {
+        const char *hdrs;
+        pj_bool_t   valid;
+    } tests[] =
+    {
+        /* Valid */
+        { "X-Foo: 1\r\nX-Bar: 2\r\n", PJ_TRUE },
+        { "X-Foo: 1\nX-Bar: 2\n", PJ_TRUE },
+        { "Subject: R&D: plan\r\n", PJ_TRUE },
+        { "Subject: a&" HIDDEN "\r\n", PJ_TRUE },
+        { "Contact: \"a & b\" <sip:a@b;x=1&2?A=b&C=d>;q=1\r\n", PJ_TRUE },
+        { "Via: SIP/2.0/UDP 192.0.2.1 (a\r\n b)\r\n", PJ_TRUE },
+        { "Via: SIP/2.0/UDP 192.0.2.1 ()\r\n", PJ_TRUE },
+        /* Ampersand */
+        { "Min-Expires: 1&" HIDDEN "\r\n", PJ_FALSE },
+        { "Min-Expires: 1 & " HIDDEN "\r\n", PJ_FALSE },
+        { "Min-Expires: 1&\r\n " HIDDEN "\r\n", PJ_FALSE },
+        { "Min-Expires: 1\r\n &" HIDDEN "\r\n", PJ_FALSE },
+        { "Expires: 1&" HIDDEN "\r\n", PJ_FALSE },
+        { "Max-Forwards: 70&" HIDDEN "\r\n", PJ_FALSE },
+        { "Contact: <sip:a@b>&" HIDDEN "\r\n", PJ_FALSE },
+        { "Route: <sip:a@b;lr>&" HIDDEN "\r\n", PJ_FALSE },
+        { "Record-Route: <sip:a@b;lr>&" HIDDEN "\r\n", PJ_FALSE },
+        { "Via: SIP/2.0/UDP 192.0.2.1&" HIDDEN "\r\n", PJ_FALSE },
+        { "Content-Type: a/b&" HIDDEN "\r\n", PJ_FALSE },
+        { "Supported: a\r\n &" HIDDEN "\r\n", PJ_FALSE },
+        /* Bare CR */
+        { "Min-Expires: 1\r" HIDDEN "\r\n", PJ_FALSE },
+        { "Contact: <sip:a@b>\r" HIDDEN "\r\n", PJ_FALSE },
+        { "Supported: a\r" HIDDEN "\r\n", PJ_FALSE },
+        { "Call-ID: a\r" HIDDEN "\r\n", PJ_FALSE },
+        { "Subject: a\r" HIDDEN "\r\n", PJ_FALSE },
+        { "X-Foo: a\r" HIDDEN "\r\n", PJ_FALSE },
+        { "X-Foo: a\r\r\n", PJ_FALSE },
+        { "X-Foo: a\r\n\rX-Bar: 1\r\n", PJ_FALSE },
+        /* Line break inside a header field */
+        { "Via: SIP/2.0/UDP 192.0.2.1 (a\r\nX-Foo: )\r\n", PJ_FALSE },
+        { "Via: SIP/2.0/UDP 192.0.2.1 (a\nX-Foo: )\r\n", PJ_FALSE },
+        { "Content-Type: a\r\n", PJ_FALSE },
+    };
+    static const char *start_lines[] = {
+        "OPTIONS sip:a@b SIP/2.0\r" HIDDEN "\r\nTo: <sip:a@b>\r\n\r\n",
+        "SIP/2.0 200 OK\r" HIDDEN "\r\nTo: <sip:a@b>\r\n\r\n",
+        /* Empty line after a media type without subtype */
+        "OPTIONS sip:a@b SIP/2.0\r\nContent-Type: a\n\r\n b\r\n" HIDDEN
+        "\r\n\r\n",
+        "OPTIONS sip:a@b SIP/2.0\r\nContent-Type: a\n\n b\r\n" HIDDEN
+        "\r\n\r\n"
+    };
+    static const char *part_hdrs[] = {
+        "Min-Expires: 1&X-Hidden: 1\r\nX-Last: 1\r\n",
+        "X-Foo: 1\rX-Hidden: 1\r\nX-Last: 1\r\n"
+    };
+    const pj_str_t STR_HIDDEN = { "X-Hidden", 8 };
+    const pj_str_t STR_LAST = { "X-Last", 6 };
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  testing the end of header fields.."));
+
+    for (i = 0; i < PJ_ARRAY_SIZE(tests) && rc == 0; ++i) {
+        pj_pool_t *pool;
+        pjsip_parser_err_report err_list;
+        pjsip_msg *msg;
+        pjsip_hdr *hdr;
+        char *buf;
+        int len;
+
+        pool = pjsip_endpt_create_pool(endpt, NULL, POOL_SIZE, POOL_SIZE);
+        if (!pool)
+            return -3100;
+
+        buf = (char*) pj_pool_alloc(pool, 1024);
+        len = pj_ansi_snprintf(buf, 1024,
+                               "OPTIONS sip:a@b SIP/2.0\r\n%s"
+                               "To: <sip:a@b>\r\n\r\n", tests[i].hdrs);
+
+        pj_list_init(&err_list);
+        msg = pjsip_parse_msg(pool, buf, len, &err_list);
+        if (!msg)
+            rc = -3110;
+        else if (pj_list_empty(&err_list) != tests[i].valid)
+            rc = -3120;
+        else if (pjsip_msg_find_hdr(msg, PJSIP_H_FROM, NULL))
+            rc = -3130;
+        else {
+            hdr = (pjsip_hdr*) pjsip_msg_find_hdr(msg, PJSIP_H_TO, NULL);
+            if (!hdr)
+                rc = -3140;
+        }
+        pjsip_endpt_release_pool(endpt, pool);
+        if (rc != 0)
+            PJ_LOG(3,(THIS_FILE, "    error %d in test %u", rc, i));
+    }
+
+    for (i = 0; i < PJ_ARRAY_SIZE(start_lines) && rc == 0; ++i) {
+        pj_pool_t *pool;
+        pjsip_parser_err_report err_list;
+        pj_str_t buf;
+
+        pool = pjsip_endpt_create_pool(endpt, NULL, POOL_SIZE, POOL_SIZE);
+        if (!pool)
+            return -3150;
+
+        pj_strdup2_with_null(pool, &buf, start_lines[i]);
+        pj_list_init(&err_list);
+        pjsip_parse_msg(pool, buf.ptr, buf.slen, &err_list);
+        if (pj_list_empty(&err_list)) {
+            rc = -3160;
+            PJ_LOG(3,(THIS_FILE, "    error %d in start line %u", rc, i));
+        }
+        pjsip_endpt_release_pool(endpt, pool);
+    }
+
+    for (i = 0; i < PJ_ARRAY_SIZE(part_hdrs) && rc == 0; ++i) {
+        pj_pool_t *pool;
+        pjsip_msg *msg;
+        pj_str_t buf;
+
+        pool = pjsip_endpt_create_pool(endpt, NULL, POOL_SIZE, POOL_SIZE);
+        if (!pool)
+            return -3170;
+
+        msg = pjsip_msg_create(pool, PJSIP_REQUEST_MSG);
+        pj_strdup2_with_null(pool, &buf, part_hdrs[i]);
+        pjsip_parse_headers(pool, buf.ptr, buf.slen, &msg->hdr, 0);
+        if (pjsip_msg_find_hdr_by_name(msg, &STR_HIDDEN, NULL) ||
+            !pjsip_msg_find_hdr_by_name(msg, &STR_LAST, NULL))
+        {
+            rc = -3180;
+            PJ_LOG(3,(THIS_FILE, "    error %d in part headers %u", rc, i));
+        }
+        pjsip_endpt_release_pool(endpt, pool);
+    }
+
+#undef HIDDEN
+    return rc;
+}
+
+
 int msg_test(void)
 {
     enum { COUNT = 1, DETECT=0, PARSE=1, PRINT=2 };
@@ -2782,6 +2929,10 @@ int msg_test(void)
         return status;
 
     status = folded_string_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = hdr_end_test();
     if (status != PJ_SUCCESS)
         return status;
 
