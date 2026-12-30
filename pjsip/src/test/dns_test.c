@@ -725,6 +725,199 @@ static int ip6_only_dest_test(pj_pool_t *pool)
 }
 
 
+/* An external resolver with a few names, which counts the lookups */
+static unsigned name_lookup_cnt;
+
+static void name_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                         const pjsip_host_info *target, void *token,
+                         pjsip_resolver_callback *cb)
+{
+    static const struct {
+        const char  *name;
+        const char  *ip4;
+        const char  *ip6;
+        pj_status_t  status;
+    } rec[] = {
+        { "ip6.test", NULL, "2001:db8::3", PJ_SUCCESS },
+        { "dual.test", "192.0.2.4", "2001:db8::4", PJ_SUCCESS },
+        /* As from the built-in resolver without PJ_HAS_IPV6 */
+        { "ip4.test", "192.0.2.5", NULL, PJ_SUCCESS },
+        { "none.test", NULL, NULL, PJ_ERESOLVE },
+        { "cancel.test", NULL, NULL, PJ_ECANCELLED },
+        { "2001:db8::1", NULL, "2001:db8::1", PJ_SUCCESS }
+    };
+    pjsip_server_addresses addr;
+    unsigned i, j;
+
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+
+    ++name_lookup_cnt;
+    pj_bzero(&addr, sizeof(addr));
+    for (i = 0; i < PJ_ARRAY_SIZE(rec); ++i) {
+        if (pj_stricmp2(&target->addr.host, rec[i].name) == 0)
+            break;
+    }
+    /* The caller must ask for IPv6 */
+    if (i == PJ_ARRAY_SIZE(rec) || !(target->type & PJSIP_TRANSPORT_IPV6)) {
+        (*cb)(PJ_ENOTFOUND, token, NULL);
+        return;
+    }
+    if (rec[i].status != PJ_SUCCESS) {
+        (*cb)(rec[i].status, token, NULL);
+        return;
+    }
+    for (j = 0; j < 2; ++j) {
+        pjsip_server_address_record *e = &addr.entry[addr.count];
+        const char *ip = j ? rec[i].ip6 : rec[i].ip4;
+        pj_str_t tmp;
+
+        if (!ip)
+            continue;
+        e->name = target->addr.host;
+        e->type = j ? PJSIP_TRANSPORT_UDP6 : PJSIP_TRANSPORT_UDP;
+        pj_sockaddr_init(j ? pj_AF_INET6() : pj_AF_INET(), &e->addr,
+                         pj_cstr(&tmp, ip), (pj_uint16_t)target->addr.port);
+        e->addr_len = pj_sockaddr_get_len(&e->addr);
+        ++addr.count;
+    }
+    (*cb)(PJ_SUCCESS, token, &addr);
+}
+
+struct name_result
+{
+    unsigned                cb_cnt;
+    pj_ssize_t              sent;
+    pjsip_server_addresses  servers;
+};
+
+static void name_send_cb(pjsip_send_state *send_state, pj_ssize_t sent,
+                         pj_bool_t *cont)
+{
+    struct name_result *res = (struct name_result*)send_state->token;
+
+    ++res->cb_cnt;
+    res->sent = sent;
+    pj_memcpy(&res->servers, &send_state->tdata->dest_info.addr,
+              sizeof(res->servers));
+    *cont = PJ_FALSE;
+}
+
+static int ip6_only_name_cases(pj_pool_t *pool)
+{
+    static const struct {
+        const char  *uri;
+        const char  *initial_dest;
+        const char  *dest;          /* The IPv6 destination, if any */
+        unsigned     lookup_cnt;
+        pj_status_t  status;        /* Without destination */
+    } param[] = {
+        /* The name has an IPv6 address: use it */
+        { "sip:ip6.test:5070;transport=udp", "2001:db8::1", "2001:db8::3", 1,
+          0 },
+        { "sip:ip6.test:5070", "2001:db8::1", "2001:db8::3", 1, 0 },
+        { "sip:dual.test:5070", "2001:db8::1", "2001:db8::4", 1, 0 },
+        /* It has none: use the initial destination */
+        { "sip:ip4.test:5070;transport=udp", "2001:db8::1", "2001:db8::1", 2,
+          0 },
+        { "sip:ip4.test:5070", "2001:db8::1", "2001:db8::1", 2, 0 },
+        { "sip:none.test:5070", "2001:db8::1", "2001:db8::1", 2, 0 },
+        /* Not a name: use the initial destination without a lookup */
+        { "sip:192.0.2.5:5070", "2001:db8::1", "2001:db8::1", 1, 0 },
+        /* That fails too */
+        { "sip:ip4.test:5070", "none.test", NULL, 2, PJ_ERESOLVE },
+        /* It is the initial destination */
+        { "sip:none.test:5070", "None.test", NULL, 1, PJ_ERESOLVE },
+        /* The resolver is being destroyed */
+        { "sip:cancel.test:5070", "2001:db8::1", NULL, 1, PJ_ECANCELLED }
+    };
+    unsigned i;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(param); ++i) {
+        struct name_result res;
+        pjsip_tx_data *tdata;
+        pjsip_tpselector sel;
+        pj_in6_addr addr;
+        pj_bool_t found = PJ_FALSE;
+        pj_str_t tmp;
+        unsigned j;
+
+        PJ_LOG(3,(THIS_FILE, "  %s, initial dest %s", param[i].uri,
+                  param[i].initial_dest));
+
+        pj_strdup2_with_null(pool, &tmp, param[i].uri);
+        PJ_TEST_SUCCESS(pjsip_endpt_create_request(endpt,
+                                                   &pjsip_options_method,
+                                                   &tmp, &tmp, &tmp, NULL,
+                                                   NULL, -1, NULL, &tdata),
+                        NULL, return -400);
+
+        pj_bzero(&sel, sizeof(sel));
+        sel.type = PJSIP_TPSELECTOR_IP_VER;
+        sel.u.ip_ver = PJSIP_TPSELECTOR_USE_IPV6_ONLY;
+        PJ_TEST_SUCCESS(pjsip_tx_data_set_transport(tdata, &sel), NULL,
+                        return -401);
+        pj_strdup2(tdata->pool, &tdata->dest_info.name,
+                   param[i].initial_dest);
+
+        /* There is no IPv6 transport, so nothing is actually sent */
+        pj_bzero(&res, sizeof(res));
+        name_lookup_cnt = 0;
+        PJ_TEST_SUCCESS(pjsip_endpt_send_request_stateless(
+                            endpt, tdata, &res, &name_send_cb),
+                        NULL, return -402);
+        PJ_TEST_EQ(res.cb_cnt, 1, NULL, return -403);
+        PJ_TEST_EQ(name_lookup_cnt, param[i].lookup_cnt, NULL, return -404);
+        if (!param[i].dest) {
+            PJ_TEST_EQ(res.sent, -param[i].status, NULL, return -405);
+            continue;
+        }
+
+        pj_strdup2(pool, &tmp, param[i].dest);
+        PJ_TEST_SUCCESS(pj_inet_pton(pj_AF_INET6(), &tmp, &addr), NULL,
+                        return -406);
+        for (j = 0; j < res.servers.count; ++j) {
+            const pjsip_server_address_record *e = &res.servers.entry[j];
+            if (e->type == PJSIP_TRANSPORT_UDP6 &&
+                pj_memcmp(&e->addr.ipv6.sin6_addr, &addr, sizeof(addr)) == 0)
+            {
+                found = PJ_TRUE;
+            }
+        }
+        PJ_TEST_TRUE(found, NULL, return -407);
+    }
+
+    return 0;
+}
+
+/* A host name with an IPv6 only transport selector. It sets the external
+ * resolver of the endpoint, so it must not run along with other tests.
+ */
+int ip6_only_name_test(void)
+{
+    static pjsip_ext_resolver ext = { &name_resolve };
+    pj_str_t ip6 = pj_str("2001:db8::1");
+    pj_in6_addr addr;
+    pj_pool_t *pool;
+    int rc;
+
+    /* Some platforms cannot parse an IPv6 address */
+    if (pj_inet_pton(pj_AF_INET6(), &ip6, &addr) != PJ_SUCCESS)
+        return 0;
+
+    pool = pjsip_endpt_create_pool(endpt, NULL, 4000, 4000);
+    PJ_TEST_NOT_NULL(pool, NULL, return -410);
+    PJ_TEST_SUCCESS(pjsip_endpt_set_ext_resolver(endpt, &ext), NULL,
+                    { pjsip_endpt_release_pool(endpt, pool); return -411; });
+
+    rc = ip6_only_name_cases(pool);
+
+    pjsip_endpt_set_ext_resolver(endpt, NULL);
+    pjsip_endpt_release_pool(endpt, pool);
+    return rc;
+}
+
+
 #define C(expr)     status = expr; \
                     if (status != PJ_SUCCESS) app_perror(THIS_FILE, "Error", status);
 
