@@ -1002,6 +1002,7 @@ int txdata_dest_name_test(void)
     for (i = 0; i < PJ_ARRAY_SIZE(cases) && rc == 0; ++i) {
         pjsip_tx_data *tdata;
         pj_str_t target, from;
+        char line[64];      /* The parsed route points to it */
         pj_status_t status;
 
         target = pj_str((char*)cases[i].target);
@@ -1016,7 +1017,6 @@ int txdata_dest_name_test(void)
         pjsip_tx_data_add_ref(tdata);
 
         if (cases[i].route) {
-            char line[64];
             pjsip_hdr *route;
 
             pj_ansi_snprintf(line, sizeof(line), "%s\r\n", cases[i].route);
