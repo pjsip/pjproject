@@ -2238,6 +2238,8 @@ PJ_DEF(pj_status_t) pjsip_inv_terminate( pjsip_inv_session *inv,
 PJ_DEF(pj_status_t) pjsip_inv_uac_restart(pjsip_inv_session *inv,
                                           pj_bool_t new_offer)
 {
+    pj_status_t status;
+
     PJ_ASSERT_RETURN(inv, PJ_EINVAL);
 
     pjsip_inv_add_ref(inv);
@@ -2255,6 +2257,26 @@ PJ_DEF(pj_status_t) pjsip_inv_uac_restart(pjsip_inv_session *inv,
         neg_state = pjmedia_sdp_neg_get_state(inv->neg);
         if (neg_state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER) {
             pjmedia_sdp_neg_cancel_offer(inv->neg);
+        }
+    } else if (inv->neg && inv->invite_req &&
+               pjmedia_sdp_neg_get_state(inv->neg) ==
+                    PJMEDIA_SDP_NEG_STATE_DONE)
+    {
+        const pjmedia_sdp_session *offer;
+
+        /* The offer was answered in early media, but it will be sent again:
+         * feed it back, or the new answer will be taken as an offer.
+         */
+        offer = pjsip_tdata_get_sdp_info(inv->invite_req)->sdp;
+        if (offer) {
+            status = pjmedia_sdp_neg_modify_local_offer2(inv->pool_prov,
+                                                         inv->neg,
+                                                         inv->sdp_neg_flags,
+                                                         offer);
+            if (status != PJ_SUCCESS) {
+                PJ_PERROR(1,(inv->obj_name, status,
+                             "Error restoring local offer"));
+            }
         }
     }
 
