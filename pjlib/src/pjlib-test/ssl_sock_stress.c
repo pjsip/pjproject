@@ -1052,12 +1052,12 @@ static int close_in_delayed_sent_test(pj_bool_t server_closes,
     /* Send once the closing side takes part in the renegotiation, so that
      * the send is delayed. A send that completes immediately was too early.
      */
+    if (server_closes != server_renego)
+        pj_ioqueue_poll(ioqueue, &delay);
     for (i = 0; i < 1000 && !closer->closed; ++i) {
         if (!closer->delayed) {
             pj_ssize_t len = 5;
 
-            if (server_closes != server_renego)
-                pj_ioqueue_poll(ioqueue, &delay);
             status = pj_ssl_sock_send(closer->ssock, &closer->op_key,
                                       "hello", &len, 0);
             if (status == PJ_EPENDING)
