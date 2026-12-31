@@ -295,7 +295,27 @@ on_return:
 PJ_DEF(pj_status_t) pjsip_mwi_terminate( pjsip_evsub *sub,
                                          pj_bool_t notify )
 {
-    return pjsip_evsub_terminate(sub, notify);
+    pjsip_mwi *mwi;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(sub, PJ_EINVAL);
+
+    mwi = (pjsip_mwi*) pjsip_evsub_get_mod_data(sub, mod_mwi.id);
+    if (notify || !mwi)
+        return pjsip_evsub_terminate(sub, notify);
+
+    /* The dialog lock keeps the subscription's memory valid */
+    pjsip_dlg_inc_lock(mwi->dlg);
+
+    status = pjsip_evsub_terminate(sub, PJ_FALSE);
+
+    /* on_evsub_state() is not called, release the resources here */
+    mwi->user_cb.on_evsub_state = NULL;
+    mwi_on_evsub_state(sub, NULL);
+
+    pjsip_dlg_dec_lock(mwi->dlg);
+
+    return status;
 }
 
 /*
