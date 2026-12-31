@@ -302,7 +302,6 @@ static int target_hdr_crlf_test(void)
     PJ_LOG(3,(THIS_FILE, "  Line break in a header field of the target URI"));
 
     PJ_TEST_SUCCESS(init_ua_layer(NULL), NULL, return -300);
-    PJ_TEST_SUCCESS(pjsip_replaces_init_module(endpt), NULL, return -301);
 
     PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &local,
                                          &target, &target, &dlg),

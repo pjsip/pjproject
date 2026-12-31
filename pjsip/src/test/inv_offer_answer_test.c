@@ -3317,9 +3317,6 @@ int inv_offer_answer_test(void)
     /* 100rel module */
     pjsip_100rel_init_module(endpt);
 
-    /* Session timer module */
-    pjsip_timer_init_module(endpt);
-
     /* Our module */
     pjsip_endpt_register_module(endpt, &mod_inv_oa_test);
     pjsip_endpt_register_module(endpt, &mod_msg_logger);
