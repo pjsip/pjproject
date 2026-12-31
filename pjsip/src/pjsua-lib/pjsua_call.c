@@ -226,8 +226,8 @@ static void reset_call(pjsua_call_id id)
     pj_timer_entry_init(&call->reinv_timer, PJ_FALSE,
                         (void*)(pj_size_t)id, &reinv_timer_cb);
     pj_bzero(&call->trickle_ice, sizeof(call->trickle_ice));
-    pj_timer_entry_init(&call->trickle_ice.timer, 0, call,
-                        &trickle_ice_send_sip_info);
+    pj_timer_entry_init(&call->trickle_ice.timer, 0,
+                        (void*)(pj_size_t)id, &trickle_ice_send_sip_info);
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 }
 
@@ -6041,11 +6041,25 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
 static void trickle_ice_retrans_18x(pj_timer_heap_t *th,
                                     struct pj_timer_entry *te)
 {
-    pjsua_call *call = (pjsua_call*)te->user_data;
+    pjsua_call_id call_id = (pjsua_call_id)(pj_size_t)te->user_data;
+    pjsua_call *call;
+    pjsip_dialog *dlg;
     pjsip_tx_data *tdata = NULL;
     pj_time_val delay;
 
     PJ_UNUSED_ARG(th);
+
+    if (acquire_call("trickle_ice_retrans_18x()", call_id, &call,
+                     &dlg) != PJ_SUCCESS)
+    {
+        return;
+    }
+
+    /* While waiting for the lock, the call may have ended (and its slot
+     * may have been reused) or the timer may have been rescheduled.
+     */
+    if (!call->trickle_ice.enabled || pj_timer_entry_running(te))
+        goto on_return;
 
     /* If trickling has been started or dialog has been established on
      * both sides, stop 18x retransmission.
@@ -6053,7 +6067,7 @@ static void trickle_ice_retrans_18x(pj_timer_heap_t *th,
     if (call->trickle_ice.trickling >= PJSUA_OP_STATE_RUNNING ||
         call->trickle_ice.remote_dlg_est)
     {
-        return;
+        goto on_return;
     }
 
     /* Make sure last tdata is 18x response */
@@ -6062,7 +6076,7 @@ static void trickle_ice_retrans_18x(pj_timer_heap_t *th,
     if (!tdata || tdata->msg->type != PJSIP_RESPONSE_MSG ||
         tdata->msg->line.status.code/10 != 18)
     {
-        return;
+        goto on_return;
     }
 
     /* Retransmit 18x */
@@ -6086,6 +6100,9 @@ static void trickle_ice_retrans_18x(pj_timer_heap_t *th,
         delay.msec = 500;
     }
     pjsua_schedule_timer(te, &delay);
+
+on_return:
+    pjsip_dlg_dec_lock(dlg);
 }
 
 
@@ -6163,10 +6180,24 @@ static void trickle_ice_recv_sip_info(pjsua_call *call, pjsip_rx_data *rdata)
 }
 
 
+/* Retry the callback below, after it failed to lock the call. Without the
+ * lock the timer entry of the call can't be scheduled, as it may be reset.
+ */
+static void trickle_ice_retry_sip_info(void *user_data)
+{
+    pjsua_call_id call_id = (pjsua_call_id)(pj_ssize_t)user_data;
+
+    trickle_ice_send_sip_info(NULL,
+                              &pjsua_var.calls[call_id].trickle_ice.timer);
+}
+
+
 static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
                                       struct pj_timer_entry *te)
 {
-    pjsua_call *call = (pjsua_call*)te->user_data;
+    pjsua_call_id call_id = (pjsua_call_id)(pj_size_t)te->user_data;
+    pjsua_call *call;
+    pjsip_dialog *dlg;
     pj_pool_t *tmp_pool = NULL;
     pj_bool_t all_end_of_cand, use_med_prov;
     pjmedia_sdp_session *sdp;
@@ -6184,7 +6215,26 @@ static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
 
     PJ_UNUSED_ARG(th);
 
-    PJSUA_LOCK();
+    /* The dialog lock keeps the ICE transports from being destroyed */
+    status = acquire_call("trickle_ice_send_sip_info()", call_id, &call,
+                          &dlg);
+    if (status != PJ_SUCCESS) {
+        if (status == PJ_ETIMEDOUT) {
+            pjsua_schedule_timer2(&trickle_ice_retry_sip_info,
+                                  (void*)(pj_ssize_t)call_id,
+                                  PJSUA_TRICKLE_ICE_NEW_CAND_CHECK_INTERVAL);
+        }
+        return;
+    }
+
+    /* As in trickle_ice_retrans_18x(), things may have changed meanwhile */
+    if (!call->trickle_ice.enabled ||
+        call->trickle_ice.trickling != PJSUA_OP_STATE_RUNNING ||
+        pj_timer_entry_running(te))
+    {
+        pjsip_dlg_dec_lock(dlg);
+        return;
+    }
 
     /* Check provisional media or active media to use */
     use_med_prov = call->med_prov_cnt > call->med_cnt;
@@ -6309,7 +6359,7 @@ on_return:
         pjsua_schedule_timer(te, &delay);
     }
 
-    PJSUA_UNLOCK();
+    pjsip_dlg_dec_lock(dlg);
 }
 
 
@@ -6417,15 +6467,15 @@ void pjsua_ice_check_start_trickling(pjsua_call *call,
             if (tdata && e->body.tsx_state.tsx == inv->invite_tsx &&
                 call->trickle_ice.retrans18x_count == 0)
             {
-                /* Ignite 18x retransmission */
+                /* Ignite 18x retransmission, unless a previous 18x has */
                 msg = tdata->msg;
                 if (msg->type == PJSIP_RESPONSE_MSG &&
-                    msg->line.status.code/10 == 18)
+                    msg->line.status.code/10 == 18 &&
+                    !pj_timer_entry_running(te))
                 {
                     pj_time_val delay;
                     delay.sec = pjsip_cfg()->tsx.t1 / 1000;
                     delay.msec = pjsip_cfg()->tsx.t1 % 1000;
-                    pj_assert(!pj_timer_entry_running(te));
                     te->cb = &trickle_ice_retrans_18x;
                     pjsua_schedule_timer(te, &delay);
 
