@@ -433,7 +433,9 @@ static pj_status_t sdes_encode_sdp( pjmedia_transport *tp,
                     pj_strset(&attr_value, buffer, buffer_len);
                     attr = pjmedia_sdp_attr_create(sdp_pool, ID_CRYPTO.ptr,
                                                    &attr_value);
-                    m_loc->attr[m_loc->attr_count++] = attr;
+                    status = pjmedia_sdp_media_add_attr(m_loc, attr);
+                    if (status != PJ_SUCCESS)
+                        return status;
                     ++tag;
                 }
             }
@@ -598,7 +600,9 @@ static pj_status_t sdes_encode_sdp( pjmedia_transport *tp,
                 pj_strset(&attr_value, buffer, buffer_len);
                 attr = pjmedia_sdp_attr_create(sdp_pool, ID_CRYPTO.ptr,
                                                &attr_value);
-                m_loc->attr[m_loc->attr_count++] = attr;
+                status = pjmedia_sdp_media_add_attr(m_loc, attr);
+                if (status != PJ_SUCCESS)
+                    return status;
             }
 
             /* At this point, we get valid rx_policy_neg & tx_policy_neg. */

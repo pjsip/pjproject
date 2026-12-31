@@ -1183,7 +1183,9 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
 
         add_attr = PJ_POOL_ZALLOC_T(sdp_pool, pjmedia_sdp_attr);
         add_attr->name = STR_RTCP_MUX;
-        m->attr[m->attr_count++] = add_attr;
+        status = pjmedia_sdp_media_add_attr(m, add_attr);
+        if (status != PJ_SUCCESS)
+            return status;
     }
 
     /* Add trickle ICE attributes */
@@ -1661,7 +1663,7 @@ static pj_status_t encode_no_ice_in_sdp( struct transport_ice *tp_ice,
         if (add_rtcp_mux) {
             attr = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
             attr->name = STR_RTCP_MUX;
-            m->attr[m->attr_count++] = attr;
+            return pjmedia_sdp_media_add_attr(m, attr);
         }
     }
     return PJ_SUCCESS;
@@ -1696,9 +1698,8 @@ static pj_status_t create_initial_answer(struct transport_ice *tp_ice,
     /* Does remote support ICE? */
     if (tp_ice->rem_offer_state.match_comp_cnt==0) {
         set_no_ice(tp_ice, "No ICE found in SDP offer", PJ_SUCCESS);
-        encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
-                             media_index);
-        return PJ_SUCCESS;
+        return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
+                                    media_index);
     }
 
     /* ICE ice_mismatch? */
@@ -1734,8 +1735,8 @@ static pj_status_t create_subsequent_offer(struct transport_ice *tp_ice,
 
     if (pj_ice_strans_has_sess(tp_ice->ice_st) == PJ_FALSE) {
         /* We don't have ICE */
-        encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, NULL, media_index);
-        return PJ_SUCCESS;
+        return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, NULL,
+                                    media_index);
     }
 
     comp_cnt = pj_ice_strans_get_running_comp_cnt(tp_ice->ice_st);
@@ -1770,9 +1771,8 @@ static pj_status_t create_subsequent_answer(struct transport_ice *tp_ice,
 
         if (tp_ice->rem_offer_state.match_comp_cnt == 0) {
             /* Remote no longer offers ICE */
-            encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
-                                 media_index);
-            return PJ_SUCCESS;
+            return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
+                                        media_index);
         }
 
         if (tp_ice->rem_offer_state.ice_mismatch) {
@@ -1798,9 +1798,8 @@ static pj_status_t create_subsequent_answer(struct transport_ice *tp_ice,
 
         if (tp_ice->rem_offer_state.match_comp_cnt == 0) {
             /* Remote does not support ICE */
-            encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
-                                 media_index);
-            return PJ_SUCCESS;
+            return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
+                                        media_index);
         }
 
         if (tp_ice->rem_offer_state.ice_mismatch) {
