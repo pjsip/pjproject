@@ -300,6 +300,7 @@ struct pjsua_call
                                          another one.                       */
     pj_bool_t            owner_seen;/**< PJSUA2 has looked up the owner,
                                          under call_owner_mutex.            */
+    pj_bool_t            cb_detached;/**< Stop callbacks to the owner.     */
     pj_str_t             siprec_metadata;/** siprec metadata in body        */
     unsigned             siprec_metadata_cap;
                                     /**< Allocated size of siprec_metadata */
@@ -325,6 +326,26 @@ struct pjsua_call
     } hangup_req;                   /**< Hangup during a media init, under
                                          call_owner_mutex.                  */
 };
+
+/* A callback being dispatched to the owner of a call, on the stack of the
+ * dispatching thread.
+ */
+typedef struct pjsua_call_cb
+{
+    PJ_DECL_LIST_MEMBER(struct pjsua_call_cb);
+    const void          *owner;
+    pj_thread_t         *thread;
+} pjsua_call_cb;
+
+/* Give the call to another owner. Caller holds call_owner_mutex. */
+PJ_INLINE(void) pjsua_call_change_owner(pjsua_call *call, void *owner)
+{
+    if (owner && owner != call->user_data) {
+        call->hangup_owner = NULL;
+        call->cb_detached = PJ_FALSE;
+    }
+    call->user_data = owner;
+}
 
 PJ_INLINE(pj_bool_t) pjsua_call_media_is_app_managed(
                                                 const pjsua_call *call)
@@ -807,11 +828,14 @@ struct pjsua_data
     pjsua_event_list     event_list;
     pj_mutex_t          *timer_mutex;
 
-    /* Guards the calls' owner_released, hangup_owner and user_data changes,
-     * no other lock is taken while holding it.
+    /* Guards the calls' owner_released, hangup_owner, cb_detached and
+     * user_data changes, no other lock is taken while holding it.
      */
     pj_mutex_t          *call_owner_mutex;
 
+    pjsua_call_cb        call_cb_list;          /**< PJSUA2 call callbacks
+                                                     in progress, under
+                                                     call_owner_mutex.  */
     unsigned             med_init_cnt;          /**< Sum of the calls'
                                                      med_init_cnt.      */
     unsigned             med_wait_cnt;          /**< STUN waits keeping

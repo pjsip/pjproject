@@ -2391,10 +2391,9 @@ private:
 
 private:
     /*
-     * Account & Call lookups
+     * Account lookup
      */
     static Account      *lookupAcc(int acc_id, const char *op);
-    static Call         *lookupCall(int call_id, const char *op);
 
     /* static callbacks */
     static void on_incoming_call(pjsua_acc_id acc_id,

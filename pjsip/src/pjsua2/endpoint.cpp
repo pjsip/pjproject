@@ -19,6 +19,7 @@
 #include <pjsua2/call.hpp>
 #include <pjsua2/presence.hpp>
 #include <algorithm>
+#include "call_guard.hpp"
 #include "util.hpp"
 
 using namespace pj;
@@ -931,18 +932,6 @@ Account *Endpoint::lookupAcc(int acc_id, const char *op)
     return acc;
 }
 
-Call *Endpoint::lookupCall(int call_id, const char *op)
-{
-    Call *call = Call::lookup(call_id);
-    if (!call) {
-        PJ_LOG(1,(THIS_FILE,
-                  "Error: cannot find Call instance for call id %d in "
-                  "%s", call_id, op));
-    }
-
-    return call;
-}
-
 void Endpoint::on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
                                 pjsip_rx_data *rdata)
 {
@@ -1087,7 +1076,8 @@ void Endpoint::on_pager2(pjsua_call_id call_id,
     prm.rdata.fromPj(*rdata);
 
     if (call_id != PJSUA_INVALID_ID) {
-        Call *call = lookupCall(call_id, "on_pager2()");
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id, "on_pager2()");
         if (!call) {
             /* Ignored */
             return;
@@ -1127,7 +1117,8 @@ void Endpoint::on_pager_status2( pjsua_call_id call_id,
         prm.rdata.fromPj(*rdata);
 
     if (call_id != PJSUA_INVALID_ID) {
-        Call *call = lookupCall(call_id, "on_pager_status2()");
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id, "on_pager_status2()");
         if (!call) {
             /* Ignored */
             return;
@@ -1161,7 +1152,8 @@ void Endpoint::on_typing2( pjsua_call_id call_id,
     prm.rdata.fromPj(*rdata);
 
     if (call_id != PJSUA_INVALID_ID) {
-        Call *call = lookupCall(call_id, "on_typing2()");
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id, "on_typing2()");
         if (!call) {
             /* Ignored */
             return;
@@ -1485,7 +1477,8 @@ void Endpoint::on_buddy_evsub_dlg_event_state(pjsua_buddy_id buddy_id,
 // Call callbacks
 void Endpoint::on_call_state(pjsua_call_id call_id, pjsip_event *e)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1505,7 +1498,8 @@ void Endpoint::on_call_tsx_state(pjsua_call_id call_id,
 {
     PJ_UNUSED_ARG(tsx);
 
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1522,7 +1516,8 @@ pj_bool_t Endpoint::on_call_tsx_terminate_session(pjsua_call_id call_id,
 {
     PJ_UNUSED_ARG(tsx);
 
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return PJ_FALSE;
     }
@@ -1537,7 +1532,8 @@ pj_bool_t Endpoint::on_call_tsx_terminate_session(pjsua_call_id call_id,
 
 void Endpoint::on_call_media_state(pjsua_call_id call_id)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1551,7 +1547,8 @@ void Endpoint::on_call_sdp_created(pjsua_call_id call_id,
                                    pj_pool_t *pool,
                                    const pjmedia_sdp_session *rem_sdp)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1589,7 +1586,8 @@ void Endpoint::on_call_sdp_created(pjsua_call_id call_id,
 pj_bool_t Endpoint::on_call_send_ack(pjsua_call_id call_id,
                                      pjsip_rx_data *rdata)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return PJ_FALSE;
     }
@@ -1613,7 +1611,8 @@ pj_bool_t Endpoint::on_call_send_ack(pjsua_call_id call_id,
 void Endpoint::on_stream_precreate(pjsua_call_id call_id,
                                    pjsua_on_stream_precreate_param *param)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1653,7 +1652,8 @@ void Endpoint::on_stream_precreate(pjsua_call_id call_id,
 void Endpoint::on_stream_created2(pjsua_call_id call_id,
                                   pjsua_on_stream_created_param *param)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1674,7 +1674,8 @@ void Endpoint::on_stream_destroyed(pjsua_call_id call_id,
                                    pjmedia_stream *strm,
                                    unsigned stream_idx)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         /* This can happen for call disconnection case. The callback
          * should have been called from on_call_state() instead.
@@ -1698,7 +1699,8 @@ struct PendingOnDtmfDigitCallback : public PendingJob
     {
         PJ_UNUSED_ARG(is_pending);
 
-        Call *call = Call::lookup(call_id);
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id);
         if (!call)
             return;
 
@@ -1708,7 +1710,8 @@ struct PendingOnDtmfDigitCallback : public PendingJob
 
 void Endpoint::on_dtmf_digit(pjsua_call_id call_id, int digit)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1727,7 +1730,8 @@ void Endpoint::on_dtmf_digit(pjsua_call_id call_id, int digit)
 void Endpoint::on_dtmf_digit2(pjsua_call_id call_id, 
                               const pjsua_dtmf_info *info)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1753,7 +1757,8 @@ struct PendingOnDtmfEventCallback : public PendingJob
     {
         PJ_UNUSED_ARG(is_pending);
 
-        Call *call = Call::lookup(call_id);
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id);
         if (!call)
             return;
 
@@ -1773,7 +1778,13 @@ struct PendingOnDtmfEventCallback : public PendingJob
             prmBasic.digit = prm.digit;
             prmBasic.duration = PJSUA_UNKNOWN_DTMF_DURATION;
             prmBasic.medIdx = prm.medIdx;
-            call->onDtmfDigit(prmBasic);
+
+            /* onDtmfEvent() may have detached the call, or ended it and the
+             * slot now holds another one.
+             */
+            CallCallbackGuard digit_guard;
+            if (digit_guard.lookup(call_id) == call)
+                call->onDtmfDigit(prmBasic);
         }
     }
 };
@@ -1781,7 +1792,8 @@ struct PendingOnDtmfEventCallback : public PendingJob
 void Endpoint::on_dtmf_event(pjsua_call_id call_id,
                              const pjsua_dtmf_event* event)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1809,7 +1821,8 @@ struct PendingOnCallRxTextCallback : public PendingJob
     {
         PJ_UNUSED_ARG(is_pending);
 
-        Call *call = Call::lookup(call_id);
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id);
         if (!call)
             return;
 
@@ -1820,7 +1833,8 @@ struct PendingOnCallRxTextCallback : public PendingJob
 void Endpoint::on_call_rx_text(pjsua_call_id call_id,
                                const pjsua_txt_stream_data *data)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1832,13 +1846,34 @@ void Endpoint::on_call_rx_text(pjsua_call_id call_id,
     Endpoint::instance().utilAddPendingJob(job);
 }
 
+/* Get the call setting returned by a callback. PJSUA uses it after that, when
+ * the Call may have been deleted, so it must not refer to it. The Call-ID is
+ * only used for making a call: it is dropped if there is no pool.
+ */
+static pjsua_call_setting getCallSetting(const CallSetting &setting,
+                                         pj_pool_t *pool = NULL)
+{
+    pjsua_call_setting opt = setting.toPj();
+    const pj_str_t call_id = opt.custom_call_id;
+
+    pj_bzero(&opt.custom_call_id, sizeof(opt.custom_call_id));
+    if (pool && call_id.slen)
+        pj_strdup(pool, &opt.custom_call_id, &call_id);
+
+    return opt;
+}
+
 void Endpoint::on_call_transfer_request2(pjsua_call_id call_id,
                                          const pj_str_t *dst,
                                          pjsip_status_code *code,
                                          pjsua_call_setting *opt)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
+        /* Nothing would own the new call */
+        if (guard.isDetached())
+            *code = PJSIP_SC_DECLINE;
         return;
     }
     
@@ -1848,11 +1883,23 @@ void Endpoint::on_call_transfer_request2(pjsua_call_id call_id,
     prm.opt.fromPj(*opt);
     prm.newCall = NULL;
     
+    /* The callback may end the call, but the caller holds the dialog */
+    pj_pool_t *pool = pjsua_var.calls[call_id].inv->dlg->pool;
+
     call->onCallTransferRequest(prm);
     
     *code = prm.statusCode;
-    call->tmpOpt = prm.opt;
-    *opt = call->tmpOpt.toPj();
+    *opt = getCallSetting(prm.opt, pool);
+    /* Deleted, hung up, or detached without a new Call during the callback:
+     * nothing would own the new call. A rejection is kept, and the object
+     * isn't used below.
+     */
+    if (*code/100 <= 2 &&
+        !guard.canGiveOwner(call_id, prm.newCall && prm.newCall != call))
+    {
+        *code = PJSIP_SC_DECLINE;
+        return;
+    }
     if (*code/100 <= 2) {
         if (prm.newCall) {
             /* Sanity checks */
@@ -1865,7 +1912,7 @@ void Endpoint::on_call_transfer_request2(pjsua_call_id call_id,
             call->setChild(prm.newCall, false);
 
             /* The newCall shares the same user_data as the parent call,
-             * the next Call::lookup(new_call_id) will assign the call ID
+             * the next lookup of new_call_id will assign the call ID
              * and update user_data for the newCall.
              */
         } else {
@@ -1883,7 +1930,8 @@ void Endpoint::on_call_transfer_status(pjsua_call_id call_id,
                                        pj_bool_t final,
                                        pj_bool_t *p_cont)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -1905,8 +1953,12 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
                                         pj_str_t *st_text,
                                         pjsua_call_setting *opt)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
+        /* Nothing would own the new call */
+        if (guard.isDetached())
+            *st_code = PJSIP_SC_DECLINE;
         return;
     }
     
@@ -1920,10 +1972,17 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
     call->onCallReplaceRequest(prm);
     
     *st_code = prm.statusCode;
-    call->tmpReason = prm.reason;
-    *st_text = str2Pj(call->tmpReason);
-    call->tmpOpt = prm.opt;
-    *opt = call->tmpOpt.toPj();
+    /* It is used after this returns, when the Call may be deleted */
+    const pj_str_t reason = str2Pj(prm.reason);
+    pj_strdup(rdata->tp_info.pool, st_text, &reason);
+    *opt = getCallSetting(prm.opt);
+    /* As in on_call_transfer_request2() */
+    if (*st_code < 300 &&
+        !guard.canGiveOwner(call_id, prm.newCall && prm.newCall != call))
+    {
+        *st_code = PJSIP_SC_DECLINE;
+        return;
+    }
     if (*st_code >= 300) {
         /* Rejected, there is no new call */
     } else if (prm.newCall && prm.newCall != call) {
@@ -1937,7 +1996,7 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
         call->setChild(prm.newCall, true);
 
         /* The newCall shares the same user_data as the parent call,
-         * the next Call::lookup(new_call_id) will assign the call ID
+         * the next lookup of new_call_id will assign the call ID
          * and update user_data for the newCall.
          */
     } else {
@@ -1951,12 +2010,14 @@ void Endpoint::on_call_replace_request2(pjsua_call_id call_id,
 void Endpoint::on_call_replaced(pjsua_call_id old_call_id,
                                 pjsua_call_id new_call_id)
 {
-    /* Lookup the new call first, to avoid Call::lookup() overwriting
+    /* Lookup the new call first, to avoid the lookup overwriting
      * Call.id (to the new Call).
      */
-    Call *new_call = Call::lookup(new_call_id);
+    CallCallbackGuard new_guard;
+    Call *new_call = new_guard.lookup(new_call_id);
 
-    Call *call = Call::lookup(old_call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(old_call_id);
     if (!call) {
         return;
     }
@@ -1972,6 +2033,9 @@ void Endpoint::on_call_replaced(pjsua_call_id old_call_id,
     prm.newCall = new_call;
     
     call->onCallReplaced(prm);
+
+    if (guard.isCallGone(old_call_id))
+        return;
 
     if (prm.newCall && prm.newCall != call) {
         /* Sanity checks */
@@ -2006,7 +2070,8 @@ void Endpoint::on_call_rx_offer(pjsua_call_id call_id,
 
     PJ_UNUSED_ARG(reserved);
 
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -2044,8 +2109,7 @@ void Endpoint::on_call_rx_offer(pjsua_call_id call_id,
     }
     
     *code = prm.statusCode;
-    call->tmpOpt = prm.opt;
-    *opt = call->tmpOpt.toPj();
+    *opt = getCallSetting(prm.opt);
 }
 
 void Endpoint::on_call_rx_reinvite(pjsua_call_id call_id,
@@ -2058,7 +2122,8 @@ void Endpoint::on_call_rx_reinvite(pjsua_call_id call_id,
 {
     PJ_UNUSED_ARG(reserved);
 
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -2075,8 +2140,7 @@ void Endpoint::on_call_rx_reinvite(pjsua_call_id call_id,
     
     *async = prm.isAsync;
     *code = prm.statusCode;
-    call->tmpOpt = prm.opt;
-    *opt = call->tmpOpt.toPj();
+    *opt = getCallSetting(prm.opt);
 }
 
 void Endpoint::on_call_tx_offer(pjsua_call_id call_id,
@@ -2085,7 +2149,8 @@ void Endpoint::on_call_tx_offer(pjsua_call_id call_id,
 {
     PJ_UNUSED_ARG(reserved);
 
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return;
     }
@@ -2095,15 +2160,15 @@ void Endpoint::on_call_tx_offer(pjsua_call_id call_id,
 
     call->onCallTxOffer(prm);
 
-    call->tmpOpt = prm.opt;
-    *opt = call->tmpOpt.toPj();
+    *opt = getCallSetting(prm.opt);
 }
 
 pjsip_redirect_op Endpoint::on_call_redirected(pjsua_call_id call_id,
                                                const pjsip_uri *target,
                                                const pjsip_event *e)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return PJSIP_REDIRECT_STOP;
     }
@@ -2134,7 +2199,8 @@ struct PendingOnMediaTransportCallback : public PendingJob
     {
         PJ_UNUSED_ARG(is_pending);
 
-        Call *call = Call::lookup(call_id);
+        CallCallbackGuard guard;
+        Call *call = guard.lookup(call_id);
         if (!call)
             return;
 
@@ -2146,7 +2212,8 @@ pj_status_t
 Endpoint::on_call_media_transport_state(pjsua_call_id call_id,
                                         const pjsua_med_tp_state_info *info)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         return PJ_SUCCESS;
     }
@@ -2181,7 +2248,8 @@ struct PendingOnMediaEventCallback : public PendingJob
             prm2.ev = prm.ev;
             Endpoint::instance().onMediaEvent(prm2);
         } else {
-            Call *call = Call::lookup(call_id);
+            CallCallbackGuard guard;
+            Call *call = guard.lookup(call_id);
             
             if (call)
                 call->onCallMediaEvent(prm);
@@ -2219,7 +2287,8 @@ Endpoint::on_create_media_transport(pjsua_call_id call_id,
                                     pjmedia_transport *base_tp,
                                     unsigned flags)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         pjsua_call *in_call = &pjsua_var.calls[call_id];
         if (in_call->incoming_data) {
@@ -2230,7 +2299,7 @@ Endpoint::on_create_media_transport(pjsua_call_id call_id,
             on_incoming_call(in_call->acc_id, call_id, in_call->incoming_data);
 
             /* New call should already be created by app. */
-            call = Call::lookup(call_id);
+            call = guard.lookup(call_id);
             if (!call) {
                 return base_tp;
             }
@@ -2261,7 +2330,8 @@ void Endpoint::on_create_media_transport_srtp(pjsua_call_id call_id,
                                               unsigned media_idx,
                                               pjmedia_srtp_setting *srtp_opt)
 {
-    Call *call = Call::lookup(call_id);
+    CallCallbackGuard guard;
+    Call *call = guard.lookup(call_id);
     if (!call) {
         pjsua_call *in_call = &pjsua_var.calls[call_id];
         if (in_call->incoming_data) {
@@ -2272,7 +2342,7 @@ void Endpoint::on_create_media_transport_srtp(pjsua_call_id call_id,
             on_incoming_call(in_call->acc_id, call_id, in_call->incoming_data);
 
             /* New call should already be created by app. */
-            call = Call::lookup(call_id);
+            call = guard.lookup(call_id);
             if (!call) {
                 return;
             }

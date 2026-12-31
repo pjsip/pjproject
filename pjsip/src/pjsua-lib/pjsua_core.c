@@ -1067,6 +1067,7 @@ PJ_DEF(pj_status_t) pjsua_create(void)
         return status;
     }
 
+    pj_list_init(&pjsua_var.call_cb_list);
     status = pj_mutex_create_simple(pjsua_var.pool, "pjsua_call_owner",
                                     &pjsua_var.call_owner_mutex);
     if (status != PJ_SUCCESS) {

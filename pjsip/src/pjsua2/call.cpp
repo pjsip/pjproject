@@ -18,6 +18,7 @@
 #include <pjsua2/call.hpp>
 #include <pjsua2/endpoint.hpp>
 #include <pj/ctype.h>
+#include "call_guard.hpp"
 #include "util.hpp"
 
 using namespace pj;
@@ -570,6 +571,116 @@ private:
     pj_mutex_t *mutex;
 };
 
+CallCallbackGuard::CallCallbackGuard()
+: detached(false)
+{
+    pj_bzero(&cb, sizeof(cb));
+}
+
+CallCallbackGuard::~CallCallbackGuard()
+{
+    /* The callback may have destroyed the library */
+    if (!cb.owner || !pjsua_var.call_owner_mutex)
+        return;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    pj_list_erase(&cb);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+}
+
+/* Whether the object is no longer the owner of the call, nor was it when the
+ * call was hung up, e.g. as it has been deleted. It is not accessed.
+ */
+static bool is_owner_gone(pjsua_call_id call_id, const void *owner)
+{
+    const pjsua_call *call = &pjsua_var.calls[call_id];
+    bool gone;
+
+    if (!pjsua_var.call_owner_mutex)
+        return true;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    gone = (call->user_data != owner && call->hangup_owner != owner);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return gone;
+}
+
+/* Whether the owner's callbacks for the call are detached. Also after the
+ * call was hung up, when the owner is the hangup owner.
+ */
+static bool is_detached(pjsua_call_id call_id, const void *owner)
+{
+    const pjsua_call *call = &pjsua_var.calls[call_id];
+    bool detached;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    detached = call->cb_detached &&
+               (call->user_data == owner || call->hangup_owner == owner);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return detached;
+}
+
+bool CallCallbackGuard::isCallGone(int call_id) const
+{
+    return is_owner_gone(call_id, cb.owner);
+}
+
+bool CallCallbackGuard::canGiveOwner(int call_id, bool has_new_call) const
+{
+    const pjsua_call *call = &pjsua_var.calls[call_id];
+    bool can;
+
+    if (!pjsua_var.call_owner_mutex)
+        return false;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    can = (call->user_data == cb.owner &&
+           (has_new_call || !call->cb_detached));
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return can;
+}
+
+/* Call::lookup(), counting the callback under the same lock */
+Call *CallCallbackGuard::lookup(int call_id, const char *op)
+{
+    pjsua_call *call;
+    Call *user_data;
+    bool found;
+
+    PJ_ASSERT_RETURN(!cb.owner && call_id >= 0 &&
+                     call_id < (int)pjsua_var.ua_cfg.max_calls, NULL);
+
+    call = &pjsua_var.calls[call_id];
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+
+    user_data = Call::lookupLocked(call_id);
+    found = (user_data != NULL);
+    /* The flag stays set after the owner is deleted, e.g. while its hangup
+     * waits, and a new owner resets it.
+     */
+    detached = (call->cb_detached != PJ_FALSE);
+    if (detached)
+        user_data = NULL;
+    if (user_data) {
+        cb.owner = user_data;
+        cb.thread = pj_thread_this();
+        pj_list_push_back(&pjsua_var.call_cb_list, &cb);
+    }
+
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    if (!found && op) {
+        PJ_LOG(1,(THIS_FILE,
+                  "Error: cannot find Call instance for call id %d in "
+                  "%s", call_id, op));
+    }
+
+    return user_data;
+}
+
 Call::Call(Account& account, int call_id)
 : acc(&account), id(call_id), userData(NULL), xferChild(NULL),
   replaceChild(NULL), parent(NULL)
@@ -578,10 +689,48 @@ Call::Call(Account& account, int call_id)
         pjsua_call_set_user_data(call_id, this);
 }
 
+/* Register the calling thread to PJLIB, if it isn't, until destroyed. Only
+ * while the library is running, as PJLIB may not be initialized otherwise.
+ */
+class ScopedThread
+{
+public:
+    ScopedThread()
+    : status(PJ_SUCCESS), registered(false)
+    {
+        if (pjsua_var.call_owner_mutex && !pj_thread_is_registered()) {
+            pj_thread_t *thread;
+
+            pj_bzero(desc, sizeof(desc));
+            status = pj_thread_register("pjsua2", desc, &thread);
+            registered = (status == PJ_SUCCESS);
+        }
+    }
+
+    ~ScopedThread()
+    {
+        if (registered)
+            pj_thread_unregister();
+    }
+
+    pj_status_t status;
+
+private:
+    ScopedThread(const ScopedThread &);
+    ScopedThread &operator=(const ScopedThread &);
+    pj_thread_desc desc;
+    bool registered;
+};
+
 Call::~Call()
 {
     pjsua_state state;
     pjsua_call_id call_id;
+
+    /* E.g. a garbage collector's, so that the links are removed under the
+     * lock, and the call can be hung up.
+     */
+    ScopedThread scoped_thread;
 
     /* Once unlinked, this can't get a call from lookup() anymore, and has
      * the ID if it just did.
@@ -591,11 +740,12 @@ Call::~Call()
 
         unlinkParent();
         call_id = id;
-        if (call_id == PJSUA_INVALID_ID)
+        /* Below, after the hangup, unless returning before it */
+        if (call_id == PJSUA_INVALID_ID || !pjsua_var.call_owner_mutex)
             unlinkChildren();
     }
 
-    if (call_id == PJSUA_INVALID_ID)
+    if (call_id == PJSUA_INVALID_ID || !pjsua_var.call_owner_mutex)
         return;
 
     /* Remove reference to this instance from PJSUA library, and hangup the
@@ -619,6 +769,55 @@ Call::~Call()
             // Ignore
             PJ_UNUSED_ARG(err);
         }
+    }
+}
+
+/* Whether another thread is in a callback of the owner */
+static bool has_other_callback(const void *owner)
+{
+    const pj_thread_t *this_thread = pj_thread_this();
+    const pjsua_call_cb *cb;
+    bool found = false;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    for (cb = pjsua_var.call_cb_list.next;
+         cb != &pjsua_var.call_cb_list && !found; cb = cb->next)
+    {
+        found = (cb->owner == owner && cb->thread != this_thread);
+    }
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return found;
+}
+
+void Call::detachCallbacks() PJSUA2_THROW(Error)
+{
+    enum { WAIT_STEP = 10 };
+    unsigned i;
+
+    if (!pjsua_var.call_owner_mutex || !pjsua_var.calls)
+        return;
+
+    ScopedThread scoped_thread;
+    PJSUA2_CHECK_EXPR( scoped_thread.status );
+
+    /* Keep user_data, the destructor needs it to hang up the call */
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        if (pjsua_var.calls[i].user_data == this)
+            pjsua_var.calls[i].cb_detached = PJ_TRUE;
+    }
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    if (has_other_callback(this)) {
+        /* The callback may be waiting for the PJSUA lock */
+        unsigned num_locks = PJSUA_RELEASE_LOCK();
+
+        do {
+            pj_thread_sleep(WAIT_STEP);
+        } while (has_other_callback(this));
+
+        PJSUA_RELOCK(num_locks);
     }
 }
 
@@ -652,14 +851,25 @@ Call *Call::lookup(int call_id)
 
     /* In one step, as either Call may be deleted by another thread */
     pj_mutex_lock(pjsua_var.call_owner_mutex);
+    Call *call = lookupLocked(call_id);
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
+    return call;
+}
+
+/* Get the Call of a call, with call_owner_mutex held. Also used by
+ * CallCallbackGuard, which then checks whether its callbacks are detached.
+ */
+Call *Call::lookupLocked(int call_id)
+{
     pjsua_call *pj_call = &pjsua_var.calls[call_id];
     Call *call = (Call*)pj_call->user_data;
     if (call) {
         /* A new call from call transfer or call replace initially shares
          * user_data with its parent (so the user_data points to its parent's
          * Call instance). The first time it is seen, update its user_data to
-         * its own Call instance, if the application has given one.
+         * its own Call instance, if the application has given one. That
+         * also gives the new Call its callbacks if its parent's are detached.
          */
         if (call_id != call->id && !pj_call->owner_seen) {
             Call *new_call = pj_call->replacing ? call->replaceChild
@@ -667,16 +877,20 @@ Call *Call::lookup(int call_id)
 
             if (new_call && new_call->id == PJSUA_INVALID_ID) {
                 new_call->unlinkParent();
-                pj_call->hangup_owner = NULL;
-                pj_call->user_data = new_call;
+                pjsua_call_change_owner(pj_call, new_call);
                 call = new_call;
             }
         }
         pj_call->owner_seen = PJ_TRUE;
-        call->id = call_id;
+
+        /* A detached Call keeps its call, e.g. when the call is transferred
+         * without a new Call. Only written if changed, as getId() doesn't
+         * lock.
+         */
+        if (!pj_call->cb_detached && call->id != call_id)
+            call->id = call_id;
     }
 
-    pj_mutex_unlock(pjsua_var.call_owner_mutex);
     return call;
 }
 
@@ -890,6 +1104,8 @@ void Call::makeCall(const string &dst_uri, const CallOpParam &prm)
     call_param param(prm.txOption, prm.opt, prm.reason,
                      pool_guard.get(), prm.sdp.wholeSdp);
     pjsua_call_op_param op_param;
+    pjsua_call_id call_id = PJSUA_INVALID_ID;
+    const pjsua_call *call;
     PJSUA2_CHECK_RAISE_ERROR2(param.sdp_status, "Call::makeCall()");
 
     pjsua_call_op_param_default(&op_param);
@@ -906,7 +1122,19 @@ void Call::makeCall(const string &dst_uri, const CallOpParam &prm)
     }
 
     PJSUA2_CHECK_EXPR( pjsua_call_make_call2(acc->getId(), &pj_dst_uri,
-                                             &op_param, &id) );
+                                             &op_param, &call_id) );
+
+    /* The application may have deleted this object in a callback, e.g. after
+     * hanging up in onCallState(). Only access it if it still has the call.
+     */
+    if (!pjsua_var.call_owner_mutex)
+        return;
+
+    call = &pjsua_var.calls[call_id];
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    if (call->user_data == this || call->hangup_owner == this)
+        id = call_id;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
 }
 
 void Call::answer(const CallOpParam &prm) PJSUA2_THROW(Error)
@@ -1260,6 +1488,7 @@ void Call::processStateChange(OnCallStateParam &prm)
 {
     const pjsua_call_id call_id = id;
     pjsua_call_info pj_ci;
+    bool detached = false;
     unsigned mi;
     
     if (pjsua_call_get_info(call_id, &pj_ci) == PJ_SUCCESS &&
@@ -1270,7 +1499,7 @@ void Call::processStateChange(OnCallStateParam &prm)
         /* We are going to remove the Call object association below,
          * so we need to call onStreamDestroyed() callback here.
          */
-        for (mi = 0; mi < call->med_cnt; ++mi) {
+        for (mi = 0; mi < call->med_cnt && !detached; ++mi) {
             pjsua_call_media *call_med = &call->media[mi];
             if (call_med->type == PJMEDIA_TYPE_AUDIO &&
                 call_med->strm.a.stream)
@@ -1279,13 +1508,20 @@ void Call::processStateChange(OnCallStateParam &prm)
                 strm_prm.stream = call_med->strm.a.stream;
                 strm_prm.streamIdx = mi;
     
-                onStreamDestroyed(strm_prm);            
+                onStreamDestroyed(strm_prm);
+                /* The application may have deleted this object */
+                if (is_owner_gone(call_id, this))
+                    return;
+                detached = is_detached(call_id, this);
             }
         }
 
         clearMedias();
 
         pjsua_call_detach_disconnected_owner(call_id, this);
+
+        if (detached)
+            return;
     }
     
     onCallState(prm);

@@ -1294,13 +1294,22 @@ PJ_DEF(pj_status_t) pjsua_call_make_call(pjsua_acc_id acc_id,
 
 /* Give a call the user data of the call it replaces or was transferred from.
  * It is read and stored in one step: once the owner is deleted, see
- * pjsua_call_release_owner(), no call may still get it.
+ * pjsua_call_release_owner(), no call may still get it. The call's callbacks
+ * are detached if its parent's are, see Call::detachCallbacks(). Returns
+ * PJ_FALSE if the owner was detached and is gone: nothing could take the
+ * call, nor hang it up.
  */
-static void inherit_user_data(pjsua_call *call, const pjsua_call *parent)
+static pj_bool_t inherit_user_data(pjsua_call *call, const pjsua_call *parent)
 {
+    pj_bool_t ok;
+
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    call->user_data = parent->user_data;
+    ok = parent->user_data || !parent->cb_detached;
+    pjsua_call_change_owner(call, parent->user_data);
+    call->cb_detached = parent->cb_detached;
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return ok;
 }
 
 /* If parent is set, the call takes its user data instead of param's. */
@@ -1532,7 +1541,12 @@ static pj_status_t make_call(pjsua_acc_id acc_id,
 
     /* Attach user data */
     if (parent) {
-        inherit_user_data(call, parent);
+        if (!inherit_user_data(call, parent)) {
+            PJ_LOG(3,(THIS_FILE, "Not making the transferred call, the "
+                                 "owner of call %d is gone", parent->index));
+            status = PJ_EGONE;
+            goto on_error;
+        }
     } else {
         pj_mutex_lock(pjsua_var.call_owner_mutex);
         call->user_data = user_data;
@@ -2478,10 +2492,13 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
         if (!replaced_call->hanging_up &&
             pjsua_var.ua_cfg.cb.on_call_replace_request2)
         {
+            /* Reserve the slot, the callback may release the PJSUA lock */
+            pjsua_call_med_init_begin(call);
             pjsua_var.ua_cfg.cb.on_call_replace_request2(replaced_call->index,
                                                          rdata,
                                                          &st_code, &st_text,
                                                          &call->opt);
+            pjsua_call_med_init_end(call);
             clear_custom_call_id(call);
         }
 
@@ -2513,7 +2530,14 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
          * it is needed by PJSUA2 to update its states. While PJSUA app can
          * always override it anytime.
          */
-        inherit_user_data(call, replaced_call);
+        if (!inherit_user_data(call, replaced_call)) {
+            st_code = PJSIP_SC_DECLINE;
+            st_text = *pjsip_get_status_text(st_code);
+            pjsip_endpt_respond(pjsua_var.endpt, NULL, rdata,
+                                st_code, &st_text, NULL, NULL, NULL);
+            ret_st_code = st_code;
+            goto on_return;
+        }
     }
 
     if (!replaced_dlg) {
@@ -3603,9 +3627,7 @@ PJ_DEF(pj_status_t) pjsua_call_set_user_data( pjsua_call_id call_id,
                      PJ_EINVAL);
     call = &pjsua_var.calls[call_id];
     pj_mutex_lock(pjsua_var.call_owner_mutex);
-    if (user_data && user_data != call->user_data)
-        call->hangup_owner = NULL;
-    call->user_data = user_data;
+    pjsua_call_change_owner(call, user_data);
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
 
     return PJ_SUCCESS;
@@ -4879,6 +4901,7 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
     pjsua_call *call;
     pj_bool_t hangup;
     pj_bool_t released = PJ_FALSE;
+    pj_bool_t hangup_other[PJSUA_MAX_CALLS];
     unsigned i;
 
     PJ_ASSERT_RETURN(owner, PJ_EINVAL);
@@ -4905,19 +4928,33 @@ pj_status_t pjsua_call_release_owner(pjsua_call_id call_id, void *owner)
 
     /* The owner is going away: another call may still refer to it, e.g. one
      * that replaces this call takes its user data until the application
-     * gives it its own. Such a call is left without owner, not hung up.
+     * gives it its own. Such a call is left without owner, not hung up,
+     * unless it was taken from a detached owner, e.g. by a transfer accepted
+     * while the owner was being detached: no owner can take it any more.
      */
     for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
         pjsua_call *other = &pjsua_var.calls[i];
 
+        hangup_other[i] = PJ_FALSE;
         if ((int)i == call_id)
             continue;
-        if (other->user_data == owner)
+        if (other->user_data == owner) {
             other->user_data = NULL;
+            if (other->cb_detached && hangup) {
+                other->owner_released = PJ_TRUE;
+                hangup_other[i] = PJ_TRUE;
+            }
+        }
         if (other->hangup_owner == owner)
             other->hangup_owner = NULL;
     }
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    /* Without waiting, a busy call is retried later */
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        if (hangup_other[i])
+            hangup_released_call(i, PJ_TRUE);
+    }
 
     if (released && hangup_released_call(call_id, PJ_FALSE) == PJ_ETIMEDOUT)
         return PJ_ETIMEDOUT;
