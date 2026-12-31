@@ -4446,6 +4446,90 @@ on_return:
     return rc;
 }
 
+/* Get the info of a socket that has no local address yet. */
+static int info_unbound_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *ssock = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    int ret = 0;
+
+    pool = pj_pool_create(mem, "sslinfo", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -10);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { ret = -20; goto on_return; });
+
+    pj_ssl_sock_param_default(&param);
+    param.ioqueue = ioqueue;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &ssock), NULL,
+                    { ret = -30; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_get_info(ssock, &info), NULL,
+                    { ret = -40; goto on_return; });
+    PJ_TEST_EQ(info.established, PJ_FALSE, NULL, ret = -50);
+    PJ_TEST_EQ(info.local_addr.addr.sa_family, 0, NULL, ret = -60);
+
+on_return:
+    if (ssock)
+        pj_ssl_sock_close(ssock);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return ret;
+}
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_APPLE)
+/* The local address must be set before connecting. A TCP connect to a
+ * multicast address normally fails immediately, i.e. before the address is
+ * updated after the connect. If it is pending instead, the check still holds.
+ */
+static int info_connect_failed_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *ssock = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_sockaddr local, remote;
+    pj_str_t mcast = pj_str("224.0.0.1");
+    pj_status_t status;
+    int ret = 0;
+
+    pool = pj_pool_create(mem, "sslinfoconn", 1000, 1000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -10);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { ret = -20; goto on_return; });
+
+    pj_ssl_sock_param_default(&param);
+    param.ioqueue = ioqueue;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &ssock), NULL,
+                    { ret = -30; goto on_return; });
+
+    pj_sockaddr_init(pj_AF_INET(), &local, NULL, 0);
+    pj_sockaddr_init(pj_AF_INET(), &remote, &mcast, 5061);
+    status = pj_ssl_sock_start_connect(ssock, pool, &local, &remote,
+                                       pj_sockaddr_get_len(&remote));
+    PJ_TEST_NEQ(status, PJ_SUCCESS, NULL,
+                { ret = -40; goto on_return; });
+    PJ_LOG(3,("", "...connect %s", (status == PJ_EPENDING ?
+                                    "is pending" : "failed immediately")));
+
+    PJ_TEST_SUCCESS(pj_ssl_sock_get_info(ssock, &info), NULL,
+                    { ret = -50; goto on_return; });
+    PJ_TEST_EQ(info.local_addr.addr.sa_family, pj_AF_INET(), NULL,
+               ret = -60);
+
+on_return:
+    if (ssock)
+        pj_ssl_sock_close(ssock);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return ret;
+}
+#endif
+
 static pj_pool_t *read_close_pool;
 
 static pj_bool_t read_close_on_read(pj_ssl_sock_t *ssock,
@@ -5471,6 +5555,18 @@ int ssl_sock_test(void)
     ret = cert_verify_name_test();
     if (ret != 0)
         return ret;
+
+    PJ_LOG(3,("", "..get info of an unbound socket test"));
+    ret = info_unbound_test();
+    if (ret != 0)
+        return ret;
+
+#if (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_APPLE)
+    PJ_LOG(3,("", "..get info after a failed connect test"));
+    ret = info_connect_failed_test();
+    if (ret != 0)
+        return ret;
+#endif
 
     PJ_LOG(3,("", "..get cipher list test"));
     ret = get_cipher_list();
