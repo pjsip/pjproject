@@ -720,7 +720,7 @@ static pj_status_t vpx_codec_decode_(pjmedia_vid_codec *codec,
     vpx_codec_stream_info_t si;
     vpx_image_t *img = NULL;
     vpx_codec_err_t res;
-    unsigned pos = 0;
+    pj_size_t pos = 0;
     int plane;
 
     PJ_ASSERT_RETURN(codec && count && packets && out_size && output,
@@ -820,6 +820,22 @@ static pj_status_t vpx_codec_decode_(pjmedia_vid_codec *codec,
 
     has_frame = PJ_TRUE;
 
+    /* The copy below is for 8-bit 4:2:0 only. */
+    if (img->fmt != VPX_IMG_FMT_I420) {
+        PJ_LOG(4,(THIS_FILE, "Unsupported decoded image format 0x%x",
+                  (unsigned)img->fmt));
+        return PJMEDIA_CODEC_EUNSUP;
+    }
+
+    /* Reject an oversized picture before it becomes the decoding format. */
+    if ((pj_uint64_t)img->d_w * img->d_h * 4 >
+        PJMEDIA_MAX_VIDEO_DEC_FRAME_SIZE)
+    {
+        PJ_LOG(4,(THIS_FILE, "Decoded picture is too large: %ux%u",
+                  img->d_w, img->d_h));
+        return PJ_ETOOBIG;
+    }
+
     /* Detect format change */
     if (img->d_w != vpx_data->prm->dec_fmt.det.vid.size.w ||
         img->d_h != vpx_data->prm->dec_fmt.det.vid.size.h)
@@ -844,7 +860,8 @@ static pj_status_t vpx_codec_decode_(pjmedia_vid_codec *codec,
                               PJMEDIA_EVENT_PUBLISH_DEFAULT);
     }
 
-    if (img->d_w * img->d_h * 3/2 > output->size)
+    /* The size is from the bitstream and can overflow 32 bits. */
+    if ((pj_uint64_t)img->d_w * img->d_h * 3/2 > output->size)
         return PJMEDIA_CODEC_EFRMTOOSHORT;
 
     output->type = PJMEDIA_FRAME_TYPE_VIDEO;
