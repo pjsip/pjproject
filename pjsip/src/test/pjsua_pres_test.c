@@ -178,6 +178,137 @@ on_return:
 
 
 /*****************************************************************************
+ * failed_unsubscribe_test: the unsubscription can't be sent, because the peer
+ * has set a remote target that is not a SIP URI. The buddy must not keep the
+ * dialog, which is then destroyed.
+ *****************************************************************************/
+
+/* Use a tel URI as the Contact of the 2xx to SUBSCRIBE and of NOTIFY */
+static pj_status_t tel_contact_on_tx_msg(pjsip_tx_data *tdata)
+{
+    pjsip_contact_hdr *contact;
+    const pjsip_method *method = &PJSIP_MSG_CSEQ_HDR(tdata->msg)->method;
+    pj_bool_t is_req = tdata->msg->type == PJSIP_REQUEST_MSG;
+    pj_str_t uri;
+
+    if (pjsip_method_cmp(method, is_req? pjsip_get_notify_method() :
+                                         pjsip_get_subscribe_method()) != 0)
+    {
+        return PJ_SUCCESS;
+    }
+
+    contact = (pjsip_contact_hdr*)
+              pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTACT, NULL);
+    if (contact && contact->uri) {
+        pj_strdup2_with_null(tdata->pool, &uri,
+                             "<tel:+123;phone-context=pjsip.org>");
+        contact->uri = pjsip_parse_uri(tdata->pool, uri.ptr, uri.slen,
+                                       PJSIP_PARSE_URI_AS_NAMEADDR);
+        pjsip_tx_data_invalidate_msg(tdata);
+    }
+    return PJ_SUCCESS;
+}
+
+static pjsip_module mod_tel_contact =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-pres-tel-contact", 20 },     /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TSX_LAYER-1,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &tel_contact_on_tx_msg,             /* on_tx_request.       */
+    &tel_contact_on_tx_msg,             /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+static int failed_unsubscribe_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    char               bud_uri[64];
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: failed unsubscription"));
+
+    pj_bzero(&info, sizeof(info));
+
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &mod_tel_contact);
+    if (status != PJ_SUCCESS)
+        return -4110;
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS) {
+        pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(),
+                                      &mod_tel_contact);
+        return -4120;
+    }
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        rc = -4130;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE) {
+        rc = -4140;
+    } else {
+        pjsua_buddy_subscribe_pres(buddy_id, PJ_FALSE);
+
+        if (pjsua_var.buddy[buddy_id].sub || pjsua_var.buddy[buddy_id].dlg) {
+            PJ_LOG(3, (THIS_FILE, "    error: the buddy still has a dialog"));
+            rc = -4150;
+        } else if (pjsua_buddy_get_info(buddy_id, &info) != PJ_SUCCESS ||
+                   info.status != PJSUA_BUDDY_STATUS_UNKNOWN ||
+                   info.pres_status.info_cnt != 0)
+        {
+            rc = -4160;
+        }
+    }
+
+    pjsua_buddy_del(buddy_id);
+
+on_return:
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(), &mod_tel_contact);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Sub-test 3: bad_notify_test
  *****************************************************************************/
 
@@ -412,6 +543,8 @@ int pjsua_pres_test(void)
 
     /* ---- Run sub-tests ---- */
     rc = second_notify_test(tp_id, (int)port, PJ_FALSE);
+    if (rc == 0)
+        rc = failed_unsubscribe_test(tp_id, (int)port);
     if (rc == 0)
         rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
     if (rc == 0)
