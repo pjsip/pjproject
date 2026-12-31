@@ -2020,6 +2020,33 @@ static void pjsua_evsub_on_rx_dlg_event_notify(pjsip_evsub *sub,
     PJ_UNUSED_ARG(p_body);
 }
 
+/* Forget the subscription of a buddy, its dialog, and the status, whose
+ * strings belong to the subscription.
+ */
+static void detach_buddy_sub(pjsua_buddy *buddy)
+{
+    buddy->sub = NULL;
+    /* lock_buddy() may be reading it without the dialog lock */
+    pj_enter_critical_section();
+    buddy->dlg = NULL;
+    pj_leave_critical_section();
+    buddy->status.info_cnt = 0;
+    pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
+}
+
+/* Terminate the subscription of a buddy without calling the callback */
+static void terminate_buddy_sub(pjsua_buddy *buddy, pj_bool_t presence)
+{
+    pjsip_evsub *sub = buddy->sub;
+
+    detach_buddy_sub(buddy);
+    pjsip_evsub_set_mod_data(sub, pjsua_var.mod.id, NULL);
+    if (presence)
+        pjsip_pres_terminate(sub, PJ_FALSE);
+    else
+        pjsip_dlg_event_terminate(sub, PJ_FALSE);
+}
+
 static void subscribe_buddy(pjsua_buddy_id buddy_id,
                             pj_bool_t presence)
 {
@@ -2132,13 +2159,14 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     }
 
     if (status != PJ_SUCCESS) {
-        buddy->sub = NULL;
+        dlg = buddy->dlg;
+        detach_buddy_sub(buddy);
         pjsua_perror(THIS_FILE, "Unable to create subscription client", 
                      status);
         /* This should destroy the dialog since there's no session
          * referencing it
          */
-        pjsip_dlg_dec_lock(buddy->dlg);
+        pjsip_dlg_dec_lock(dlg);
         if (tmp_pool) pj_pool_release(tmp_pool);
         pj_log_pop_indent();
         return;
@@ -2184,8 +2212,7 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     }
     if (status != PJ_SUCCESS) {
         pjsip_dlg_dec_lock(buddy->dlg);
-        pjsip_pres_terminate(buddy->sub, PJ_FALSE);
-        buddy->sub = NULL;
+        terminate_buddy_sub(buddy, presence);
         pjsua_perror(THIS_FILE, "Unable to create initial SUBSCRIBE", 
                      status);
         if (tmp_pool) pj_pool_release(tmp_pool);
@@ -2210,8 +2237,7 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     if (status != PJ_SUCCESS) {
         pjsip_dlg_dec_lock(dlg);
         if (buddy->sub)
-            pjsip_pres_terminate(buddy->sub, PJ_FALSE);
-        buddy->sub = NULL;
+            terminate_buddy_sub(buddy, presence);
         pjsua_perror(THIS_FILE, "Unable to send initial SUBSCRIBE", 
                      status);
         if (tmp_pool) pj_pool_release(tmp_pool);
@@ -2238,7 +2264,7 @@ static void unsubscribe_buddy(pjsua_buddy_id buddy_id,
         return;
 
     if (pjsip_evsub_get_state(buddy->sub) == PJSIP_EVSUB_STATE_TERMINATED) {
-        buddy->sub = NULL;
+        detach_buddy_sub(buddy);
         return;
     }
 
@@ -2259,12 +2285,7 @@ static void unsubscribe_buddy(pjsua_buddy_id buddy_id,
     }
 
     if (status != PJ_SUCCESS && buddy->sub) {
-        if (presence) {
-            pjsip_pres_terminate(buddy->sub, PJ_FALSE);
-        } else {
-            pjsip_dlg_event_terminate(buddy->sub, PJ_FALSE);
-        }
-        buddy->sub = NULL;
+        terminate_buddy_sub(buddy, presence);
         pjsua_perror(THIS_FILE, "Unable to unsubscribe", status);
     }
 
