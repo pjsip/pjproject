@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -381,6 +381,12 @@ PJ_DEF(pj_status_t) pjsip_mwi_notify(  pjsip_evsub *sub,
     /* Lock object. */
     pjsip_dlg_inc_lock(mwi->dlg);
 
+    /* The body pool is released when the subscription is terminated */
+    if (mwi->body_pool == NULL) {
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
+
     /* Create the NOTIFY request. */
     status = pjsip_evsub_notify( sub, state, state_str, reason, &tdata);
     if (status != PJ_SUCCESS)
@@ -426,6 +432,12 @@ PJ_DEF(pj_status_t) pjsip_mwi_current_notify( pjsip_evsub *sub,
 
     /* Lock object. */
     pjsip_dlg_inc_lock(mwi->dlg);
+
+    /* The body pool is released when the subscription is terminated */
+    if (mwi->body_pool == NULL) {
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
 
     /* Create the NOTIFY request. */
     status = pjsip_evsub_current_notify( sub, &tdata);

@@ -644,8 +644,11 @@ static void evsub_async_auth_abandon_impl(pjsip_auth_clt_sess *auth_sess,
                                           void *user_data)
 {
     pjsip_evsub *sub = (pjsip_evsub *)user_data;
+    pjsip_dialog *dlg = sub->dlg;
     PJ_UNUSED_ARG(auth_sess);
+    pjsip_dlg_inc_lock(dlg);
     set_state(sub, PJSIP_EVSUB_STATE_TERMINATED, NULL, NULL, NULL);
+    pjsip_dlg_dec_lock(dlg);
 }
 
 /*
