@@ -48,6 +48,12 @@ void app_perror(const char *msg, pj_status_t rc)
 
 }
 
+void stop_handle_events(void)
+{
+    if (!PJ_HAS_THREADS || test_app.ut_app.prm_nthreads == 0)
+        pjsip_endpt_stop_handle_events(endpt);
+}
+
 void flush_events(unsigned duration)
 {
     pj_time_val stop_time;
@@ -67,7 +73,7 @@ void flush_events(unsigned duration)
             break;
     }
 
-    pjsip_endpt_stop_handle_events(endpt);
+    stop_handle_events();
 }
 
 /* Wait until there is no loop transport instance */

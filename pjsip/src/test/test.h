@@ -182,6 +182,12 @@ void app_perror(const char *msg, pj_status_t status);
 int  init_msg_logger(void);
 int  msg_logger_set_enabled(pj_bool_t enabled);
 void flush_events(unsigned duration);
+
+/* Tell the endpoint that events are no longer handled, so that modules can be
+ * added or removed without locking. This does nothing when tests run in
+ * parallel, as other tests may still be handling events.
+ */
+void stop_handle_events(void);
 void restore_test_endpt(void);
 pjsip_transport *wait_loop_transport_clear(int secs);
 
