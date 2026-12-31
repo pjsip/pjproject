@@ -198,7 +198,9 @@ PJ_DEF(pj_str_t) pjmedia_audiodev_strerror(pj_status_t statcode,
         }
 
 
-        if (PJ_ARRAY_SIZE(err_str) && err_str[first].code == statcode) {
+        if (first < (int)PJ_ARRAY_SIZE(err_str) &&
+            err_str[first].code == statcode)
+        {
             pj_str_t msg;
             
             msg.ptr = (char*)err_str[first].msg;
