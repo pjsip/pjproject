@@ -1229,28 +1229,41 @@ static pj_status_t init_creds_old(pj_ssl_sock_t* ssock)
 
 
 
-static void verify_remote_cert(pj_ssl_sock_t* ssock)
+/* Verify the remote certificate and update the verification status.
+ * Returns non-success only if a required client certificate is missing.
+ */
+static pj_status_t verify_remote_cert(pj_ssl_sock_t* ssock)
 {
     sch_ssl_sock_t* sch_ssock = (sch_ssl_sock_t*)ssock;
     CERT_CONTEXT *cert_ctx = NULL;
     CERT_CHAIN_CONTEXT *chain_ctx = NULL;
     CERT_CHAIN_PARA chain_para = {0};
+    LPSTR client_usage[] = { (LPSTR)szOID_PKIX_KP_CLIENT_AUTH };
     DWORD info, err;
     SECURITY_STATUS ss;
+    pj_status_t status = PJ_SUCCESS;
 
     ss = QueryContextAttributes(&sch_ssock->ctx_handle,
                                 SECPKG_ATTR_REMOTE_CERT_CONTEXT,
                                 &cert_ctx);
     if (ss != SEC_E_OK || !cert_ctx) {
-        if (!ssock->is_server ||
-            (ssock->is_server && ssock->param.require_client_cert))
-        {
+        if (!ssock->is_server || ssock->param.require_client_cert) {
             log_sec_err(1, SNAME(ssock), "Error querying remote cert", ss);
+            ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
         }
+        /* Schannel doesn't fail the handshake if the client sends none */
+        if (ssock->is_server && ssock->param.require_client_cert)
+            status = sec_err_to_pj(SEC_E_NO_CREDENTIALS);
         goto on_return;
     }
 
     chain_para.cbSize = sizeof(chain_para);
+    if (ssock->is_server) {
+        chain_para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+        chain_para.RequestedUsage.Usage.cUsageIdentifier =
+                                                PJ_ARRAY_SIZE(client_usage);
+        chain_para.RequestedUsage.Usage.rgpszUsageIdentifier = client_usage;
+    }
     if (!CertGetCertificateChain(HCCE_CURRENT_USER,
                                  (PCCERT_CONTEXT)cert_ctx,
                                  NULL, NULL, &chain_para, 0, 0,
@@ -1259,6 +1272,7 @@ static void verify_remote_cert(pj_ssl_sock_t* ssock)
         log_sec_err(1, SNAME(ssock),
                     "Failed to get remote cert chain for verification",
                     GetLastError());
+        ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
         goto on_return;
     }
 
@@ -1324,6 +1338,8 @@ on_return:
         CertFreeCertificateChain(chain_ctx);
     if (cert_ctx)
         CertFreeCertificateContext(cert_ctx);
+
+    return status;
 }
 
 
@@ -1463,9 +1479,27 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t* ssock)
                                    sch_ssock->strm_sizes.cbMaximumMessage);
         }
 
-        /* Manually verify remote cert */
-        if (!ssock->param.verify_peer)
-            verify_remote_cert(ssock);
+        /* Manually verify remote cert. Schannel only verifies it by itself
+         * for a client with verify_peer set.
+         */
+        if (status == PJ_SUCCESS &&
+            (ssock->is_server || !ssock->param.verify_peer))
+        {
+            status = verify_remote_cert(ssock);
+            if (status == PJ_SUCCESS && ssock->is_server &&
+                ssock->param.verify_peer && ssock->verify_status)
+            {
+                status = sec_err_to_pj(SEC_E_CERT_UNKNOWN);
+            }
+            if (status != PJ_SUCCESS) {
+                PJ_PERROR(1,(SNAME(ssock), status,
+                             "Client certificate rejected, verify status=0x%x",
+                             ssock->verify_status));
+                ssock->ssl_state = SSL_STATE_NULL;
+                /* Don't let the client complete the handshake */
+                buf_out[0].cbBuffer = 0;
+            }
+        }
     }
 
     else if (ss == SEC_I_COMPLETE_NEEDED ||
