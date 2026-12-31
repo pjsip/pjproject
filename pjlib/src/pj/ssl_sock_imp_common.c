@@ -2749,6 +2749,10 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
          */
     }
 
+    /* The timeout may close the socket during a synchronous completion */
+    if (status == PJ_SUCCESS && grp_lock)
+        pj_grp_lock_add_ref(grp_lock);
+
     pj_lock_release(ssock->write_mutex);
     if (grp_lock)
         pj_grp_lock_release(grp_lock);
@@ -2760,6 +2764,8 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
          * callback may have destroyed it.
          */
         asock_on_connect_complete(ssock->asock, PJ_SUCCESS);
+        if (grp_lock)
+            pj_grp_lock_dec_ref(grp_lock);
         return PJ_EPENDING;
     } else if (status != PJ_EPENDING) {
         goto on_error;
