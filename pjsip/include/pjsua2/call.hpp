@@ -1633,9 +1633,11 @@ public:
      *
      * Requests to transfer or replace a detached call are declined, also
      * when it is detached during onCallTransferRequest() or
-     * onCallReplaceRequest() without giving a new Call. If such a request
-     * was accepted just before, and no new Call takes its new call, deleting
-     * this object hangs that call up too.
+     * onCallReplaceRequest() and the request is accepted without a new
+     * Call. A rejection by the application is kept. If such a request was
+     * accepted just before, and no new Call takes its new call, deleting
+     * this object fails the new call if it hasn't started yet, or hangs it
+     * up.
      *
      * Callbacks in progress on the calling thread are not waited for, so
      * this can be called from this object's own callback. Only delete the
@@ -2381,6 +2383,9 @@ public:
      * be careful to not destroy the Call object when receiving disconnection
      * event of the transferred call after the transfer process is completed.
      *
+     * If the call is hung up in this callback, an accepted request is
+     * declined with 603, as no Call would own the new call.
+     *
      * @param prm       Callback parameter.
      */
     virtual void onCallTransferRequest(OnCallTransferRequestParam &prm)
@@ -2423,6 +2428,9 @@ public:
      * Application must be careful to not destroy the Call object when
      * receiving disconnection event of the replaced call after the transfer
      * process is completed.
+     *
+     * If the call is hung up in this callback, an accepted request is
+     * declined with 603, as no Call would own the new call.
      *
      * @param prm       Callback parameter.
      */

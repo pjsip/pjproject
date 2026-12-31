@@ -627,9 +627,20 @@ bool CallCallbackGuard::isCallGone(int call_id) const
     return is_owner_gone(call_id, cb.owner);
 }
 
-bool CallCallbackGuard::isCallDetached(int call_id) const
+bool CallCallbackGuard::canGiveOwner(int call_id, bool has_new_call) const
 {
-    return is_detached(call_id, cb.owner);
+    const pjsua_call *call = &pjsua_var.calls[call_id];
+    bool can;
+
+    if (!pjsua_var.call_owner_mutex)
+        return false;
+
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    can = (call->user_data == cb.owner &&
+           (has_new_call || !call->cb_detached));
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return can;
 }
 
 /* Call::lookup(), counting the callback under the same lock */
@@ -647,7 +658,10 @@ Call *CallCallbackGuard::lookup(int call_id, const char *op)
 
     user_data = Call::lookupLocked(call_id);
     found = (user_data != NULL);
-    detached = (user_data && call->cb_detached);
+    /* The flag stays set after the owner is deleted, e.g. while its hangup
+     * waits, and a new owner resets it.
+     */
+    detached = (call->cb_detached != PJ_FALSE);
     if (detached)
         user_data = NULL;
     if (user_data) {
@@ -1469,8 +1483,6 @@ void Call::processMediaUpdate(OnCallMediaStateParam &prm)
     /* Call media state callback. */
     onCallMediaState(prm);
 }
-
-/* Whether the call's callbacks to this owner are detached */
 
 void Call::processStateChange(OnCallStateParam &prm)
 {

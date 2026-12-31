@@ -1295,14 +1295,21 @@ PJ_DEF(pj_status_t) pjsua_call_make_call(pjsua_acc_id acc_id,
 /* Give a call the user data of the call it replaces or was transferred from.
  * It is read and stored in one step: once the owner is deleted, see
  * pjsua_call_release_owner(), no call may still get it. The call's callbacks
- * are detached if its parent's are, see Call::detachCallbacks().
+ * are detached if its parent's are, see Call::detachCallbacks(). Returns
+ * PJ_FALSE if the owner was detached and is gone: nothing could take the
+ * call, nor hang it up.
  */
-static void inherit_user_data(pjsua_call *call, const pjsua_call *parent)
+static pj_bool_t inherit_user_data(pjsua_call *call, const pjsua_call *parent)
 {
+    pj_bool_t ok;
+
     pj_mutex_lock(pjsua_var.call_owner_mutex);
+    ok = parent->user_data || !parent->cb_detached;
     pjsua_call_change_owner(call, parent->user_data);
     call->cb_detached = parent->cb_detached;
     pj_mutex_unlock(pjsua_var.call_owner_mutex);
+
+    return ok;
 }
 
 /* If parent is set, the call takes its user data instead of param's. */
@@ -1534,7 +1541,12 @@ static pj_status_t make_call(pjsua_acc_id acc_id,
 
     /* Attach user data */
     if (parent) {
-        inherit_user_data(call, parent);
+        if (!inherit_user_data(call, parent)) {
+            PJ_LOG(3,(THIS_FILE, "Not making the transferred call, the "
+                                 "owner of call %d is gone", parent->index));
+            status = PJ_EGONE;
+            goto on_error;
+        }
     } else {
         pj_mutex_lock(pjsua_var.call_owner_mutex);
         call->user_data = user_data;
@@ -2515,7 +2527,14 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
          * it is needed by PJSUA2 to update its states. While PJSUA app can
          * always override it anytime.
          */
-        inherit_user_data(call, replaced_call);
+        if (!inherit_user_data(call, replaced_call)) {
+            st_code = PJSIP_SC_DECLINE;
+            st_text = *pjsip_get_status_text(st_code);
+            pjsip_endpt_respond(pjsua_var.endpt, NULL, rdata,
+                                st_code, &st_text, NULL, NULL, NULL);
+            ret_st_code = st_code;
+            goto on_return;
+        }
     }
 
     if (!replaced_dlg) {

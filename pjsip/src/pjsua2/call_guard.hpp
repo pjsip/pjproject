@@ -48,10 +48,11 @@ public:
      */
     bool isCallGone(int call_id) const;
 
-    /* Whether the callbacks of the Call returned by lookup() have been
-     * detached since, e.g. by its callback or by another thread.
+    /* Whether the Call returned by lookup() can still give an owner to a new
+     * call: not if it has been deleted or the call has been hung up since,
+     * nor if it has been detached, unless it gives a new Call.
      */
-    bool isCallDetached(int call_id) const;
+    bool canGiveOwner(int call_id, bool has_new_call) const;
 
 private:
     CallCallbackGuard(const CallCallbackGuard &);
