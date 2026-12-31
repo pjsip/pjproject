@@ -1869,7 +1869,9 @@ static pj_status_t dtls_encode_sdp( pjmedia_transport *tp,
             else
                 val = ID_ACTPASS;
             a = pjmedia_sdp_attr_create(ds->pool, ID_SETUP.ptr, &val);
-            pjmedia_sdp_media_add_attr(m_loc, a);
+            status = pjmedia_sdp_media_add_attr(m_loc, a);
+            if (status != PJ_SUCCESS)
+                goto on_return;
         }
     } else {
         /* As answerer */
@@ -1886,7 +1888,9 @@ static pj_status_t dtls_encode_sdp( pjmedia_transport *tp,
         /* Add attribute a=setup:active/passive if we are client/server. */
         a = pjmedia_sdp_attr_create(ds->pool, ID_SETUP.ptr,
                     (ds->setup==DTLS_SETUP_ACTIVE? &ID_ACTIVE:&ID_PASSIVE));
-        pjmedia_sdp_media_add_attr(m_loc, a);
+        status = pjmedia_sdp_media_add_attr(m_loc, a);
+        if (status != PJ_SUCCESS)
+            goto on_return;
 
         if (last_setup != DTLS_SETUP_UNKNOWN) {
             pj_sockaddr rem_rtp;
@@ -1961,7 +1965,9 @@ static pj_status_t dtls_encode_sdp( pjmedia_transport *tp,
 
         pj_strset(&fp, buf, buf_len);
         a = pjmedia_sdp_attr_create(ds->pool, ID_FINGERPRINT.ptr, &fp);
-        pjmedia_sdp_media_add_attr(m_loc, a);
+        status = pjmedia_sdp_media_add_attr(m_loc, a);
+        if (status != PJ_SUCCESS)
+            goto on_return;
     }
 
     if (ds->nego_completed[RTP_CHANNEL]) {
