@@ -2074,6 +2074,7 @@ static void int_parse_contact_param( pjsip_contact_hdr *hdr,
             } else {
                 pj_str_t tmp = pvalue;
                 unsigned long qval_frac;
+                pj_ssize_t i;
 
                 tmp.slen = dot_pos - pvalue.ptr;
                 strtoi_validate(&tmp, PJSIP_MIN_Q1000, PJSIP_MAX_Q1000,
@@ -2082,6 +2083,10 @@ static void int_parse_contact_param( pjsip_contact_hdr *hdr,
 
                 pvalue.slen = (pvalue.ptr+pvalue.slen) - (dot_pos+1);
                 pvalue.ptr = dot_pos + 1;
+                for (i = 0; i < pvalue.slen; ++i) {
+                    if (!pj_isdigit(pvalue.ptr[i]))
+                        PJ_THROW(PJSIP_SYN_ERR_EXCEPTION);
+                }
                 if (pvalue.slen > 3) {
                     pvalue.slen = 3;
                 }

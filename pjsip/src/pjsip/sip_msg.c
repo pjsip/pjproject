@@ -1312,7 +1312,7 @@ static int pjsip_contact_hdr_print( pjsip_contact_hdr *hdr, char *buf,
 
         buf += printed;
 
-        if (hdr->q1000) {
+        if (hdr->q1000 > 0) {
             unsigned frac;
 
             if (buf+19 >= endbuf)
