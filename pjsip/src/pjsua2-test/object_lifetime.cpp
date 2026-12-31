@@ -1949,7 +1949,7 @@ void ObjectLifetimeTests::deleteBeforeTransferStarts()
     std::cout << "\n=== CALL TEST: deleteBeforeTransferStarts ==="
               << std::endl;
 
-    enum { DELETE, DETACH_DELETE, HANGUP, NUM_CASES };
+    enum { DELETE_ONLY, DETACH_DELETE, HANGUP, NUM_CASES };
 
     for (int i = 0; i < NUM_CASES; ++i) {
         TestCallPtr out, in, child, target;
@@ -1977,7 +1977,7 @@ void ObjectLifetimeTests::deleteBeforeTransferStarts()
             PJSUA_LOCK();
             locked = true;
             if (wait_until([&]() { return !in_callback(call); })) {
-                if (i != DELETE)
+                if (i != DELETE_ONLY)
                     out->detachCallbacks();
                 out.reset();
                 deleted = true;
@@ -1986,13 +1986,13 @@ void ObjectLifetimeTests::deleteBeforeTransferStarts()
         });
         in->xfer("sip:callee@127.0.0.1:" + std::to_string(port),
                  CallOpParam(true));
-        started = (i == DELETE) ? wait_incoming() :
+        started = (i == DELETE_ONLY) ? wait_incoming() :
                   wait_state(in.get(), PJSIP_INV_STATE_DISCONNECTED) &&
                   g_incoming;
         deleter.join();
         TEST_ASSERT(ok);
         TEST_ASSERT(deleted);
-        TEST_ASSERT(started == (i == DELETE));
+        TEST_ASSERT(started == (i == DELETE_ONLY));
         target = PJSUA2_MOVE(g_incoming);
         TEST_ASSERT(!target || target->getInfo().callIdString == call_id);
         /* The target may have been allocated at the deleted Call's address */
