@@ -45,6 +45,9 @@
  *  10. A server subscription ends in another thread while it is accepted,
  *      notified, updated, or deleted with its account: the threads must not
  *      wait for each other.
+ *  11. An unknown Subscription-State token in a NOTIFY must not make the
+ *      state name returned by pjsua_buddy_get_info() refer to the pool of
+ *      the subscription, which is freed when it terminates.
  *
  * In 1 and 3, the strings returned by pjsua_buddy_get_info() must also stay
  * readable after the second NOTIFY, and a note that does not fit the buffer
@@ -207,6 +210,132 @@ static int second_notify_test(pjsua_transport_id tp_id, int port,
         PJ_LOG(3, (THIS_FILE, "    error: presence status changed"));
         rc = -3350;
     }
+
+on_return:
+    pjsua_buddy_del(buddy_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+
+/*****************************************************************************
+ * Sub-test: unknown_state_copy_test
+ *
+ * A NOTIFY with an unknown Subscription-State token makes the evsub store
+ * the token in the subscription's pool. The state name returned by
+ * pjsua_buddy_get_info() must not point to that pool, since it is released
+ * when the subscription terminates.
+ *****************************************************************************/
+static int unknown_state_copy_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_srv_pres    *uapres;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    char               bud_uri[64];
+    pj_str_t           token = pj_str("spurious-token");
+    pj_str_t           reason = pj_str("noresource");
+    const char        *name;
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: unknown subscription state"));
+
+    pj_bzero(&info, sizeof(info));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -4710;
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        pjsua_acc_del(acc_id);
+        return -4720;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE &&
+            info.sub_state == PJSIP_EVSUB_STATE_ACTIVE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE ||
+        info.sub_state != PJSIP_EVSUB_STATE_ACTIVE)
+    {
+        rc = -4730;
+        goto on_return;
+    }
+
+    PJSUA_LOCK();
+    uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
+    if (uapres == &pjsua_var.acc[acc_id].pres_srv_list)
+        uapres = NULL;
+    PJSUA_UNLOCK();
+    if (!uapres) {
+        rc = -4740;
+        goto on_return;
+    }
+
+    status = pjsua_pres_notify(acc_id, uapres, PJSIP_EVSUB_STATE_UNKNOWN,
+                               &token, NULL, PJ_FALSE, NULL);
+    if (status != PJ_SUCCESS) {
+        rc = -4750;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 3000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.sub_state == PJSIP_EVSUB_STATE_UNKNOWN)
+        {
+            break;
+        }
+    }
+    if (info.sub_state != PJSIP_EVSUB_STATE_UNKNOWN || !info.sub_state_name ||
+        pj_ansi_strcmp(info.sub_state_name, token.ptr) != 0 ||
+        info.sub_state_name < info.buf_ ||
+        info.sub_state_name >= info.buf_ + sizeof(info.buf_))
+    {
+        rc = -4760;
+        goto on_return;
+    }
+    name = info.sub_state_name;
+
+    /* Terminating the subscription releases its pool. The state name in the
+     * buddy info must still be readable.
+     */
+    status = pjsua_pres_notify(acc_id, uapres, PJSIP_EVSUB_STATE_TERMINATED,
+                               NULL, &reason, PJ_FALSE, NULL);
+    if (status != PJ_SUCCESS) {
+        rc = -4770;
+        goto on_return;
+    }
+    for (elapsed = 0; elapsed < 1000; elapsed += 50)
+        pjsua_handle_events(50);
+
+    if (pj_ansi_strcmp(name, token.ptr) != 0)
+        rc = -4780;
 
 on_return:
     pjsua_buddy_del(buddy_id);
@@ -2116,6 +2245,8 @@ int pjsua_pres_test(void)
 
     /* ---- Run sub-tests ---- */
     rc = second_notify_test(tp_id, (int)port, PJ_FALSE);
+    if (rc == 0)
+        rc = unknown_state_copy_test(tp_id, (int)port);
     if (rc == 0)
         rc = failed_unsubscribe_test(tp_id, (int)port);
     if (rc == 0)

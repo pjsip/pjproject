@@ -263,6 +263,51 @@ static void copy_to_info_buf(pjsua_buddy_info *info, pj_size_t *total,
 }
 
 
+/* Copy a null-terminated string to the buddy info's buffer. Return the
+ * pointer to the copy, or NULL if it does not fit.
+ */
+static const char *copy_zstr_to_info_buf(char *buf, pj_size_t buf_size,
+                                         pj_size_t *total, const char *src)
+{
+    pj_size_t len, avail;
+    char *dst;
+
+    if (*total < buf_size) {
+        avail = buf_size - *total;
+        len = pj_ansi_strlen(src);
+        if (len < avail) {
+            dst = buf + *total;
+            pj_memcpy(dst, src, len + 1);
+            *total += len + 1;
+            return dst;
+        }
+    }
+
+    return NULL;
+}
+
+
+/* Return a subscription state name that remains valid after the buddy is
+ * unlocked. The name of an unknown state comes from the received NOTIFY and
+ * is stored in the pool of the subscription, which is released when the
+ * subscription terminates. Copy it to the info buffer; a known state name is
+ * a static string.
+ */
+static const char *copy_sub_state_name(char *buf, pj_size_t buf_size,
+                                       pj_size_t *total,
+                                       pjsip_evsub_state state,
+                                       const char *name)
+{
+    const char *dst;
+
+    dst = copy_zstr_to_info_buf(buf, buf_size, total, name);
+    if (dst)
+        return dst;
+
+    return state == PJSIP_EVSUB_STATE_UNKNOWN ? "UNKNOWN" : name;
+}
+
+
 /*
  * Get detailed buddy info.
  */
@@ -314,7 +359,6 @@ PJ_DEF(pj_status_t) pjsua_buddy_get_info( pjsua_buddy_id buddy_id,
     info->sub_term_code = buddy->term_code;
     if (buddy->sub) {
         info->sub_state = pjsip_evsub_get_state(buddy->sub);
-        info->sub_state_name = pjsip_evsub_get_state_name(buddy->sub);
         if (info->sub_state == PJSIP_EVSUB_STATE_TERMINATED &&
             total < sizeof(info->buf_)) 
         {
@@ -372,6 +416,12 @@ PJ_DEF(pj_status_t) pjsua_buddy_get_info( pjsua_buddy_id buddy_id,
             info->status_text = pj_str(online ? "Online" : "Offline");
     }
 
+    if (buddy->sub) {
+        info->sub_state_name = copy_sub_state_name(
+            info->buf_, sizeof(info->buf_), &total, info->sub_state,
+            pjsip_evsub_get_state_name(buddy->sub));
+    }
+
     unlock_buddy(&lck);
     return PJ_SUCCESS;
 }
@@ -383,7 +433,7 @@ PJ_DEF(pj_status_t)
 pjsua_buddy_get_dlg_event_info( pjsua_buddy_id buddy_id,
                                 pjsua_buddy_dlg_event_info *info)
 {
-    pj_ssize_t total=0;
+    pj_size_t total=0;
     struct buddy_lock lck;
     pjsua_buddy *buddy;
     pj_status_t status;
@@ -444,7 +494,6 @@ pjsua_buddy_get_dlg_event_info( pjsua_buddy_id buddy_id,
     info->sub_term_code = buddy->term_code;
     if (buddy->sub) {
         info->sub_state = pjsip_evsub_get_state(buddy->sub);
-        info->sub_state_name = pjsip_evsub_get_state_name(buddy->sub);
         if (info->sub_state == PJSIP_EVSUB_STATE_TERMINATED &&
             total < sizeof(info->buf_))
         {
@@ -465,6 +514,12 @@ pjsua_buddy_get_dlg_event_info( pjsua_buddy_id buddy_id,
     } else {
         info->sub_state_name = "NULL";
         info->sub_term_reason = pj_str("");
+    }
+
+    if (buddy->sub) {
+        info->sub_state_name = copy_sub_state_name(
+            info->buf_, sizeof(info->buf_), &total, info->sub_state,
+            pjsip_evsub_get_state_name(buddy->sub));
     }
 
     unlock_buddy(&lck);
