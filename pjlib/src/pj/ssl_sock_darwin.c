@@ -552,9 +552,10 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
             return pj_status_from_err(dssock, "SetVersionMax", err);
     }
 
-    /* SSL verification options. The server certificate is always verified
-     * by verify_cert(), as the automatic verification also checks the
-     * server name, which is verified by the common code, if requested.
+    /* SSL verification options. The peer certificate is always verified by
+     * verify_cert(), as the automatic verification does not use the
+     * configured CA, and also checks the server name, which is verified by
+     * the common code, if requested.
      */
     if (!ssock->is_server) {
         err = SSLSetSessionOption(ssl_ctx, kSSLSessionOptionBreakOnServerAuth,
@@ -566,13 +567,10 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
         if (err != noErr)
                 pj_status_from_err(dssock, "SetClientSideAuth", err);
 
-        if (!ssock->param.verify_peer) {
-            err = SSLSetSessionOption(ssl_ctx,
-                                      kSSLSessionOptionBreakOnClientAuth,
-                                      true);
-            if (err != noErr)
-                pj_status_from_err(dssock, "BreakOnClientAuth", err);
-        }
+        err = SSLSetSessionOption(ssl_ctx, kSSLSessionOptionBreakOnClientAuth,
+                                  true);
+        if (err != noErr)
+            pj_status_from_err(dssock, "BreakOnClientAuth", err);
     }
 
     /* Set cipher list */
@@ -1023,7 +1021,7 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
 
 /* Evaluate the peer certificate. The trust evaluation is always awaited, so
  * its verification status is set before the handshake proceeds and its block
- * never touches a freed socket. A client with verify_peer additionally gets
+ * never touches a freed socket. With verify_peer, this also returns
  * non-success if the certificate is not trusted, otherwise the result is only
  * reported in the verification status.
  */
@@ -1031,8 +1029,7 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
-    pj_bool_t fail_on_untrusted = !dssock->base.is_server &&
-                                  dssock->base.param.verify_peer;
+    pj_bool_t fail_on_untrusted = dssock->base.param.verify_peer;
     dispatch_semaphore_t sem = NULL;
     __block pj_bool_t trusted = PJ_FALSE;
     pj_status_t status;
@@ -1047,13 +1044,23 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
         status = create_data_from_file(&ca_data, &cert->CA_file,
                                        (cert->CA_path.slen? &cert->CA_path:
                                         NULL));
-        if (status != PJ_SUCCESS)
+        if (status != PJ_SUCCESS) {
             PJ_LOG(2, (THIS_FILE, "Failed reading CA file"));
+            CFRelease(trust);
+            return status;
+        }
     } else if (cert && cert->CA_buf.slen) {
         ca_data = CFDataCreate(NULL, (const UInt8 *)cert->CA_buf.ptr,
                                cert->CA_buf.slen);
-        if (!ca_data)
+        if (!ca_data) {
             PJ_LOG(2, (THIS_FILE, "Not enough memory for CA buffer"));
+            CFRelease(trust);
+            return PJ_ENOMEM;
+        }
+    } else if (cert && cert->CA_path.slen) {
+        PJ_LOG(2, (THIS_FILE, "CA path without CA file is not supported"));
+        CFRelease(trust);
+        return PJ_ENOTSUP;
     }
     
     if (ca_data) {
@@ -1063,6 +1070,7 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
         ca_array = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
         if (!ca_array) {
             CFRelease(ca_data);
+            CFRelease(trust);
             PJ_LOG(2, (THIS_FILE, "Not enough memory for CA array"));
             return PJ_ENOMEM;
         }
@@ -1074,19 +1082,21 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
             PJ_LOG(2, (THIS_FILE, "Failed creating certificate from "
                                   "CA file/buffer. It has to be "
                                   "in DER format."));
-        } else {
-        
-            CFArrayAppendValue(ca_array, ca_cert);
-            CFRelease(ca_cert);
-        
-            err = SecTrustSetAnchorCertificates(trust, ca_array);
             CFRelease(ca_array);
-            if (err != noErr)
-                pj_status_from_err(dssock, "SetAnchorCerts", err);
+            CFRelease(trust);
+            return PJ_EINVAL;
+        }
 
+        CFArrayAppendValue(ca_array, ca_cert);
+        CFRelease(ca_cert);
+
+        err = SecTrustSetAnchorCertificates(trust, ca_array);
+        CFRelease(ca_array);
+        if (err == noErr)
             err = SecTrustSetAnchorCertificatesOnly(trust, true);
-            if (err != noErr)
-                pj_status_from_err(dssock, "SetAnchorCertsOnly", err);
+        if (err != noErr) {
+            CFRelease(trust);
+            return pj_status_from_err(dssock, "SetAnchorCerts", err);
         }
     }
 
@@ -1231,9 +1241,7 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
         if (status != PJ_SUCCESS && !ssock->verify_status)
             SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EUNKNOWN);
 
-        if (status != PJ_SUCCESS && !ssock->is_server &&
-            ssock->param.verify_peer)
-        {
+        if (status != PJ_SUCCESS && ssock->param.verify_peer) {
             pj_lock_release(ssock->write_mutex);
             return status;
         }

@@ -876,8 +876,13 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert,
     } else if (trust && cert && cert->CA_buf.slen) {
         ca_data = CFDataCreate(NULL, (const UInt8 *)cert->CA_buf.ptr,
                                cert->CA_buf.slen);
-        if (!ca_data)
+        if (!ca_data) {
             PJ_LOG(2, (THIS_FILE, "Not enough memory for CA buffer"));
+            status = PJ_ENOMEM;
+        }
+    } else if (trust && cert && cert->CA_path.slen) {
+        PJ_LOG(2, (THIS_FILE, "CA path without CA file is not supported"));
+        status = PJ_ENOTSUP;
     }
     
     if (ca_data) {
@@ -907,12 +912,12 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert,
         
         err = SecTrustSetAnchorCertificates(trust, ca_array);
         CFRelease(ca_array);
-        if (err != noErr)
-            pj_status_from_err(assock, "SetAnchorCerts", err);
-
-        err = SecTrustSetAnchorCertificatesOnly(trust, true);
-        if (err != noErr)
-            pj_status_from_err(assock, "SetAnchorCertsOnly", err);
+        if (err == noErr)
+            err = SecTrustSetAnchorCertificatesOnly(trust, true);
+        if (err != noErr) {
+            status = pj_status_from_err(assock, "SetAnchorCerts", err);
+            goto on_return;
+        }
     }
 
     /* The server name is verified by the common code, if requested. On
