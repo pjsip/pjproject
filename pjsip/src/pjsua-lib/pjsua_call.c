@@ -2492,10 +2492,13 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
         if (!replaced_call->hanging_up &&
             pjsua_var.ua_cfg.cb.on_call_replace_request2)
         {
+            /* Reserve the slot, the callback may release the PJSUA lock */
+            pjsua_call_med_init_begin(call);
             pjsua_var.ua_cfg.cb.on_call_replace_request2(replaced_call->index,
                                                          rdata,
                                                          &st_code, &st_text,
                                                          &call->opt);
+            pjsua_call_med_init_end(call);
             clear_custom_call_id(call);
         }
 
