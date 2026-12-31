@@ -5150,7 +5150,7 @@ static void cancel_created_local_offer(pjsua_call *call,
     }
 }
 
-/* Restore the hold state and media from before our failed offer */
+/* Restore the hold state, video count and media from before our failed offer */
 static void call_offer_failed(pjsua_call *call, int reason)
 {
     if (call->local_hold != call->offer_hold) {
@@ -5160,6 +5160,7 @@ static void call_offer_failed(pjsua_call *call, int reason)
                   call->index, reason));
         call->local_hold = call->offer_hold;
     }
+    call->opt.vid_cnt = call->offer_vid_cnt;
     pjsua_media_prov_revert(call->index);
     call->offer_sent = PJ_FALSE;
 }
@@ -5185,6 +5186,7 @@ pj_status_t pjsua_call_send_offer(pjsua_call *call, pjsip_tx_data *tdata,
     if (!call->offer_sent && pjsip_tdata_get_sdp_info(tdata)->sdp) {
         call->offer_sent = PJ_TRUE;
         call->offer_hold = call->local_hold;
+        call->offer_vid_cnt = call->opt.vid_cnt;
         first = PJ_TRUE;
     }
 

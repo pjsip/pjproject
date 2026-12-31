@@ -5282,6 +5282,9 @@ media_sorted:
 
             /* Close the media transport */
             close_call_med_tp(call_med);
+
+            /* No longer active, e.g. it can't be resumed by the app */
+            call_med->dir = PJMEDIA_DIR_NONE;
             continue;
 #if 0
             /* Something is wrong */
