@@ -2643,7 +2643,16 @@ static int find_msg_test(void)
         { "Content-Length: 4\r\nContent-Length: 0\r\n",  PJSIP_EINVALIDHDR, 0 },
         { "l: 0\r\nSubject: x\r\nContent-Length: 4\r\n", PJSIP_EINVALIDHDR, 0 },
         { "Content-Length: five\r\nl: 4\r\n",            PJSIP_EINVALIDHDR, 0 },
-        { "Content-Length: 4\r\nl: five\r\n",            PJSIP_EINVALIDHDR, 0 }
+        { "Content-Length: 4\r\nl: five\r\n",            PJSIP_EINVALIDHDR, 0 },
+        { "Content\rLength: 9\r\nl: 4\r\n",              PJ_SUCCESS, 4 },
+        /* Line folding */
+        { "l\r\n : 4\r\n",                               PJ_SUCCESS, 4 },
+        { "Content-Length: 0\r\nl\r\n : 4\r\n",          PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: 0\r\nl\n : 4\r\n",            PJSIP_EINVALIDHDR, 0 },
+        /* Empty line without CR */
+        { "Content-Length: 4\n",                         PJ_SUCCESS, 4 },
+        { "Content-Length: 4\r\n\nbody\r\n",             PJSIP_EINVALIDHDR, 0 },
+        { "Subject: x\r\n\nContent-Length: 4\r\n",       PJSIP_EINVALIDHDR, 0 }
     };
     unsigned i;
 
