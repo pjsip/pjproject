@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2019 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2019-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -996,6 +996,7 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
+    dispatch_semaphore_t sem;
     pj_status_t status;
     OSStatus err;
 
@@ -1051,6 +1052,12 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
         }
     }
 
+    sem = dispatch_semaphore_create(0);
+    if (!sem) {
+        CFRelease(trust);
+        return PJ_ENOMEM;
+    }
+
     err = SecTrustEvaluateAsync(trust,
               dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
               ^(SecTrustRef trust, SecTrustResultType trust_result)
@@ -1091,6 +1098,7 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                        break;
         
                    case kSecTrustResultOtherError:
+                   default:
                        ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
                        break;
 
@@ -1101,10 +1109,19 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                         */
                        break;
                    }
+                   dispatch_semaphore_signal(sem);
               });
-    
+
+    /* The handshake must not go on without the result, otherwise the block
+     * may run after the socket is gone (use-after-free) and the status is
+     * read before it is set (verification bypass).
+     */
+    if (err == noErr)
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    dispatch_release(sem);
+
     CFRelease(trust);
-    
+
     if (err != noErr)
         return pj_status_from_err(dssock, "SecTrustEvaluateAsync", err);
 
@@ -1131,7 +1148,11 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
          * complete to allow application to perform its own
          * certificate verification.
          */
-        verify_cert(dssock, ssock->cert);
+        status = verify_cert(dssock, ssock->cert);
+
+        /* A certificate that could not be evaluated is not verified */
+        if (status != PJ_SUCCESS && !ssock->verify_status)
+            ssock->verify_status |= PJ_SSL_CERT_EUNKNOWN;
 
         /* Here we just continue the handshake and let the application
          * verify the certificate later.
