@@ -2114,7 +2114,8 @@ static pj_status_t ffmpeg_codec_decode( pjmedia_vid_codec *codec,
                      PJ_EINVAL);
 
     if (ff->whole) {
-        pj_assert(pkt_count==1);
+        if (pkt_count != 1)
+            return PJ_EINVAL;
         return ffmpeg_codec_decode_whole(codec, &packets[0], out_size, output);
     } else {
         pjmedia_frame whole_frm;
