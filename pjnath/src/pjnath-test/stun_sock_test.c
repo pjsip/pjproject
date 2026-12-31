@@ -27,7 +27,9 @@ enum {
     RESPOND_STUN    = 1,
     WITH_MAPPED     = 2,
     WITH_XOR_MAPPED = 4,
-    ECHO_DATA       = 8
+    ECHO_DATA       = 8,
+    WITH_NAT_DETECT = 16,   /* Map the source address, add CHANGED-ADDRESS */
+    DROP_CHANGE_REQ = 32    /* Ignore requests to change address or port   */
 };
 
 /*
@@ -79,9 +81,20 @@ static pj_bool_t srv_on_data_recvfrom(pj_activesock_t *asock,
             return PJ_TRUE;
         }
 
+        if (srv->flag & DROP_CHANGE_REQ) {
+            const pj_stun_uint_attr *attr = (const pj_stun_uint_attr*)
+                pj_stun_msg_find_attr(req_msg, PJ_STUN_ATTR_CHANGE_REQUEST, 0);
+
+            if (attr && attr->value) {
+                pj_pool_release(pool);
+                return PJ_TRUE;
+            }
+        }
+
         /* Create response */
-        status = pj_stun_msg_create(pool, PJ_STUN_BINDING_RESPONSE, PJ_STUN_MAGIC,
-                                    req_msg->hdr.tsx_id, &res_msg);
+        status = pj_stun_msg_create(pool, PJ_STUN_BINDING_RESPONSE,
+                                    req_msg->hdr.magic, req_msg->hdr.tsx_id,
+                                    &res_msg);
         if (status != PJ_SUCCESS) {
             app_perror("   pj_stun_msg_create()", status);
             pj_pool_release(pool);
@@ -108,6 +121,20 @@ static pj_bool_t srv_on_data_recvfrom(pj_activesock_t *asock,
             pj_stun_msg_add_sockaddr_attr(pool, res_msg, 
                                           PJ_STUN_ATTR_XOR_MAPPED_ADDR,
                                           PJ_TRUE, &addr, sizeof(addr));
+        } else if (srv->flag & WITH_NAT_DETECT) {
+            pj_sockaddr addr;
+
+            pj_stun_msg_add_sockaddr_attr(pool, res_msg,
+                                          PJ_STUN_ATTR_MAPPED_ADDR,
+                                          PJ_FALSE, src_addr, addr_len);
+
+            /* All tests can be answered from this address */
+            pj_sockaddr_cp(&addr, src_addr);
+            pj_sockaddr_set_port(&addr, pj_sockaddr_get_port(&srv->addr));
+            pj_stun_msg_add_sockaddr_attr(pool, res_msg,
+                                          PJ_STUN_ATTR_CHANGED_ADDR,
+                                          PJ_FALSE, &addr,
+                                          pj_sockaddr_get_len(&addr));
         }
 
         /* Encode */
@@ -973,6 +1000,109 @@ on_return:
     return ret;
 }
 
+struct nat_detect_data
+{
+    unsigned                     cb_cnt;
+    pj_status_t                  status;
+    pj_stun_nat_type             nat_type;
+};
+
+static void on_nat_detect(void *user_data,
+                          const pj_stun_nat_detect_result *res)
+{
+    struct nat_detect_data *data = (struct nat_detect_data*)user_data;
+
+    data->cb_cnt++;
+    data->status = res->status;
+    data->nat_type = res->nat_type;
+}
+
+/*
+ * NAT type detection without a NAT, where the mapped address is the local
+ * address.
+ */
+static int nat_detect_test(pj_stun_config *cfg, unsigned srv_flag,
+                           pj_stun_nat_type exp_type, pj_bool_t use_ipv6)
+{
+    pj_pool_t *pool;
+    struct stun_srv *srv = NULL;
+    struct nat_detect_data data;
+    pj_str_t ip = (use_ipv6)? pj_str("::1") : pj_str("127.0.0.1");
+    pj_sockaddr addr;
+    unsigned rto_msec = cfg->rto_msec;
+    pj_status_t status;
+    int i, ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  NAT detection test, expecting %s - (%s)",
+              pj_stun_get_nat_name(exp_type), (use_ipv6)?"IPv6":"IPv4"));
+
+    pj_bzero(&data, sizeof(data));
+    pool = pj_pool_create(mem, "natdetect", 512, 512, NULL);
+    cfg->rto_msec = 10;
+
+    PJ_TEST_SUCCESS(pj_sockaddr_init(GET_AF(use_ipv6), &addr, &ip, 0), NULL,
+                    {ret = -600; goto on_return;});
+    if (srv_flag) {
+        PJ_TEST_SUCCESS(create_server(pool, cfg->ioqueue, srv_flag, use_ipv6,
+                                      &srv),
+                        NULL, {ret = -610; goto on_return;});
+        pj_sockaddr_set_port(&addr, pj_sockaddr_get_port(&srv->addr));
+    }
+
+    status = pj_stun_detect_nat_type2(&addr, cfg, &data, &on_nat_detect);
+    if (!srv_flag && status != PJ_SUCCESS) {
+        /* Port zero is already rejected by connect() on some platforms */
+        goto on_return;
+    }
+    PJ_TEST_SUCCESS(status, NULL, {ret = -620; goto on_return;});
+
+    for (i = 0; i < 100 && data.cb_cnt == 0; ++i)
+        poll_events(cfg, 50, PJ_FALSE);
+
+    /* Let the session be destroyed. A request that failed to be sent is
+     * destroyed after 300 msec.
+     */
+    poll_events(cfg, 400, PJ_FALSE);
+
+    PJ_TEST_EQ(data.cb_cnt, 1, "callback count", {ret = -630; goto on_return;});
+    PJ_TEST_EQ(data.nat_type, exp_type, "NAT type",
+               {ret = -640; goto on_return;});
+    if (srv_flag) {
+        PJ_TEST_SUCCESS(data.status, NULL, {ret = -650; goto on_return;});
+    } else {
+        PJ_TEST_NEQ(data.status, PJ_SUCCESS, "no error reported",
+                    {ret = -660; goto on_return;});
+    }
+
+on_return:
+    if (srv)
+        destroy_server(srv);
+    cfg->rto_msec = rto_msec;
+    poll_events(cfg, 50, PJ_FALSE);
+    pj_pool_release(pool);
+
+    return ret;
+}
+
+static int nat_detect_tests(pj_stun_config *cfg, pj_bool_t use_ipv6)
+{
+    int ret;
+
+    ret = nat_detect_test(cfg, RESPOND_STUN | WITH_NAT_DETECT,
+                          PJ_STUN_NAT_TYPE_OPEN, use_ipv6);
+    if (ret == 0) {
+        ret = nat_detect_test(cfg, RESPOND_STUN | WITH_NAT_DETECT |
+                                   DROP_CHANGE_REQ,
+                              PJ_STUN_NAT_TYPE_SYMMETRIC_UDP, use_ipv6);
+    }
+    if (ret == 0) {
+        /* Sending to port zero fails immediately */
+        ret = nat_detect_test(cfg, 0, PJ_STUN_NAT_TYPE_ERR_UNKNOWN, use_ipv6);
+    }
+
+    return ret;
+}
+
 #define DO_TEST(expr)       \
             capture_pjlib_state(&app_sess.stun_cfg, &pjlib_state); \
             ret = expr; \
@@ -1012,6 +1142,11 @@ int stun_sock_test(void)
                                      DNS_OWN_LOCK_RESOLVER_FIRST));
     DO_TEST(dns_pending_destroy_test(&app_sess.stun_cfg,
                                      DNS_SHARED_LOCK_NO_RESOLVER));
+
+    DO_TEST(nat_detect_tests(&app_sess.stun_cfg, PJ_FALSE));
+#if USE_IPV6
+    DO_TEST(nat_detect_tests(&app_sess.stun_cfg, PJ_TRUE));
+#endif
 
 on_return:
     destroy_stun_config(&app_sess);
