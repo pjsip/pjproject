@@ -1813,12 +1813,15 @@ static void buddy_resubscribe(pjsua_buddy *buddy, pj_bool_t resched,
 static void detach_buddy_sub(pjsua_buddy *buddy)
 {
     buddy->sub = NULL;
-    /* lock_buddy() may be reading it without the dialog lock */
+    buddy->status.info_cnt = 0;
+    pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
+
+    /* Clear the dialog last, as lock_buddy() then no longer waits for its
+     * lock. It may be reading the pointer without that lock.
+     */
     pj_enter_critical_section();
     buddy->dlg = NULL;
     pj_leave_critical_section();
-    buddy->status.info_cnt = 0;
-    pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
 }
 
 /* Callback called when *client* subscription state has changed. */
