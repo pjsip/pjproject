@@ -1603,14 +1603,18 @@ static void set_dh_use_option(BIO *bio, const pj_ssl_sock_t* ssock,
  *            via pj_ssl_sock_info.ocsp_resp. Return codes follow the client
  *            convention: >0 accept, 0 reject, <0 internal error.
  *
- * The \a arg is the pj_ssl_sock_t whose SSL_CTX registered this callback:
- * for a client this is the socket itself, for a server it is the listener
- * socket that owns the (possibly shared) SSL_CTX and holds the response.
+ * The socket is taken from the SSL instance, as a server's SSL_CTX is shared
+ * by all accepted sockets and may outlive the listener.
  */
 static int ocsp_status_cb(SSL *ssl, void *arg)
 {
-    pj_ssl_sock_t *ssock = (pj_ssl_sock_t *)arg;
+    pj_ssl_sock_t *ssock = SSL_get_ex_data(ssl, sslsock_idx);
     ossl_sock_t *ossock = (ossl_sock_t *)ssock;
+
+    PJ_UNUSED_ARG(arg);
+
+    if (!ssock)
+        return SSL_TLSEXT_ERR_NOACK;
 
     if (ssock->is_server) {
         unsigned char *buf;
@@ -2196,16 +2200,14 @@ static pj_status_t init_ossl_ctx(pj_ssl_sock_t *ssock)
 
 #if defined(TLSEXT_STATUSTYPE_ocsp)
     /* Enable OCSP stapling (status_request extension) on server sockets.
-     * The response is stored on this socket (the listener owns the possibly
-     * shared SSL_CTX) so it survives the key wiping below and remains
-     * reachable by the callback via the registered argument.
+     * The response is stored on this socket so it survives the key wiping
+     * below. Accepted sockets sharing this SSL_CTX copy it in ssl_create().
      */
     if (ssock->is_server && ssock->param.enable_ocsp_stapling &&
         cert && cert->ocsp_resp_buf.slen)
     {
         pj_strdup(ssock->pool, &ossock->ocsp_resp, &cert->ocsp_resp_buf);
         SSL_CTX_set_tlsext_status_cb(ctx, ocsp_status_cb);
-        SSL_CTX_set_tlsext_status_arg(ctx, ssock);
         PJ_LOG(4,(ssock->pool->obj_name,
                   "OCSP stapling enabled (%ld-byte response)",
                   (long)ossock->ocsp_resp.slen));
@@ -2263,6 +2265,10 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
             ((ossl_sock_t *)ssock->parent)->own_ctx = PJ_TRUE;
         }
         ossock->ossl_ctx = server_ctx;
+
+        /* The listener may be gone when the client renegotiates */
+        pj_strdup(ssock->pool, &ossock->ocsp_resp,
+                  &((ossl_sock_t *)ssock->parent)->ocsp_resp);
     } else {
         status = init_ossl_ctx(ssock);
         if (status != PJ_SUCCESS)
@@ -2317,13 +2323,9 @@ static pj_status_t ssl_create(pj_ssl_sock_t *ssock)
 #endif
 
 #if defined(TLSEXT_STATUSTYPE_ocsp)
-    /* Request OCSP stapling (status_request extension) on client sockets.
-     * The CTX is per-client here, so registering the callback with this
-     * socket as its argument is safe.
-     */
+    /* Request OCSP stapling (status_request extension) on client sockets */
     if (!ssock->is_server && ssock->param.enable_ocsp_stapling) {
         SSL_CTX_set_tlsext_status_cb(ossock->ossl_ctx, ocsp_status_cb);
-        SSL_CTX_set_tlsext_status_arg(ossock->ossl_ctx, ssock);
         SSL_set_tlsext_status_type(ossock->ossl_ssl, TLSEXT_STATUSTYPE_ocsp);
     }
 #endif
@@ -3097,14 +3099,19 @@ static void ssl_set_state(pj_ssl_sock_t *ssock, pj_bool_t is_server)
 /* Server Name Indication server callback */
 static int sni_cb(SSL *ssl, int *al, void *arg)
 {
-    pj_ssl_sock_t *ssock = (pj_ssl_sock_t *)arg;
+    /* The SSL_CTX is shared by all accepted sockets, so get the socket from
+     * the SSL instance.
+     */
+    pj_ssl_sock_t *ssock = SSL_get_ex_data(ssl, sslsock_idx);
     const char *sname;
 
     PJ_UNUSED_ARG(al);
+    PJ_UNUSED_ARG(arg);
 
     sname = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
-    if (!sname || pj_stricmp2(&ssock->param.server_name, sname)) {
-        PJ_LOG(4, (THIS_FILE, "Client SNI rejected: %s", sname));
+    if (!ssock || !sname || pj_stricmp2(&ssock->param.server_name, sname)) {
+        PJ_LOG(4, (THIS_FILE, "Client SNI rejected: %s",
+                   sname ? sname : "(none)"));
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
 
@@ -3120,11 +3127,9 @@ static void ssl_set_peer_name(pj_ssl_sock_t *ssock)
         get_ip_addr_ver(&ssock->param.server_name) == 0)
     {
         if (ssock->is_server) {
-#if defined(SSL_CTX_set_tlsext_servername_callback) && \
-    defined(SSL_CTX_set_tlsext_servername_arg)
+#if defined(SSL_CTX_set_tlsext_servername_callback)
 
             SSL_CTX_set_tlsext_servername_callback(ossock->ossl_ctx, &sni_cb);
-            SSL_CTX_set_tlsext_servername_arg(ossock->ossl_ctx, ssock);
 
 #endif
         } else {

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -295,7 +295,27 @@ on_return:
 PJ_DEF(pj_status_t) pjsip_mwi_terminate( pjsip_evsub *sub,
                                          pj_bool_t notify )
 {
-    return pjsip_evsub_terminate(sub, notify);
+    pjsip_mwi *mwi;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(sub, PJ_EINVAL);
+
+    mwi = (pjsip_mwi*) pjsip_evsub_get_mod_data(sub, mod_mwi.id);
+    if (notify || !mwi)
+        return pjsip_evsub_terminate(sub, notify);
+
+    /* The dialog lock keeps the subscription's memory valid */
+    pjsip_dlg_inc_lock(mwi->dlg);
+
+    status = pjsip_evsub_terminate(sub, PJ_FALSE);
+
+    /* on_evsub_state() is not called, release the resources here */
+    mwi->user_cb.on_evsub_state = NULL;
+    mwi_on_evsub_state(sub, NULL);
+
+    pjsip_dlg_dec_lock(mwi->dlg);
+
+    return status;
 }
 
 /*
@@ -381,6 +401,12 @@ PJ_DEF(pj_status_t) pjsip_mwi_notify(  pjsip_evsub *sub,
     /* Lock object. */
     pjsip_dlg_inc_lock(mwi->dlg);
 
+    /* The body pool is released when the subscription is terminated */
+    if (mwi->body_pool == NULL) {
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
+
     /* Create the NOTIFY request. */
     status = pjsip_evsub_notify( sub, state, state_str, reason, &tdata);
     if (status != PJ_SUCCESS)
@@ -426,6 +452,12 @@ PJ_DEF(pj_status_t) pjsip_mwi_current_notify( pjsip_evsub *sub,
 
     /* Lock object. */
     pjsip_dlg_inc_lock(mwi->dlg);
+
+    /* The body pool is released when the subscription is terminated */
+    if (mwi->body_pool == NULL) {
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
 
     /* Create the NOTIFY request. */
     status = pjsip_evsub_current_notify( sub, &tdata);

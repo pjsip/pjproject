@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -93,8 +93,14 @@ PJ_DEF(pj_status_t) pj_rwmutex_lock_read(pj_rwmutex_t *mutex)
 
     pj_assert(mutex->reader_count < 0x7FFFFFF0L);
 
-    if (mutex->reader_count == 1)
-        pj_sem_wait(mutex->write_lock);
+    if (mutex->reader_count == 1) {
+        status = pj_sem_wait(mutex->write_lock);
+        if (status != PJ_SUCCESS) {
+            --mutex->reader_count;
+            pj_mutex_unlock(mutex->read_lock);
+            return status;
+        }
+    }
 
     status = pj_mutex_unlock(mutex->read_lock);
     return status;

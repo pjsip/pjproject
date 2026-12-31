@@ -3664,15 +3664,14 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
             label_attr = pjmedia_sdp_media_find_attr(
                             rem_sdp->media[mi], &STR_LABEL_ATTR, NULL);
             if (label_attr) {
-                m->attr[m->attr_count++] = pjmedia_sdp_attr_create_label(pool,
-                                                            &label_attr->value);
+                pjmedia_sdp_media_add_attr(m,
+                    pjmedia_sdp_attr_create_label(pool, &label_attr->value));
             }
         }
 
         /* Add ssrc and cname attribute */
-        m->attr[m->attr_count++] = pjmedia_sdp_attr_create_ssrc(pool,
-                                                                call_med->ssrc,
-                                                                &call->cname);
+        pjmedia_sdp_media_add_attr(m,
+            pjmedia_sdp_attr_create_ssrc(pool, call_med->ssrc, &call->cname));
 
         /* Give to transport */
         status = pjmedia_transport_encode_sdp(call_med->tp, pool,

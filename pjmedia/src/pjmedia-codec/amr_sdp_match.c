@@ -18,6 +18,7 @@
  */
 #include <pjmedia-codec/amr_sdp_match.h>
 #include <pjmedia/errno.h>
+#include <pj/ctype.h>
 #include <pj/pool.h>
 #include <pj/string.h>
 
@@ -71,6 +72,9 @@ static pj_status_t amr_toggle_octet_align(pj_pool_t *pool,
 
             pj_strset(&s, p + STR_OCTET_ALIGN.slen, fmtp.fmt_param.slen -
                       (p - fmtp.fmt_param.ptr) - STR_OCTET_ALIGN.slen);
+            if (s.slen < 1 || !pj_isdigit(*s.ptr))
+                return PJMEDIA_SDP_EINFMTP;
+
             octet_align = (unsigned)pj_strtoul(&s);
             *(p + STR_OCTET_ALIGN.slen) = (char)(octet_align? '0' : '1');
         } else {
@@ -93,7 +97,7 @@ static pj_status_t amr_toggle_octet_align(pj_pool_t *pool,
                          (int)media->desc.fmt[fmt_idx].slen,
                          media->desc.fmt[fmt_idx].ptr);
         attr->value = pj_strdup3(pool, buf);
-        media->attr[media->attr_count++] = attr;
+        return pjmedia_sdp_media_add_attr(media, attr);
     }
 
     return PJ_SUCCESS;

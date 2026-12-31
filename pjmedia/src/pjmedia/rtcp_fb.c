@@ -315,9 +315,8 @@ static pj_status_t add_sdp_attr_rtcp_fb( pj_pool_t *pool,
 
     /* Generate and add SDP attribute a=rtcp-fb */
     a = pjmedia_sdp_attr_create(pool, "rtcp-fb", &val);
-    m->attr[m->attr_count++] = a;
 
-    return PJ_SUCCESS;
+    return pjmedia_sdp_media_add_attr(m, a);
 }
 
 /* SDP codec info (ID and PT) */

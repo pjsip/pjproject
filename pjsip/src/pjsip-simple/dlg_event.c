@@ -84,7 +84,6 @@ struct pjsip_dlg_event
     pjsip_dlg_event_status tmp_status; /**< Temp, before NOTIFY is answered */
     pj_bool_t        is_ts_valid;   /**< Is tmp_status valid?               */
     pjsip_evsub_user user_cb;       /**< The user callback.                 */
-    pj_mutex_t      *mutex;         /**< Mutex                              */
 };
 
 typedef struct pjsip_dlg_event pjsip_dlg_event;
@@ -203,11 +202,6 @@ pjsip_dlg_event_create_uac(pjsip_dialog *dlg,
     if (user_cb)
         pj_memcpy(&dlgev->user_cb, user_cb, sizeof(pjsip_evsub_user));
 
-    status = pj_mutex_create_recursive(dlg->pool, "dlgev_mutex",
-                                       &dlgev->mutex);
-    if (status != PJ_SUCCESS)
-        goto on_return;
-
     pj_ansi_snprintf(obj_name, PJ_MAX_OBJ_NAME, "dlgev%p", dlg->pool);
     dlgev->status_pool = pj_pool_create(dlg->pool->factory, obj_name,
                                         512, 512, NULL);
@@ -232,7 +226,27 @@ on_return:
 PJ_DEF(pj_status_t) pjsip_dlg_event_terminate(pjsip_evsub *sub,
                                               pj_bool_t notify)
 {
-    return pjsip_evsub_terminate(sub, notify);
+    pjsip_dlg_event *dlgev;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(sub, PJ_EINVAL);
+
+    dlgev = (pjsip_dlg_event*) pjsip_evsub_get_mod_data(sub, mod_dlg_event.id);
+    if (notify || !dlgev)
+        return pjsip_evsub_terminate(sub, notify);
+
+    /* The dialog lock keeps the subscription's memory valid */
+    pjsip_dlg_inc_lock(dlgev->dlg);
+
+    status = pjsip_evsub_terminate(sub, PJ_FALSE);
+
+    /* on_evsub_state() is not called, release the resources here */
+    dlgev->user_cb.on_evsub_state = NULL;
+    dlg_event_on_evsub_state(sub, NULL);
+
+    pjsip_dlg_dec_lock(dlgev->dlg);
+
+    return status;
 }
 
 /*
@@ -276,29 +290,29 @@ PJ_DEF(pj_status_t) pjsip_dlg_event_get_status(pjsip_evsub *sub,
                                                pjsip_dlg_event_status *status)
 {
     pjsip_dlg_event *dlgev;
+    pjsip_dialog *dlg;
+    pj_status_t ret = PJ_SUCCESS;
 
     PJ_ASSERT_RETURN(sub && status, PJ_EINVAL);
 
     dlgev = (pjsip_dlg_event*) pjsip_evsub_get_mod_data(sub, mod_dlg_event.id);
     PJ_ASSERT_RETURN(dlgev!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
 
-    pj_mutex_lock(dlgev->mutex);
+    dlg = dlgev->dlg;
+    pjsip_dlg_inc_lock(dlg);
 
-    if (dlgev->is_ts_valid) {
-        PJ_ASSERT_ON_FAIL(dlgev->tmp_pool!=NULL,
-                          {pj_mutex_unlock(dlgev->mutex);
-                           return PJSIP_SIMPLE_ENOPRESENCE;});
-        pj_memcpy(status, &dlgev->tmp_status, sizeof(pjsip_dlg_event_status));
+    /* The pools are released when the subscription is terminated */
+    if (dlgev->status_pool == NULL) {
+        ret = PJSIP_SIMPLE_ENOPRESENCE;
+    } else if (dlgev->is_ts_valid) {
+        pj_memcpy(status, &dlgev->tmp_status, sizeof(*status));
     } else {
-        PJ_ASSERT_ON_FAIL(dlgev->status_pool!=NULL,
-                          {pj_mutex_unlock(dlgev->mutex);
-                           return PJSIP_SIMPLE_ENOPRESENCE;});
-        pj_memcpy(status, &dlgev->status, sizeof(pjsip_dlg_event_status));
+        pj_memcpy(status, &dlgev->status, sizeof(*status));
     }
 
-    pj_mutex_unlock(dlgev->mutex);
+    pjsip_dlg_dec_lock(dlg);
 
-    return PJ_SUCCESS;
+    return ret;
 }
 
 
@@ -436,10 +450,6 @@ static void dlg_event_on_evsub_state( pjsip_evsub *sub, pjsip_event *event)
             pj_pool_release(dlgev->tmp_pool);
             dlgev->tmp_pool = NULL;
         }
-        if (dlgev->mutex) {
-            pj_mutex_destroy(dlgev->mutex);
-            dlgev->mutex = NULL;
-        }
     }
 }
 
@@ -512,9 +522,7 @@ dlg_event_process_rx_notify(pjsip_dlg_event *dlgev,
     /* If application calls dlgev_get_status(), redirect the call to
      * retrieve the temporary status.
      */
-    pj_mutex_lock(dlgev->mutex);
     dlgev->is_ts_valid = (status == PJ_SUCCESS? PJ_TRUE: PJ_FALSE);
-    pj_mutex_unlock(dlgev->mutex);
 
     if (status != PJ_SUCCESS) {
     /* Unsupported or bad Content-Type */
@@ -573,20 +581,16 @@ static void dlg_event_on_evsub_rx_notify(pjsip_evsub *sub,
                                               res_hdr );
         if (status != PJ_SUCCESS) {
             /* Release what the failed parsing has allocated */
-            pj_mutex_lock(dlgev->mutex);
             dlgev->is_ts_valid = PJ_FALSE;
             pj_pool_reset(dlgev->tmp_pool);
-            pj_mutex_unlock(dlgev->mutex);
             return;
         }
 
     } else {
         unsigned i;
-        pj_mutex_lock(dlgev->mutex);
         for (i=0; i<dlgev->status.info_cnt; ++i) {
             dlgev->status.info[i].dialog_node = NULL;
         }
-        pj_mutex_unlock(dlgev->mutex);
     }
 
     /* Notify application. */
@@ -595,13 +599,15 @@ static void dlg_event_on_evsub_rx_notify(pjsip_evsub *sub,
                                        res_hdr, p_body);
     }
 
+    /* The application may have terminated the subscription */
+    if (dlgev->status_pool == NULL)
+        return;
+
 
     /* If application responded NOTIFY with 2xx, copy temporary status
      * to main status, and mark the temporary status as invalid. A NOTIFY
      * without body leaves the temporary status invalid: keep main status.
      */
-    pj_mutex_lock(dlgev->mutex);
-
     if ((*p_st_code)/100 == 2 && dlgev->is_ts_valid) {
         pj_pool_t *tmp;
 
@@ -616,8 +622,6 @@ static void dlg_event_on_evsub_rx_notify(pjsip_evsub *sub,
 
     dlgev->is_ts_valid = PJ_FALSE;
     pj_pool_reset(dlgev->tmp_pool);
-
-    pj_mutex_unlock(dlgev->mutex);
 
     /* Done */
 }

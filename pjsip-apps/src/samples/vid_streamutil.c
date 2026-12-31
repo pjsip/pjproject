@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2011-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -728,9 +728,12 @@ static int main_func(int argc, char *argv[])
             dec_vafp.size = file_vfd->size;
             (*dec_vfi->apply_fmt)(dec_vfi, &dec_vafp);
 
-            /* Allocate file read buffer */
+            /* Allocate file read buffer, plus the input padding required by
+             * whole frame decoding (see pjmedia_vid_codec_decode()).
+             */
             play_file.read_buf_size = PJMEDIA_MAX_VIDEO_ENC_FRAME_SIZE;
-            play_file.read_buf = pj_pool_zalloc(pool, play_file.read_buf_size);
+            play_file.read_buf = pj_pool_zalloc(pool,
+                                                play_file.read_buf_size + 64);
 
             /* Allocate buffer to receive decoder output */
             play_file.dec_buf_size = dec_vafp.framebytes;

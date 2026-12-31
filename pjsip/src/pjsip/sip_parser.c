@@ -844,7 +844,6 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     const char *volatile line;
     int content_length = -1;
     pj_str_t cur_msg;
-    const pj_str_t end_hdr = { "\n\r\n", 3};
 
     *msg_size = size;
 
@@ -854,15 +853,32 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     }
 
 
-    /* Find the end of header area by finding an empty line. 
-     * Don't use plain strstr() since we want to be able to handle
-     * NULL character in the message
-     */
+    /* Find the end of header area by finding an empty line. */
     cur_msg.ptr = (char*)buf; cur_msg.slen = size;
-    pos = pj_strstr(&cur_msg, &end_hdr);
+    pos = pj_strchr(&cur_msg, '\n');
+    while (pos) {
+        pj_size_t left = buf + size - pos;
+
+        /* int_parse_msg() and some proxies end the headers at an empty line
+         * without CR, others don't, so the framing is ambiguous.
+         * A bare LF elsewhere is accepted as a line break, also just before
+         * the empty line. Proxies that don't do so are not handled.
+         */
+        if (left > 1 && pos[1] == '\n') {
+            PJ_LOG(2, (THIS_FILE, "Invalid end of headers!"));
+            return PJSIP_EINVALIDHDR;
+        }
+        if (left > 2 && pos[1] == '\r' && pos[2] == '\n')
+            break;
+
+        cur_msg.ptr = (char*)pos + 1;
+        cur_msg.slen = left - 1;
+        pos = pj_strchr(&cur_msg, '\n');
+    }
     if (pos == NULL) {
         return PJSIP_EPARTIALMSG;
     }
+    cur_msg.ptr = (char*)buf; cur_msg.slen = size;
  
     hdr_end = pos+1;
     body_start = pos+3;
@@ -872,9 +888,10 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     while (line && line < hdr_end) {
         ++line;
         if ( ((*line=='C' || *line=='c') && 
-              strnicmp_alnum(line, "Content-Length", 14) == 0) ||
+              pj_ansi_strnicmp(line, "Content-Length", 14) == 0) ||
              ((*line=='l' || *line=='L') && 
-              (*(line+1)==' ' || *(line+1)=='\t' || *(line+1)==':')))
+              (IS_SPACE(*(line+1)) || IS_NEWLINE(*(line+1)) ||
+               *(line+1)==':')))
         {
             /* Try to parse the header. */
             pj_scanner scanner;
@@ -1975,28 +1992,42 @@ static void parse_generic_string_hdr( pjsip_generic_string_hdr *hdr,
                                       pjsip_parse_ctx *ctx)
 {
     pj_scanner *scanner = ctx->scanner;
+    pj_size_t capacity = 0;
 
     hdr->hvalue.slen = 0;
 
     /* header may be mangled hence the loop */
     while (pj_cis_match(&pconst.pjsip_NOT_NEWLINE, *scanner->curptr)) {
-        pj_str_t next, tmp;
+        pj_str_t fraction;
 
-        pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &hdr->hvalue);
+        pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &fraction);
+
+        if (hdr->hvalue.slen == 0) {
+            hdr->hvalue = fraction;
+        } else {
+            /* mangled, append the fraction to what was parsed so far. The
+             * buffer grows geometrically, so that a value split in many
+             * fractions costs linear time.
+             */
+            pj_size_t len = hdr->hvalue.slen + 1 + fraction.slen;
+
+            if (len + 1 > capacity) {
+                char *buf;
+
+                capacity = 2 * (len + 1);
+                buf = (char*) pj_pool_alloc(ctx->pool, capacity);
+                pj_memcpy(buf, hdr->hvalue.ptr, hdr->hvalue.slen);
+                hdr->hvalue.ptr = buf;
+            }
+            hdr->hvalue.ptr[hdr->hvalue.slen] = ' ';
+            pj_memcpy(hdr->hvalue.ptr + hdr->hvalue.slen + 1,
+                      fraction.ptr, fraction.slen);
+            hdr->hvalue.ptr[len] = '\0';
+            hdr->hvalue.slen = len;
+        }
+
         if (pj_scan_is_eof(scanner) || IS_NEWLINE(*scanner->curptr))
             break;
-        /* mangled, get next fraction */
-        pj_scan_get( scanner, &pconst.pjsip_NOT_NEWLINE, &next);
-        /* concatenate */
-        tmp.ptr = (char*)pj_pool_alloc(ctx->pool, 
-                                       hdr->hvalue.slen + next.slen + 2);
-        tmp.slen = 0;
-        pj_strcpy(&tmp, &hdr->hvalue);
-        pj_strcat2(&tmp, " ");
-        pj_strcat(&tmp, &next);
-        tmp.ptr[tmp.slen] = '\0';
-
-        hdr->hvalue = tmp;
     }
 
     parse_hdr_end(scanner);
@@ -2060,6 +2091,7 @@ static void int_parse_contact_param( pjsip_contact_hdr *hdr,
             } else {
                 pj_str_t tmp = pvalue;
                 unsigned long qval_frac;
+                pj_ssize_t i;
 
                 tmp.slen = dot_pos - pvalue.ptr;
                 strtoi_validate(&tmp, PJSIP_MIN_Q1000, PJSIP_MAX_Q1000,
@@ -2068,6 +2100,10 @@ static void int_parse_contact_param( pjsip_contact_hdr *hdr,
 
                 pvalue.slen = (pvalue.ptr+pvalue.slen) - (dot_pos+1);
                 pvalue.ptr = dot_pos + 1;
+                for (i = 0; i < pvalue.slen; ++i) {
+                    if (!pj_isdigit(pvalue.ptr[i]))
+                        PJ_THROW(PJSIP_SYN_ERR_EXCEPTION);
+                }
                 if (pvalue.slen > 3) {
                     pvalue.slen = 3;
                 }
