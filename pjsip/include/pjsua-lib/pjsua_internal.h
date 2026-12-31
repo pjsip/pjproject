@@ -209,6 +209,7 @@ struct pjsua_call
     pj_bool_t            local_hold;/**< Flag for call-hold by local.       */
     pj_bool_t            offer_sent;/**< Our offer awaits its answer.       */
     pj_bool_t            offer_hold;/**< local_hold before that offer.      */
+    unsigned             offer_vid_cnt;/**< opt.vid_cnt before that offer.  */
     pj_str_t             cname;     /**< RTCP CNAME.                        */
     char                 cname_buf[16];/**< cname buffer.                   */
 

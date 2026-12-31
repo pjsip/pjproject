@@ -708,7 +708,7 @@ static pjsip_multipart_part *parse_multipart_part(pj_pool_t *pool,
     }
 
     /* Parse the headers */
-    if (end_hdr-start > 0) {
+    if (end_hdr && end_hdr > start) {
         pjsip_hdr *hdr;
         pj_status_t status;
 

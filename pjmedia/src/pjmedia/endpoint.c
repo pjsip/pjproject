@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -421,7 +421,7 @@ static pj_status_t init_sdp_media(pjmedia_sdp_media *m,
         } else {
             attr->name = STR_SENDRECV;
         }
-        m->attr[m->attr_count++] = attr;
+        pjmedia_sdp_media_add_attr(m, attr);
     }
 
     return PJ_SUCCESS;
@@ -573,7 +573,7 @@ pjmedia_endpt_create_audio_sdp(pjmedia_endpt *endpt,
 
         if (pt >= 96 || pjmedia_add_rtpmap_for_static_pt) {
             pjmedia_sdp_rtpmap_to_attr(pool, &rtpmap, &attr);
-            m->attr[m->attr_count++] = attr;
+            pjmedia_sdp_media_add_attr(m, attr);
         }
 
         /* Add fmtp params */
@@ -626,7 +626,7 @@ pjmedia_endpt_create_audio_sdp(pjmedia_endpt *endpt,
 
             attr->name = pj_str("fmtp");
             attr->value = pj_strdup3(pool, buf);
-            m->attr[m->attr_count++] = attr;
+            pjmedia_sdp_media_add_attr(m, attr);
         }
 
         /* Find maximum bitrate in this media */
@@ -728,7 +728,7 @@ pjmedia_endpt_create_audio_sdp(pjmedia_endpt *endpt,
                              pt, televent_clockrates[i]);
             /* Must be NULL terminated for pjmedia_sdp_attr_get_rtpmap() */
             pj_strdup2_with_null(pool, &attr->value, buf);
-            m->attr[m->attr_count++] = attr;
+            pjmedia_sdp_media_add_attr(m, attr);
 
             /* Add fmtp */
             attr = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
@@ -739,7 +739,7 @@ pjmedia_endpt_create_audio_sdp(pjmedia_endpt *endpt,
             pj_ansi_snprintf(buf, sizeof(buf), "%d 0-15", pt);
 #endif
             attr->value = pj_strdup3(pool, buf);
-            m->attr[m->attr_count++] = attr;
+            pjmedia_sdp_media_add_attr(m, attr);
         }
     }
 #endif
@@ -849,7 +849,7 @@ pjmedia_endpt_create_video_sdp(pjmedia_endpt *endpt,
 
         if (codec_info[i].pt >= 96 || pjmedia_add_rtpmap_for_static_pt) {
             pjmedia_sdp_rtpmap_to_attr(pool, &rtpmap, &attr);
-            m->attr[m->attr_count++] = attr;
+            pjmedia_sdp_media_add_attr(m, attr);
         }
 
         /* Add fmtp params */
@@ -903,7 +903,7 @@ pjmedia_endpt_create_video_sdp(pjmedia_endpt *endpt,
 
             attr->name = pj_str("fmtp");
             attr->value = pj_strdup3(pool, buf);
-            m->attr[m->attr_count++] = attr;
+            pjmedia_sdp_media_add_attr(m, attr);
         }
     
         /* Find maximum bitrate in this media */
@@ -959,7 +959,7 @@ static pj_status_t create_redundancy_rtpmap(pj_pool_t *pool,
     rtpmap.enc_name = STR_RED;
     rtpmap.clock_rate = clock_rate;
     pjmedia_sdp_rtpmap_to_attr(pool, &rtpmap, &attr);
-    m->attr[m->attr_count++] = attr;
+    pjmedia_sdp_media_add_attr(m, attr);
 
     /* Add fmtp */
     attr = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
@@ -977,7 +977,7 @@ static pj_status_t create_redundancy_rtpmap(pj_pool_t *pool,
         buf_len = PJ_MIN(buf_len + len, MAX_FMTP_STR_LEN);
     }
     attr->value = pj_strdup3(pool, buf);
-    m->attr[m->attr_count++] = attr;
+    pjmedia_sdp_media_add_attr(m, attr);
 
     return PJ_SUCCESS;
 }
@@ -1037,7 +1037,7 @@ pjmedia_endpt_create_text_sdp(pjmedia_endpt *endpt,
         rtpmap.clock_rate = 1000;
 
         pjmedia_sdp_rtpmap_to_attr(pool, &rtpmap, &attr);
-        m->attr[m->attr_count++] = attr;
+        pjmedia_sdp_media_add_attr(m, attr);
     }
 
     *p_m = m;

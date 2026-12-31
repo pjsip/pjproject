@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -40,6 +40,13 @@ PJ_BEGIN_DECL
  * Modules are registered by creating and initializing #pjsip_module 
  * structure, and register the structure to PJSIP with 
  * #pjsip_endpt_register_module().
+ *
+ * The load(), start(), stop() and unload() callbacks are called with the
+ * endpoint's module lock held when the module is registered or unregistered.
+ * They must not register or unregister a module, or send a SIP message, as
+ * this may deadlock. This includes anything that they call, e.g. the
+ * on_tsx_state() callback of a transaction that is terminated by
+ * #pjsip_tsx_layer_destroy().
  *
  * The <A HREF="/en/latest/api/pjsip/guide.html">PJSIP Developer's Guide</A>
  * has a thorough discussion on this subject, and readers are encouraged

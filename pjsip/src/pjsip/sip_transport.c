@@ -1165,9 +1165,11 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_send_raw(pjsip_tpmgr *mgr,
     pjsip_transport *tr;
     pj_status_t status;
  
-    /* Acquire the transport */
-    status = pjsip_tpmgr_acquire_transport(mgr, tp_type, addr, addr_len,
-                                           sel, &tr);
+    /* Acquire the transport, for the server name in tdata if it is set */
+    status = pjsip_tpmgr_acquire_transport2(mgr, tp_type, addr, addr_len, sel,
+                                            tdata && tdata->dest_info.name.slen
+                                                ? tdata : NULL,
+                                            &tr);
     if (status != PJ_SUCCESS)
         return status;
 

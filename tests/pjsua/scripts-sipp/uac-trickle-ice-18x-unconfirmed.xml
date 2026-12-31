@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- Trickle ICE (RFC 8840): the SUT sends a 180 and then a 183. As they -->
+<!-- are not confirmed with an INFO, the SUT must keep retransmitting    -->
+<!-- the last one, until it rejects the call.                            -->
+
+<scenario name="UAC trickle ICE with unconfirmed 180 and 183">
+  <send retrans="500">
+    <![CDATA[
+
+      INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: sip:sipp@[local_ip]:[local_port]
+      Max-Forwards: 70
+      Supported: trickle-ice
+      Allow: INVITE, ACK, CANCEL, BYE, INFO, UPDATE
+      Recv-Info: trickle-ice
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=- 1 1 IN IP4 [local_ip]
+      s=-
+      c=IN IP4 [local_ip]
+      t=0 0
+      a=ice-options:trickle
+      m=audio 16000 RTP/AVP 0
+      a=rtpmap:0 PCMU/8000
+      a=rtcp:16001 IN IP4 [local_ip]
+      a=ice-ufrag:abcd1234
+      a=ice-pwd:0123456789abcdef01234567
+      a=mid:0
+      a=candidate:1 1 UDP 2130706431 [local_ip] 16000 typ host
+      a=candidate:1 2 UDP 2130706430 [local_ip] 16001 typ host
+
+    ]]>
+  </send>
+
+  <recv response="100" optional="true">
+  </recv>
+
+  <recv response="180">
+  </recv>
+
+  <recv response="183">
+  </recv>
+
+  <recv response="603">
+  </recv>
+
+  <send>
+    <![CDATA[
+
+      ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch-5]
+      From: sipp <sip:sipp@[local_ip]:[local_port]>;tag=[call_number]
+      To: sut <sip:[service]@[remote_ip]:[remote_port]>[peer_tag_param]
+      Call-ID: [call_id]
+      CSeq: 1 ACK
+      Max-Forwards: 70
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+</scenario>

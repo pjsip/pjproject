@@ -1132,7 +1132,8 @@ typedef struct pj_ssl_sock_info
     pj_ssl_cipher cipher;
 
     /**
-     * Describes local address.
+     * Describes local address. This will be zeroed (address family is 0)
+     * if the socket has not been bound.
      */
     pj_sockaddr local_addr;
 

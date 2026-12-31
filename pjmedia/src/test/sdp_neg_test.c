@@ -18,6 +18,7 @@
  */
 #include <pjmedia/sdp.h>
 #include <pjmedia/sdp_neg.h>
+#include <pjmedia-codec/amr_sdp_match.h>
 #include "test.h"
 
 
@@ -4173,6 +4174,54 @@ static int sdp_neg_missing_answer_media_test(pj_pool_t *pool)
     return 0;
 }
 
+/* Matching AMR octet-align modifies the answer. It must not write past the
+ * attribute array, nor toggle an octet-align without a value.
+ */
+static int sdp_neg_amr_modify_answer_test(pj_pool_t *pool)
+{
+    const pj_str_t rtpmap = { "96 AMR/8000", 11 };
+    const pj_str_t offer_fmtp = { "96 octet-align=1", 16 };
+    const pj_str_t empty_fmtp = { "96 octet-align=", 15 };
+    unsigned free_cnt;
+    pjmedia_sdp_media *offer, *answer;
+    pjmedia_sdp_attr *a;
+
+    offer = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_media);
+    offer->desc.fmt[offer->desc.fmt_count++] = pj_str("96");
+    pjmedia_sdp_media_add_attr(offer,
+                    pjmedia_sdp_attr_create(pool, "rtpmap", &rtpmap));
+    pjmedia_sdp_media_add_attr(offer,
+                    pjmedia_sdp_attr_create(pool, "fmtp", &offer_fmtp));
+
+    for (free_cnt = 0; free_cnt < 2; ++free_cnt) {
+        answer = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_media);
+        answer->desc.fmt[answer->desc.fmt_count++] = pj_str("96");
+        pjmedia_sdp_media_add_attr(answer,
+                        pjmedia_sdp_attr_create(pool, "rtpmap", &rtpmap));
+        while (answer->attr_count < PJMEDIA_MAX_SDP_ATTR - free_cnt) {
+            pjmedia_sdp_media_add_attr(answer,
+                        pjmedia_sdp_attr_create(pool, "x", NULL));
+        }
+
+        PJ_TEST_EQ(pjmedia_codec_amr_match_sdp(pool, offer, 0, answer, 0,
+                            PJMEDIA_SDP_NEG_FMT_MATCH_ALLOW_MODIFY_ANSWER),
+                   free_cnt ? PJ_SUCCESS : PJ_ETOOMANY, NULL, return -10);
+        PJ_TEST_EQ(answer->attr_count, PJMEDIA_MAX_SDP_ATTR, NULL,
+                   return -20);
+    }
+
+    answer = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_media);
+    answer->desc.fmt[answer->desc.fmt_count++] = pj_str("96");
+    a = pjmedia_sdp_attr_create(pool, "fmtp", &empty_fmtp);
+    pjmedia_sdp_media_add_attr(answer, a);
+    PJ_TEST_EQ(pjmedia_codec_amr_match_sdp(pool, offer, 0, answer, 0,
+                            PJMEDIA_SDP_NEG_FMT_MATCH_ALLOW_MODIFY_ANSWER),
+               PJMEDIA_SDP_EINFMTP, NULL, return -30);
+    PJ_TEST_EQ(a->value.ptr[a->value.slen], '\0', NULL, return -40);
+
+    return 0;
+}
+
 int sdp_neg_test()
 {
     unsigned i;
@@ -4377,6 +4426,21 @@ int sdp_neg_test()
 
         PJ_LOG(3,(THIS_FILE, "  sdp_neg_missing_answer_media_test"));
         status = sdp_neg_missing_answer_media_test(pool);
+        pj_pool_release(pool);
+
+        if (status != 0)
+            return status;
+    }
+
+    {
+        pj_pool_t *pool;
+
+        pool = pj_pool_create(mem, "sdp_neg_amr_modify", 4000, 4000, NULL);
+        if (!pool)
+            return PJ_ENOMEM;
+
+        PJ_LOG(3,(THIS_FILE, "  sdp_neg_amr_modify_answer_test"));
+        status = sdp_neg_amr_modify_answer_test(pool);
         pj_pool_release(pool);
 
         if (status != 0)

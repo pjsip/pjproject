@@ -22,6 +22,7 @@
 #include <pjlib.h>
 #include <pjlib-util.h>
 #include <pjsip.h>
+#include <pjsip_ua.h>
 
 #define THIS_FILE   "test.c"
 
@@ -48,6 +49,12 @@ void app_perror(const char *msg, pj_status_t rc)
 
 }
 
+void stop_handle_events(void)
+{
+    if (!PJ_HAS_THREADS || test_app.ut_app.prm_nthreads == 0)
+        pjsip_endpt_stop_handle_events(endpt);
+}
+
 void flush_events(unsigned duration)
 {
     pj_time_val stop_time;
@@ -67,7 +74,7 @@ void flush_events(unsigned duration)
             break;
     }
 
-    pjsip_endpt_stop_handle_events(endpt);
+    stop_handle_events();
 }
 
 /* Wait until there is no loop transport instance */
@@ -446,6 +453,14 @@ int test_main(int argc, char *argv[])
     PJ_TEST_SUCCESS(rc = pjsip_tsx_layer_init_module(endpt),
                     NULL, goto on_return);
 
+    /* These register header parsers, which must not be done while other
+     * tests parse messages in parallel.
+     */
+    PJ_TEST_SUCCESS(rc = pjsip_replaces_init_module(endpt),
+                    NULL, goto on_return);
+    PJ_TEST_SUCCESS(rc = pjsip_timer_init_module(endpt),
+                    NULL, goto on_return);
+
     tsx_test[tsx_test_cnt].port = 5060;
     tsx_test[tsx_test_cnt].tp_type = "loop-dgram";
     tsx_test[tsx_test_cnt].type = PJSIP_TRANSPORT_LOOP_DGRAM;
@@ -477,6 +492,10 @@ int test_main(int argc, char *argv[])
 
 #if INCLUDE_TXDATA_TEST
     UT_ADD_TEST(&test_app.ut_app, txdata_test, 0);
+    /* Exclusive, as they change the resolver */
+    UT_ADD_TEST(&test_app.ut_app, txdata_dest_name_test, PJ_TEST_EXCLUSIVE);
+    UT_ADD_TEST(&test_app.ut_app, txdata_raw_dest_name_test,
+                PJ_TEST_EXCLUSIVE);
 #endif
 
 #if INCLUDE_AUTH_SRV_TEST

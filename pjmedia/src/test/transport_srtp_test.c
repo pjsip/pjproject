@@ -922,6 +922,71 @@ static int scenario_sdes_answer_key(pj_pool_t *pool, pjmedia_endpt *endpt,
     return rc;
 }
 
+/* a=crypto must not be written past the media's attribute array. */
+static int scenario_sdes_attr_full(pj_pool_t *pool, pjmedia_endpt *endpt,
+                                   unsigned free_cnt)
+{
+    static const char *offer_str =
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 4000 RTP/AVP 0\r\n";
+    loopback_tp *a, *b;
+    pjmedia_transport *tp = NULL;
+    pjmedia_srtp_setting opt;
+    pjmedia_sdp_session *offer;
+    pjmedia_sdp_media *m;
+    pj_status_t status;
+    int rc = 0;
+
+    a = PJ_POOL_ZALLOC_T(pool, loopback_tp);
+    b = PJ_POOL_ZALLOC_T(pool, loopback_tp);
+    loopback_init(a, "fullA", b);
+    loopback_init(b, "fullB", a);
+
+    pjmedia_srtp_setting_default(&opt);
+    opt.use = PJMEDIA_SRTP_OPTIONAL;
+    opt.keying_count = 1;
+    opt.keying[0] = PJMEDIA_SRTP_KEYING_SDES;
+    opt.crypto_count = 1;
+    make_crypto(&opt.crypto[0], test_key_ab);
+
+    status = pjmedia_transport_srtp_create(endpt, &a->base, &opt, &tp);
+    CHECK(status == PJ_SUCCESS, "SDES transport created");
+    if (status != PJ_SUCCESS)
+        return 1;
+
+    status = pjmedia_sdp_parse(pool, (char*)offer_str,
+                               pj_ansi_strlen(offer_str), &offer);
+    if (status == PJ_SUCCESS)
+        status = pjmedia_transport_media_create(tp, pool, 0, NULL, 0);
+    CHECK(status == PJ_SUCCESS, "SDES media created");
+    if (status != PJ_SUCCESS) {
+        pjmedia_transport_close(tp);
+        return 1;
+    }
+
+    m = offer->media[0];
+    while (m->attr_count < PJMEDIA_MAX_SDP_ATTR - free_cnt) {
+        pjmedia_sdp_media_add_attr(m,
+                                   pjmedia_sdp_attr_create(pool, "x", NULL));
+    }
+
+    status = pjmedia_transport_encode_sdp(tp, pool, offer, NULL, 0);
+    if (free_cnt) {
+        CHECK(status == PJ_SUCCESS, "crypto added in the last free slot");
+        CHECK(m->attr_count == PJMEDIA_MAX_SDP_ATTR, "attributes are full");
+    } else {
+        CHECK(status != PJ_SUCCESS, "no room for crypto is an error");
+        CHECK(m->attr_count <= PJMEDIA_MAX_SDP_ATTR, "no attribute overflow");
+    }
+
+    pjmedia_transport_close(tp);
+    return rc;
+}
+
 #endif  /* PJMEDIA_SRTP_HAS_SDES */
 
 
@@ -1530,6 +1595,8 @@ int transport_srtp_test(void)
 #if defined(PJMEDIA_SRTP_HAS_SDES) && (PJMEDIA_SRTP_HAS_SDES != 0)
     rc |= scenario_sdes_answer_key(pool, endpt, PJ_TRUE);
     rc |= scenario_sdes_answer_key(pool, endpt, PJ_FALSE);
+    rc |= scenario_sdes_attr_full(pool, endpt, 1);
+    rc |= scenario_sdes_attr_full(pool, endpt, 0);
 #endif
 #if defined(PJMEDIA_SRTP_HAS_DTLS) && (PJMEDIA_SRTP_HAS_DTLS != 0) && \
     (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)

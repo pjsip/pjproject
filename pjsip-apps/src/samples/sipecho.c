@@ -364,7 +364,7 @@ static pjmedia_sdp_session *create_answer(int call_num, pj_pool_t *pool,
             if (our_dir) {
                 dir_attr = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
                 dir_attr->name = pj_str((char*)our_dir);
-                m->attr[m->attr_count++] = dir_attr;
+                pjmedia_sdp_media_add_attr(m, dir_attr);
             }
         }
 
