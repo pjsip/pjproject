@@ -5144,6 +5144,319 @@ on_return:
     return rc;
 }
 
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
+struct sni_test
+{
+    unsigned    ok_cnt;
+    unsigned    failed_cnt;
+};
+
+static pj_bool_t sni_on_accept(pj_ssl_sock_t *ssock,
+                               pj_ssl_sock_t *newsock,
+                               const pj_sockaddr_t *src_addr,
+                               int src_addr_len,
+                               pj_status_t accept_status)
+{
+    struct sni_test *t = (struct sni_test*)pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    if (accept_status != PJ_SUCCESS) {
+        ++t->failed_cnt;
+        return PJ_FALSE;
+    }
+
+    ++t->ok_cnt;
+    pj_ssl_sock_close(newsock);
+    return PJ_FALSE;
+}
+
+/* A listener with a server name accepts only clients that ask for that name,
+ * also when another connection is accepted and closed before the client sends
+ * its Client Hello.
+ */
+static int server_sni_test(const char *client_name, pj_bool_t accepted)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *serv_ioq = NULL, *cli_ioq = NULL;
+    pj_ssl_sock_t *serv = NULL, *cli = NULL;
+    pj_sock_t other = PJ_INVALID_SOCKET;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_ssl_cert_t *cert = NULL;
+    pj_sockaddr addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_str_t ca_file = pj_str(CERT_CA_FILE);
+    pj_str_t cert_file = pj_str(CERT_FILE);
+    pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+    pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+    struct sni_test t;
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&t, sizeof(t));
+
+    pool = pj_pool_create(mem, "sslsni", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -1000);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &serv_ioq), NULL,
+                    { rc = -1001; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &cli_ioq), NULL,
+                    { rc = -1002; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_cert_load_from_files(pool, &ca_file, &cert_file,
+                                                &privkey_file, &privkey_pass,
+                                                &cert),
+                    NULL, { rc = -1003; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &sni_on_accept;
+    param.ioqueue = serv_ioq;
+    param.user_data = &t;
+    param.server_name = pj_str("pjsip.lab");
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -1004; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_set_certificate(serv, pool, cert), NULL,
+                    { rc = -1005; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_accept(serv, pool, &addr,
+                                             pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -1006; goto on_return; });
+    pj_ssl_sock_get_info(serv, &info);
+
+    /* The Client Hello is not sent until cli_ioq is polled */
+    pj_ssl_sock_param_default(&param);
+    param.ioqueue = cli_ioq;
+    param.server_name = pj_str((char*)client_name);
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &cli), NULL,
+                    { rc = -1007; goto on_return; });
+    status = pj_ssl_sock_start_connect(cli, pool, &addr, &info.local_addr,
+                                       pj_sockaddr_get_len(&addr));
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -1008; goto on_return; });
+
+    /* Another connection, closed without a handshake */
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, &other),
+                    NULL, { rc = -1009; goto on_return; });
+    PJ_TEST_SUCCESS(pj_sock_connect(other, &info.local_addr,
+                                    pj_sockaddr_get_len(&info.local_addr)),
+                    NULL, { rc = -1010; goto on_return; });
+    pj_sock_close(other);
+    other = PJ_INVALID_SOCKET;
+    for (i = 0; i < 1000 && t.failed_cnt == 0; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(serv_ioq, &delay);
+    }
+    PJ_TEST_EQ(t.failed_cnt, 1, NULL, { rc = -1011; goto on_return; });
+    PJ_TEST_EQ(t.ok_cnt, 0, NULL, { rc = -1012; goto on_return; });
+
+    for (i = 0; i < 1000 && t.ok_cnt + t.failed_cnt < 2; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(cli_ioq, &delay);
+        pj_ioqueue_poll(serv_ioq, &delay);
+    }
+    PJ_TEST_EQ(t.ok_cnt, (accepted ? 1 : 0), client_name, rc = -1013);
+    PJ_TEST_EQ(t.failed_cnt, (accepted ? 1 : 2), client_name, rc = -1014);
+
+on_return:
+    if (other != PJ_INVALID_SOCKET)
+        pj_sock_close(other);
+    if (cli)
+        pj_ssl_sock_close(cli);
+    if (serv)
+        pj_ssl_sock_close(serv);
+    if (cli_ioq)
+        pj_ioqueue_destroy(cli_ioq);
+    if (serv_ioq)
+        pj_ioqueue_destroy(serv_ioq);
+    pj_pool_release(pool);
+    return rc;
+}
+
+struct ocsp_renego_test
+{
+    pj_ssl_sock_t  *newsock;
+    pj_bool_t       connected;
+    pj_bool_t       got_data;
+    pj_status_t     err;
+};
+
+static pj_bool_t ocsp_on_read(pj_ssl_sock_t *ssock, void *data,
+                              pj_size_t size, pj_status_t status,
+                              pj_size_t *remainder)
+{
+    struct ocsp_renego_test *t = (struct ocsp_renego_test*)
+                                 pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(data);
+    PJ_UNUSED_ARG(remainder);
+
+    if (status != PJ_SUCCESS)
+        t->err = status;
+    else if (size && ssock == t->newsock)
+        t->got_data = PJ_TRUE;
+    return PJ_TRUE;
+}
+
+static pj_bool_t ocsp_on_accept(pj_ssl_sock_t *ssock,
+                                pj_ssl_sock_t *newsock,
+                                const pj_sockaddr_t *src_addr,
+                                int src_addr_len,
+                                pj_status_t accept_status)
+{
+    struct ocsp_renego_test *t = (struct ocsp_renego_test*)
+                                 pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    if (accept_status != PJ_SUCCESS) {
+        t->err = accept_status;
+        return PJ_FALSE;
+    }
+    t->newsock = newsock;
+    return PJ_TRUE;
+}
+
+static pj_bool_t ocsp_on_connect(pj_ssl_sock_t *ssock, pj_status_t status)
+{
+    struct ocsp_renego_test *t = (struct ocsp_renego_test*)
+                                 pj_ssl_sock_get_user_data(ssock);
+
+    t->connected = (status == PJ_SUCCESS);
+    t->err = status;
+    return t->connected;
+}
+
+/* Renegotiate after the listener is closed. The OCSP response must be stapled
+ * again.
+ */
+static int ocsp_renego_test(void)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *serv = NULL, *cli = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    pj_ssl_cert_t *cert = NULL;
+    pj_sockaddr addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_str_t ca_file = pj_str(CERT_CA_FILE);
+    pj_str_t cert_file = pj_str(CERT_FILE);
+    pj_str_t privkey_file = pj_str(CERT_PRIVKEY_FILE);
+    pj_str_t privkey_pass = pj_str(CERT_PRIVKEY_PASS);
+    /* OCSPResponse with status tryLater */
+    char resp_der[] = { 0x30, 0x03, 0x0a, 0x01, 0x03 };
+    pj_ssl_cert_buffer resp;
+    const char *first_resp;
+    pj_ioqueue_op_key_t send_key;
+    char data[] = "test";
+    pj_ssize_t len = sizeof(data);
+    struct ocsp_renego_test t;
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&t, sizeof(t));
+    pj_strset(&resp, resp_der, sizeof(resp_der));
+    pj_ioqueue_op_key_init(&send_key, sizeof(send_key));
+
+    pool = pj_pool_create(mem, "sslocsp", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -1020);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -1021; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_cert_load_from_files(pool, &ca_file, &cert_file,
+                                                &privkey_file, &privkey_pass,
+                                                &cert),
+                    NULL, { rc = -1022; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_cert_set_ocsp_resp(pool, cert, &resp), NULL,
+                    { rc = -1023; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &ocsp_on_accept;
+    param.cb.on_connect_complete = &ocsp_on_connect;
+    param.cb.on_data_read = &ocsp_on_read;
+    param.ioqueue = ioqueue;
+    param.user_data = &t;
+    param.proto = PJ_SSL_SOCK_PROTO_TLS1_2;
+    param.enable_ocsp_stapling = PJ_TRUE;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -1024; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_set_certificate(serv, pool, cert), NULL,
+                    { rc = -1025; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_accept(serv, pool, &addr,
+                                             pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -1026; goto on_return; });
+    pj_ssl_sock_get_info(serv, &info);
+
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &cli), NULL,
+                    { rc = -1027; goto on_return; });
+    status = pj_ssl_sock_start_connect(cli, pool, &addr, &info.local_addr,
+                                       pj_sockaddr_get_len(&addr));
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -1028; goto on_return; });
+
+    for (i = 0; i < 1000 && !t.err && !(t.newsock && t.connected); ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(ioqueue, &delay);
+    }
+    PJ_TEST_SUCCESS(t.err, NULL, { rc = -1029; goto on_return; });
+    PJ_TEST_TRUE(t.newsock && t.connected, NULL,
+                 { rc = -1030; goto on_return; });
+    pj_ssl_sock_get_info(cli, &info);
+    if (info.ocsp_resp.slen) {
+        PJ_TEST_EQ(pj_strcmp(&info.ocsp_resp, &resp), 0, NULL,
+                   { rc = -1031; goto on_return; });
+    } else {
+        /* E.g. OpenSSL 4.1 */
+        PJ_LOG(3,("", "...no stapled response, not checked"));
+    }
+    first_resp = info.ocsp_resp.ptr;
+
+    pj_ssl_sock_close(serv);
+    serv = NULL;
+
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_read(t.newsock, pool, 1000, 0), NULL,
+                    { rc = -1032; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_read(cli, pool, 1000, 0), NULL,
+                    { rc = -1033; goto on_return; });
+    status = pj_ssl_sock_renegotiate(cli);
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -1034; goto on_return; });
+
+    /* The data is sent once the renegotiation completes */
+    status = pj_ssl_sock_send(cli, &send_key, data, &len, 0);
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -1035; goto on_return; });
+    for (i = 0; i < 1000 && !t.err && !t.got_data; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(ioqueue, &delay);
+    }
+    PJ_TEST_SUCCESS(t.err, NULL, { rc = -1036; goto on_return; });
+    PJ_TEST_TRUE(t.got_data, NULL, { rc = -1037; goto on_return; });
+
+    if (first_resp) {
+        pj_ssl_sock_get_info(cli, &info);
+        PJ_TEST_NEQ(info.ocsp_resp.ptr, first_resp, "no renegotiation",
+                    { rc = -1038; goto on_return; });
+        PJ_TEST_EQ(pj_strcmp(&info.ocsp_resp, &resp), 0, NULL, rc = -1039);
+    }
+
+on_return:
+    if (cli)
+        pj_ssl_sock_close(cli);
+    if (t.newsock)
+        pj_ssl_sock_close(t.newsock);
+    if (serv)
+        pj_ssl_sock_close(serv);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+#endif
+
 int ssl_sock_test(void)
 {
     int ret;
@@ -5429,6 +5742,20 @@ int ssl_sock_test(void)
     ret = start_accept_retry_test();
     if (ret != 0)
         return ret;
+
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_OPENSSL)
+    PJ_LOG(3,("", "..server name indication test"));
+    ret = server_sni_test("pjsip.lab", PJ_TRUE);
+    if (ret == 0)
+        ret = server_sni_test("other.pjsip.lab", PJ_FALSE);
+    if (ret != 0)
+        return ret;
+
+    PJ_LOG(3,("", "..OCSP stapling on renegotiation test"));
+    ret = ocsp_renego_test();
+    if (ret != 0)
+        return ret;
+#endif
 
     PJ_LOG(3,("", "..close on accept failure test"));
     {
