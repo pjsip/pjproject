@@ -1065,6 +1065,15 @@ static int nat_detect_test(pj_stun_config *cfg, unsigned srv_flag,
     poll_events(cfg, 400, PJ_FALSE);
 
     PJ_TEST_EQ(data.cb_cnt, 1, "callback count", {ret = -630; goto on_return;});
+    if (!srv_flag && data.status == PJ_SUCCESS &&
+        data.nat_type == PJ_STUN_NAT_TYPE_BLOCKED)
+    {
+        /* Some platforms, e.g. Windows, accept sending to port zero, so the
+         * requests time out instead.
+         */
+        PJ_LOG(3,(THIS_FILE, "    skipped, sending to port zero succeeds"));
+        goto on_return;
+    }
     PJ_TEST_EQ(data.nat_type, exp_type, "NAT type",
                {ret = -640; goto on_return;});
     if (srv_flag) {
@@ -1096,7 +1105,7 @@ static int nat_detect_tests(pj_stun_config *cfg, pj_bool_t use_ipv6)
                               PJ_STUN_NAT_TYPE_SYMMETRIC_UDP, use_ipv6);
     }
     if (ret == 0) {
-        /* Sending to port zero fails immediately */
+        /* Sending to port zero fails immediately on most platforms */
         ret = nat_detect_test(cfg, 0, PJ_STUN_NAT_TYPE_ERR_UNKNOWN, use_ipv6);
     }
 
