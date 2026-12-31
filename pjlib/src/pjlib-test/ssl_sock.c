@@ -5075,6 +5075,9 @@ static int close_on_accept_fail_test(int mode, pj_bool_t with_grp_lock)
 
     PJ_TEST_SUCCESS(pj_sock_send(cli, junk, &len, 0), NULL,
                     { rc = -969; goto on_return; });
+    /* The junk may look like an incomplete TLS record, so send no more */
+    PJ_TEST_SUCCESS(pj_sock_shutdown(cli, PJ_SD_SEND), NULL,
+                    { rc = -971; goto on_return; });
 
     for (i = 0; i < 1000 && t.failed_cnt == 0; ++i) {
         pj_time_val delay = {0, 10};
