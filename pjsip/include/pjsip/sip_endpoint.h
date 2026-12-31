@@ -228,7 +228,7 @@ PJ_DECL(pj_timer_heap_t*) pjsip_endpt_get_timer_heap(pjsip_endpoint *endpt);
  * Register new module to the endpoint.
  * The endpoint will then call the load and start function in the module to 
  * properly initialize the module, and assign a unique module ID for the 
- * module.
+ * module. See @ref PJSIP_MOD for what these functions must not do.
  *
  * @param endpt         The endpoint.
  * @param module        The module to be registered.
@@ -241,7 +241,8 @@ PJ_DECL(pj_status_t) pjsip_endpt_register_module( pjsip_endpoint *endpt,
 /**
  * Unregister a module from the endpoint.
  * The endpoint will then call the stop and unload function in the module to 
- * properly shutdown the module.
+ * properly shutdown the module. See @ref PJSIP_MOD for what these functions
+ * must not do.
  *
  * @param endpt         The endpoint.
  * @param module        The module to be registered.
