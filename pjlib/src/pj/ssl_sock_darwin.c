@@ -51,8 +51,8 @@
 
 #define SSL_SOCK_IMP_USE_CIRC_BUF
 
-/* The trust evaluation that is not waited for updates the verification
- * status from another thread, so merge the bits atomically.
+/* The trust evaluation updates the verification status from another
+ * thread, so merge the bits atomically.
  */
 #define SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, bits) \
             (void)__atomic_fetch_or(&(ssock)->verify_status, \
@@ -1021,16 +1021,18 @@ static void auto_verify_result(pj_ssl_sock_t *ssock, OSStatus ret)
     }
 }
 
-/* Evaluate the peer certificate. A client with verify_peer waits for the
- * result and gets non-success if it is not trusted, otherwise the result
- * is only reported in the verification status.
+/* Evaluate the peer certificate. The trust evaluation is always awaited, so
+ * its verification status is set before the handshake proceeds and its block
+ * never touches a freed socket. A client with verify_peer additionally gets
+ * non-success if the certificate is not trusted, otherwise the result is only
+ * reported in the verification status.
  */
 static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
 {
     CFDataRef ca_data = NULL;
     SecTrustRef trust;
-    pj_bool_t wait = !dssock->base.is_server &&
-                     dssock->base.param.verify_peer;
+    pj_bool_t fail_on_untrusted = !dssock->base.is_server &&
+                                  dssock->base.param.verify_peer;
     dispatch_semaphore_t sem = NULL;
     __block pj_bool_t trusted = PJ_FALSE;
     pj_status_t status;
@@ -1118,12 +1120,10 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
             CFRelease(name);
     }
 
-    if (wait) {
-        sem = dispatch_semaphore_create(0);
-        if (!sem) {
-            CFRelease(trust);
-            return PJ_ENOMEM;
-        }
+    sem = dispatch_semaphore_create(0);
+    if (!sem) {
+        CFRelease(trust);
+        return PJ_ENOMEM;
     }
 
     err = SecTrustEvaluateAsync(trust,
@@ -1169,6 +1169,7 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                        break;
         
                    case kSecTrustResultOtherError:
+                   default:
                        SSL_SOCK_IMP_VERIFY_STATUS_OR(
                            ssock, PJ_SSL_CERT_EUNKNOWN);
                        break;
@@ -1181,23 +1182,23 @@ static pj_status_t verify_cert(darwinssl_sock_t * dssock, pj_ssl_cert_t *cert)
                        trusted = PJ_TRUE;
                        break;
                    }
-                   if (sem)
-                       dispatch_semaphore_signal(sem);
+                   dispatch_semaphore_signal(sem);
               });
 
-    /* The handshake must not go on without the result */
-    if (sem) {
-        if (err == noErr)
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        dispatch_release(sem);
-    }
+    /* The handshake must not go on without the result, otherwise the block
+     * may run after the socket is gone (use-after-free) and the status is
+     * read before it is set (verification bypass).
+     */
+    if (err == noErr)
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    dispatch_release(sem);
 
     CFRelease(trust);
-    
+
     if (err != noErr)
         return pj_status_from_err(dssock, "SecTrustEvaluateAsync", err);
 
-    if (wait && !trusted)
+    if (fail_on_untrusted && !trusted)
         return pj_status_from_err(dssock, "SecTrustEvaluateAsync",
                                   errSSLXCertChainInvalid);
 
@@ -1225,6 +1226,11 @@ static pj_status_t ssl_do_handshake(pj_ssl_sock_t *ssock)
          * certificate verification.
          */
         status = verify_cert(dssock, ssock->cert);
+
+        /* A certificate that could not be evaluated is not verified */
+        if (status != PJ_SUCCESS && !ssock->verify_status)
+            SSL_SOCK_IMP_VERIFY_STATUS_OR(ssock, PJ_SSL_CERT_EUNKNOWN);
+
         if (status != PJ_SUCCESS && !ssock->is_server &&
             ssock->param.verify_peer)
         {
