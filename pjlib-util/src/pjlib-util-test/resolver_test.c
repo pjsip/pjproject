@@ -2894,11 +2894,29 @@ on_return:
     pj_sem_post(sem);
 }
 
+/* Wait for the response of a query to be in the cache: it is added after
+ * the callback
+ */
+static int wait_cached_count(pj_dns_resolver *res, unsigned count)
+{
+    unsigned i;
+
+    for (i = 0; pj_dns_resolver_get_cached_count(res) < count && i < 500;
+         ++i)
+    {
+        pj_thread_sleep(10);
+    }
+    return pj_dns_resolver_get_cached_count(res) >= count ? 0 : -1;
+}
+
 static int srv_resolver_fallback_test(void)
 {
     pj_str_t domain = pj_str(TARGET);
     pj_str_t res_name = pj_str("_sip._udp.");
     int cb_err = 0;
+
+    PJ_TEST_SUCCESS(pj_dns_resolver_clear_cache(resolver), NULL,
+                    return -599);
 
     /* Fallback test */
     PJ_LOG(3,(THIS_FILE, "  srv_resolve(): fallback test"));
@@ -2917,8 +2935,11 @@ static int srv_resolver_fallback_test(void)
 
     PJ_TEST_EQ(cb_err, 0, "srv_resolve cb error", return -605);
 
-    /* Subsequent query should just get the response from the cache */
+    /* Subsequent query should just get the responses (SRV and A) from the
+     * cache
+     */
     PJ_LOG(3,(THIS_FILE, "  srv_resolve(): cache test"));
+    PJ_TEST_EQ(wait_cached_count(resolver, 2), 0, NULL, return -607);
     g_server[0].pkt_count = 0;
     g_server[1].pkt_count = 0;
 
@@ -3256,21 +3277,6 @@ static pj_bool_t reset_is_cached(pj_dns_resolver *res, const char *name,
         return PJ_FALSE;
     }
     return q == NULL && reset_ns_called() && reset_ns_status() == status;
-}
-
-/* Wait for the response of a query to be in the cache: it is added after
- * the callback
- */
-static int wait_cached_count(pj_dns_resolver *res, unsigned count)
-{
-    unsigned i;
-
-    for (i = 0; pj_dns_resolver_get_cached_count(res) < count && i < 500;
-         ++i)
-    {
-        pj_thread_sleep(10);
-    }
-    return pj_dns_resolver_get_cached_count(res) >= count ? 0 : -1;
 }
 
 /* After the reset, a nameserver marked as bad is tried again, the pending
