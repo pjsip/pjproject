@@ -132,6 +132,7 @@ static pj_status_t send_test(nat_detect_session *sess,
                              enum test_type test_id,
                              const pj_sockaddr *alt_addr,
                              pj_uint32_t change_flag);
+static void check_results(nat_detect_session *sess);
 static void on_test_timer(pj_timer_heap_t *th,
                           pj_timer_entry *te);
 static void on_destroy_timer(pj_timer_heap_t *th,
@@ -204,8 +205,10 @@ static pj_status_t get_local_interface(const pj_sockaddr *server,
         return status;
     }
 
+    /* Keep the port, only the address is taken from this temporary socket */
+    pj_sockaddr_set_port(&tmp, pj_sockaddr_get_port(local_addr));
     pj_sockaddr_cp(local_addr, &tmp);
-    
+
     pj_sock_close(sock);
     return PJ_SUCCESS;
 }
@@ -535,7 +538,6 @@ static void on_request_complete(pj_stun_session *stun_sess,
     pj_stun_sockaddr_attr *mattr = NULL;
     pj_stun_changed_addr_attr *ca = NULL;
     pj_uint32_t *tsx_id;
-    int cmp;
     unsigned test_id;
 
     PJ_UNUSED_ARG(token);
@@ -616,6 +618,20 @@ static void on_request_complete(pj_stun_session *stun_sess,
         pj_sockaddr_cp(&sess->result[test_id].ca, &ca->sockaddr);
     }
 
+    check_results(sess);
+
+on_return:
+    pj_grp_lock_release(sess->grp_lock);
+}
+
+
+/* Send Test 1B if it is needed, and end the session once all tests have
+ * completed. Must be called with the group lock held.
+ */
+static void check_results(nat_detect_session *sess)
+{
+    int cmp;
+
     /* Send Test 1B only when Test 2 completes. Must not send Test 1B
      * before Test 2 completes to avoid creating mapping on the NAT.
      */
@@ -631,7 +647,7 @@ static void on_request_complete(pj_stun_session *stun_sess,
     }
 
     if (test_completed(sess)<3 || test_completed(sess)!=test_executed(sess))
-        goto on_return;
+        return;
 
     /* Handle the test result according to RFC 3489 page 22:
 
@@ -837,9 +853,6 @@ static void on_request_complete(pj_stun_session *stun_sess,
                     PJ_STUN_NAT_TYPE_ERR_UNKNOWN);
         break;
     }
-
-on_return:
-    pj_grp_lock_release(sess->grp_lock);
 }
 
 
@@ -975,6 +988,11 @@ static void on_test_timer(pj_timer_heap_t *th,
                                           TIMER_TEST, sess->grp_lock);
     } else {
         te->id = 0;
+
+        /* No completion callback will come if the last test failed to be sent
+         * and the other tests have completed.
+         */
+        check_results(sess);
     }
 
     pj_grp_lock_release(sess->grp_lock);
