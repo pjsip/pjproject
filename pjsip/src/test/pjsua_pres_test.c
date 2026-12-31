@@ -1525,13 +1525,53 @@ on_return:
 
 /*****************************************************************************
  * resubscribe_in_cb_test: a subscription created by the application in the
- * callback that reports the end of the previous one must be kept.
+ * callback that reports the end of the previous one must be kept. The
+ * previous one is ended by the notifier, or because the initial SUBSCRIBE or
+ * the unsubscription can't be sent.
  *****************************************************************************/
+enum resub_mode
+{
+    RESUB_NOTIFY,
+    RESUB_SUBSCRIBE_FAILED,
+    RESUB_UNSUBSCRIBE_FAILED
+};
+
 static struct resub_t
 {
+    pj_bool_t       fail_send;
     pjsip_evsub    *new_sub;
     pjsip_dialog   *new_dlg;
 } resub;
+
+/* Make one SUBSCRIBE fail to send */
+static pj_status_t resub_on_tx_request(pjsip_tx_data *tdata)
+{
+    if (resub.fail_send &&
+        pjsip_method_cmp(&tdata->msg->line.req.method,
+                         pjsip_get_subscribe_method()) == 0)
+    {
+        resub.fail_send = PJ_FALSE;
+        return PJ_ECANCELLED;
+    }
+    return PJ_SUCCESS;
+}
+
+static pjsip_module mod_resub =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-pres-resub", 14 },           /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TRANSPORT_LAYER-1,/* Priority            */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &resub_on_tx_request,               /* on_tx_request.       */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
 
 static void resub_on_buddy_state(pjsua_buddy_id buddy_id)
 {
@@ -1549,7 +1589,8 @@ static void resub_on_buddy_state(pjsua_buddy_id buddy_id)
     resub.new_dlg = buddy->dlg;
 }
 
-static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port)
+static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port,
+                                  enum resub_mode mode)
 {
     pjsua_acc_config   acc_cfg;
     pjsua_buddy_config bud_cfg;
@@ -1564,7 +1605,8 @@ static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port)
     unsigned           elapsed;
     int                rc = 0;
 
-    PJ_LOG(3, (THIS_FILE, "  pjsua pres: subscribing again in the callback"));
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: subscribing again in the callback, "
+               "mode=%d", mode));
 
     pj_bzero(&resub, sizeof(resub));
     pj_bzero(&info, sizeof(info));
@@ -1575,9 +1617,15 @@ static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port)
     acc_cfg.allow_contact_rewrite = PJ_FALSE;
     acc_cfg.transport_id = tp_id;
 
-    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(), &mod_resub);
     if (status != PJ_SUCCESS)
+        return -4505;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS) {
+        pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(), &mod_resub);
         return -4510;
+    }
     pjsua_acc_set_online_status(acc_id, PJ_TRUE);
 
     old_cb = pjsua_var.ua_cfg.cb.on_buddy_state;
@@ -1589,37 +1637,46 @@ static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port)
     bud_cfg.uri = pj_str(bud_uri);
     bud_cfg.subscribe = PJ_TRUE;
 
+    resub.fail_send = (mode == RESUB_SUBSCRIBE_FAILED);
     status = pjsua_buddy_add(&bud_cfg, &buddy_id);
     if (status != PJ_SUCCESS) {
         pjsua_var.ua_cfg.cb.on_buddy_state = old_cb;
         pjsua_acc_del(acc_id);
+        pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(), &mod_resub);
         return -4520;
     }
     buddy = &pjsua_var.buddy[buddy_id];
 
-    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
-        pjsua_handle_events(50);
-        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
-            info.status == PJSUA_BUDDY_STATUS_ONLINE)
-        {
-            break;
+    if (mode != RESUB_SUBSCRIBE_FAILED) {
+        for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+            pjsua_handle_events(50);
+            if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+                info.status == PJSUA_BUDDY_STATUS_ONLINE)
+            {
+                break;
+            }
         }
-    }
-    if (info.status != PJSUA_BUDDY_STATUS_ONLINE ||
-        pj_list_empty(&pjsua_var.acc[acc_id].pres_srv_list))
-    {
-        rc = -4530;
-        goto on_return;
-    }
+        if (info.status != PJSUA_BUDDY_STATUS_ONLINE ||
+            pj_list_empty(&pjsua_var.acc[acc_id].pres_srv_list))
+        {
+            rc = -4530;
+            goto on_return;
+        }
 
-    /* End the subscription from the notifier */
-    status = pjsua_pres_notify(acc_id,
-                               pjsua_var.acc[acc_id].pres_srv_list.next,
-                               PJSIP_EVSUB_STATE_TERMINATED, NULL, &reason,
-                               PJ_TRUE, NULL);
-    if (status != PJ_SUCCESS) {
-        rc = -4540;
-        goto on_return;
+        if (mode == RESUB_UNSUBSCRIBE_FAILED) {
+            resub.fail_send = PJ_TRUE;
+            pjsua_buddy_subscribe_pres(buddy_id, PJ_FALSE);
+        } else {
+            /* End the subscription from the notifier */
+            status = pjsua_pres_notify(acc_id,
+                                pjsua_var.acc[acc_id].pres_srv_list.next,
+                                PJSIP_EVSUB_STATE_TERMINATED, NULL, &reason,
+                                PJ_TRUE, NULL);
+            if (status != PJ_SUCCESS) {
+                rc = -4540;
+                goto on_return;
+            }
+        }
     }
 
     for (elapsed = 0; elapsed < 5000 && !resub.new_sub; elapsed += 50)
@@ -1629,7 +1686,9 @@ static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port)
         rc = -4550;
         goto on_return;
     }
-    if (buddy->sub != resub.new_sub || buddy->dlg != resub.new_dlg) {
+    if (resub.fail_send || buddy->sub != resub.new_sub ||
+        buddy->dlg != resub.new_dlg)
+    {
         PJ_LOG(3, (THIS_FILE, "    error: the buddy lost its new "
                    "subscription"));
         rc = -4560;
@@ -1657,6 +1716,7 @@ on_return:
     for (elapsed = 0; elapsed < 500; elapsed += 50)
         pjsua_handle_events(50);
     pjsua_acc_del(acc_id);
+    pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(), &mod_resub);
     return rc;
 }
 
@@ -1769,7 +1829,13 @@ int pjsua_pres_test(void)
     if (rc == 0)
         rc = terminated_mwi_test((int)port);
     if (rc == 0)
-        rc = resubscribe_in_cb_test(tp_id, (int)port);
+        rc = resubscribe_in_cb_test(tp_id, (int)port, RESUB_NOTIFY);
+    if (rc == 0)
+        rc = resubscribe_in_cb_test(tp_id, (int)port,
+                                    RESUB_SUBSCRIBE_FAILED);
+    if (rc == 0)
+        rc = resubscribe_in_cb_test(tp_id, (int)port,
+                                    RESUB_UNSUBSCRIBE_FAILED);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 
