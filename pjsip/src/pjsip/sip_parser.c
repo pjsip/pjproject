@@ -844,7 +844,6 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     const char *volatile line;
     int content_length = -1;
     pj_str_t cur_msg;
-    const pj_str_t end_hdr = { "\n\r\n", 3};
 
     *msg_size = size;
 
@@ -854,15 +853,32 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     }
 
 
-    /* Find the end of header area by finding an empty line. 
-     * Don't use plain strstr() since we want to be able to handle
-     * NULL character in the message
-     */
+    /* Find the end of header area by finding an empty line. */
     cur_msg.ptr = (char*)buf; cur_msg.slen = size;
-    pos = pj_strstr(&cur_msg, &end_hdr);
+    pos = pj_strchr(&cur_msg, '\n');
+    while (pos) {
+        pj_size_t left = buf + size - pos;
+
+        /* int_parse_msg() and some proxies end the headers at an empty line
+         * without CR, others don't, so the framing is ambiguous.
+         * A bare LF elsewhere is accepted as a line break, also just before
+         * the empty line. Proxies that don't do so are not handled.
+         */
+        if (left > 1 && pos[1] == '\n') {
+            PJ_LOG(2, (THIS_FILE, "Invalid end of headers!"));
+            return PJSIP_EINVALIDHDR;
+        }
+        if (left > 2 && pos[1] == '\r' && pos[2] == '\n')
+            break;
+
+        cur_msg.ptr = (char*)pos + 1;
+        cur_msg.slen = left - 1;
+        pos = pj_strchr(&cur_msg, '\n');
+    }
     if (pos == NULL) {
         return PJSIP_EPARTIALMSG;
     }
+    cur_msg.ptr = (char*)buf; cur_msg.slen = size;
  
     hdr_end = pos+1;
     body_start = pos+3;
@@ -872,9 +888,10 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     while (line && line < hdr_end) {
         ++line;
         if ( ((*line=='C' || *line=='c') && 
-              strnicmp_alnum(line, "Content-Length", 14) == 0) ||
+              pj_ansi_strnicmp(line, "Content-Length", 14) == 0) ||
              ((*line=='l' || *line=='L') && 
-              (*(line+1)==' ' || *(line+1)=='\t' || *(line+1)==':')))
+              (IS_SPACE(*(line+1)) || IS_NEWLINE(*(line+1)) ||
+               *(line+1)==':')))
         {
             /* Try to parse the header. */
             pj_scanner scanner;
