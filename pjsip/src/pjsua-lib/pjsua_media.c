@@ -4105,12 +4105,12 @@ pj_status_t pjsua_media_channel_deinit(pjsua_call_id call_id)
         pjmedia_av_sync_destroy(call->av_sync);
     call->av_sync = NULL;
 
-    /* Stop trickle ICE timer */
-    if (call->trickle_ice.trickling > PJSUA_OP_STATE_NULL) {
-        call->trickle_ice.trickling = PJSUA_OP_STATE_NULL;
-        pjsua_cancel_timer(&call->trickle_ice.timer);
-    }
+    /* Stop trickle ICE timer, it may be retransmitting 18x even though
+     * trickling has not been started.
+     */
+    call->trickle_ice.trickling = PJSUA_OP_STATE_NULL;
     call->trickle_ice.enabled = PJ_FALSE;
+    pjsua_cancel_timer(&call->trickle_ice.timer);
     call->trickle_ice.pending_info = PJ_FALSE;
     call->trickle_ice.remote_sup = PJ_FALSE;
     call->trickle_ice.retrans18x_count = 0;
