@@ -956,6 +956,36 @@ static int handle_unknown_non_mandatory(void)
 }
 
 
+/* Codes past the last entry of the error tables must be reported as unknown.
+ * An out-of-bounds read there is only detected with ASan.
+ */
+static int unknown_err_code_test(void)
+{
+    const int codes[] = { 201, 250, 298, 601, 650, 698 };
+    const pj_str_t unknown = { "Unknown", 7 };
+    char errbuf[PJ_ERR_MSG_SIZE];
+    pj_str_t msg;
+    unsigned i;
+
+    PJ_LOG(3,(THIS_FILE, "  unknown error codes"));
+
+    for (i=0; i<PJ_ARRAY_SIZE(codes); ++i) {
+        msg = pj_stun_get_err_reason(codes[i]);
+        PJ_TEST_EQ(msg.slen, 0, "unexpected reason", return -4700);
+
+        msg = pj_strerror(PJ_STATUS_FROM_STUN_CODE(codes[i]), errbuf,
+                          sizeof(errbuf));
+        PJ_TEST_EQ(pj_strncmp(&msg, &unknown, unknown.slen), 0,
+                   "unexpected error message", return -4710);
+    }
+
+    msg = pj_stun_get_err_reason(PJ_STUN_SC_GLOBAL_FAILURE);
+    PJ_TEST_GT(msg.slen, 0, "missing reason of the last entry", return -4720);
+
+    return 0;
+}
+
+
 int stun_test(void)
 {
     int pad, rc;
@@ -975,6 +1005,10 @@ int stun_test(void)
         goto on_return;
 
     rc = handle_unknown_non_mandatory();
+    if (rc != 0)
+        goto on_return;
+
+    rc = unknown_err_code_test();
     if (rc != 0)
         goto on_return;
 
