@@ -686,6 +686,266 @@ on_return:
 
 
 /*****************************************************************************
+ * rejected_subscribe_test, silent_terminate_test: a subscription terminated
+ * without the state notification must release its pools.
+ *****************************************************************************/
+static struct rej_sub_t
+{
+    unsigned         cnt;
+    const pj_pool_t *dlg_pool;
+    pj_size_t        used;
+} rej_sub;
+
+static void rej_on_incoming_subscribe(pjsua_acc_id acc_id,
+                                      pjsua_srv_pres *srv_pres,
+                                      pjsua_buddy_id buddy_id,
+                                      const pj_str_t *from,
+                                      pjsip_rx_data *rdata,
+                                      pjsip_status_code *code,
+                                      pj_str_t *reason,
+                                      pjsua_msg_data *msg_data)
+{
+    PJ_UNUSED_ARG(acc_id);
+    PJ_UNUSED_ARG(buddy_id);
+    PJ_UNUSED_ARG(from);
+    PJ_UNUSED_ARG(rdata);
+    PJ_UNUSED_ARG(reason);
+    PJ_UNUSED_ARG(msg_data);
+
+    rej_sub.dlg_pool = srv_pres->dlg->pool;
+    rej_sub.used = pres_pools_used_size(rej_sub.dlg_pool);
+    rej_sub.cnt++;
+    *code = PJSIP_SC_FORBIDDEN;
+}
+
+static int rejected_subscribe_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    char               bud_uri[64];
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: rejected subscription"));
+
+    pj_bzero(&rej_sub, sizeof(rej_sub));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -4210;
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    pjsua_var.ua_cfg.cb.on_incoming_subscribe = &rej_on_incoming_subscribe;
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        rc = -4220;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000 && rej_sub.cnt == 0; elapsed += 50)
+        pjsua_handle_events(50);
+    if (rej_sub.cnt == 0) {
+        rc = -4230;
+    } else if (rej_sub.used == 0) {
+        PJ_LOG(3, (THIS_FILE, "    presence pools not found, skipped"));
+    } else if (pres_pools_used_size(rej_sub.dlg_pool) != 0) {
+        PJ_LOG(3, (THIS_FILE, "    error: presence pools not released"));
+        rc = -4240;
+    }
+
+    pjsua_buddy_del(buddy_id);
+
+on_return:
+    pjsua_var.ua_cfg.cb.on_incoming_subscribe = NULL;
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+static int silent_terminate_test(pj_bool_t dlg_event)
+{
+    pj_str_t uri = { "sip:pjsua-pres-test@127.0.0.1", 29 };
+    pjsip_dialog *dlg;
+    pjsip_evsub *sub;
+    pj_size_t cnt = 0;
+    pj_status_t status;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: silent termination of a %s "
+               "subscription", dlg_event? "dialog event" : "presence"));
+
+#if !PJ_HAS_POOL_ALT_API
+    cnt = pjsua_var.cp.used_count;
+#endif
+
+    status = pjsip_dlg_create_uac(pjsip_ua_instance(), &uri, NULL, &uri, NULL,
+                                  &dlg);
+    if (status != PJ_SUCCESS)
+        return -4310;
+
+    pjsip_dlg_inc_lock(dlg);
+    if (dlg_event)
+        status = pjsip_dlg_event_create_uac(dlg, NULL, 0, &sub);
+    else
+        status = pjsip_pres_create_uac(dlg, NULL, 0, &sub);
+    pjsip_dlg_dec_lock(dlg);
+    if (status != PJ_SUCCESS)
+        return -4320;
+
+    /* This also destroys the dialog */
+    if (dlg_event)
+        pjsip_dlg_event_terminate(sub, PJ_FALSE);
+    else
+        pjsip_pres_terminate(sub, PJ_FALSE);
+
+#if !PJ_HAS_POOL_ALT_API
+    if (pjsua_var.cp.used_count != cnt) {
+        PJ_LOG(3, (THIS_FILE, "    error: %lu pools before, %lu after",
+                   (unsigned long)cnt,
+                   (unsigned long)pjsua_var.cp.used_count));
+        return -4330;
+    }
+#else
+    PJ_UNUSED_ARG(cnt);
+#endif
+    return 0;
+}
+
+
+/*****************************************************************************
+ * terminate_in_notify_test: a subscription terminated by the application in
+ * on_rx_notify() must stay terminated after the NOTIFY has been processed.
+ *****************************************************************************/
+static struct term_notify_t
+{
+    pj_bool_t   notify;
+    unsigned    notify_cnt;
+    unsigned    term_cnt;
+} term_notify;
+
+static void term_on_evsub_state(pjsip_evsub *sub, pjsip_event *event)
+{
+    PJ_UNUSED_ARG(event);
+    if (pjsip_evsub_get_state(sub) == PJSIP_EVSUB_STATE_TERMINATED)
+        term_notify.term_cnt++;
+}
+
+static void term_on_rx_notify(pjsip_evsub *sub, pjsip_rx_data *rdata,
+                              int *p_st_code, pj_str_t **p_st_text,
+                              pjsip_hdr *res_hdr, pjsip_msg_body **p_body)
+{
+    PJ_UNUSED_ARG(rdata);
+    PJ_UNUSED_ARG(p_st_code);
+    PJ_UNUSED_ARG(p_st_text);
+    PJ_UNUSED_ARG(res_hdr);
+    PJ_UNUSED_ARG(p_body);
+
+    term_notify.notify_cnt++;
+    pjsip_pres_terminate(sub, term_notify.notify);
+}
+
+static int terminate_in_notify_test(int port, pj_bool_t notify)
+{
+    pjsua_acc_config acc_cfg;
+    pjsua_acc_id acc_id;
+    pjsip_evsub_user user_cb;
+    pjsip_dialog *dlg;
+    pjsip_evsub *sub = NULL;
+    pjsip_tx_data *tdata;
+    char uri_buf[64];
+    pj_str_t uri;
+    pj_status_t status;
+    unsigned elapsed;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: termination in on_rx_notify(), "
+               "notify=%d", notify));
+
+    pj_bzero(&term_notify, sizeof(term_notify));
+    term_notify.notify = notify;
+
+    pj_ansi_snprintf(uri_buf, sizeof(uri_buf),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    uri = pj_str(uri_buf);
+
+    /* The account is the notifier */
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id = uri;
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -4410;
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    status = pjsip_dlg_create_uac(pjsip_ua_instance(), &uri, &uri, &uri, NULL,
+                                  &dlg);
+    if (status != PJ_SUCCESS) {
+        rc = -4420;
+        goto on_return;
+    }
+
+    pj_bzero(&user_cb, sizeof(user_cb));
+    user_cb.on_evsub_state = &term_on_evsub_state;
+    user_cb.on_rx_notify = &term_on_rx_notify;
+
+    pjsip_dlg_inc_lock(dlg);
+    status = pjsip_pres_create_uac(dlg, &user_cb, PJSIP_EVSUB_NO_EVENT_ID,
+                                   &sub);
+    if (status == PJ_SUCCESS) {
+        pjsip_evsub_add_ref(sub);
+        status = pjsip_pres_initiate(sub, 600, &tdata);
+    }
+    if (status == PJ_SUCCESS)
+        status = pjsip_pres_send_request(sub, tdata);
+    pjsip_dlg_dec_lock(dlg);
+    if (status != PJ_SUCCESS) {
+        rc = -4430;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000 && !term_notify.notify_cnt; elapsed += 50)
+        pjsua_handle_events(50);
+
+    /* Send another NOTIFY */
+    pjsua_acc_set_online_status(acc_id, PJ_FALSE);
+    for (elapsed = 0; elapsed < 1000; elapsed += 50)
+        pjsua_handle_events(50);
+
+    if (term_notify.notify_cnt != 1 ||
+        term_notify.term_cnt != (notify? 1U : 0U) ||
+        pjsip_evsub_get_state(sub) != PJSIP_EVSUB_STATE_TERMINATED)
+    {
+        PJ_LOG(3, (THIS_FILE, "    error: %u NOTIFY and %u termination "
+                   "callbacks, state is %s", term_notify.notify_cnt,
+                   term_notify.term_cnt, pjsip_evsub_get_state_name(sub)));
+        rc = -4440;
+    }
+
+on_return:
+    if (sub)
+        pjsip_evsub_dec_ref(sub);
+    pjsua_acc_del(acc_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Sub-test 5: offline_test
  *****************************************************************************/
 /* Going offline reads the status of the server subscription. */
@@ -1344,6 +1604,16 @@ int pjsua_pres_test(void)
         rc = failed_unsubscribe_test(tp_id, (int)port);
     if (rc == 0)
         rc = refresh_new_contact_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = rejected_subscribe_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = silent_terminate_test(PJ_FALSE);
+    if (rc == 0)
+        rc = silent_terminate_test(PJ_TRUE);
+    if (rc == 0)
+        rc = terminate_in_notify_test((int)port, PJ_TRUE);
+    if (rc == 0)
+        rc = terminate_in_notify_test((int)port, PJ_FALSE);
     if (rc == 0)
         rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
     if (rc == 0)

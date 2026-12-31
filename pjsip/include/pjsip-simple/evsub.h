@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -323,6 +323,10 @@ PJ_DECL(pj_status_t) pjsip_evsub_create_uas( pjsip_dialog *dlg,
  * be called on special condition, such as when the subscription 
  * initialization has failed. For other conditions, application MUST terminate
  * the subscription by sending the appropriate un(SUBSCRIBE) or NOTIFY.
+ *
+ * If the subscription was created by an event package, use the terminate
+ * function of the package instead, e.g. #pjsip_pres_terminate(), otherwise
+ * the resources of the package are not released when \a notify is PJ_FALSE.
  *
  * @param sub           The event subscription.
  * @param notify        Specify whether the state notification callback

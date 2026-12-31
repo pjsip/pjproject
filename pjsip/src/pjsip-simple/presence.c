@@ -340,7 +340,27 @@ on_return:
 PJ_DEF(pj_status_t) pjsip_pres_terminate( pjsip_evsub *sub,
                                           pj_bool_t notify )
 {
-    return pjsip_evsub_terminate(sub, notify);
+    pjsip_pres *pres;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(sub, PJ_EINVAL);
+
+    pres = (pjsip_pres*) pjsip_evsub_get_mod_data(sub, mod_presence.id);
+    if (notify || !pres)
+        return pjsip_evsub_terminate(sub, notify);
+
+    /* The dialog lock keeps the subscription's memory valid */
+    pjsip_dlg_inc_lock(pres->dlg);
+
+    status = pjsip_evsub_terminate(sub, PJ_FALSE);
+
+    /* on_evsub_state() is not called, release the resources here */
+    pres->user_cb.on_evsub_state = NULL;
+    pres_on_evsub_state(sub, NULL);
+
+    pjsip_dlg_dec_lock(pres->dlg);
+
+    return status;
 }
 
 /*
@@ -904,6 +924,10 @@ static void pres_on_evsub_rx_notify( pjsip_evsub *sub,
         (*pres->user_cb.on_rx_notify)(sub, rdata, p_st_code, p_st_text, 
                                       res_hdr, p_body);
     }
+
+    /* The application may have terminated the subscription */
+    if (pres->status_pool == NULL)
+        return;
 
     
     /* If application responded NOTIFY with 2xx, copy temporary status

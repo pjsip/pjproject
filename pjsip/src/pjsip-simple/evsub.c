@@ -2178,7 +2178,9 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
         /* Call application registered callback to handle incoming NOTIFY,
          * if any.
          */
-        if (st_code==200 && sub->user.on_rx_notify && sub->call_cb) {
+        if (st_code==200 && sub->user.on_rx_notify && sub->call_cb &&
+            sub->state != PJSIP_EVSUB_STATE_TERMINATED)
+        {
             (*sub->user.on_rx_notify)(sub, rdata, &st_code, &st_text, 
                                       &res_hdr, &body);
 
@@ -2199,6 +2201,10 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
             if (status == PJ_SUCCESS) {
                 status = pjsip_dlg_send_response(sub->dlg, tsx, tdata);
             }
+
+            /* The application may have terminated it in the callback */
+            if (sub->state == PJSIP_EVSUB_STATE_TERMINATED)
+                return;
 
             /* Start timer to terminate subscription, just in case server
              * is not able to generate NOTIFY to our response.
@@ -2222,7 +2228,8 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
          * Subscription-State header, but ONLY when subscription state 
          * is "active" or "pending", AND the header contains expires param.
          */
-        if (sub->expires->ivalue != 0 &&
+        if (sub->state != PJSIP_EVSUB_STATE_TERMINATED &&
+            sub->expires->ivalue != 0 &&
             sub_state->expires_param != PJSIP_EXPIRES_NOT_SPECIFIED &&
             (pj_stricmp(&sub_state->sub_state, &STR_ACTIVE)==0 ||
              pj_stricmp(&sub_state->sub_state, &STR_PENDING)==0))
@@ -2248,6 +2255,10 @@ static void on_tsx_state_uac( pjsip_evsub *sub, pjsip_transaction *tsx,
                                  body, &tdata);
         if (status == PJ_SUCCESS)
             status = pjsip_dlg_send_response(sub->dlg, tsx, tdata);
+
+        /* The application may have terminated it in the callback */
+        if (sub->state == PJSIP_EVSUB_STATE_TERMINATED)
+            return;
 
         /* Set the state */
         if (status == PJ_SUCCESS) {
