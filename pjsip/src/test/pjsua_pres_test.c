@@ -28,12 +28,23 @@
  *      RPID note: the note of the PIDF NOTIFY must not be kept.
  *   3. A NOTIFY whose body cannot be used must not leave what its parsing
  *      allocated in the subscriber's temporary pool.
+ *   4. The status of a terminated presence or dialog event subscription,
+ *      queried by the holder of a reference, must be an error.
+ *   5. As 4, for a server presence subscription that had a status: setting
+ *      the status and creating a NOTIFY must also be an error.
+ *   6. Creating a NOTIFY for a terminated MWI server subscription must be an
+ *      error.
+ *
+ * In 1 and 2, the strings returned by pjsua_buddy_get_info() must also stay
+ * readable after the second NOTIFY, and a note that does not fit the buffer
+ * of the buddy info must be truncated.
  */
 
 #include "test.h"
 #include <pjsua-lib/pjsua.h>
 #include <pjsua-lib/pjsua_internal.h>
 #include <pjsip.h>
+#include <pjsip-simple/errno.h>
 #include <pjlib.h>
 
 #define THIS_FILE   "pjsua_pres_test.c"
@@ -42,6 +53,17 @@
 /*****************************************************************************
  * Sub-tests 1 and 2: second_notify_test
  *****************************************************************************/
+
+/* The status text must be the first part of the note */
+static pj_bool_t is_note_prefix(const pjsua_buddy_info *info,
+                                const pj_str_t *note)
+{
+    return info->status_text.slen > 0 &&
+           info->status_text.slen <= note->slen &&
+           pj_memcmp(info->status_text.ptr, note->ptr,
+                     info->status_text.slen) == 0;
+}
+
 static int second_notify_test(pjsua_transport_id tp_id, int port,
                               pj_bool_t xpidf)
 {
@@ -148,6 +170,13 @@ static int second_notify_test(pjsua_transport_id tp_id, int port,
     for (elapsed = 0; elapsed < 1000; elapsed += 50)
         pjsua_handle_events(50);
 
+    /* The info retrieved before the second NOTIFY must still be readable */
+    if (!is_note_prefix(&info, &note)) {
+        PJ_LOG(3, (THIS_FILE, "    error: the earlier buddy info changed"));
+        rc = -3345;
+        goto on_return;
+    }
+
     status = pjsua_buddy_get_info(buddy_id, &info);
     if (xpidf) {
         /* Online and no note left: check only the length, a stale note
@@ -162,7 +191,7 @@ static int second_notify_test(pjsua_transport_id tp_id, int port,
         }
     } else if (status != PJ_SUCCESS ||
                info.status != PJSUA_BUDDY_STATUS_ONLINE ||
-               pj_strcmp(&info.status_text, &note) != 0)
+               !is_note_prefix(&info, &note))
     {
         PJ_LOG(3, (THIS_FILE, "    error: presence status changed"));
         rc = -3350;
@@ -467,6 +496,320 @@ on_return:
 
 
 /*****************************************************************************
+ * Sub-test 4: terminated_status_test
+ *****************************************************************************/
+static int terminated_status_test(pj_bool_t dlg_event)
+{
+    pj_str_t uri = { "sip:pjsua-pres-test@127.0.0.1", 29 };
+    pjsip_dlg_event_status dlgev_st;
+    pjsip_pres_status pres_st;
+    pjsip_dialog *dlg;
+    pjsip_evsub *sub = NULL;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: status of a terminated %s "
+               "subscription", dlg_event? "dialog event" : "presence"));
+
+    status = pjsip_dlg_create_uac(pjsip_ua_instance(), &uri, NULL, &uri, NULL,
+                                  &dlg);
+    if (status != PJ_SUCCESS)
+        return -3810;
+
+    pjsip_dlg_inc_lock(dlg);
+    if (dlg_event)
+        status = pjsip_dlg_event_create_uac(dlg, NULL, 0, &sub);
+    else
+        status = pjsip_pres_create_uac(dlg, NULL, 0, &sub);
+    if (status == PJ_SUCCESS)
+        pjsip_evsub_add_ref(sub);
+    pjsip_dlg_dec_lock(dlg);
+    if (status != PJ_SUCCESS)
+        return -3820;
+
+    status = dlg_event? pjsip_dlg_event_get_status(sub, &dlgev_st) :
+                        pjsip_pres_get_status(sub, &pres_st);
+    if (status != PJ_SUCCESS)
+        rc = -3830;
+
+    pjsip_evsub_terminate(sub, PJ_TRUE);
+
+    status = dlg_event? pjsip_dlg_event_get_status(sub, &dlgev_st) :
+                        pjsip_pres_get_status(sub, &pres_st);
+    if (rc == 0 && status != PJSIP_SIMPLE_ENOPRESENCE)
+        rc = -3840;
+
+    pjsip_evsub_dec_ref(sub);
+    return rc;
+}
+
+
+/*****************************************************************************
+ * Sub-test 5: terminated_server_test
+ *****************************************************************************/
+static int terminated_server_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    pjrpid_element     elem;
+    pjsua_srv_pres    *uapres;
+    pjsip_evsub       *sub = NULL;
+    pjsip_pres_status  pres_st;
+    pjsip_tx_data     *tdata = NULL;
+    char               bud_uri[64];
+    char               note_buf[1024];
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: terminated server subscription"));
+
+    pj_bzero(&info, sizeof(info));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -3910;
+
+    /* A note large enough to need its own allocation in the status pool */
+    pj_memset(note_buf, 'n', sizeof(note_buf));
+    pj_bzero(&elem, sizeof(elem));
+    elem.type = PJRPID_ELEMENT_TYPE_PERSON;
+    elem.activity = PJRPID_ACTIVITY_BUSY;
+    elem.note.ptr = note_buf;
+    elem.note.slen = sizeof(note_buf);
+    pjsua_acc_set_online_status2(acc_id, PJ_TRUE, &elem);
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        pjsua_acc_del(acc_id);
+        return -3920;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+
+    PJSUA_LOCK();
+    uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
+    if (info.status == PJSUA_BUDDY_STATUS_ONLINE &&
+        uapres != &pjsua_var.acc[acc_id].pres_srv_list)
+    {
+        sub = uapres->sub;
+        pjsip_evsub_add_ref(sub);
+    }
+    PJSUA_UNLOCK();
+
+    /* This unsubscribes, which terminates the server subscription */
+    pjsua_buddy_del(buddy_id);
+    if (!sub) {
+        rc = -3930;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000 &&
+         pjsip_evsub_get_state(sub) != PJSIP_EVSUB_STATE_TERMINATED;
+         elapsed += 50)
+    {
+        pjsua_handle_events(50);
+    }
+    if (pjsip_evsub_get_state(sub) != PJSIP_EVSUB_STATE_TERMINATED) {
+        rc = -3940;
+        goto on_return;
+    }
+
+    pj_bzero(&pres_st, sizeof(pres_st));
+    pres_st.info_cnt = 1;
+    if (pjsip_pres_current_notify(sub, &tdata) != PJSIP_SIMPLE_ENOPRESENCE)
+        rc = -3950;
+    else if (pjsip_pres_notify(sub, PJSIP_EVSUB_STATE_TERMINATED, NULL, NULL,
+                               &tdata) != PJSIP_SIMPLE_ENOPRESENCE)
+        rc = -3960;
+    else if (pjsip_pres_set_status(sub, &pres_st) != PJSIP_SIMPLE_ENOPRESENCE)
+        rc = -3970;
+
+on_return:
+    if (sub)
+        pjsip_evsub_dec_ref(sub);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+
+/*****************************************************************************
+ * Sub-test 6: terminated_mwi_test
+ *****************************************************************************/
+static pjsip_evsub *mwi_srv_sub;
+
+/* Accept the MWI subscription and send a NOTIFY with a large body */
+static pj_bool_t mwi_srv_on_rx_request(pjsip_rx_data *rdata)
+{
+    const pj_str_t STR_EVENT = { "Event", 5 };
+    pjsip_media_type mime;
+    pjsip_event_hdr *event;
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+    char buf[1024];
+    pj_str_t body;
+
+    if (pjsip_method_cmp(&rdata->msg_info.msg->line.req.method,
+                         pjsip_get_subscribe_method()) != 0 ||
+        rdata->msg_info.to->tag.slen != 0)
+    {
+        return PJ_FALSE;
+    }
+    event = (pjsip_event_hdr*)
+            pjsip_msg_find_hdr_by_name(rdata->msg_info.msg, &STR_EVENT, NULL);
+    if (!event || pj_stricmp2(&event->event_type, "message-summary") != 0)
+        return PJ_FALSE;
+
+    if (pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(), rdata, NULL,
+                                          &dlg) != PJ_SUCCESS)
+    {
+        return PJ_FALSE;
+    }
+
+    if (pjsip_mwi_create_uas(dlg, NULL, rdata, &mwi_srv_sub) == PJ_SUCCESS) {
+        pjsip_evsub_add_ref(mwi_srv_sub);
+        pjsip_mwi_accept(mwi_srv_sub, rdata, 200, NULL);
+
+        pj_memset(buf, 'm', sizeof(buf));
+        pj_strset(&body, buf, sizeof(buf));
+        pjsip_media_type_init2(&mime, "application",
+                               "simple-message-summary");
+        if (pjsip_mwi_notify(mwi_srv_sub, PJSIP_EVSUB_STATE_ACTIVE, NULL,
+                             NULL, &mime, &body, &tdata) == PJ_SUCCESS)
+        {
+            pjsip_mwi_send_request(mwi_srv_sub, tdata);
+        }
+    }
+
+    pjsip_dlg_dec_lock(dlg);
+    return PJ_TRUE;
+}
+
+static pjsip_module mod_mwi_srv =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-mwi-srv-test", 16 },         /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_APPLICATION-1,   /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    &mwi_srv_on_rx_request,             /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    NULL,                               /* on_tx_request.       */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+static int terminated_mwi_test(int port)
+{
+    pjsip_media_type mime;
+    pjsip_dialog *dlg;
+    pjsip_evsub *sub = NULL;
+    pjsip_tx_data *tdata = NULL;
+    char uri_buf[64];
+    pj_str_t uri, body = { "Messages-Waiting: no", 20 };
+    pj_status_t status;
+    unsigned elapsed;
+    int rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: terminated MWI server subscription"));
+
+    mwi_srv_sub = NULL;
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &mod_mwi_srv);
+    if (status != PJ_SUCCESS)
+        return -4010;
+
+    pj_ansi_snprintf(uri_buf, sizeof(uri_buf),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    uri = pj_str(uri_buf);
+    status = pjsip_dlg_create_uac(pjsip_ua_instance(), &uri, &uri, &uri, NULL,
+                                  &dlg);
+    if (status != PJ_SUCCESS) {
+        rc = -4020;
+        goto on_return;
+    }
+
+    pjsip_dlg_inc_lock(dlg);
+    status = pjsip_mwi_create_uac(dlg, NULL, PJSIP_EVSUB_NO_EVENT_ID, &sub);
+    if (status == PJ_SUCCESS)
+        status = pjsip_mwi_initiate(sub, 600, &tdata);
+    if (status == PJ_SUCCESS)
+        status = pjsip_mwi_send_request(sub, tdata);
+    pjsip_dlg_dec_lock(dlg);
+    if (status != PJ_SUCCESS) {
+        rc = -4030;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000 && !mwi_srv_sub; elapsed += 50)
+        pjsua_handle_events(50);
+    if (!mwi_srv_sub) {
+        rc = -4040;
+        goto on_return;
+    }
+
+    /* This works while the subscription is active */
+    status = pjsip_mwi_current_notify(mwi_srv_sub, &tdata);
+    if (status != PJ_SUCCESS) {
+        rc = -4050;
+    } else {
+        pjsip_mwi_send_request(mwi_srv_sub, tdata);
+    }
+
+    pjsip_mwi_terminate(mwi_srv_sub, PJ_TRUE);
+
+    pjsip_media_type_init2(&mime, "application", "simple-message-summary");
+    if (rc == 0 &&
+        pjsip_mwi_current_notify(mwi_srv_sub, &tdata) != PJ_EINVALIDOP)
+    {
+        rc = -4060;
+    }
+    if (rc == 0 &&
+        pjsip_mwi_notify(mwi_srv_sub, PJSIP_EVSUB_STATE_TERMINATED, NULL,
+                         NULL, &mime, &body, &tdata) != PJ_EINVALIDOP)
+    {
+        rc = -4070;
+    }
+    pjsip_evsub_dec_ref(mwi_srv_sub);
+
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsip_evsub_terminate(sub, PJ_FALSE);
+
+on_return:
+    pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(), &mod_mwi_srv);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 int pjsua_pres_test(void)
@@ -549,6 +892,14 @@ int pjsua_pres_test(void)
         rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
     if (rc == 0)
         rc = bad_notify_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = terminated_status_test(PJ_FALSE);
+    if (rc == 0)
+        rc = terminated_status_test(PJ_TRUE);
+    if (rc == 0)
+        rc = terminated_server_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = terminated_mwi_test((int)port);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 

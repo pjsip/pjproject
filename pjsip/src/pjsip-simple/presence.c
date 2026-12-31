@@ -85,7 +85,6 @@ struct pjsip_pres
     pjsip_pres_status    tmp_status;    /**< Temp, before NOTIFY is answred.*/
     pj_bool_t            is_ts_valid;   /**< Is tmp_status valid?           */
     pjsip_evsub_user     user_cb;       /**< The user callback.             */
-    pj_mutex_t          *mutex;         /**< Mutex.                         */
 };
 
 
@@ -214,11 +213,6 @@ PJ_DEF(pj_status_t) pjsip_pres_create_uac( pjsip_dialog *dlg,
     pres->sub = sub;
     if (user_cb)
         pj_memcpy(&pres->user_cb, user_cb, sizeof(pjsip_evsub_user));
-
-    status = pj_mutex_create_recursive(dlg->pool, "pres_mutex",
-                                       &pres->mutex);
-    if (status != PJ_SUCCESS)
-        goto on_return;
 
     pj_ansi_snprintf(obj_name, PJ_MAX_OBJ_NAME, "pres%p", dlg->pool);
     pres->status_pool = pj_pool_create(dlg->pool->factory, obj_name, 
@@ -390,31 +384,29 @@ PJ_DEF(pj_status_t) pjsip_pres_get_status( pjsip_evsub *sub,
                                            pjsip_pres_status *status )
 {
     pjsip_pres *pres;
+    pjsip_dialog *dlg;
+    pj_status_t ret = PJ_SUCCESS;
 
     PJ_ASSERT_RETURN(sub && status, PJ_EINVAL);
 
     pres = (pjsip_pres*) pjsip_evsub_get_mod_data(sub, mod_presence.id);
     PJ_ASSERT_RETURN(pres!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
 
-    if (pres->mutex)
-        pj_mutex_lock(pres->mutex);
+    dlg = pres->dlg;
+    pjsip_dlg_inc_lock(dlg);
 
-    if (pres->is_ts_valid) {
-        PJ_ASSERT_ON_FAIL(pres->tmp_pool!=NULL,
-                          {if (pres->mutex) pj_mutex_unlock(pres->mutex);
-                           return PJSIP_SIMPLE_ENOPRESENCE;});
-        pj_memcpy(status, &pres->tmp_status, sizeof(pjsip_pres_status));
+    /* The pools are released when the subscription is terminated */
+    if (pres->status_pool == NULL) {
+        ret = PJSIP_SIMPLE_ENOPRESENCE;
+    } else if (pres->is_ts_valid) {
+        pj_memcpy(status, &pres->tmp_status, sizeof(*status));
     } else {
-        PJ_ASSERT_ON_FAIL(pres->status_pool!=NULL,
-                          {if (pres->mutex) pj_mutex_unlock(pres->mutex);
-                           return PJSIP_SIMPLE_ENOPRESENCE;});
-        pj_memcpy(status, &pres->status, sizeof(pjsip_pres_status));
+        pj_memcpy(status, &pres->status, sizeof(*status));
     }
 
-    if (pres->mutex)
-        pj_mutex_unlock(pres->mutex);
+    pjsip_dlg_dec_lock(dlg);
 
-    return PJ_SUCCESS;
+    return ret;
 }
 
 
@@ -432,6 +424,14 @@ PJ_DEF(pj_status_t) pjsip_pres_set_status( pjsip_evsub *sub,
 
     pres = (pjsip_pres*) pjsip_evsub_get_mod_data(sub, mod_presence.id);
     PJ_ASSERT_RETURN(pres!=NULL, PJSIP_SIMPLE_ENOPRESENCE);
+
+    pjsip_dlg_inc_lock(pres->dlg);
+
+    /* The pools are released when the subscription is terminated */
+    if (pres->status_pool == NULL) {
+        pjsip_dlg_dec_lock(pres->dlg);
+        return PJSIP_SIMPLE_ENOPRESENCE;
+    }
 
     for (i=0; i<status->info_cnt; ++i) {
         pres->status.info[i].basic_open = status->info[i].basic_open;
@@ -468,6 +468,8 @@ PJ_DEF(pj_status_t) pjsip_pres_set_status( pjsip_evsub *sub,
     pres->tmp_pool = pres->status_pool;
     pres->status_pool = tmp;
     pj_pool_reset(pres->tmp_pool);
+
+    pjsip_dlg_dec_lock(pres->dlg);
 
     return PJ_SUCCESS;
 }
@@ -537,6 +539,12 @@ PJ_DEF(pj_status_t) pjsip_pres_notify( pjsip_evsub *sub,
     /* Lock object. */
     pjsip_dlg_inc_lock(pres->dlg);
 
+    /* The status is gone when the subscription is terminated */
+    if (pres->status_pool == NULL) {
+        status = PJSIP_SIMPLE_ENOPRESENCE;
+        goto on_return;
+    }
+
     /* Create the NOTIFY request. */
     status = pjsip_evsub_notify( sub, state, state_str, reason, &tdata);
     if (status != PJ_SUCCESS)
@@ -588,6 +596,12 @@ PJ_DEF(pj_status_t) pjsip_pres_current_notify( pjsip_evsub *sub,
 
     /* Lock object. */
     pjsip_dlg_inc_lock(pres->dlg);
+
+    /* The status is gone when the subscription is terminated */
+    if (pres->status_pool == NULL) {
+        status = PJSIP_SIMPLE_ENOPRESENCE;
+        goto on_return;
+    }
 
     /* Create the NOTIFY request. */
     status = pjsip_evsub_current_notify( sub, &tdata);
@@ -644,10 +658,6 @@ static void pres_on_evsub_state( pjsip_evsub *sub, pjsip_event *event)
         if (pres->tmp_pool) {
             pj_pool_release(pres->tmp_pool);
             pres->tmp_pool = NULL;
-        }
-        if (pres->mutex) {
-            pj_mutex_destroy(pres->mutex);
-            pres->mutex = NULL;
         }
     }
 }
@@ -856,10 +866,8 @@ static void pres_on_evsub_rx_notify( pjsip_evsub *sub,
                                          res_hdr );
         if (status != PJ_SUCCESS) {
             /* Release what the failed parsing has allocated */
-            pj_mutex_lock(pres->mutex);
             pres->is_ts_valid = PJ_FALSE;
             pj_pool_reset(pres->tmp_pool);
-            pj_mutex_unlock(pres->mutex);
             return;
         }
 
@@ -872,11 +880,9 @@ static void pres_on_evsub_rx_notify( pjsip_evsub *sub,
          * "tuple_node" in pjsip_pres_status to NULL.
          */
         unsigned i;
-        pj_mutex_lock(pres->mutex);
         for (i=0; i<pres->status.info_cnt; ++i) {
             pres->status.info[i].tuple_node = NULL;
         }
-        pj_mutex_unlock(pres->mutex);
 #elif 0
         /* This has just been changed. Previously, we treat incoming NOTIFY
          * with no message body as having the presence subscription closed.
@@ -904,8 +910,6 @@ static void pres_on_evsub_rx_notify( pjsip_evsub *sub,
      * to main status, and mark the temporary status as invalid. A NOTIFY
      * without body leaves the temporary status invalid: keep main status.
      */
-    pj_mutex_lock(pres->mutex);
-
     if ((*p_st_code)/100 == 2 && pres->is_ts_valid) {
         pj_pool_t *tmp;
 
@@ -919,8 +923,6 @@ static void pres_on_evsub_rx_notify( pjsip_evsub *sub,
 
     pres->is_ts_valid = PJ_FALSE;
     pj_pool_reset(pres->tmp_pool);
-
-    pj_mutex_unlock(pres->mutex);
 
     /* Done */
 }

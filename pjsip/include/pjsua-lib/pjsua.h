@@ -7845,7 +7845,8 @@ typedef struct pjsua_buddy_info
     pjsua_buddy_status  status;
 
     /**
-     * Text to describe buddy's online status.
+     * Text to describe buddy's online status. It may be truncated to fit the
+     * internal buffer.
      */
     pj_str_t            status_text;
 
@@ -7891,7 +7892,9 @@ typedef struct pjsua_buddy_info
     pjrpid_element      rpid;
 
     /**
-     * Extended presence info.
+     * Extended presence info. The strings that do not fit the internal buffer
+     * are left empty. The \a tuple_node is only valid inside the buddy
+     * callbacks.
      */
     pjsip_pres_status   pres_status;
 
