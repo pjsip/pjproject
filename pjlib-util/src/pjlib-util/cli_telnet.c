@@ -1591,20 +1591,17 @@ static pj_bool_t telnet_sess_on_data_sent(pj_activesock_t *asock,
 
     PJ_UNUSED_ARG(op_key);
 
-    pj_mutex_lock(sess->smutex);
-
     /* Closing the socket cancels the pending send and calls this callback */
-    if (sess->is_closing) {
-        pj_mutex_unlock(sess->smutex);
+    if (sess->is_closing)
         return PJ_FALSE;
-    }
 
     if (sent <= 0) {
-        pj_mutex_unlock(sess->smutex);
         TRACE_((THIS_FILE, "Error On data send"));
         pj_cli_sess_end_session(&sess->base);
         return PJ_FALSE;
     }
+
+    pj_mutex_lock(sess->smutex);
 
     /* The send on sess->sbuf has completed; sbuf is free to reuse. */
     sess->sending = PJ_FALSE;
