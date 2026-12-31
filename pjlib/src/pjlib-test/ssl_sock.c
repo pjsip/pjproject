@@ -20,6 +20,13 @@
 
 #define THIS_FILE                   "ssl_sock.c"
 
+#if INCLUDE_SSLSOCK_TEST && (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_SCHANNEL)
+#   include <windows.h>
+#   include <wincrypt.h>
+#   pragma comment (lib, "Crypt32.lib")
+#   pragma comment (lib, "Advapi32.lib")
+#endif
+
 /* Test direct certificate loading.
  * For OpenSSL backend only and TEST_LOAD_FROM_FILES must be 1.
  */
@@ -3924,7 +3931,8 @@ on_return:
     return rc;
 }
 
-#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE) || \
+    (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_SCHANNEL)
 struct cli_cert_state
 {
     pj_bool_t       done;
@@ -3959,7 +3967,9 @@ static pj_bool_t cli_cert_on_accept(pj_ssl_sock_t *ssock,
     pj_ssl_sock_close(newsock);
     return PJ_FALSE;
 }
+#endif
 
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
 /* The accepted socket must get the client certificate and its verification
  * status. The server trusts no CA.
  */
@@ -4046,6 +4056,244 @@ on_return:
     if (ioqueue)
         pj_ioqueue_destroy(ioqueue);
     pj_pool_release(pool);
+    return rc;
+}
+#endif
+
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_SCHANNEL)
+
+#define SCH_CLI_CERT_NAME   "pjlib-test-schannel-client"
+#define SCH_CLI_CERT_NAMEW  L"pjlib-test-schannel-client"
+
+/* Remove the test client certificate, also one left by an earlier run, and
+ * its key.
+ */
+static void sch_remove_client_cert(PCCERT_CONTEXT cert)
+{
+    HCRYPTPROV prov;
+    HCERTSTORE store;
+
+    if (cert)
+        CertFreeCertificateContext(cert);
+
+    /* It is only removed permanently while the store is open */
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                          CERT_SYSTEM_STORE_CURRENT_USER, L"MY");
+    if (store) {
+        while ((cert = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0,
+                                                  CERT_FIND_SUBJECT_STR_W,
+                                                  SCH_CLI_CERT_NAMEW,
+                                                  NULL)) != NULL)
+        {
+            if (!CertDeleteCertificateFromStore(cert))
+                break;
+        }
+        CertCloseStore(store, 0);
+    }
+
+    CryptAcquireContextW(&prov, SCH_CLI_CERT_NAMEW, MS_ENH_RSA_AES_PROV_W,
+                         PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+}
+
+/* Add a self-signed, hence untrusted, client certificate to the current
+ * user's personal store, as Schannel can only load it from there.
+ */
+static PCCERT_CONTEXT sch_add_client_cert(void)
+{
+    CRYPT_KEY_PROV_INFO key_info;
+    CRYPT_ALGORITHM_IDENTIFIER alg;
+    CERT_NAME_BLOB name;
+    BYTE name_buf[128];
+    HCRYPTPROV prov = 0;
+    HCRYPTKEY key = 0;
+    HCERTSTORE store = NULL;
+    PCCERT_CONTEXT cert = NULL, stored = NULL;
+
+    /* Remove any leftover of an interrupted run */
+    sch_remove_client_cert(NULL);
+
+    if (!CryptAcquireContextW(&prov, SCH_CLI_CERT_NAMEW,
+                              MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES,
+                              CRYPT_NEWKEYSET | CRYPT_SILENT))
+    {
+        return NULL;
+    }
+    if (!CryptGenKey(prov, AT_KEYEXCHANGE, 2048 << 16, &key))
+        goto on_return;
+
+    name.pbData = name_buf;
+    name.cbData = sizeof(name_buf);
+    if (!CertStrToNameA(X509_ASN_ENCODING, "CN=" SCH_CLI_CERT_NAME,
+                        CERT_X500_NAME_STR, NULL, name.pbData,
+                        &name.cbData, NULL))
+    {
+        goto on_return;
+    }
+
+    pj_bzero(&key_info, sizeof(key_info));
+    key_info.pwszContainerName = (LPWSTR)SCH_CLI_CERT_NAMEW;
+    key_info.pwszProvName = (LPWSTR)MS_ENH_RSA_AES_PROV_W;
+    key_info.dwProvType = PROV_RSA_AES;
+    key_info.dwKeySpec = AT_KEYEXCHANGE;
+    pj_bzero(&alg, sizeof(alg));
+    alg.pszObjId = (LPSTR)szOID_RSA_SHA256RSA;
+
+    cert = CertCreateSelfSignCertificate(prov, &name, 0, &key_info, &alg,
+                                         NULL, NULL, NULL);
+    if (!cert)
+        goto on_return;
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                          CERT_SYSTEM_STORE_CURRENT_USER, L"MY");
+    if (store) {
+        CertAddCertificateContextToStore(store, cert,
+                                         CERT_STORE_ADD_REPLACE_EXISTING,
+                                         &stored);
+    }
+
+on_return:
+    if (store)
+        CertCloseStore(store, 0);
+    if (cert)
+        CertFreeCertificateContext(cert);
+    if (key)
+        CryptDestroyKey(key);
+    CryptReleaseContext(prov, 0);
+    if (!stored)
+        sch_remove_client_cert(NULL);
+    return stored;
+}
+
+/* Connect to a server with the given settings, with or without an untrusted
+ * client certificate, and check if the server accepts the client.
+ */
+static int sch_client_cert_test(pj_bool_t require_cert, pj_bool_t verify_peer,
+                                pj_bool_t send_cert, pj_bool_t exp_accept)
+{
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_timer_heap_t *timer = NULL;
+    pj_ssl_sock_t *serv = NULL, *cli = NULL;
+    pj_ssl_sock_param param;
+    pj_ssl_sock_info info;
+    struct cli_cert_state state;
+    pj_sockaddr addr, listen_addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    unsigned i;
+    pj_status_t status;
+    int rc = 0;
+
+    PJ_LOG(3,("", "....require_client_cert=%d verify_peer=%d, client %s",
+              require_cert, verify_peer,
+              send_cert? "sends an untrusted certificate" :
+                         "sends no certificate"));
+
+    pj_bzero(&state, sizeof(state));
+    pool = pj_pool_create(mem, "sslschcert", 4000, 4000, NULL);
+    PJ_TEST_NOT_NULL(pool, NULL, return -960);
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 8, &ioqueue), NULL,
+                    { rc = -961; goto on_return; });
+    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 8, &timer), NULL,
+                    { rc = -962; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.proto = PJ_SSL_SOCK_PROTO_TLS1_2;
+    param.cb.on_accept_complete2 = &cli_cert_on_accept;
+    param.ioqueue = ioqueue;
+    param.timer_heap = timer;
+    param.require_client_cert = require_cert;
+    param.verify_peer = verify_peer;
+    param.user_data = &state;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &serv), NULL,
+                    { rc = -963; goto on_return; });
+    PJ_TEST_SUCCESS(pj_ssl_sock_start_accept(serv, pool, &addr,
+                                             pj_sockaddr_get_len(&addr)),
+                    NULL, { rc = -964; goto on_return; });
+    pj_ssl_sock_get_info(serv, &info);
+    pj_sockaddr_cp(&listen_addr, &info.local_addr);
+
+    param.cb.on_accept_complete2 = NULL;
+    param.require_client_cert = PJ_FALSE;
+    param.verify_peer = PJ_FALSE;
+    param.user_data = NULL;
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &cli), NULL,
+                    { rc = -965; goto on_return; });
+    if (send_cert) {
+        pj_ssl_cert_lookup_criteria crit;
+        pj_ssl_cert_t *cert = NULL;
+
+        pj_bzero(&crit, sizeof(crit));
+        crit.type = PJ_SSL_CERT_LOOKUP_SUBJECT;
+        pj_cstr(&crit.keyword, SCH_CLI_CERT_NAME);
+        PJ_TEST_SUCCESS(pj_ssl_cert_load_from_store(pool, &crit, &cert),
+                        NULL, { rc = -966; goto on_return; });
+        PJ_TEST_SUCCESS(pj_ssl_sock_set_certificate(cli, pool, cert), NULL,
+                        { rc = -967; goto on_return; });
+    }
+    status = pj_ssl_sock_start_connect(cli, pool, &addr, &listen_addr,
+                                       pj_sockaddr_get_len(&addr));
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -968; goto on_return; });
+
+    for (i = 0; i < 1000 && !state.done; ++i) {
+        pj_time_val delay = {0, 10};
+        pj_ioqueue_poll(ioqueue, &delay);
+        pj_timer_heap_poll(timer, NULL);
+    }
+    PJ_TEST_TRUE(state.done, NULL, { rc = -969; goto on_return; });
+    if (!exp_accept) {
+        PJ_TEST_NEQ(state.err, PJ_SUCCESS, "client accepted",
+                    { rc = -970; goto on_return; });
+        goto on_return;
+    }
+    PJ_TEST_SUCCESS(state.err, NULL, { rc = -971; goto on_return; });
+    PJ_TEST_EQ(state.got_cert, send_cert, NULL,
+               { rc = -972; goto on_return; });
+    PJ_TEST_EQ(state.verify_status != PJ_SSL_CERT_ESUCCESS, send_cert,
+               "wrong verification status", { rc = -973; goto on_return; });
+
+on_return:
+    if (cli)
+        pj_ssl_sock_close(cli);
+    if (serv)
+        pj_ssl_sock_close(serv);
+
+    /* Let a rejected socket be closed by its timer */
+    if (ioqueue && timer) {
+        pj_time_val delay = {0, 500};
+        for (i = 0; i < 100 && pj_ioqueue_poll(ioqueue, &delay) > 0; ++i)
+            ;
+        pj_timer_heap_poll(timer, NULL);
+    }
+    if (timer)
+        pj_timer_heap_destroy(timer);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    return rc;
+}
+
+static int sch_client_cert_tests(void)
+{
+    PCCERT_CONTEXT cert;
+    int rc;
+
+    rc = sch_client_cert_test(PJ_TRUE, PJ_FALSE, PJ_FALSE, PJ_FALSE);
+    if (rc == 0)
+        rc = sch_client_cert_test(PJ_TRUE, PJ_TRUE, PJ_FALSE, PJ_FALSE);
+    if (rc == 0)
+        rc = sch_client_cert_test(PJ_FALSE, PJ_TRUE, PJ_FALSE, PJ_TRUE);
+    if (rc != 0)
+        return rc;
+
+    cert = sch_add_client_cert();
+    PJ_TEST_NOT_NULL(cert, "cannot create the client certificate",
+                     return -974);
+    rc = sch_client_cert_test(PJ_TRUE, PJ_FALSE, PJ_TRUE, PJ_TRUE);
+    if (rc == 0)
+        rc = sch_client_cert_test(PJ_TRUE, PJ_TRUE, PJ_TRUE, PJ_FALSE);
+    sch_remove_client_cert(cert);
     return rc;
 }
 #endif
@@ -4772,6 +5020,13 @@ int ssl_sock_test(void)
 #if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_APPLE)
     PJ_LOG(3,("", "..client certificate status test"));
     ret = client_cert_status_test();
+    if (ret != 0)
+        return ret;
+#endif
+
+#if (PJ_SSL_SOCK_IMP == PJ_SSL_SOCK_IMP_SCHANNEL)
+    PJ_LOG(3,("", "..client certificate verification test"));
+    ret = sch_client_cert_tests();
     if (ret != 0)
         return ret;
 #endif
