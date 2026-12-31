@@ -721,7 +721,9 @@ PJ_DEF(pj_str_t) pj_stun_get_err_reason(int err_code)
     }
 
 
-    if (stun_err_msg_map[first].err_code == err_code) {
+    if (first < (int)PJ_ARRAY_SIZE(stun_err_msg_map) &&
+        stun_err_msg_map[first].err_code == err_code)
+    {
         return pj_str((char*)stun_err_msg_map[first].err_msg);
     } else {
         return pj_str(NULL);
