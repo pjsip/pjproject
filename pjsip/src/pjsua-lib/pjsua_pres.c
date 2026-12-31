@@ -1807,6 +1807,20 @@ static void buddy_resubscribe(pjsua_buddy *buddy, pj_bool_t resched,
     }
 }
 
+/* Forget the subscription of a buddy, its dialog, and the status, whose
+ * strings belong to the subscription.
+ */
+static void detach_buddy_sub(pjsua_buddy *buddy)
+{
+    buddy->sub = NULL;
+    /* lock_buddy() may be reading it without the dialog lock */
+    pj_enter_critical_section();
+    buddy->dlg = NULL;
+    pj_leave_critical_section();
+    buddy->status.info_cnt = 0;
+    pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
+}
+
 /* Callback called when *client* subscription state has changed. */
 static void pjsua_evsub_on_state( pjsip_evsub *sub, pjsip_event *event)
 {
@@ -1952,13 +1966,9 @@ static void pjsua_evsub_on_state( pjsip_evsub *sub, pjsip_event *event)
 
         /* Clear subscription */
         if (pjsip_evsub_get_state(sub) == PJSIP_EVSUB_STATE_TERMINATED) {
-            buddy->sub = NULL;
-            buddy->status.info_cnt = 0;
-            pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
-            /* See lock_buddy() */
-            pj_enter_critical_section();
-            buddy->dlg = NULL;
-            pj_leave_critical_section();
+            /* The application may have subscribed again in the callback */
+            if (buddy->sub == sub)
+                detach_buddy_sub(buddy);
             pjsip_evsub_set_mod_data(sub, pjsua_var.mod.id, NULL);
         }
 
@@ -2077,20 +2087,6 @@ static void pjsua_evsub_on_rx_dlg_event_notify(pjsip_evsub *sub,
     PJ_UNUSED_ARG(p_st_text);
     PJ_UNUSED_ARG(res_hdr);
     PJ_UNUSED_ARG(p_body);
-}
-
-/* Forget the subscription of a buddy, its dialog, and the status, whose
- * strings belong to the subscription.
- */
-static void detach_buddy_sub(pjsua_buddy *buddy)
-{
-    buddy->sub = NULL;
-    /* lock_buddy() may be reading it without the dialog lock */
-    pj_enter_critical_section();
-    buddy->dlg = NULL;
-    pj_leave_critical_section();
-    buddy->status.info_cnt = 0;
-    pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
 }
 
 /* Terminate the subscription of a buddy without calling the callback */

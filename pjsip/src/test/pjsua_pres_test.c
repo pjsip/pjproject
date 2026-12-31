@@ -1524,6 +1524,144 @@ on_return:
 
 
 /*****************************************************************************
+ * resubscribe_in_cb_test: a subscription created by the application in the
+ * callback that reports the end of the previous one must be kept.
+ *****************************************************************************/
+static struct resub_t
+{
+    pjsip_evsub    *new_sub;
+    pjsip_dialog   *new_dlg;
+} resub;
+
+static void resub_on_buddy_state(pjsua_buddy_id buddy_id)
+{
+    pjsua_buddy *buddy = &pjsua_var.buddy[buddy_id];
+
+    if (resub.new_sub || buddy->sub == NULL ||
+        pjsip_evsub_get_state(buddy->sub) != PJSIP_EVSUB_STATE_TERMINATED)
+    {
+        return;
+    }
+
+    pjsua_buddy_subscribe_pres(buddy_id, PJ_FALSE);
+    pjsua_buddy_subscribe_pres(buddy_id, PJ_TRUE);
+    resub.new_sub = buddy->sub;
+    resub.new_dlg = buddy->dlg;
+}
+
+static int resubscribe_in_cb_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    pjsua_buddy       *buddy;
+    char               bud_uri[64];
+    pj_str_t           reason = { "deactivated", 11 };
+    void             (*old_cb)(pjsua_buddy_id);
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: subscribing again in the callback"));
+
+    pj_bzero(&resub, sizeof(resub));
+    pj_bzero(&info, sizeof(info));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -4510;
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    old_cb = pjsua_var.ua_cfg.cb.on_buddy_state;
+    pjsua_var.ua_cfg.cb.on_buddy_state = &resub_on_buddy_state;
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        pjsua_var.ua_cfg.cb.on_buddy_state = old_cb;
+        pjsua_acc_del(acc_id);
+        return -4520;
+    }
+    buddy = &pjsua_var.buddy[buddy_id];
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE ||
+        pj_list_empty(&pjsua_var.acc[acc_id].pres_srv_list))
+    {
+        rc = -4530;
+        goto on_return;
+    }
+
+    /* End the subscription from the notifier */
+    status = pjsua_pres_notify(acc_id,
+                               pjsua_var.acc[acc_id].pres_srv_list.next,
+                               PJSIP_EVSUB_STATE_TERMINATED, NULL, &reason,
+                               PJ_TRUE, NULL);
+    if (status != PJ_SUCCESS) {
+        rc = -4540;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000 && !resub.new_sub; elapsed += 50)
+        pjsua_handle_events(50);
+
+    if (!resub.new_sub) {
+        rc = -4550;
+        goto on_return;
+    }
+    if (buddy->sub != resub.new_sub || buddy->dlg != resub.new_dlg) {
+        PJ_LOG(3, (THIS_FILE, "    error: the buddy lost its new "
+                   "subscription"));
+        rc = -4560;
+        goto on_return;
+    }
+
+    pj_bzero(&info, sizeof(info));
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE ||
+        buddy->sub != resub.new_sub)
+    {
+        rc = -4570;
+    }
+
+on_return:
+    pjsua_var.ua_cfg.cb.on_buddy_state = old_cb;
+    pjsua_buddy_del(buddy_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 int pjsua_pres_test(void)
@@ -1630,6 +1768,8 @@ int pjsua_pres_test(void)
         rc = terminated_server_test(tp_id, (int)port);
     if (rc == 0)
         rc = terminated_mwi_test((int)port);
+    if (rc == 0)
+        rc = resubscribe_in_cb_test(tp_id, (int)port);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 
