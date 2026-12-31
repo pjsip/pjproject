@@ -1083,10 +1083,28 @@ PJ_DEF(pj_status_t) pjsua_acc_del(pjsua_acc_id acc_id)
 }
 
 
+/* Find an active call using the account */
+static pjsua_call_id find_acc_call(pjsua_acc_id acc_id)
+{
+    unsigned i;
+
+    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
+        if (pjsua_var.calls[i].acc_id == acc_id &&
+            (pjsua_var.calls[i].inv != NULL ||
+             pjsua_var.calls[i].async_call.dlg != NULL))
+        {
+            return (pjsua_call_id)i;
+        }
+    }
+    return PJSUA_INVALID_ID;
+}
+
+
 PJ_DEF(pj_status_t) pjsua_acc_del2(pjsua_acc_id acc_id,
                                     const pjsua_acc_del_param *prm)
 {
     pjsua_acc *acc;
+    pjsua_call_id call_id;
     unsigned i;
 
     PJ_ASSERT_RETURN(acc_id>=0 && acc_id<(int)PJ_ARRAY_SIZE(pjsua_var.acc),
@@ -1100,25 +1118,39 @@ PJ_DEF(pj_status_t) pjsua_acc_del2(pjsua_acc_id acc_id,
 
     acc = &pjsua_var.acc[acc_id];
 
+    /* Deleted by another thread, or it is doing that */
+    if (!acc->valid || acc->deleting) {
+        PJSUA_UNLOCK();
+        pj_log_pop_indent();
+        return PJ_EINVALIDOP;
+    }
+
+    /* Delete server presence subscriptions. The PJSUA lock may be released
+     * meanwhile, so do this first, while the account is still complete: what
+     * other threads start on it until then, e.g. a call or a registration,
+     * is handled below. From here on, the lock is held until we're done.
+     */
+    call_id = find_acc_call(acc_id);
+    if (prm->force || call_id == PJSUA_INVALID_ID) {
+        acc->deleting = PJ_TRUE;
+        pjsua_pres_end_srv_subs(acc_id, 0);
+        acc->deleting = PJ_FALSE;
+        call_id = find_acc_call(acc_id);
+    }
+
     /* Check for active calls using this account */
-    for (i = 0; i < pjsua_var.ua_cfg.max_calls; ++i) {
-        if (pjsua_var.calls[i].acc_id == acc_id &&
-            (pjsua_var.calls[i].inv != NULL ||
-             pjsua_var.calls[i].async_call.dlg != NULL))
-        {
-            if (!prm->force) {
-                PJ_LOG(2, (THIS_FILE,
-                           "Unable to delete account %d: call %d still "
-                           "exists", acc_id, i));
-                PJSUA_UNLOCK();
-                pj_log_pop_indent();
-                return PJ_EBUSY;
-            }
+    if (call_id != PJSUA_INVALID_ID) {
+        if (!prm->force) {
             PJ_LOG(2, (THIS_FILE,
-                       "Warning: deleting account %d while call %d is "
-                       "still active (forced)", acc_id, i));
-            break;
+                       "Unable to delete account %d: call %d still "
+                       "exists", acc_id, call_id));
+            PJSUA_UNLOCK();
+            pj_log_pop_indent();
+            return PJ_EBUSY;
         }
+        PJ_LOG(2, (THIS_FILE,
+                   "Warning: deleting account %d while call %d is "
+                   "still active (forced)", acc_id, call_id));
     }
 
     for (i = 0; i < PJ_ARRAY_SIZE(pjsua_var.buddy); ++i) {
@@ -1166,7 +1198,7 @@ PJ_DEF(pj_status_t) pjsua_acc_del2(pjsua_acc_id acc_id,
         pjsua_start_mwi(acc_id, PJ_FALSE);
     }
 
-    /* Delete server presence subscription */
+    /* Terminate presence publication */
     pjsua_pres_delete_acc(acc_id, 0);
 
     /* The shared auth session's lock lives in acc->pool. */

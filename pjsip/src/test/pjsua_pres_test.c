@@ -34,6 +34,9 @@
  *      the status and creating a NOTIFY must also be an error.
  *   6. Creating a NOTIFY for a terminated MWI server subscription must be an
  *      error.
+ *   7. A server subscription ends in another thread while it is accepted,
+ *      notified, updated, or deleted with its account: the threads must not
+ *      wait for each other.
  *
  * In 1 and 2, the strings returned by pjsua_buddy_get_info() must also stay
  * readable after the second NOTIFY, and a note that does not fit the buffer
@@ -1069,6 +1072,355 @@ on_return:
 }
 
 
+#if PJ_HAS_THREADS
+/*****************************************************************************
+ * Sub-test 7: srv_lock_order_test
+ *****************************************************************************/
+static struct notify_cap_t
+{
+    unsigned    cnt;
+    unsigned    open_cnt;               /* With an "open" status    */
+} notify_cap;
+
+/* Count the NOTIFYs */
+static pj_status_t cap_on_tx_request(pjsip_tx_data *tdata)
+{
+    const pj_str_t STR_OPEN = { "<basic>open", 11 };
+    pj_str_t pkt;
+
+    if (pjsip_method_cmp(&tdata->msg->line.req.method,
+                         pjsip_get_notify_method()) != 0)
+    {
+        return PJ_SUCCESS;
+    }
+
+    /* We are called after the message has been printed */
+    pj_strset3(&pkt, tdata->buf.start, tdata->buf.cur);
+    if (pj_strstr(&pkt, &STR_OPEN))
+        notify_cap.open_cnt++;
+
+    notify_cap.cnt++;
+    return PJ_SUCCESS;
+}
+
+static pjsip_module mod_notify_cap =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-pres-notify-cap", 19 },      /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TRANSPORT_LAYER-1,/* Priority            */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    NULL,                               /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &cap_on_tx_request,                 /* on_tx_request.       */
+    NULL,                               /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+enum srv_lock_mode
+{
+    SRV_LOCK_SUBSCRIBE,
+    SRV_LOCK_NOTIFY,
+    SRV_LOCK_UPDATE,
+    SRV_LOCK_DELETE,
+    /* Without force, and a call is made meanwhile */
+    SRV_LOCK_DELETE_CALL,
+    /* With the PJSUA lock held by the caller */
+    SRV_LOCK_DELETE_LOCKED
+};
+
+static struct srv_lock_t
+{
+    enum srv_lock_mode  mode;
+    pjsua_acc_id    acc_id;
+    pj_str_t        call_uri;
+    pj_status_t     status;
+    pjsip_dialog   *dlg;
+    pjsip_evsub    *sub;
+    pj_sem_t       *ready;
+    pj_thread_t    *thread;
+    pj_pool_t      *pool;
+    pj_bool_t       has_dlg;
+    pj_bool_t       has_pjsua;
+} srv_lock;
+
+/* End the subscription, taking the locks in the order of its callback */
+static int srv_lock_thread(void *arg)
+{
+    unsigned i, max_retry = 100;
+
+    PJ_UNUSED_ARG(arg);
+
+    srv_lock.has_dlg = pjsip_dlg_try_inc_lock(srv_lock.dlg) == PJ_SUCCESS;
+    pj_sem_post(srv_lock.ready);
+    if (!srv_lock.has_dlg)
+        return 0;
+
+    /* Let the main thread run into the locked dialog */
+    pj_thread_sleep(200);
+
+    /* Give up at some point, to report a failure instead of a deadlock */
+    if (srv_lock.mode == SRV_LOCK_DELETE_LOCKED)
+        max_retry += PJSUA_ACQUIRE_CALL_TIMEOUT / 10;
+    for (i = 0; i < max_retry && !srv_lock.has_pjsua; ++i) {
+        if (PJSUA_TRY_LOCK() == PJ_SUCCESS)
+            srv_lock.has_pjsua = PJ_TRUE;
+        else
+            pj_thread_sleep(10);
+    }
+    if (srv_lock.has_pjsua) {
+        /* The account can't be deleted before the dialog is unlocked */
+        if (srv_lock.mode == SRV_LOCK_DELETE) {
+            srv_lock.status = pjsua_acc_del(srv_lock.acc_id);
+        } else if (srv_lock.mode == SRV_LOCK_DELETE_CALL) {
+            srv_lock.status = pjsua_call_make_call(srv_lock.acc_id,
+                                                   &srv_lock.call_uri, NULL,
+                                                   NULL, NULL, NULL);
+        }
+        if (srv_lock.mode != SRV_LOCK_DELETE_LOCKED)
+            pjsip_pres_terminate(srv_lock.sub, PJ_TRUE);
+        PJSUA_UNLOCK();
+    }
+    pjsip_dlg_dec_lock(srv_lock.dlg);
+    return 0;
+}
+
+static pj_status_t srv_lock_start(pjsua_srv_pres *uapres)
+{
+    pj_status_t status;
+
+    srv_lock.dlg = uapres->dlg;
+    srv_lock.sub = uapres->sub;
+    status = pj_thread_create(srv_lock.pool, "srv_lock", &srv_lock_thread,
+                              NULL, 0, 0, &srv_lock.thread);
+    if (status == PJ_SUCCESS)
+        pj_sem_wait(srv_lock.ready);
+    return status;
+}
+
+static void srv_lock_on_incoming_subscribe(pjsua_acc_id acc_id,
+                                           pjsua_srv_pres *srv_pres,
+                                           pjsua_buddy_id buddy_id,
+                                           const pj_str_t *from,
+                                           pjsip_rx_data *rdata,
+                                           pjsip_status_code *code,
+                                           pj_str_t *reason,
+                                           pjsua_msg_data *msg_data)
+{
+    PJ_UNUSED_ARG(acc_id);
+    PJ_UNUSED_ARG(buddy_id);
+    PJ_UNUSED_ARG(from);
+    PJ_UNUSED_ARG(rdata);
+    PJ_UNUSED_ARG(code);
+    PJ_UNUSED_ARG(reason);
+    PJ_UNUSED_ARG(msg_data);
+
+    if (!srv_lock.thread)
+        srv_lock_start(srv_pres);
+}
+
+static pj_bool_t srv_lock_wait_buddy(pjsua_buddy_id buddy_id,
+                                     pjsua_buddy_status buddy_status,
+                                     const char *term_reason)
+{
+    unsigned elapsed;
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_buddy_info info;
+
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) != PJ_SUCCESS)
+            continue;
+        if (term_reason ? !pj_strcmp2(&info.sub_term_reason, term_reason) :
+                          info.status == buddy_status)
+        {
+            return PJ_TRUE;
+        }
+    }
+    return PJ_FALSE;
+}
+
+static int srv_lock_order_test(pjsua_transport_id tp_id, int port,
+                               enum srv_lock_mode mode)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id[2] = { PJSUA_INVALID_ID, PJSUA_INVALID_ID };
+    pjsua_srv_pres    *uapres;
+    pj_status_t        status;
+    unsigned           i, elapsed;
+    char               call_uri[64];
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: server subscription ends in "
+               "another thread, mode=%d", mode));
+
+    pj_bzero(&srv_lock, sizeof(srv_lock));
+    srv_lock.pool = pjsua_pool_create("srv_lock", 1000, 1000);
+    status = pj_sem_create(srv_lock.pool, "srv_lock", 0, 1, &srv_lock.ready);
+    if (status != PJ_SUCCESS) {
+        pj_pool_release(srv_lock.pool);
+        return -4605;
+    }
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS) {
+        pj_sem_destroy(srv_lock.ready);
+        pj_pool_release(srv_lock.pool);
+        return -4610;
+    }
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pj_ansi_snprintf(call_uri, sizeof(call_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    srv_lock.mode = mode;
+    srv_lock.acc_id = acc_id;
+    srv_lock.call_uri = pj_str(call_uri);
+
+    /* There may be no sound device for the call */
+    if (mode == SRV_LOCK_DELETE_CALL)
+        pjsua_set_no_snd_dev();
+
+    if (mode == SRV_LOCK_SUBSCRIBE) {
+        pjsua_var.ua_cfg.cb.on_incoming_subscribe =
+                                            &srv_lock_on_incoming_subscribe;
+    }
+
+    /* The first subscription is the one that ends */
+    for (i = 0; i < PJ_ARRAY_SIZE(buddy_id); ++i) {
+        pjsua_buddy_config bud_cfg;
+        char uri[64];
+
+        pj_ansi_snprintf(uri, sizeof(uri),
+                         "sip:pjsua-pres-test%d@127.0.0.1:%d", i, port);
+        pjsua_buddy_config_default(&bud_cfg);
+        bud_cfg.uri = pj_str(uri);
+        bud_cfg.subscribe = PJ_TRUE;
+        status = pjsua_buddy_add(&bud_cfg, &buddy_id[i]);
+        if (status != PJ_SUCCESS) {
+            rc = -4620;
+            goto on_return;
+        }
+        if (!srv_lock_wait_buddy(buddy_id[i], PJSUA_BUDDY_STATUS_ONLINE,
+                                 NULL))
+        {
+            rc = -4630;
+            goto on_return;
+        }
+    }
+
+    if (mode != SRV_LOCK_SUBSCRIBE) {
+        uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
+        if (srv_lock_start(uapres) != PJ_SUCCESS || !srv_lock.has_dlg) {
+            rc = -4640;
+            goto on_return;
+        }
+
+        if (mode == SRV_LOCK_NOTIFY) {
+            status = pjsua_pres_notify(acc_id, uapres,
+                                       PJSIP_EVSUB_STATE_ACTIVE, NULL, NULL,
+                                       PJ_TRUE, NULL);
+            if (status != PJ_EINVALIDOP)
+                rc = -4650;
+        } else if (mode == SRV_LOCK_UPDATE) {
+            pjsua_acc_set_online_status(acc_id, PJ_FALSE);
+            if (!srv_lock_wait_buddy(buddy_id[1],
+                                     PJSUA_BUDDY_STATUS_OFFLINE, NULL))
+            {
+                rc = -4660;
+            }
+        } else if (mode == SRV_LOCK_DELETE_CALL) {
+            pjsua_acc_del_param prm;
+
+            pjsua_acc_del_param_default(&prm);
+            prm.force = PJ_FALSE;
+            status = pjsua_acc_del2(acc_id, &prm);
+            if (status != PJ_EBUSY) {
+                rc = -4662;
+                if (status == PJ_SUCCESS)
+                    acc_id = PJSUA_INVALID_ID;
+            }
+        } else {
+            pj_bzero(&notify_cap, sizeof(notify_cap));
+            status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                                 &mod_notify_cap);
+            if (status != PJ_SUCCESS) {
+                rc = -4663;
+                goto on_return;
+            }
+
+            if (mode == SRV_LOCK_DELETE_LOCKED)
+                PJSUA_LOCK();
+            status = pjsua_acc_del(acc_id);
+            if (mode == SRV_LOCK_DELETE_LOCKED)
+                PJSUA_UNLOCK();
+            acc_id = PJSUA_INVALID_ID;
+            if (status != PJ_SUCCESS) {
+                rc = -4665;
+            } else if (!srv_lock_wait_buddy(buddy_id[1],
+                                            PJSUA_BUDDY_STATUS_UNKNOWN,
+                                            "noresource") ||
+                       /* This one was busy, it is ended later */
+                       (mode == SRV_LOCK_DELETE_LOCKED &&
+                        !srv_lock_wait_buddy(buddy_id[0],
+                                             PJSUA_BUDDY_STATUS_UNKNOWN,
+                                             "noresource")))
+            {
+                rc = -4670;
+            } else if (notify_cap.cnt == 0 || notify_cap.open_cnt != 0) {
+                PJ_LOG(3, (THIS_FILE, "    error: the deleted account is "
+                           "still shown as online"));
+                rc = -4675;
+            }
+            pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(),
+                                          &mod_notify_cap);
+        }
+    }
+
+on_return:
+    if (srv_lock.thread) {
+        pj_thread_join(srv_lock.thread);
+        pj_thread_destroy(srv_lock.thread);
+    }
+    if (rc == 0 && srv_lock.has_dlg && !srv_lock.has_pjsua) {
+        PJ_LOG(3, (THIS_FILE, "    error: waited for the dialog with the "
+                   "PJSUA lock held"));
+        rc = -4680;
+    } else if (rc == 0 && !srv_lock.thread) {
+        rc = -4690;
+    } else if (rc == 0 && srv_lock.status !=
+               (mode == SRV_LOCK_DELETE ? PJ_EINVALIDOP : PJ_SUCCESS))
+    {
+        rc = -4695;
+    }
+    if (mode == SRV_LOCK_DELETE_CALL)
+        pjsua_call_hangup_all();
+
+    pjsua_var.ua_cfg.cb.on_incoming_subscribe = NULL;
+    for (i = 0; i < PJ_ARRAY_SIZE(buddy_id); ++i) {
+        if (buddy_id[i] != PJSUA_INVALID_ID)
+            pjsua_buddy_del(buddy_id[i]);
+    }
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    if (acc_id != PJSUA_INVALID_ID)
+        pjsua_acc_del(acc_id);
+    pj_sem_destroy(srv_lock.ready);
+    pj_pool_release(srv_lock.pool);
+    return rc;
+}
+#endif  /* PJ_HAS_THREADS */
+
+
 /*****************************************************************************
  * Main entry point
  *****************************************************************************/
@@ -1170,6 +1522,20 @@ int pjsua_pres_test(void)
         rc = terminated_server_test(tp_id, (int)port);
     if (rc == 0)
         rc = terminated_mwi_test((int)port);
+#if PJ_HAS_THREADS
+    if (rc == 0)
+        rc = srv_lock_order_test(tp_id, (int)port, SRV_LOCK_SUBSCRIBE);
+    if (rc == 0)
+        rc = srv_lock_order_test(tp_id, (int)port, SRV_LOCK_NOTIFY);
+    if (rc == 0)
+        rc = srv_lock_order_test(tp_id, (int)port, SRV_LOCK_UPDATE);
+    if (rc == 0)
+        rc = srv_lock_order_test(tp_id, (int)port, SRV_LOCK_DELETE);
+    if (rc == 0)
+        rc = srv_lock_order_test(tp_id, (int)port, SRV_LOCK_DELETE_CALL);
+    if (rc == 0)
+        rc = srv_lock_order_test(tp_id, (int)port, SRV_LOCK_DELETE_LOCKED);
+#endif
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 

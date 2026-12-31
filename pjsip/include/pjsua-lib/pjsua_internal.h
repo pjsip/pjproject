@@ -327,6 +327,9 @@ struct pjsua_srv_pres
     unsigned         expires;       /**< "expires" value in the request,
                                          PJSIP_EXPIRES_NOT_SPECIFIED
                                          if not present.                    */
+    pj_bool_t        update;        /**< To be checked by
+                                         pjsua_pres_update_acc()            */
+    pj_bool_t        update_force;  /**< Notify even if unchanged           */
 };
 
 /**
@@ -337,6 +340,8 @@ typedef struct pjsua_acc
     pj_pool_t       *pool;          /**< Pool for this account.         */
     pjsua_acc_config cfg;           /**< Account configuration.         */
     pj_bool_t        valid;         /**< Is this account valid?         */
+    pj_bool_t        deleting;      /**< Is pjsua_acc_del() ending its
+                                         server subscriptions?          */
 
     int              index;         /**< Index in accounts array.       */
     pj_str_t         display;       /**< Display name, if any.          */
@@ -1050,7 +1055,14 @@ pj_status_t pjsua_pres_init_publish_acc(int acc_id);
 void pjsua_pres_unpublish(pjsua_acc *acc, unsigned flags);
 
 /**
- * Terminate server subscription for the account 
+ * Terminate the server subscriptions of the account. Must be called with the
+ * PJSUA lock held, which may be released and taken again meanwhile.
+ */
+void pjsua_pres_end_srv_subs(int acc_id, unsigned flags);
+
+/**
+ * Terminate the server subscriptions, as above, and the publication of the
+ * account.
  */
 void pjsua_pres_delete_acc(int acc_id, unsigned flags);
 
