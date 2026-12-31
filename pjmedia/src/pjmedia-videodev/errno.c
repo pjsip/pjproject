@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -91,7 +91,9 @@ PJ_DEF(pj_str_t) pjmedia_videodev_strerror(pj_status_t statcode,
         }
 
 
-        if (PJ_ARRAY_SIZE(err_str) && err_str[first].code == statcode) {
+        if (first < (int)PJ_ARRAY_SIZE(err_str) &&
+            err_str[first].code == statcode)
+        {
             pj_str_t msg;
 
             msg.ptr = (char*)err_str[first].msg;
