@@ -401,6 +401,26 @@ static void clear_all_responses(dlg_data *dd)
     pj_list_init(&dd->uas_state->tx_data_list);
 }
 
+/* Stop sending the responses in the transmission list, and drop them */
+static void stop_transmission(dlg_data *dd)
+{
+    if (dd->uas_state->retransmit_timer.id) {
+        pjsip_endpt_cancel_timer(dd->inv->dlg->endpt,
+                                 &dd->uas_state->retransmit_timer);
+        dd->uas_state->retransmit_timer.id = PJ_FALSE;
+    }
+    clear_all_responses(dd);
+}
+
+/* Start the RSeq numbering of an INVITE */
+static void start_rseq(uas_state_t *uas_state, pj_int32_t cseq)
+{
+    uas_state->cseq = cseq;
+    uas_state->rseq = (pj_rand() % 0x7FFF) + 1;
+    uas_state->first_rseq = uas_state->rseq;
+    uas_state->last_sent_rseq = uas_state->rseq - 1;
+}
+
 /*
  * Notify 100rel module that the invite session has been disconnected.
  */
@@ -413,18 +433,8 @@ PJ_DEF(pj_status_t) pjsip_100rel_end_session(pjsip_inv_session *inv)
         return PJ_SUCCESS;
 
     /* Make sure we don't have pending transmission */
-    if (dd->uas_state) {
-       /* Cancel the retransmit timer */
-        if (dd->uas_state->retransmit_timer.id) {
-            pjsip_endpt_cancel_timer(dd->inv->dlg->endpt,
-                                     &dd->uas_state->retransmit_timer);
-            dd->uas_state->retransmit_timer.id = PJ_FALSE;
-        }
-        if (!pj_list_empty(&dd->uas_state->tx_data_list)) {
-            /* Clear all pending responses (drop 'em) */
-            clear_all_responses(dd);
-        }
-    }
+    if (dd->uas_state)
+        stop_transmission(dd);
 
     return PJ_SUCCESS;
 }
@@ -619,8 +629,14 @@ static void on_retransmit(pj_timer_heap_t *timer_heap,
         /* Clear all pending responses */
         clear_all_responses(dd);
 
-        /* Send 504 (Server Time-out) response */
-        status = pjsip_inv_end_session(dd->inv, 504, &reason, &tdata);
+        /* Send 504 (Server Time-out) response. Don't end a confirmed
+         * session, it is only the re-INVITE that is rejected.
+         */
+        if (dd->inv->state >= PJSIP_INV_STATE_CONNECTING) {
+            status = pjsip_inv_answer(dd->inv, 504, &reason, NULL, &tdata);
+        } else {
+            status = pjsip_inv_end_session(dd->inv, 504, &reason, &tdata);
+        }
         if (status == PJ_SUCCESS && tdata) {
             pjsip_dlg_send_response(dd->inv->dlg, 
                                     invite_tsx,
@@ -796,6 +812,12 @@ PJ_DEF(pj_status_t) pjsip_100rel_tx_response(pjsip_inv_session *inv,
     if (rseq_hdr)
         pj_list_erase(rseq_hdr);
     
+    /* Each INVITE has its own RSeq numbering */
+    if (dd->uas_state && dd->uas_state->cseq != cseq_hdr->cseq) {
+        stop_transmission(dd);
+        start_rseq(dd->uas_state, cseq_hdr->cseq);
+    }
+
     /* Different treatment for provisional and final response */
     if (status_code/100 == 2) {
         
@@ -903,18 +925,11 @@ PJ_DEF(pj_status_t) pjsip_100rel_tx_response(pjsip_inv_session *inv,
         if (dd->uas_state == NULL) {
             dd->uas_state = PJ_POOL_ZALLOC_T(inv->dlg->pool,
                                              uas_state_t);
-            dd->uas_state->cseq = cseq_hdr->cseq;
-            dd->uas_state->rseq = (pj_rand() % 0x7FFF) + 1;
-            dd->uas_state->first_rseq = dd->uas_state->rseq;
-            dd->uas_state->last_sent_rseq = dd->uas_state->rseq - 1;
+            start_rseq(dd->uas_state, cseq_hdr->cseq);
             pj_list_init(&dd->uas_state->tx_data_list);
             dd->uas_state->retransmit_timer.user_data = dd;
             dd->uas_state->retransmit_timer.cb = &on_retransmit_timer;
         }
-        
-        /* Check that CSeq match */
-        PJ_ASSERT_RETURN(cseq_hdr->cseq == dd->uas_state->cseq,
-                         PJ_EINVALIDOP);
         
         /* Add Require header */
         req_hdr = pjsip_require_hdr_create(tdata->pool);
