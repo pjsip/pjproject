@@ -94,6 +94,8 @@ struct registrar_cfg
     pj_str_t        more_contacts;  /* Additional Contact headers to put*/
     pj_uint32_t     min_expires;    /* non-zero to put in Min-Expires   */
     pj_bool_t       min_expires_inc;/* increment Min-Expires each time  */
+    const char     *chal_algs[2];   /* challenge with these two         */
+    const char     *second_realm;   /* realm of the 2nd, NULL: "test"   */
 };
 
 static struct registrar
@@ -102,6 +104,10 @@ static struct registrar
     struct registrar_cfg    cfg;
     unsigned                response_cnt;
     pj_uint32_t             last_expires;   /* Expires of last REGISTER */
+    unsigned                challenge_cnt;  /* Two-algorithm 401s       */
+    unsigned                auth_cnt[2];    /* Authorization hdrs: other
+                                               realms, second_realm     */
+    char                    auth_alg[16];   /* Algorithm of the first   */
 } registrar = 
 {
     {
@@ -144,7 +150,36 @@ static pj_bool_t regs_rx_request(pjsip_rx_data *rdata)
 
     pj_list_init(&hdr_list);
 
-    if (registrar.cfg.authenticate && 
+    if (registrar.cfg.chal_algs[0] &&
+        pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL)==NULL)
+    {
+        const pj_str_t hname = pj_str("WWW-Authenticate");
+        unsigned i;
+
+        /* A different nonce per algorithm and per response */
+        ++registrar.challenge_cnt;
+        for (i=0; i<PJ_ARRAY_SIZE(registrar.cfg.chal_algs); ++i) {
+            const char *alg = registrar.cfg.chal_algs[i];
+            const char *realm = "test";
+            char buf[128];
+            pj_str_t hvalue;
+
+            if (i == 1 && registrar.cfg.second_realm)
+                realm = registrar.cfg.second_realm;
+
+            pj_ansi_snprintf(buf, sizeof(buf),
+                             "Digest realm=\"%s\", nonce=\"%s-%u\", "
+                             "algorithm=%s, qop=\"auth\"",
+                             realm, alg, registrar.challenge_cnt, alg);
+            hvalue = pj_str(buf);
+            pj_list_push_back(&hdr_list,
+                              pjsip_generic_string_hdr_create(
+                                  rdata->tp_info.pool, &hname, &hvalue));
+        }
+
+        code = 401;
+
+    } else if (registrar.cfg.authenticate &&
         pjsip_msg_find_hdr(msg, PJSIP_H_AUTHORIZATION, NULL)==NULL) 
     {
         pjsip_generic_string_hdr *hwww;
@@ -158,6 +193,34 @@ static pj_bool_t regs_rx_request(pjsip_rx_data *rdata)
         code = 401;
 
     } else {
+        if (registrar.cfg.chal_algs[0]) {
+            const pjsip_hdr *h;
+
+            for (h=msg->hdr.next; h!=&msg->hdr; h=h->next) {
+                const pjsip_digest_credential *digest;
+
+                if (h->type != PJSIP_H_AUTHORIZATION)
+                    continue;
+
+                digest = &((const pjsip_authorization_hdr*)h)->
+                             credential.digest;
+                if (registrar.auth_cnt[0] + registrar.auth_cnt[1] == 0) {
+                    pj_ansi_snprintf(registrar.auth_alg,
+                                     sizeof(registrar.auth_alg), "%.*s",
+                                     (int)digest->algorithm.slen,
+                                     digest->algorithm.ptr);
+                }
+                if (registrar.cfg.second_realm &&
+                    pj_stricmp2(&digest->realm,
+                                registrar.cfg.second_realm) == 0)
+                {
+                    ++registrar.auth_cnt[1];
+                } else {
+                    ++registrar.auth_cnt[0];
+                }
+            }
+        }
+
         if (registrar.cfg.contact_op == EXACT ||
             registrar.cfg.contact_op == MODIFIED) 
         {
@@ -2064,6 +2127,98 @@ on_return:
     return ret;
 }
 
+/* The registrar challenges with two algorithms, with different nonces. For
+ * each realm, the client must answer the first challenge it has a credential
+ * for, with one Authorization header, on the first 401. Both challenges are
+ * for one realm, unless second_realm is set.
+ */
+static int multi_challenge_test(const pj_str_t *registrar_uri,
+                                const char *first_alg,
+                                const char *second_alg,
+                                const char *second_realm,
+                                pj_bool_t sha256_digest,
+                                const char *expected_alg)
+{
+    struct registrar_cfg server_cfg =
+        /* respond  code  auth      contact  exp_prm expires more_contacts */
+        { PJ_TRUE,  200,  PJ_FALSE, NONE,    0,      0,      {NULL, 0}};
+    const pj_str_t aor = pj_str("<sip:regc-test@pjsip.org>");
+    pj_str_t contact = pj_str("<sip:c@C>");
+    pjsip_cred_info cred, creds[2];
+    pjsip_regc *regc = NULL;
+    pjsip_tx_data *tdata;
+    unsigned second_cnt = second_realm? 1 : 0;
+    unsigned i;
+    int ret = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  %s then %s challenge, %s, %s",
+              first_alg, second_alg,
+              (second_realm? "two realms" : "one realm"),
+              (sha256_digest? "SHA-256 digest" : "plain password")));
+
+    server_cfg.chal_algs[0] = first_alg;
+    server_cfg.chal_algs[1] = second_alg;
+    server_cfg.second_realm = second_realm;
+    pj_memcpy(&registrar.cfg, &server_cfg, sizeof(server_cfg));
+    pj_bzero(&client_result, sizeof(client_result));
+    registrar.challenge_cnt = 0;
+    registrar.auth_cnt[0] = registrar.auth_cnt[1] = 0;
+    registrar.auth_alg[0] = '\0';
+
+    pj_bzero(&cred, sizeof(cred));
+    cred.realm = pj_str("test");
+    cred.scheme = pj_str("digest");
+    cred.username = pj_str("regc-test");
+    if (sha256_digest) {
+        cred.data_type = PJSIP_CRED_DATA_DIGEST;
+        cred.algorithm_type = PJSIP_AUTH_ALGORITHM_SHA256;
+        cred.data = pj_str("0123456789abcdef0123456789abcdef"
+                           "0123456789abcdef0123456789abcdef");
+    } else {
+        cred.data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
+        cred.data = pj_str("password");
+    }
+    creds[0] = creds[1] = cred;
+    if (second_realm)
+        creds[1].realm = pj_str((char*)second_realm);
+
+    if (pjsip_regc_create(endpt, &client_result, &client_cb,
+                          &regc) != PJ_SUCCESS)
+    {
+        return -1050;
+    }
+    if (pjsip_regc_init(regc, registrar_uri, &aor, &aor, 1, &contact,
+                        60) != PJ_SUCCESS ||
+        pjsip_regc_set_credentials(regc, 1 + second_cnt,
+                                   creds) != PJ_SUCCESS ||
+        pjsip_regc_register(regc, PJ_FALSE, &tdata) != PJ_SUCCESS ||
+        pjsip_regc_send(regc, tdata) != PJ_SUCCESS)
+    {
+        ret = -1051;
+        goto on_return;
+    }
+    for (i=0; i<50 && !client_result.done; ++i)
+        flush_events(100);
+    if (!client_result.done || client_result.code != 200 ||
+        registrar.challenge_cnt != 1 || registrar.auth_cnt[0] != 1 ||
+        registrar.auth_cnt[1] != second_cnt ||
+        pj_ansi_stricmp(registrar.auth_alg, expected_alg) != 0)
+    {
+        PJ_LOG(3,(THIS_FILE, "    error: code %d, %u challenges, "
+                             "%u+%u Authorization headers, algorithm %s",
+                  client_result.code, registrar.challenge_cnt,
+                  registrar.auth_cnt[0], registrar.auth_cnt[1],
+                  registrar.auth_alg));
+        ret = -1052;
+    }
+
+on_return:
+    if (regc)
+        pjsip_regc_destroy(regc);
+    return ret;
+}
+
+
 int regc_test(void)
 {
     struct test_rec {
@@ -2591,6 +2746,37 @@ int regc_test(void)
     rc = max_expires_test(&registrar_uri);
     if (rc != 0)
         goto on_return;
+
+#if !PJSIP_AUTH_ALLOW_MULTIPLE_AUTH_HEADER
+    if (pjsip_auth_is_algorithm_supported(PJSIP_AUTH_ALGORITHM_SHA256)) {
+        rc = multi_challenge_test(&registrar_uri, "SHA-256", "MD5",
+                                  NULL, PJ_FALSE, "SHA-256");
+        if (rc != 0)
+            goto on_return;
+
+        rc = multi_challenge_test(&registrar_uri, "MD5", "SHA-256",
+                                  NULL, PJ_FALSE, "MD5");
+        if (rc != 0)
+            goto on_return;
+
+        rc = multi_challenge_test(&registrar_uri, "SHA-256", "MD5",
+                                  NULL, PJ_TRUE, "SHA-256");
+        if (rc != 0)
+            goto on_return;
+
+        /* The first challenge can't be answered */
+        rc = multi_challenge_test(&registrar_uri, "MD5", "SHA-256",
+                                  NULL, PJ_TRUE, "SHA-256");
+        if (rc != 0)
+            goto on_return;
+
+        /* Each realm must be answered */
+        rc = multi_challenge_test(&registrar_uri, "SHA-256", "MD5",
+                                  "test2", PJ_FALSE, "SHA-256");
+        if (rc != 0)
+            goto on_return;
+    }
+#endif
 
 on_return:
     if (registrar.mod.id != -1) {
