@@ -1937,8 +1937,13 @@ PJ_DEF(pj_bool_t) pj_mutex_is_locked(pj_mutex_t *mutex)
 /*
  * Include Read/Write mutex emulation for POSIX platforms that lack it (e.g.
  * RTEMS). Otherwise use POSIX rwlock.
+ *
+ * Darwin also needs the emulation: its rwlock blocks new readers while a
+ * writer is waiting, even a thread that already holds the lock for reading,
+ * which then deadlocks with the writer.
  */
-#if defined(PJ_EMULATE_RWMUTEX) && PJ_EMULATE_RWMUTEX!=0
+#if (defined(PJ_EMULATE_RWMUTEX) && PJ_EMULATE_RWMUTEX!=0) || \
+    (defined(PJ_DARWINOS) && PJ_DARWINOS!=0 && PJ_HAS_THREADS)
     /* We need semaphore functionality to emulate rwmutex */
 #   if !defined(PJ_HAS_SEMAPHORE) || PJ_HAS_SEMAPHORE==0
 #       error "Semaphore support needs to be enabled to emulate rwmutex"
@@ -2184,7 +2189,9 @@ PJ_DEF(pj_status_t) pj_sem_wait(pj_sem_t *sem)
 #if defined(PJ_SEMAPHORE_USE_DISPATCH_SEM) && PJ_SEMAPHORE_USE_DISPATCH_SEM != 0
     result = dispatch_semaphore_wait(sem->sem, DISPATCH_TIME_FOREVER);
 #else
-    result = sem_wait( sem->sem );
+    do {
+        result = sem_wait( sem->sem );
+    } while (result != 0 && errno == EINTR);
 #endif
 
     if (result == 0) {
