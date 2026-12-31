@@ -20,6 +20,7 @@
 #include "test.h"
 #include <pjsip_ua.h>
 #include <pjsip.h>
+#include <pjmedia/errno.h>
 #include <pjlib.h>
 
 #define THIS_FILE   "inv_offer_answer_test.c"
@@ -284,12 +285,49 @@ static struct restart_test_t
     pjsip_transaction  *callee_tsx;         /* Of the first INVITE      */
 } restart;
 
+/* What the callee has done with an INVITE when it is cancelled */
+typedef enum cancel_answer
+{
+    CANCEL_NO_ANSWER,                   /* Nothing, it has kept the rdata   */
+    CANCEL_UNSENT_ANSWER,               /* Created a 180, but not sent it   */
+    CANCEL_SENT_ANSWER,                 /* Sent a 180                       */
+    CANCEL_UNSENT_OK,                   /* Created a 200, but not sent it   */
+    CANCEL_SENT_ANSWER_UNSENT_OK        /* The same after sending a 180     */
+} cancel_answer;
+
+/* State of inv_cancel_test() */
+static struct cancel_test_t
+{
+    pj_bool_t           active;
+    pj_bool_t           hold;           /* Callee doesn't answer            */
+    cancel_answer       answer;
+    pj_bool_t           set_sdp;        /* Callee sets its SDP answer       */
+    pj_bool_t           no_offer;       /* re-INVITE has no SDP             */
+    pj_bool_t           siprec;         /* re-INVITE has SIPREC metadata    */
+    pjsip_rx_data      *rdata;          /* Kept INVITE                      */
+    pjsip_tx_data      *unsent;
+    pj_bool_t           received;       /* Callee has handled the INVITE    */
+    int                 cancel_code;    /* Final responses                  */
+    int                 inv_code;
+} cancel_test;
+
+/* State of inv_reliable_reinvite_test() */
+static struct reliable_test_t
+{
+    pj_bool_t           active;
+    pj_bool_t           no_prack;       /* Caller sends no PRACK            */
+    int                 inv_code;       /* Final response                   */
+} reliable_test;
+
 static void on_rx_offer(pjsip_inv_session *inv,
                         const pjmedia_sdp_session *offer)
 {
     pjmedia_sdp_session *sdp;
 
     PJ_UNUSED_ARG(offer);
+
+    if (cancel_test.hold && !cancel_test.set_sdp)
+        return;
 
     if (restart.active) {
         restart.offer_cnt++;
@@ -321,12 +359,72 @@ static void on_create_offer(pjsip_inv_session *inv,
     pj_assert(!"Should not happen");
 }
 
+/* Callee of inv_cancel_test(): keep an INVITE or re-INVITE unanswered */
+static void cancel_hold_invite(pjsip_inv_session *inv, pjsip_rx_data *rdata)
+{
+    pjsip_tx_data *tdata;
+
+    if (cancel_test.answer == CANCEL_NO_ANSWER) {
+        PJ_TEST_SUCCESS(pjsip_rx_data_clone(rdata, 0, &cancel_test.rdata),
+                        NULL, return);
+    } else {
+        PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv, rdata, 180, NULL, NULL,
+                                                 &tdata),
+                        NULL, return);
+        if (cancel_test.answer == CANCEL_UNSENT_ANSWER) {
+            cancel_test.unsent = tdata;
+        } else if (cancel_test.answer == CANCEL_UNSENT_OK) {
+            pjsip_tx_data_dec_ref(tdata);
+        } else {
+            PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv, tdata), NULL, return);
+        }
+        if (cancel_test.answer >= CANCEL_UNSENT_OK) {
+            PJ_TEST_SUCCESS(pjsip_inv_answer(inv, 200, NULL,
+                                             create_sdp(inv->dlg->pool,
+                                                        oa_sdp[0].answer),
+                                             &cancel_test.unsent),
+                            NULL, return);
+        }
+    }
+    if (cancel_test.siprec)
+        PJ_TEST_NEQ(inv->siprec_metadata.slen, 0, "no metadata", return);
+    cancel_test.received = PJ_TRUE;
+}
+
+/* Callee of inv_reliable_reinvite_test(): answer with 183 with SDP and 200 */
+static void reliable_answer(pjsip_inv_session *inv, pjsip_rx_data *rdata)
+{
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv, rdata, 183, NULL, NULL,
+                                             &tdata),
+                    NULL, return);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv, tdata), NULL, return);
+    if (reliable_test.no_prack)
+        return;
+
+    /* Sent after the PRACK */
+    PJ_TEST_SUCCESS(pjsip_inv_answer(inv, 200, NULL, NULL, &tdata), NULL,
+                    return);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv, tdata), NULL, return);
+}
+
 static pj_status_t on_rx_reinvite(pjsip_inv_session *inv,
                                   const pjmedia_sdp_session *offer,
                                   pjsip_rx_data *rdata)
 {
     pjsip_tx_data *tdata;
     pj_status_t status;
+
+    if (reliable_test.active) {
+        reliable_answer(inv, rdata);
+        return PJ_SUCCESS;
+    }
+
+    if (cancel_test.hold) {
+        cancel_hold_invite(inv, rdata);
+        return PJ_SUCCESS;
+    }
 
     if (!answer_reinvite_manually)
         return PJ_EINVALIDOP;
@@ -348,12 +446,38 @@ static pj_status_t on_rx_reinvite(pjsip_inv_session *inv,
     return status;
 }
 
+static void on_tsx_state_changed(pjsip_inv_session *inv,
+                                 pjsip_transaction *tsx, pjsip_event *e)
+{
+    pjsip_tx_data *tdata;
+
+    if (!reliable_test.active || reliable_test.no_prack ||
+        inv->state != PJSIP_INV_STATE_CONFIRMED ||
+        tsx->role != PJSIP_ROLE_UAC ||
+        tsx->method.id != PJSIP_INVITE_METHOD || tsx->status_code != 183 ||
+        e->body.tsx_state.type != PJSIP_EVENT_RX_MSG)
+    {
+        return;
+    }
+
+    /* The invite session sends PRACK for the initial INVITE only */
+    PJ_TEST_SUCCESS(pjsip_100rel_create_prack(inv,
+                                              e->body.tsx_state.src.rdata,
+                                              &tdata),
+                    NULL, return);
+    PJ_TEST_SUCCESS(pjsip_100rel_send_prack(inv, tdata), NULL, return);
+}
+
 static void on_media_update(pjsip_inv_session *inv_ses, 
                             pj_status_t status)
 {
     pj_bool_t round_done;
 
     PJ_UNUSED_ARG(status);
+
+    /* Keep oa_index, all offers of these tests are the same */
+    if (cancel_test.active || reliable_test.active)
+        return;
 
     if (restart.active) {
         restart.update_cnt++;
@@ -956,6 +1080,42 @@ on_return:
     return PJ_TRUE;
 }
 
+/* Callee of inv_cancel_test() and inv_reliable_reinvite_test() */
+static pj_bool_t cancel_on_rx_invite(pjsip_rx_data *rdata)
+{
+    pjsip_dialog *dlg;
+    pjsip_tx_data *tdata;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uas_and_inc_lock(pjsip_ua_instance(),
+                                                      rdata, &contact_uri,
+                                                      &dlg),
+                    NULL, return PJ_TRUE);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uas(dlg, rdata,
+                                         create_sdp(rdata->tp_info.pool,
+                                                    oa_sdp[0].answer),
+                                         reliable_test.active ?
+                                            PJSIP_INV_REQUIRE_100REL : 0,
+                                         &inv_test.uas),
+                    NULL, goto on_return);
+    pjsip_inv_add_ref(inv_test.uas);
+
+    if (reliable_test.active) {
+        reliable_answer(inv_test.uas, rdata);
+    } else if (cancel_test.hold) {
+        cancel_hold_invite(inv_test.uas, rdata);
+    } else {
+        PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas, rdata, 200,
+                                                 NULL, NULL, &tdata),
+                        NULL, goto on_return);
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                        goto on_return);
+    }
+
+on_return:
+    pjsip_dlg_dec_lock(dlg);
+    return PJ_TRUE;
+}
+
 static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
 {
     if (rdata->msg_info.msg->type == PJSIP_REQUEST_MSG &&
@@ -988,6 +1148,12 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata)
             is_user_equal(rdata->msg_info.from, "inv_restart_401_test"))
         {
             return restart_on_rx_invite(rdata);
+        }
+
+        if (is_user_equal(rdata->msg_info.from, "inv_cancel_test") ||
+            is_user_equal(rdata->msg_info.from, "inv_reliable_test"))
+        {
+            return cancel_on_rx_invite(rdata);
         }
 
         if (!is_user_equal(rdata->msg_info.from, "inv_offer_answer_test"))
@@ -1329,6 +1495,26 @@ static pj_bool_t log_on_rx_msg(pjsip_rx_data *rdata)
     if (is_user_equal(rdata->msg_info.from, "inv_no_neg_test")) {
         if (msg->type == PJSIP_RESPONSE_MSG)
             no_neg_on_rx_response(rdata);
+        return PJ_FALSE;
+    }
+
+    if (is_user_equal(rdata->msg_info.from, "inv_reliable_test")) {
+        if (msg->type == PJSIP_RESPONSE_MSG &&
+            rdata->msg_info.cseq->method.id == PJSIP_INVITE_METHOD &&
+            msg->line.status.code >= 200)
+        {
+            reliable_test.inv_code = msg->line.status.code;
+        }
+        return PJ_FALSE;
+    }
+
+    if (is_user_equal(rdata->msg_info.from, "inv_cancel_test")) {
+        if (msg->type == PJSIP_RESPONSE_MSG && msg->line.status.code >= 200) {
+            if (rdata->msg_info.cseq->method.id == PJSIP_INVITE_METHOD)
+                cancel_test.inv_code = msg->line.status.code;
+            else if (rdata->msg_info.cseq->method.id == PJSIP_CANCEL_METHOD)
+                cancel_test.cancel_code = msg->line.status.code;
+        }
         return PJ_FALSE;
     }
 
@@ -1983,6 +2169,22 @@ static int inv_no_neg_test(void)
         }
         PJ_TEST_EQ(no_neg.inv_code, t->exp_inv_code, t->title,
                    { rc = -642; goto on_error; });
+
+        if (t->exp_answer && !t->prack) {
+            /* The offer/answer is done, so no more SDP in the answer */
+            pjsip_inv_session *uas = inv_test.uas;
+            pjsip_tx_data *ans = NULL;
+            pj_status_t status;
+
+            pjsip_dlg_inc_lock(uas->dlg);
+            status = pjsip_inv_answer(uas, 200, NULL,
+                                      create_sdp(uas->dlg->pool,
+                                                 oa_sdp[0].offer), &ans);
+            pjsip_dlg_dec_lock(uas->dlg);
+            PJ_TEST_EQ(status, PJMEDIA_SDPNEG_EINSTATE, "answer with SDP",
+                       { if (status == PJ_SUCCESS) pjsip_tx_data_dec_ref(ans);
+                         rc = -647; goto on_error; });
+        }
 
         if (t->timer) {
             /* The refresh is due after half of Session-Expires (45 s). It is
@@ -2645,6 +2847,445 @@ on_error:
     return rc;
 }
 
+/* The callee answers an INVITE after the 487, which must be refused */
+static int cancel_late_answer(void)
+{
+    pjsip_inv_session *uas = inv_test.uas;
+    pjsip_tx_data *tdata = NULL;
+    pj_status_t status;
+
+    if (cancel_test.unsent) {
+        pjsip_tx_data_add_ref(cancel_test.unsent);
+        PJ_TEST_EQ(pjsip_inv_send_msg(uas, cancel_test.unsent), PJ_EINVALIDOP,
+                   "response after 487", return -1260);
+    }
+
+    status = pjsip_inv_answer(uas, 200, NULL, NULL, &tdata);
+    PJ_TEST_EQ(status, PJ_EINVALIDOP, "answer after 487",
+               { if (status == PJ_SUCCESS) pjsip_tx_data_dec_ref(tdata);
+                 return -1261; });
+
+    if (uas->state == PJSIP_INV_STATE_CONFIRMED) {
+        PJ_TEST_EQ(pjmedia_sdp_neg_get_state(uas->neg),
+                   PJMEDIA_SDP_NEG_STATE_DONE, "offer still pending",
+                   return -1263);
+        PJ_TEST_EQ(pjsip_inv_set_sdp_answer(uas,
+                                            create_sdp(uas->dlg->pool,
+                                                       oa_sdp[0].answer)),
+                   PJMEDIA_SDPNEG_EINSTATE, "SDP answer after 487",
+                   return -1262);
+    }
+    return 0;
+}
+
+/* The same while the callee has sent its own re-INVITE, with the CSeq of the
+ * cancelled one.
+ */
+static int cancel_late_answer_glare(const pjsip_tx_data *invite)
+{
+    pjsip_inv_session *uas = inv_test.uas;
+    const pjsip_cseq_hdr *cseq;
+    pjsip_tx_data *tdata;
+
+    cseq = (const pjsip_cseq_hdr*)
+           pjsip_msg_find_hdr(invite->msg, PJSIP_H_CSEQ, NULL);
+    pjsip_dlg_inc_lock(uas->dlg);
+    uas->dlg->local.cseq = cseq->cseq;
+    pjsip_dlg_dec_lock(uas->dlg);
+
+    PJ_TEST_SUCCESS(pjsip_inv_reinvite(uas, NULL,
+                                       create_sdp(uas->dlg->pool,
+                                                  oa_sdp[0].answer),
+                                       &tdata),
+                    NULL, return -1270);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(uas, tdata), NULL, return -1271);
+
+    pjsip_tx_data_add_ref(cancel_test.unsent);
+    PJ_TEST_EQ(pjsip_inv_send_msg(uas, cancel_test.unsent), PJ_EINVALIDOP,
+               "response during own re-INVITE", return -1272);
+
+    WAIT_UNTIL(!uas->invite_tsx && !inv_test.uac->invite_tsx, MAX_WAIT_TIME);
+    PJ_TEST_EQ(pjmedia_sdp_neg_get_state(uas->neg),
+               PJMEDIA_SDP_NEG_STATE_DONE, "own re-INVITE", return -1273);
+    return 0;
+}
+
+static void add_siprec_metadata(pjsip_tx_data *tdata)
+{
+    pj_str_t type = pj_str("application");
+    pj_str_t subtype = pj_str("rs-metadata+xml");
+    pj_str_t data = pj_str("<recording/>");
+    pjsip_msg_body *body = pjsip_multipart_create(tdata->pool, NULL, NULL);
+    pjsip_multipart_part *part;
+
+    part = pjsip_multipart_create_part(tdata->pool);
+    part->body = tdata->msg->body;
+    pjsip_multipart_add_part(tdata->pool, body, part);
+    part = pjsip_multipart_create_part(tdata->pool);
+    part->body = pjsip_msg_body_create(tdata->pool, &type, &subtype, &data);
+    pjsip_multipart_add_part(tdata->pool, body, part);
+    tdata->msg->body = body;
+}
+
+/* Send an INVITE or re-INVITE that the callee keeps, and then cancel it */
+static int cancel_held_invite(pjsip_tx_data *invite)
+{
+    pjsip_dialog *dlg = inv_test.uac->dlg;
+    pjsip_tx_data *cancel;
+    int rc = 0;
+
+    cancel_test.hold = PJ_TRUE;
+    cancel_test.received = PJ_FALSE;
+    cancel_test.inv_code = cancel_test.cancel_code = 0;
+
+    pjsip_tx_data_add_ref(invite);
+    PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, invite), NULL,
+                    { rc = -1210; goto on_return; });
+    WAIT_UNTIL(cancel_test.received, MAX_WAIT_TIME);
+    PJ_TEST_TRUE(cancel_test.received, "INVITE not received",
+                 { rc = -1211; goto on_return; });
+    cancel_test.hold = PJ_FALSE;
+
+    /* pjsip_inv_end_session() would wait for a provisional response */
+    PJ_TEST_SUCCESS(pjsip_endpt_create_cancel(endpt, invite, &cancel), NULL,
+                    { rc = -1212; goto on_return; });
+    PJ_TEST_SUCCESS(pjsip_dlg_send_request(dlg, cancel, -1, NULL), NULL,
+                    { rc = -1213; goto on_return; });
+    WAIT_UNTIL(cancel_test.cancel_code != 0, MAX_WAIT_TIME);
+    PJ_TEST_EQ(cancel_test.cancel_code, 200, "response to CANCEL",
+               { rc = -1214; goto on_return; });
+
+    if (cancel_test.answer == CANCEL_NO_ANSWER) {
+        /* The callee doesn't know yet, its answer is replaced with 487 */
+        pjsip_tx_data *tdata = NULL;
+
+        flush_events(100);
+        PJ_TEST_EQ(cancel_test.inv_code, 0, "INVITE already answered",
+                   { rc = -1215; goto on_return; });
+        PJ_TEST_NOT_NULL(cancel_test.rdata, NULL,
+                         { rc = -1216; goto on_return; });
+        PJ_TEST_SUCCESS(pjsip_inv_initial_answer(inv_test.uas,
+                                                 cancel_test.rdata, 180,
+                                                 NULL, NULL, &tdata),
+                        NULL, { rc = -1217; goto on_return; });
+        if (cancel_test.no_offer) {
+            /* Not sent, so the next one is replaced as well */
+            cancel_test.unsent = tdata;
+            PJ_TEST_SUCCESS(pjsip_inv_answer(inv_test.uas, 200, NULL,
+                                             create_sdp(dlg->pool,
+                                                        oa_sdp[0].answer),
+                                             &tdata),
+                            NULL, { rc = -1221; goto on_return; });
+        }
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                        { rc = -1218; goto on_return; });
+
+        /* Too late now, most likely not ACK-ed yet */
+        rc = cancel_late_answer();
+        if (rc != 0)
+            goto on_return;
+    }
+
+    if (cancel_test.answer >= CANCEL_UNSENT_OK && !cancel_test.no_offer) {
+        /* The callee uses the new SDP already, so it can still send the 200 */
+        pjsip_tx_data *tdata = cancel_test.unsent;
+
+        cancel_test.unsent = NULL;
+        flush_events(100);
+        PJ_TEST_EQ(cancel_test.inv_code, 0, "INVITE already answered",
+                   { pjsip_tx_data_dec_ref(tdata);
+                     rc = -1222; goto on_return; });
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uas, tdata), NULL,
+                        { rc = -1223; goto on_return; });
+        WAIT_UNTIL(cancel_test.inv_code != 0, MAX_WAIT_TIME);
+        PJ_TEST_EQ(cancel_test.inv_code, 200, "response to INVITE",
+                   { rc = -1224; goto on_return; });
+        goto on_return;
+    }
+
+    WAIT_UNTIL(cancel_test.inv_code != 0, MAX_WAIT_TIME);
+    PJ_TEST_EQ(cancel_test.inv_code, PJSIP_SC_REQUEST_TERMINATED,
+               "response to INVITE", { rc = -1219; goto on_return; });
+    if (cancel_test.siprec) {
+        PJ_TEST_EQ(inv_test.uas->siprec_metadata.slen, 0,
+                   "metadata still pending", { rc = -1225;
+                                               goto on_return; });
+    }
+
+    /* Also after the ACK */
+    WAIT_UNTIL(!inv_test.uas->invite_tsx, MAX_WAIT_TIME);
+    PJ_TEST_EQ(inv_test.uas->invite_tsx, NULL, "no ACK",
+               { rc = -1220; goto on_return; });
+    rc = cancel_late_answer();
+    if (rc == 0 && cancel_test.unsent &&
+        inv_test.uas->state == PJSIP_INV_STATE_CONFIRMED)
+    {
+        rc = cancel_late_answer_glare(invite);
+    }
+
+on_return:
+    cancel_test.hold = PJ_FALSE;
+    pjsip_tx_data_dec_ref(invite);
+    if (cancel_test.rdata) {
+        pjsip_rx_data_free_cloned(cancel_test.rdata);
+        cancel_test.rdata = NULL;
+    }
+    if (cancel_test.unsent) {
+        pjsip_tx_data_dec_ref(cancel_test.unsent);
+        cancel_test.unsent = NULL;
+    }
+    return rc;
+}
+
+/*
+ * CANCEL for an INVITE or re-INVITE that the callee has not answered, or not
+ * even sent any response to. It must be answered with 487. After a cancelled
+ * re-INVITE the call must accept another one.
+ */
+static int inv_cancel_test(void)
+{
+    struct test_vec
+    {
+        const char     *title;
+        pj_bool_t       reinvite;
+        cancel_answer   answer;
+        pj_bool_t       set_sdp;
+        pj_bool_t       no_offer;
+        pj_bool_t       siprec;
+    } test_vec[] =
+    {
+        { "CANCEL before any response is created",
+          PJ_FALSE, CANCEL_NO_ANSWER },
+        { "CANCEL before any response is sent",
+          PJ_FALSE, CANCEL_UNSENT_ANSWER },
+        { "CANCEL after 180",
+          PJ_FALSE, CANCEL_SENT_ANSWER },
+        { "CANCEL of re-INVITE before any response is created",
+          PJ_TRUE,  CANCEL_NO_ANSWER },
+        { "CANCEL of re-INVITE before any response is sent",
+          PJ_TRUE,  CANCEL_UNSENT_ANSWER },
+        { "CANCEL of re-INVITE after 180",
+          PJ_TRUE,  CANCEL_SENT_ANSWER },
+        { "CANCEL of re-INVITE before any response is created, SDP is set",
+          PJ_TRUE,  CANCEL_NO_ANSWER, PJ_TRUE },
+        { "CANCEL of re-INVITE after 180, SDP is set",
+          PJ_TRUE,  CANCEL_SENT_ANSWER, PJ_TRUE },
+        { "CANCEL of re-INVITE without offer before any response is created",
+          PJ_TRUE,  CANCEL_NO_ANSWER, PJ_FALSE, PJ_TRUE },
+        { "CANCEL of re-INVITE without offer before the 200 is sent",
+          PJ_TRUE,  CANCEL_UNSENT_OK, PJ_FALSE, PJ_TRUE },
+        { "CANCEL of re-INVITE before the 200 is sent",
+          PJ_TRUE,  CANCEL_UNSENT_OK },
+        { "CANCEL of re-INVITE after 180, before the 200 is sent",
+          PJ_TRUE,  CANCEL_SENT_ANSWER_UNSENT_OK },
+#if PJSIP_HAS_SIPREC
+        { "CANCEL of re-INVITE with SIPREC metadata",
+          PJ_TRUE,  CANCEL_SENT_ANSWER, PJ_FALSE, PJ_FALSE, PJ_TRUE },
+#endif
+    };
+    pj_str_t local = pj_str("sip:inv_cancel_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    unsigned i;
+    int rc = 0;
+
+    for (i = 0; i < PJ_ARRAY_SIZE(test_vec) && rc == 0; ++i) {
+        const struct test_vec *t = &test_vec[i];
+        pjsip_dialog *dlg;
+        pjsip_tx_data *tdata;
+
+        PJ_LOG(3,(THIS_FILE, "  %s", t->title));
+
+        pj_bzero(&inv_test, sizeof(inv_test));
+        pj_bzero(&cancel_test, sizeof(cancel_test));
+        cancel_test.active = PJ_TRUE;
+        cancel_test.answer = t->answer;
+        cancel_test.set_sdp = t->set_sdp;
+        cancel_test.no_offer = t->no_offer;
+        cancel_test.siprec = t->siprec;
+
+        PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local,
+                                             &target, &target, &target, &dlg),
+                        NULL, return -1200);
+        PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg,
+                                             create_sdp(dlg->pool,
+                                                        oa_sdp[0].offer),
+                                             0, &inv_test.uac),
+                        NULL, return -1201);
+        pjsip_inv_add_ref(inv_test.uac);
+        PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), NULL,
+                        { rc = -1202; goto on_error; });
+
+        if (!t->reinvite) {
+            rc = cancel_held_invite(tdata);
+            if (rc != 0)
+                goto on_error;
+            WAIT_UNTIL(inv_test.uas->state == PJSIP_INV_STATE_DISCONNECTED &&
+                       inv_test.uac->state == PJSIP_INV_STATE_DISCONNECTED,
+                       MAX_WAIT_TIME);
+            PJ_TEST_EQ(inv_test.uas->state, PJSIP_INV_STATE_DISCONNECTED,
+                       "callee still up", { rc = -1230; goto on_error; });
+            PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_DISCONNECTED,
+                       "caller still up", { rc = -1231; goto on_error; });
+            goto on_error;
+        }
+
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -1240; goto on_error; });
+        WAIT_UNTIL(inv_test.uas &&
+                   inv_test.uas->state == PJSIP_INV_STATE_CONFIRMED &&
+                   inv_test.uac->state == PJSIP_INV_STATE_CONFIRMED &&
+                   !inv_test.uas->invite_tsx && !inv_test.uac->invite_tsx,
+                   MAX_WAIT_TIME);
+        PJ_TEST_SUCCESS(pjsip_inv_reinvite(inv_test.uac, NULL,
+                                           t->no_offer ? NULL :
+                                           create_sdp(dlg->pool,
+                                                      oa_sdp[0].offer),
+                                           &tdata),
+                        NULL, { rc = -1241; goto on_error; });
+        if (t->siprec) {
+            inv_test.uas->options |= PJSIP_INV_REQUIRE_SIPREC;
+            add_siprec_metadata(tdata);
+        }
+        rc = cancel_held_invite(tdata);
+        if (rc != 0)
+            goto on_error;
+
+        /* The next one is answered as usual */
+        WAIT_UNTIL(!inv_test.uas->invite_tsx && !inv_test.uac->invite_tsx,
+                   MAX_WAIT_TIME);
+        cancel_test.inv_code = 0;
+        PJ_TEST_SUCCESS(pjsip_inv_reinvite(inv_test.uac, NULL,
+                                           create_sdp(dlg->pool,
+                                                      oa_sdp[0].offer),
+                                           &tdata),
+                        NULL, { rc = -1250; goto on_error; });
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), NULL,
+                        { rc = -1251; goto on_error; });
+        WAIT_UNTIL(cancel_test.inv_code != 0, MAX_WAIT_TIME);
+        PJ_TEST_EQ(cancel_test.inv_code, 200, "re-INVITE after the cancelled",
+                   { rc = -1252; goto on_error; });
+        PJ_TEST_EQ(inv_test.uas->state, PJSIP_INV_STATE_CONFIRMED,
+                   "call has ended", { rc = -1253; goto on_error; });
+
+on_error:
+        flush_events(100);
+        if (inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED) {
+            pjsip_inv_terminate(inv_test.uac, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        }
+        pjsip_inv_dec_ref(inv_test.uac);
+        inv_test.uac = NULL;
+        if (inv_test.uas) {
+            if (inv_test.uas->state != PJSIP_INV_STATE_DISCONNECTED) {
+                pjsip_inv_terminate(inv_test.uas,
+                                    PJSIP_SC_REQUEST_TERMINATED, PJ_FALSE);
+            }
+            pjsip_inv_dec_ref(inv_test.uas);
+            inv_test.uas = NULL;
+        }
+        flush_events(100);
+        cancel_test.active = PJ_FALSE;
+    }
+
+    return rc;
+}
+
+/*
+ * The callee requires 100rel and answers an INVITE and re-INVITEs with a
+ * reliable 183. A re-INVITE without PRACK is rejected with 504 after 32 s, and
+ * the call stays up.
+ */
+static int inv_reliable_reinvite_test(void)
+{
+    static const struct test_step
+    {
+        const char *title;
+        pj_bool_t   no_prack;
+        int         exp_code;
+        unsigned    max_wait;
+    } steps[] =
+    {
+        { "INVITE",                PJ_FALSE, 200, MAX_WAIT_TIME },
+        { "re-INVITE",             PJ_FALSE, 200, MAX_WAIT_TIME },
+        { "re-INVITE, no PRACK",   PJ_TRUE,  504, 32000 + MAX_WAIT_TIME },
+        { "re-INVITE after 504",   PJ_FALSE, 200, MAX_WAIT_TIME },
+    };
+    pj_str_t local = pj_str("sip:inv_reliable_test@127.0.0.1");
+    pj_str_t target = contact_uri;
+    pjsip_dialog *dlg;
+    unsigned i;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  Reliable provisional response to re-INVITE"));
+
+    pj_bzero(&inv_test, sizeof(inv_test));
+    pj_bzero(&reliable_test, sizeof(reliable_test));
+    reliable_test.active = PJ_TRUE;
+
+    PJ_TEST_SUCCESS(pjsip_dlg_create_uac(pjsip_ua_instance(), &local, &target,
+                                         &target, &target, &dlg),
+                    NULL, return -1300);
+    PJ_TEST_SUCCESS(pjsip_inv_create_uac(dlg, create_sdp(dlg->pool,
+                                                         oa_sdp[0].offer),
+                                         PJSIP_INV_SUPPORT_100REL,
+                                         &inv_test.uac),
+                    NULL, return -1301);
+    pjsip_inv_add_ref(inv_test.uac);
+
+    for (i = 0; i < PJ_ARRAY_SIZE(steps); ++i) {
+        const struct test_step *s = &steps[i];
+        pjsip_tx_data *tdata;
+
+        reliable_test.no_prack = s->no_prack;
+        reliable_test.inv_code = 0;
+
+        if (i == 0) {
+            PJ_TEST_SUCCESS(pjsip_inv_invite(inv_test.uac, &tdata), s->title,
+                            { rc = -1310; goto on_return; });
+        } else {
+            PJ_TEST_SUCCESS(pjsip_inv_reinvite(inv_test.uac, NULL,
+                                               create_sdp(dlg->pool,
+                                                          oa_sdp[0].offer),
+                                               &tdata),
+                            s->title, { rc = -1311; goto on_return; });
+        }
+        PJ_TEST_SUCCESS(pjsip_inv_send_msg(inv_test.uac, tdata), s->title,
+                        { rc = -1312; goto on_return; });
+        WAIT_UNTIL(reliable_test.inv_code != 0, s->max_wait);
+        PJ_TEST_EQ(reliable_test.inv_code, s->exp_code, s->title,
+                   { rc = -1313; goto on_return; });
+
+        WAIT_UNTIL(inv_test.uas->state == PJSIP_INV_STATE_CONFIRMED &&
+                   inv_test.uac->state == PJSIP_INV_STATE_CONFIRMED &&
+                   !inv_test.uas->invite_tsx && !inv_test.uac->invite_tsx,
+                   MAX_WAIT_TIME);
+        PJ_TEST_EQ(inv_test.uas->state, PJSIP_INV_STATE_CONFIRMED, s->title,
+                   { rc = -1315; goto on_return; });
+        PJ_TEST_EQ(inv_test.uac->state, PJSIP_INV_STATE_CONFIRMED, s->title,
+                   { rc = -1316; goto on_return; });
+    }
+
+on_return:
+    flush_events(100);
+    if (inv_test.uac->state != PJSIP_INV_STATE_DISCONNECTED) {
+        pjsip_inv_terminate(inv_test.uac, PJSIP_SC_REQUEST_TERMINATED,
+                            PJ_FALSE);
+    }
+    pjsip_inv_dec_ref(inv_test.uac);
+    inv_test.uac = NULL;
+    if (inv_test.uas) {
+        if (inv_test.uas->state != PJSIP_INV_STATE_DISCONNECTED) {
+            pjsip_inv_terminate(inv_test.uas, PJSIP_SC_REQUEST_TERMINATED,
+                                PJ_FALSE);
+        }
+        pjsip_inv_dec_ref(inv_test.uas);
+        inv_test.uas = NULL;
+    }
+    flush_events(100);
+    reliable_test.active = PJ_FALSE;
+    return rc;
+}
+
 int inv_offer_answer_test(void)
 {
     unsigned i;
@@ -2665,6 +3306,7 @@ int inv_offer_answer_test(void)
         inv_cb.on_media_update = &on_media_update;
         inv_cb.on_rx_offer = &on_rx_offer;
         inv_cb.on_rx_reinvite = &on_rx_reinvite;
+        inv_cb.on_tsx_state_changed = &on_tsx_state_changed;
         inv_cb.on_create_offer = &on_create_offer;
         inv_cb.on_state_changed = &on_state_changed;
         inv_cb.on_new_session = &on_new_session;
@@ -2743,6 +3385,14 @@ int inv_offer_answer_test(void)
         goto on_return;
 
     rc = inv_restart_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_cancel_test();
+    if (rc != 0)
+        goto on_return;
+
+    rc = inv_reliable_reinvite_test();
     if (rc != 0)
         goto on_return;
 

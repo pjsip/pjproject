@@ -1051,6 +1051,9 @@ PJ_DECL(pj_status_t) pjsip_inv_invite( pjsip_inv_session *inv,
  * If the generated answer is not sent, it must be destroyed.
  * i.e: using #pjsip_tx_data_dec_ref(), to avoid resource leak.
  *
+ * If the INVITE has been cancelled before this function is called, a
+ * provisional or 2xx st_code is replaced with 487 (Request Terminated).
+ *
  * @param inv           The UAS invite session.
  * @param rdata         The incoming request message.
  * @param st_code       The st_code contains the status code to be sent,
@@ -1072,7 +1075,9 @@ PJ_DECL(pj_status_t) pjsip_inv_invite( pjsip_inv_session *inv,
  *                      this function.
  *
  * @return              PJ_SUCCESS if response message was created
- *                      successfully.
+ *                      successfully, or PJ_EINVALIDOP if no INVITE is
+ *                      waiting for an answer, e.g. the remote has cancelled
+ *                      it.
  */
 PJ_DECL(pj_status_t) pjsip_inv_initial_answer(  pjsip_inv_session *inv,
                                                 pjsip_rx_data *rdata,
@@ -1104,7 +1109,9 @@ PJ_DECL(pj_status_t) pjsip_inv_initial_answer(  pjsip_inv_session *inv,
  *                      this function.
  *
  * @return              PJ_SUCCESS if response message was created
- *                      successfully.
+ *                      successfully, or PJ_EINVALIDOP if no INVITE is
+ *                      waiting for an answer, e.g. the remote has cancelled
+ *                      it.
  */
 PJ_DECL(pj_status_t) pjsip_inv_answer(  pjsip_inv_session *inv,
                                         int st_code,
@@ -1142,7 +1149,9 @@ PJ_DECL(pj_status_t) pjsip_inv_set_local_sdp(pjsip_inv_session *inv,
  *                      to remote.
  *
  * @return              PJ_SUCCESS if local answer can be accepted by
- *                      SDP negotiator.
+ *                      SDP negotiator, or PJMEDIA_SDPNEG_EINSTATE if there
+ *                      is no offer to answer, e.g. the remote has cancelled
+ *                      the re-INVITE.
  */
 PJ_DECL(pj_status_t) pjsip_inv_set_sdp_answer(pjsip_inv_session *inv,
                                               const pjmedia_sdp_session *sdp );

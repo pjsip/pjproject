@@ -217,6 +217,7 @@ struct tsx_inv_data
     pj_bool_t            done_early;/* Negotiation was done for early med?  */
     pj_bool_t            done_early_rel;/* Early med was realiable?         */
     pj_bool_t            has_sdp;   /* Message with SDP?                    */
+    pj_bool_t            cancelled; /* Cancelled before any response?       */
 };
 
 
@@ -1884,7 +1885,6 @@ PJ_DEF(pj_status_t) pjsip_inv_verify_request3(pjsip_rx_data *rdata,
                 /* Add Supported header. */
                 h = pjsip_endpt_get_capability(endpt, PJSIP_H_SUPPORTED, 
                                                NULL);
-                pj_assert(h);
                 if (h) {
                     sup_hdr = (pjsip_supported_hdr*)
                               pjsip_hdr_clone(tmp_pool, h);
@@ -1928,7 +1928,6 @@ PJ_DEF(pj_status_t) pjsip_inv_verify_request3(pjsip_rx_data *rdata,
             /* Add Supported header. */
             h = pjsip_endpt_get_capability(endpt, PJSIP_H_SUPPORTED, 
                                            NULL);
-            pj_assert(h);
             if (h) {
                 sup_hdr = (pjsip_supported_hdr*)
                           pjsip_hdr_clone(tmp_pool, h);
@@ -3093,6 +3092,68 @@ on_return:
 
 
 /*
+ * Is an INVITE from the remote waiting for our final response? If not, it may
+ * have been cancelled.
+ */
+static pj_bool_t inv_has_pending_uas_invite(const pjsip_inv_session *inv)
+{
+    return inv->invite_tsx && inv->invite_tsx->role == PJSIP_ROLE_UAS &&
+           inv->invite_tsx->state < PJSIP_TSX_STATE_COMPLETED;
+}
+
+
+/*
+ * Has the pending INVITE been cancelled before we had a response to send the
+ * 487 with? See inv_respond_incoming_cancel().
+ */
+static pj_bool_t inv_is_487_due(const pjsip_inv_session *inv)
+{
+    const struct tsx_inv_data *tsx_inv_data;
+
+    tsx_inv_data = (const struct tsx_inv_data*)
+                   inv->invite_tsx->mod_data[mod_inv.mod.id];
+    return tsx_inv_data && tsx_inv_data->cancelled;
+}
+
+
+/*
+ * Cancel the offer/answer of a re-INVITE that is rejected or cancelled,
+ * otherwise later re-INVITEs are rejected with 491. Call this before sending
+ * the final response.
+ */
+static void inv_cancel_reinvite_sdp(pjsip_inv_session *inv)
+{
+    pjmedia_sdp_neg_state neg_state;
+
+    if (inv->state != PJSIP_INV_STATE_CONFIRMED || !inv->neg)
+        return;
+
+    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+
+    /* The answer has been set, but not sent yet */
+    if (neg_state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO &&
+        pjmedia_sdp_neg_has_local_answer(inv->neg))
+    {
+        pjmedia_sdp_neg_cancel_local_answer(inv->neg);
+        neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    }
+
+    /* A local offer may also be our response to a re-INVITE without offer */
+    if (neg_state == PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER ||
+        (neg_state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER &&
+         !inv->update_tsx && pjsip_inv_has_pending_offerless_invite(inv)))
+    {
+        pjmedia_sdp_neg_cancel_offer(inv->neg);
+
+#if PJSIP_HAS_SIPREC
+        /* Metadata of the same request must not be reported as accepted */
+        inv_discard_siprec_metadata_update(inv);
+#endif
+    }
+}
+
+
+/*
  * Process INVITE answer, for both initial and subsequent re-INVITE
  */
 static pj_status_t process_answer( pjsip_inv_session *inv,
@@ -3117,8 +3178,9 @@ static pj_status_t process_answer( pjsip_inv_session *inv,
                                                       local_sdp);
         } else {
 
-            /* Can not specify local SDP at this state. */
-            pj_assert(0);
+            /* Can not specify local SDP at this state, e.g. the remote has
+             * completed the negotiation with UPDATE.
+             */
             status = PJMEDIA_SDPNEG_EINSTATE;
         }
 
@@ -3179,15 +3241,8 @@ static pj_status_t process_answer( pjsip_inv_session *inv,
     }
 
     /* Cancel SDP negotiation if this is a negative reply to a re-INVITE */
-    if (st_code >= 300 && inv->neg != NULL &&
-        inv->state == PJSIP_INV_STATE_CONFIRMED)
-    {
-        pjmedia_sdp_neg_state neg_state;
-        neg_state = pjmedia_sdp_neg_get_state(inv->neg);
-        if (neg_state == PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER) {
-            pjmedia_sdp_neg_cancel_offer(inv->neg);
-        }
-    }
+    if (st_code >= 300)
+        inv_cancel_reinvite_sdp(inv);
 
     return PJ_SUCCESS;
 }
@@ -3210,12 +3265,21 @@ PJ_DEF(pj_status_t) pjsip_inv_initial_answer(   pjsip_inv_session *inv,
     /* Verify arguments. */
     PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
-    /* Must have INVITE transaction. */
-    PJ_ASSERT_RETURN(inv->invite_tsx, PJ_EBUG);
-
     pj_log_push_indent();
 
     pjsip_dlg_inc_lock(inv->dlg);
+
+    /* Must have INVITE transaction. */
+    if (!inv_has_pending_uas_invite(inv)) {
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
+
+    if (st_code < 300 && inv_is_487_due(inv)) {
+        st_code = PJSIP_SC_REQUEST_TERMINATED;
+        st_text = NULL;
+        sdp = NULL;
+    }
 
     /* Create response */
     status = pjsip_dlg_create_response(inv->dlg, rdata, st_code, st_text,
@@ -3292,15 +3356,21 @@ PJ_DEF(pj_status_t) pjsip_inv_answer(   pjsip_inv_session *inv,
     /* Verify arguments. */
     PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
-    /* Must have INVITE transaction. */
-    PJ_ASSERT_RETURN(inv->invite_tsx, PJ_EBUG);
-
-    /* Must have created an answer before */
-    PJ_ASSERT_RETURN(inv->last_answer, PJ_EINVALIDOP);
-
     pj_log_push_indent();
 
     pjsip_dlg_inc_lock(inv->dlg);
+
+    /* Must have INVITE transaction and have created an answer before */
+    if (!inv_has_pending_uas_invite(inv) || !inv->last_answer) {
+        status = PJ_EINVALIDOP;
+        goto on_return;
+    }
+
+    if (st_code < 300 && inv_is_487_due(inv)) {
+        st_code = PJSIP_SC_REQUEST_TERMINATED;
+        st_text = NULL;
+        local_sdp = NULL;
+    }
 
     /* Clone last response.
      * The tdata (last_answer) is a shared object used by the transaction.
@@ -3499,12 +3569,23 @@ on_return:
 PJ_DEF(pj_status_t) pjsip_inv_set_sdp_answer( pjsip_inv_session *inv,
                                               const pjmedia_sdp_session *sdp )
 {
+    pjmedia_sdp_neg_state neg_state;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(inv && sdp, PJ_EINVAL);
 
     pjsip_dlg_inc_lock(inv->dlg);
-    status = pjmedia_sdp_neg_set_local_answer( inv->pool_prov, inv->neg, sdp);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
+    if (neg_state == PJMEDIA_SDP_NEG_STATE_REMOTE_OFFER ||
+        neg_state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO)
+    {
+        status = pjmedia_sdp_neg_set_local_answer(inv->pool_prov, inv->neg,
+                                                  sdp);
+    } else {
+        /* No offer to answer, it may have been cancelled */
+        status = PJMEDIA_SDPNEG_EINSTATE;
+    }
     pjsip_dlg_dec_lock(inv->dlg);
 
     return status;
@@ -4531,10 +4612,10 @@ PJ_DEF(pj_status_t) pjsip_inv_send_msg( pjsip_inv_session *inv,
         tsx_inv_data->inv = inv;
         tsx_inv_data->has_sdp = tx_data_has_sdp(tdata);
 
-        pjsip_dlg_dec_lock(inv->dlg);
-
+        /* Keep the lock, so that no re-INVITE is received after the check */
         status = pjsip_dlg_send_request(inv->dlg, tdata, mod_inv.mod.id, 
                                         tsx_inv_data);
+        pjsip_dlg_dec_lock(inv->dlg);
         if (status != PJ_SUCCESS) {
             goto on_error;
         }
@@ -4569,27 +4650,31 @@ PJ_DEF(pj_status_t) pjsip_inv_send_msg( pjsip_inv_session *inv,
     } else {
         pjsip_cseq_hdr *cseq;
 
+        pjsip_dlg_inc_lock(inv->dlg);
+
         /* Can only do this to send response to original INVITE
-         * request.
+         * request, which may have been cancelled in the meantime.
          */
         cseq = (pjsip_cseq_hdr*)pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CSEQ, NULL);
-        PJ_ASSERT_ON_FAIL(cseq != NULL
-                          && (inv->invite_tsx && cseq->cseq == inv->invite_tsx->cseq),
-                          { pjsip_tx_data_dec_ref(tdata);
-                            pjsip_inv_dec_ref(inv);
-                            return PJ_EINVALIDOP; });
+        if (!cseq || !inv_has_pending_uas_invite(inv) ||
+            cseq->cseq != inv->invite_tsx->cseq)
+        {
+            pjsip_tx_data_dec_ref(tdata);
+            pjsip_dlg_dec_lock(inv->dlg);
+            status = PJ_EINVALIDOP;
+            goto on_error;
+        }
 
         if (inv->options & PJSIP_INV_REQUIRE_100REL) {
             /* The 100rel transmission list is shared with PRACK processing
              * and the retransmission timer, which run under the dialog lock.
              */
-            pjsip_dlg_inc_lock(inv->dlg);
             status = pjsip_100rel_tx_response(inv, tdata);
-            pjsip_dlg_dec_lock(inv->dlg);
         } else 
         {
             status = pjsip_dlg_send_response(inv->dlg, inv->invite_tsx, tdata);
         }
+        pjsip_dlg_dec_lock(inv->dlg);
 
         if (status != PJ_SUCCESS) {
             goto on_error;
@@ -4664,19 +4749,56 @@ static void inv_respond_incoming_cancel(pjsip_inv_session *inv,
     }
 
     /* See if we have created the response successfully. */
-    if (status != PJ_SUCCESS) return;
+    if (status != PJ_SUCCESS) goto on_return;
 
     /* Send the CANCEL response */
     status = pjsip_dlg_send_response(inv->dlg, cancel_tsx, tdata);
-    if (status != PJ_SUCCESS) return;
+    if (status != PJ_SUCCESS) goto on_return;
 
 
     /* See if we need to terminate the UAS INVITE transaction
      * with 487 (Request Terminated) response. 
      */
-    if (invite_tsx && invite_tsx->status_code < 200) {
+    if (inv->state == PJSIP_INV_STATE_CONFIRMED && inv->last_answer &&
+        invite_tsx == inv->invite_tsx &&
+        inv->last_answer->msg->line.status.code/100 == 2 && inv->neg &&
+        pjmedia_sdp_neg_get_state(inv->neg) == PJMEDIA_SDP_NEG_STATE_DONE)
+    {
+        /* Application is about to send a 2xx to a re-INVITE, for which the
+         * new SDP is active already. Let it, as after a 487 the remote would
+         * keep the old SDP.
+         */
+    } else if (invite_tsx && invite_tsx->last_tx == NULL &&
+        invite_tsx == inv->invite_tsx)
+    {
+        /* Application has not sent any response yet */
+        if (inv->last_answer) {
+            status = pjsip_inv_answer(inv, PJSIP_SC_REQUEST_TERMINATED, NULL,
+                                      NULL, &tdata);
+            if (status == PJ_SUCCESS)
+                status = pjsip_inv_send_msg(inv, tdata);
+        } else {
+            struct tsx_inv_data *tsx_inv_data;
 
-        pj_assert(invite_tsx->last_tx != NULL);
+            /* Nor created one, which needs the INVITE request. So the 487
+             * is sent when application answers.
+             */
+            tsx_inv_data = (struct tsx_inv_data*)
+                           invite_tsx->mod_data[mod_inv.mod.id];
+            if (!tsx_inv_data) {
+                /* re-INVITE without body */
+                tsx_inv_data = PJ_POOL_ZALLOC_T(invite_tsx->pool,
+                                                struct tsx_inv_data);
+                tsx_inv_data->inv = inv;
+                invite_tsx->mod_data[mod_inv.mod.id] = tsx_inv_data;
+            }
+            tsx_inv_data->cancelled = PJ_TRUE;
+        }
+
+    } else if (invite_tsx && invite_tsx->last_tx &&
+               invite_tsx->status_code < 200)
+    {
+        inv_cancel_reinvite_sdp(inv);
 
         tdata = invite_tsx->last_tx;
 
@@ -4693,6 +4815,7 @@ static void inv_respond_incoming_cancel(pjsip_inv_session *inv,
         }
     }
 
+on_return:
     if (invite_tsx)
         pj_grp_lock_dec_ref(invite_tsx->grp_lock);
 }
@@ -5539,8 +5662,13 @@ static void inv_on_state_null( pjsip_inv_session *inv, pjsip_event *e)
             }
         }
 
-    } else {
-        pj_assert(!"Unexpected transaction type");
+    } else if (tsx->method.id == PJSIP_CANCEL_METHOD &&
+               tsx->role == PJSIP_ROLE_UAS &&
+               tsx->state < PJSIP_TSX_STATE_COMPLETED &&
+               e->body.tsx_state.type == PJSIP_EVENT_RX_MSG)
+    {
+        /* CANCEL before application sends any response to the INVITE */
+        inv_respond_incoming_cancel(inv, tsx, e);
     }
 }
 
