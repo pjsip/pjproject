@@ -40,7 +40,7 @@
 
 #define THIS_FILE           "test_udp"
 #define LOOP                2
-///#define LOOP             2
+//#define LOOP              2
 #define BUF_MIN_SIZE        32
 #define BUF_MAX_SIZE        2048
 #define SOCK_INACTIVE_MIN   (1)

@@ -103,15 +103,6 @@
     <ClInclude Include="..\docs\doc_ice.h">
       <Filter>Doxygen Files</Filter>
     </ClInclude>
-    <ClInclude Include="..\docs\doc_mainpage.h">
-      <Filter>Doxygen Files</Filter>
-    </ClInclude>
-    <ClInclude Include="..\docs\doc_nat.h">
-      <Filter>Doxygen Files</Filter>
-    </ClInclude>
-    <ClInclude Include="..\docs\doc_samples.h">
-      <Filter>Doxygen Files</Filter>
-    </ClInclude>
     <ClInclude Include="..\docs\doc_stun.h">
       <Filter>Doxygen Files</Filter>
     </ClInclude>

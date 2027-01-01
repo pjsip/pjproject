@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -169,7 +169,7 @@ PJ_DECL(pj_status_t) pj_getdefaultipinterface(int af,
  *                  name.
  * @param count     On input, it specifies the number of elements in
  *                  \a ai array. On output, this will be set with the
- *                  number of address informations found for the
+ *                  number of address information found for the
  *                  specified name.
  * @param ai        Array of address info to be filled with the information
  *                  about the host.
@@ -220,7 +220,7 @@ typedef enum pj_addr_type
  * @param addr      The IP address to check, must be IPv4 or IPv6 address.
  * @param type      Bit mask of address type pj_addr_type.
  *
- * @return          PJ_TRUE if the type of specified address \addr match to
+ * @return          PJ_TRUE if the type of specified address \a addr match to
  *                  the specified types \a type.
  */
 PJ_DECL(pj_bool_t) pj_check_addr_type(const pj_sockaddr *addr, unsigned type);

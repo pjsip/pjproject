@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -42,7 +42,7 @@ PJ_BEGIN_DECL
 #define PJ_BASE256_TO_BASE64_LEN(len)   (len * 4 / 3 + 3)
 
 /**
- * Helper macro to calculate the approximage length required for base64 to
+ * Helper macro to calculate the approximate length required for base64 to
  * base256 conversion.
  */
 #define PJ_BASE64_TO_BASE256_LEN(len)   (len * 3 / 4)

@@ -113,7 +113,7 @@ struct MediaFormatVideo : public MediaFormat
     unsigned            width;      /**< Video width.                   */
     unsigned            height;     /**< Video height.                  */
     int                 fpsNum;     /**< Frames per second numerator.   */
-    int                 fpsDenum;   /**< Frames per second denumerator. */
+    int                 fpsDenum;   /**< Frames per second denominator. */
     pj_uint32_t         avgBps;     /**< Average bitrate.               */
     pj_uint32_t         maxBps;     /**< Maximum bitrate.               */
 
@@ -150,7 +150,7 @@ typedef std::vector<MediaFormatAudio> MediaFormatAudioVector;
 typedef std::vector<MediaFormatVideo> MediaFormatVideoVector;
 
 /**
- * This structure descibes information about a particular media port that
+ * This structure describes information about a particular media port that
  * has been registered into the conference bridge. 
  */
 struct ConfPortInfo
@@ -792,9 +792,10 @@ public:
      * player to the conference bridge.
      *
      * @param file_name  The filename to be played. Currently only
-     *                   WAV files are supported, and the WAV file MUST be
-     *                   formatted as 16bit PCM mono/single channel (any
-     *                   clock rate is supported).
+     *                   WAV files are supported, in 16bit PCM, A-law or
+     *                   U-law format (any clock rate is supported). The
+     *                   file MUST be mono, or have the channel count of
+     *                   the conference bridge.
      * @param options    Optional option flag. Application may specify
      *                   PJMEDIA_FILE_NO_LOOP to prevent playback loop.
      */
@@ -1251,7 +1252,7 @@ public:
      */
     void setPlaybackDev(int playback_dev) const PJSUA2_THROW(Error);
 
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use enumDev2 instead. This function is not
      * safe in multithreaded environment.
@@ -1273,7 +1274,7 @@ public:
 
     /**
      * Set pjsua to use null sound device. The null sound device only provides
-     * the timing needed by the conference bridge, and will not interract with
+     * the timing needed by the conference bridge, and will not interact with
      * any hardware. For configurable behavior, use setNullDev2().
      *
      */
@@ -1329,7 +1330,7 @@ public:
      * default AEC settings and the setting will be applied next time the
      * sound device is opened.
      *
-     * @param tail_msec         The tail length, in miliseconds. Set to zero to
+     * @param tail_msec         The tail length, in milliseconds. Set to zero to
      *                          disable AEC.
      * @param options           Options to be passed to pjmedia_echo_create().
      *                          Normally the value should be zero.
@@ -1821,7 +1822,7 @@ public:
     bool getPlc() const PJSUA2_THROW(Error);
 
 private:
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     AudioDevInfoVector           audioDevList;
 #endif
     AudioMedia                  *devMedia;
@@ -1895,9 +1896,9 @@ public:
     bool isOpened();
 
 protected:
-    int playDev;
-    int recDev;
-    void *ext_snd_dev;
+    int playDev;            /**< Playback device ID.            */
+    int recDev;             /**< Capture device ID.             */
+    void *ext_snd_dev;      /**< The extra sound device, when opened. */
 };
 
 
@@ -1925,7 +1926,7 @@ struct MediaSize
 
 
 /**
- * This structure descibes information about a particular media port that
+ * This structure describes information about a particular media port that
  * has been registered into the conference bridge. 
  */
 struct VidConfPortInfo
@@ -2231,7 +2232,8 @@ public:
      * Set output window. This operation is valid only when the underlying
      * video device supports PJMEDIA_VIDEO_DEV_CAP_OUTPUT_WINDOW capability AND
      * allows the output window to be changed on-the-fly, otherwise Error will
-     * be thrown. Currently it is only supported on Android.
+     * be thrown. Currently it is supported on Android and by the SDL
+     * renderer.
      *
      * @param win               The new output window.
      */
@@ -2502,7 +2504,7 @@ public:
      */
     VideoDevInfo getDevInfo(int dev_id) const PJSUA2_THROW(Error);
 
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use enumDev2() instead. This function is not
      * safe in multithreaded environment.
@@ -2711,7 +2713,7 @@ public:
                           bool keep=true) PJSUA2_THROW(Error);
 
 private:
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     VideoDevInfoVector videoDevList;
 #endif
 
@@ -2749,7 +2751,7 @@ public:
      * The maximum number of stream is limited to PJSUA_MAX_AVI_NUM_STREAMS
      * and the video stream is limited to one stream.
      *
-     * @param filename      The filename to be played. Currently only
+     * @param file_name     The filename to be played. Currently only
      *                      AVI files are supported. The video stream is using
      *                      YUY2/I420/RGB24 format and the audio stream is using
      *                      16bit PCM format.
@@ -2814,10 +2816,9 @@ public:
      *
      * Note: Uncompressed video can lead to significant file size growth.
      *
-     * @param filename      The filename to be played. Currently only
-     *                      AVI files are supported. Filename's length must be
-     *                      smaller than PJ_MAXPATH.
-     *                      Filename's length must be smaller than PJ_MAXPATH.
+     * @param file_name     The file to record to. Currently only AVI files
+     *                      are supported. Filename's length must be smaller
+     *                      than PJ_MAXPATH.
      * @param max_size      Maximum file size.
      * @param vid_fmt       The video format. If this is not set (NULL), the
                             format will be set to:
@@ -3003,8 +3004,14 @@ struct CodecParam
     /** setting */
     struct CodecParamSetting setting;
 
+    /**
+     * Convert from pjmedia
+     */
     void fromPj(const pjmedia_codec_param &param);
 
+    /**
+     * Convert to pjmedia
+     */
     pjmedia_codec_param toPj() const;
 };
 
@@ -3016,13 +3023,20 @@ struct CodecOpusConfig
     unsigned   sample_rate; /**< Sample rate in Hz.                     */
     unsigned   channel_cnt; /**< Number of channels.                    */
     unsigned   frm_ptime;   /**< Frame time in msec.                    */
-    unsigned   frm_ptime_denum;/**< Frame time denumerator.             */
+    unsigned   frm_ptime_denum;/**< Frame time denominator.             */
     unsigned   bit_rate;    /**< Encoder bit rate in bps.               */
     unsigned   packet_loss; /**< Encoder's expected packet loss pct.    */
     unsigned   complexity;  /**< Encoder complexity, 0-10(10 is highest)*/
     bool       cbr;         /**< Constant bit rate?                     */
 
+    /**
+     * Convert to pjmedia
+     */
     pjmedia_codec_opus_config toPj() const;
+
+    /**
+     * Convert from pjmedia
+     */
     void fromPj(const pjmedia_codec_opus_config &config);
 };
 
@@ -3052,7 +3066,14 @@ struct CodecLyraConfig
      */
     string     modelPath;
 
+    /**
+     * Convert to pjmedia
+     */
     pjmedia_codec_lyra_config toPj() const;
+
+    /**
+     * Convert from pjmedia
+     */
     void fromPj(const pjmedia_codec_lyra_config &config);
 };
 
@@ -3093,8 +3114,14 @@ public:
                       ignoreFmtp(false)
     {}
 
+    /**
+     * Convert from pjmedia
+     */
     void fromPj(const pjmedia_vid_codec_param &param);
 
+    /**
+     * Convert to pjmedia
+     */
     pjmedia_vid_codec_param toPj() const;
 };
 

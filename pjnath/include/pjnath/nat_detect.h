@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -188,7 +188,7 @@ PJ_DECL(const char*) pj_stun_get_nat_name(pj_stun_nat_type type);
  * @return              If this function returns PJ_SUCCESS, the procedure
  *                      will complete asynchronously and callback will be
  *                      called when it completes. For other return
- *                      values, it means that an error has occured and
+ *                      values, it means that an error has occurred and
  *                      the procedure did not start.
  */
 PJ_DECL(pj_status_t) pj_stun_detect_nat_type(const pj_sockaddr_in *server,
@@ -212,7 +212,7 @@ PJ_DECL(pj_status_t) pj_stun_detect_nat_type(const pj_sockaddr_in *server,
  * @return              If this function returns PJ_SUCCESS, the procedure
  *                      will complete asynchronously and callback will be
  *                      called when it completes. For other return
- *                      values, it means that an error has occured and
+ *                      values, it means that an error has occurred and
  *                      the procedure did not start.
  */
 PJ_DECL(pj_status_t) pj_stun_detect_nat_type2(const pj_sockaddr *server,

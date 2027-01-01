@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -30,6 +30,15 @@
 
 PJ_BEGIN_DECL
 
+/**
+ * @defgroup PJMEDIA_VID_CODEC_UTIL Video Codec Utilities
+ * @ingroup PJMEDIA_VID_CODEC
+ * @brief Parsing and applying the SDP format parameters (fmtp) of H.263,
+ * H.264 and VP8/VP9, and matching H.264 in SDP offer and answer, for
+ * implementing video codecs.
+ * @{
+ */
+
 
 /**
  * Definition of H.263 parameters.
@@ -37,6 +46,7 @@ PJ_BEGIN_DECL
 typedef struct pjmedia_vid_codec_h263_fmtp
 {
     unsigned mpi_cnt;               /**< # of parsed MPI param              */
+    /** A Minimum Picture Interval parameter. */
     struct mpi {
         pjmedia_rect_size   size;   /**< Picture size/resolution            */
         unsigned            val;    /**< MPI value                          */
@@ -187,6 +197,9 @@ PJ_DECL(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
 PJ_DECL(pj_status_t) pjmedia_vid_codec_vpx_apply_fmtp(
                                 pjmedia_vid_codec_param *param);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

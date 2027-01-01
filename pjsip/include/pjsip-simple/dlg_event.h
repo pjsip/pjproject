@@ -154,7 +154,7 @@ PJ_DECL(pj_status_t) pjsip_dlg_event_terminate(pjsip_evsub *sub,
 
 /**
  * Call this function to create request to initiate dialog event subscription,
- * to refresh subcription, or to request subscription termination.
+ * to refresh subscription, or to request subscription termination.
  *
  * @param sub       Client subscription instance.
  * @param expires   Subscription expiration. If the value is set to zero,
@@ -236,7 +236,7 @@ pjsip_dlg_event_get_status(pjsip_evsub *sub, pjsip_dlg_event_status *status);
  * @param rdata     The incoming SIP message containing the XML body.
  * @param pool      Pool to allocate memory to copy the strings into
  *                  the dialog event status structure.
- * @param status    The dialog event status to be initialized.
+ * @param dlg_status The dialog event status to be initialized.
  *
  * @return          PJ_SUCCESS on success.
  *
@@ -257,7 +257,7 @@ pjsip_dlg_event_parse_dialog_info(pjsip_rx_data *rdata,
  *                      character.
  * @param pool          Pool to allocate memory to copy the strings into
  *                      the dialog event status structure.
- * @param status        The dialog event status to be initialized.
+ * @param dlg_status    The dialog event status to be initialized.
  *
  * @return              PJ_SUCCESS on success.
  *

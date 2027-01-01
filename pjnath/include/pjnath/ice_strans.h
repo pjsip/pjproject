@@ -105,7 +105,7 @@ PJ_BEGIN_DECL
  *  - at this point, application may destroy the ICE stream transport itself,
  *    or let it run so that it can be reused to create other ICE session.
  *    The benefit of letting the ICE stream transport alive (without any
- *    session active) is to avoid delay with the initialization, howerver
+ *    session active) is to avoid delay with the initialization, however
  *    keeping the transport alive means the transport needs to keep the
  *    STUN binding open by using keep-alive and also TURN allocation alive,
  *    and this will consume power which is an important issue for mobile

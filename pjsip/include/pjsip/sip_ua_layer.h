@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -144,12 +144,14 @@ PJ_DECL(pjsip_endpoint*) pjsip_ua_get_endpt(pjsip_user_agent *ua);
  */
 
 
+/** @cond */
 /** Internal (called by sip_dialog.c). */
 PJ_DECL(pj_status_t) pjsip_ua_register_dlg( pjsip_user_agent *ua,
                                             pjsip_dialog *dlg );
 /** Internal (called by sip_dialog.c). */
 PJ_DECL(pj_status_t) pjsip_ua_unregister_dlg(pjsip_user_agent *ua,
                                              pjsip_dialog *dlg );
+/** @endcond */
 
 
 PJ_END_DECL

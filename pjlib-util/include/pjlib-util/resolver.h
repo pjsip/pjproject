@@ -45,7 +45,7 @@ PJ_BEGIN_DECL
  *
  * \subsection PJ_DNS_RESOLVER_FEATURES_ASYNC Asynchronous Query and Query Aggregation
  * 
- * The DNS queries are performed asychronously, with timeout setting 
+ * The DNS queries are performed asynchronously, with timeout setting 
  * configured on per resolver instance basis. Application can issue multiple
  * asynchronous queries simultaneously. Subsequent queries to the same resource
  * (name and DNS resource type) while existing query is still pending will be
@@ -62,7 +62,7 @@ PJ_BEGIN_DECL
  *
  * The resolver instance caches the results returned by nameservers, to
  * enhance the performance by minimizing the message round-trip to the server.
- * The TTL of the cached resposne is calculated from minimum TTL value found 
+ * The TTL of the cached response is calculated from minimum TTL value found 
  * across all resource record (RR) TTL in the response and further more it can
  * be limited to some preconfigured maximum TTL in the resolver. 
  *
@@ -132,7 +132,7 @@ PJ_BEGIN_DECL
  * one cache entry per {query, name} combination, these cache entry will
  * never get deleted since there is no timer is created to invalidate these
  * entries. So the more unique names being queried by application, there more
- * enties will be created in the response cache.
+ * entries will be created in the response cache.
  *
  * Note that a single response entry will occupy about 600-700 bytes of 
  * pool memory (the PJ_DNS_RESOLVER_RES_BUF_SIZE value plus internal
@@ -414,7 +414,7 @@ PJ_DECL(pj_status_t) pj_dns_resolver_set_settings(pj_dns_resolver *resolver,
  * \a ioqueue argument in #pj_dns_resolver_create()).
  *
  * @param resolver  The resolver instance.
- * @param timeout   Maximum time to wait for event occurence. If this
+ * @param timeout   Maximum time to wait for event occurrence. If this
  *                  argument is NULL, this function will wait forever
  *                  until events occur.
  */
@@ -429,7 +429,7 @@ PJ_DECL(void) pj_dns_resolver_handle_events(pj_dns_resolver *resolver,
  * cancelled without one. Turning the setting off beforehand, with
  * #pj_dns_resolver_set_settings(), keeps new lookups from starting.
  *
- * @param resolver  The resolver object to be destryed
+ * @param resolver  The resolver object to be destroyed
  * @param notify    If non-zero, all pending asynchronous queries will be
  *                  cancelled and its callback will be called. If FALSE,
  *                  then no callback will be called.
@@ -540,7 +540,7 @@ PJ_DECL(pj_status_t) pj_dns_parse_addr_response(
  *                  matches existing entry, it will update the entry.
  * @param set_ttl   If the value is PJ_FALSE, the entry will not expire 
  *                  (so use with care). Otherwise cache expiration will be
- *                  calculated based on the TTL of the answeres.
+ *                  calculated based on the TTL of the answers.
  *
  * @return          PJ_SUCCESS on success, or the appropriate error code.
  */

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -116,7 +116,7 @@ PJ_DECL(pj_status_t) pjsip_mwi_terminate( pjsip_evsub *sub,
 
 /**
  * Call this function to create request to initiate MWI subscription, to 
- * refresh subcription, or to request subscription termination.
+ * refresh subscription, or to request subscription termination.
  *
  * @param sub           Client subscription instance.
  * @param expires       Subscription expiration. If the value is set to zero,

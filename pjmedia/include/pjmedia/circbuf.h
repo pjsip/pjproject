@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -44,12 +44,14 @@
  * This section describes PJMEDIA's implementation of circular buffer.
  */
 
+/** @cond */
 /* Algorithm checkings, for development purpose only */
 #if 0
 #   define PJMEDIA_CIRC_BUF_CHECK(x) pj_assert(x)
 #else
 #   define PJMEDIA_CIRC_BUF_CHECK(x)
 #endif
+/** @endcond */
 
 PJ_BEGIN_DECL
 
@@ -134,7 +136,7 @@ PJ_INLINE(unsigned) pjmedia_circ_buf_get_len(pjmedia_circ_buf *circbuf)
 
 /**
  * Set circular buffer length. This is useful when audio buffer is manually 
- * manipulated by the user, e.g: shrinked, expanded.
+ * manipulated by the user, e.g: shrunk, expanded.
  *
  * @param circbuf           The circular buffer.
  * @param len               The new buffer length.
@@ -154,7 +156,7 @@ PJ_INLINE(void) pjmedia_circ_buf_set_len(pjmedia_circ_buf *circbuf,
  *
  * @param circbuf           The circular buffer.
  * @param count             Distance from current read pointer, can only be
- *                          possitive number, in samples.
+ *                          positive number, in samples.
  *
  * @return                  PJ_SUCCESS when successful, otherwise 
  *                          the appropriate error will be returned.
@@ -183,7 +185,7 @@ PJ_INLINE(pj_status_t) pjmedia_circ_buf_adv_read_ptr(pjmedia_circ_buf *circbuf,
  *
  * @param circbuf           The circular buffer.
  * @param count             Distance from current write pointer, can only be
- *                          possitive number, in samples.
+ *                          positive number, in samples.
  *
  * @return                  PJ_SUCCESS when successful, otherwise 
  *                          the appropriate error will be returned.

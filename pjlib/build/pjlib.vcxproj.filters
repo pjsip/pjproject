@@ -271,9 +271,6 @@
     <ClInclude Include="..\include\pj\ctype.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="..\include\pj\doxygen.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="..\include\pj\errno.h">
       <Filter>Header Files</Filter>
     </ClInclude>

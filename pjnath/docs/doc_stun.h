@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -67,7 +67,7 @@ send and receive interface for communicating UDP packets as well as
 means to communicate with the STUN server and manage the STUN mapped
 address.
 
-Some features of the \ref PJNATH_STUN_SOCK:
+Some features of the \ref PJNATH_STUN_SOCK "STUN transport":
  - API to send and receive UDP packets,
  - interface to query the STUN mapped address info, 
  - multiplex STUN and non-STUN incoming packets and distinguish between
@@ -123,10 +123,10 @@ PJNATH, as well as implementing the logic for the STUN usage.
 
 \section stunsamples_sec STUN samples
 
-The \ref turn_client_sample sample application also contains sample
-code to use \ref PJNATH_STUN_SOCK. 
+The TURN client sample, \srcdir{pjnath/src/pjturn-client}, also contains
+sample code to use \ref PJNATH_STUN_SOCK.
 
-Also see <b>\ref samples_page</b> for other samples.
+Also see the <A HREF="https://docs.pjsip.org/en/latest/api/pjnath/samples.html">PJNATH samples</A>.
 
 
  */

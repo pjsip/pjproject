@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -187,7 +187,8 @@
 PJ_BEGIN_DECL
 
 
-/* Since media port's callback is called synchronously and has a return value,
+/**
+ * Since media port's callback is called synchronously and has a return value,
  * it can introduce a deadlock when a mutex is held before calling it.
  * To prevent this, media ports' set_eof_cb() and set_cb() functions have
  * been deprecated and replaced by set_eof_cb2() and set_cb2(), which
@@ -384,7 +385,7 @@ typedef struct pjmedia_port
     struct port_data {
         void            *pdata;             /**< Pointer data.      */
         long             ldata;             /**< Long data.         */
-    } port_data;
+    } port_data;                            /**< Port data.         */
 
     /**
      * Group lock.

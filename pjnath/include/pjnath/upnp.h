@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2022 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2022-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -40,7 +40,7 @@ PJ_BEGIN_DECL
  */
 
 /**
- * This structre describes the parameter to initialize UPnP.
+ * This structure describes the parameter to initialize UPnP.
  */
 typedef struct pj_upnp_init_param
 {

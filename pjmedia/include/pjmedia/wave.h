@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -108,7 +108,7 @@ struct pjmedia_wave_hdr
         pj_uint16_t bits_per_sample;    /**< Bits per sample.           */
     } fmt_hdr;
 
-    /** The data header preceeds the actual data in the file. */
+    /** The data header precedes the actual data in the file. */
     struct {
         pj_uint32_t data;               /**< "data" ASCII tag.          */
         pj_uint32_t len;                /**< Data length.               */

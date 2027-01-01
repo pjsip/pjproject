@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -302,7 +302,7 @@ PJ_DECL(pjmedia_aud_stream*) pjmedia_snd_port_get_snd_stream(
  * @param snd_port          The sound device port.
  * @param pool              Pool to re-create the echo canceller if necessary.
  * @param tail_ms           Maximum echo tail length to be supported, in
- *                          miliseconds. If zero is specified, the EC would
+ *                          milliseconds. If zero is specified, the EC would
  *                          be disabled.
  * @param options           The options to be passed to #pjmedia_echo_create().
  *                          This is only used if software EC is being used.
@@ -316,7 +316,7 @@ PJ_DECL(pj_status_t) pjmedia_snd_port_set_ec( pjmedia_snd_port *snd_port,
 
 
 /**
- * Get current echo canceller tail length, in miliseconds. The tail length 
+ * Get current echo canceller tail length, in milliseconds. The tail length 
  * will be zero if EC is not enabled.
  *
  * @param snd_port          The sound device port.

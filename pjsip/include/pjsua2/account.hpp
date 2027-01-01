@@ -85,7 +85,7 @@ struct AccountRegConfig : public PersistentObject
      * of the registration requests. This will be appended after
      * \a AccountSipConfig.contactParams;
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -96,7 +96,7 @@ struct AccountRegConfig : public PersistentObject
      * of the registration requests. This will be appended after
      * \a AccountSipConfig.contactUriParams;
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -111,9 +111,9 @@ struct AccountRegConfig : public PersistentObject
     /**
      * Specify interval of auto registration retry upon registration failure
      * (including caused by transport problem), in second. Set to 0 to
-     * disable auto re-registration. Note that if the registration retry
-     * occurs because of transport failure, the first retry will be done
-     * after \a firstRetryIntervalSec seconds instead. Also note that
+     * disable auto re-registration. Note that the first retry since the
+     * last successful registration will be done after
+     * \a firstRetryIntervalSec seconds instead. Also note that
      * the interval will be randomized by \a randomRetryIntervalSec to
      * avoid all clients re-registering at the same time; see there for
      * the resulting range.
@@ -139,7 +139,7 @@ struct AccountRegConfig : public PersistentObject
     unsigned            firstRetryIntervalSec;
 
     /**
-     * This specifies maximum randomized value to be added/substracted
+     * This specifies maximum randomized value to be added/subtracted
      * to/from the registration retry interval specified in \a
      * retryIntervalSec and \a firstRetryIntervalSec, in second.
      * This is useful to avoid all clients re-registering at the same time.
@@ -248,7 +248,7 @@ struct AccountSipConfig : public PersistentObject
      * messages sent on behalf of this account, including but not limited to
      * REGISTER, INVITE, and SUBCRIBE requests or responses.
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -260,7 +260,7 @@ struct AccountSipConfig : public PersistentObject
      * messages sent on behalf of this account, including but not limited to
      * REGISTER, INVITE, and SUBCRIBE requests or responses.
      *
-     * The parameters should be preceeded by semicolon, and all strings must
+     * The parameters should be preceded by semicolon, and all strings must
      * be properly escaped. Example:
      *   ";my-param=X;another-param=Hi%20there"
      */
@@ -828,7 +828,7 @@ struct AccountNatConfig : public PersistentObject
      * Control the use of SIP outbound feature. SIP outbound is described in
      * RFC 5626 to enable proxies or registrar to send inbound requests back
      * to UA using the same connection initiated by the UA for its
-     * registration. This feature is highly useful in NAT-ed deployemtns,
+     * registration. This feature is highly useful in NAT-ed deployments,
      * hence it is enabled by default.
      *
      * Note: currently SIP outbound can only be used with TCP and TLS
@@ -942,7 +942,7 @@ public:
 struct SendRequestParam
 {
     /**
-     * Token or arbitrary user data ownd by the application,
+     * Token or arbitrary user data owned by the application,
      * which will be passed back in callback Account::onSendRequest().
      */
     Token        userData;
@@ -1498,7 +1498,7 @@ typedef struct AccountIpChangeConfig
 {    
     /**
      * Shutdown the transport used for account registration. If this is set to
-     * PJ_TRUE, the transport will be shutdown altough it's used by multiple
+     * PJ_TRUE, the transport will be shutdown although it's used by multiple
      * account. Shutdown transport will be followed by re-Registration if
      * AccountConfig.natConfig.contactRewriteUse is enabled.
      *
@@ -1507,7 +1507,7 @@ typedef struct AccountIpChangeConfig
     bool                shutdownTp;
 
     /**
-     * Hangup active calls associated with the acount. If this is set to true, 
+     * Hangup active calls associated with the account. If this is set to true, 
      * then the calls will be hang up.
      *
      * Default: false
@@ -2435,9 +2435,10 @@ public:
      * OPTIONS, and use the call or presence API to create dialog related
      * requests.
      *
-     * @param prm.method    SIP method of the request.
-     * @param prm.txOption  Optional message body and/or list of headers to be
-     *                      included in outgoing request.
+     * @param prm           The parameters; this function uses:
+     *                      - \a method: SIP method of the request.
+     *                      - \a txOption: Optional message body and/or list
+     *                        of headers to be included in outgoing request.
      */
     void sendRequest(const pj::SendRequestParam& prm) PJSUA2_THROW(Error);
 
@@ -2445,12 +2446,13 @@ public:
      * Send response for incoming request that was deferred earlier
      * using DeferredResponse object.
      *
-     * @param prm                   The response's parameters.
-     * @param prm.deferredResponse  The deferred response object
-     *                              identifying the incoming request to
-     *                              respond to.
-     * @param prm.code              The status code of the response.
-     * @param prm.reason            Optional reason phrase of the response.
+     * @param prm           The response's parameters; this function uses:
+     *                      - \a deferredResponse: The deferred response
+     *                        object identifying the incoming request to
+     *                        respond to.
+     *                      - \a code: The status code of the response.
+     *                      - \a reason: Optional reason phrase of the
+     *                        response.
      */
     void sendResponse(const pj::SendResponseParam& prm) PJSUA2_THROW(Error);
 
@@ -2537,7 +2539,7 @@ public:
      */
     void presNotify(const PresNotifyParam &prm) PJSUA2_THROW(Error);
     
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use enumBuddies2() instead. This function is not
      * safe in multithreaded environment.
@@ -2556,7 +2558,7 @@ public:
      */
     BuddyVector2 enumBuddies2() const PJSUA2_THROW(Error);
 
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     /**
      * Warning: deprecated, use findBuddy2 instead. This function is not
      * safe in multithreaded environment.
@@ -2697,7 +2699,7 @@ public:
      * Notification about MWI (Message Waiting Indication) status change.
      * This callback can be called upon the status change of the
      * SUBSCRIBE request (for example, 202/Accepted to SUBSCRIBE is received)
-     * or when a NOTIFY reqeust is received.
+     * or when a NOTIFY request is received.
      *
      * @param prm           Callback parameter.
      */
@@ -2745,7 +2747,7 @@ private:
     pjsua_acc_id         id;
     string               tmpReason;     // for saving response's reason
     SipTxOption          tmpTxOption;   // for saving response's tx option
-#if !DEPRECATED_FOR_TICKET_2232
+#if !DEPRECATED_FOR_TICKET_2232 && !defined(DOXYGEN)
     BuddyVector          buddyList;
 #endif
 };

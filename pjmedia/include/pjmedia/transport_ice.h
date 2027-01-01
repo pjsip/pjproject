@@ -109,7 +109,7 @@ typedef struct pjmedia_ice_transport_info
     pj_bool_t active;
 
     /**
-     * ICE sesion state.
+     * ICE session state.
      */
     pj_ice_strans_state sess_state;
 
@@ -118,8 +118,8 @@ typedef struct pjmedia_ice_transport_info
      */
     pj_ice_sess_role role;
 
-    pj_str_t    loc_ufrag;
-    pj_str_t    rem_ufrag;
+    pj_str_t    loc_ufrag;      /**< Local ICE username fragment.   */
+    pj_str_t    rem_ufrag;      /**< Remote ICE username fragment.  */
 
     /**
      * Number of components in the component array. Before ICE negotiation
@@ -160,10 +160,12 @@ typedef struct pjmedia_ice_transport_info
 
 } pjmedia_ice_transport_info;
 
+/** @cond */
 /* It is stored in pjmedia_transport_specific_info.buffer. */
 PJ_STATIC_ASSERT(sizeof(pjmedia_ice_transport_info) <=
                  PJMEDIA_TRANSPORT_SPECIFIC_INFO_MAXSIZE,
                  pjmedia_ice_transport_info_must_fit_specific_info);
+/** @endcond */
 
 
 /**
@@ -428,7 +430,7 @@ PJ_DECL(pj_status_t) pjmedia_ice_trickle_encode_sdp(
  *
  * @param tp            The ICE media transport.
  *
- * @return              PJ_TRUE if new local canditates are available.
+ * @return              PJ_TRUE if new local candidates are available.
  */
 PJ_DECL(pj_bool_t) pjmedia_ice_trickle_has_new_cand(pjmedia_transport *tp);
 

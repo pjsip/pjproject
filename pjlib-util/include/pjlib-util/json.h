@@ -59,6 +59,7 @@ typedef struct pj_json_elem pj_json_elem;
  */
 typedef struct pj_json_list
 {
+    /** List members. */
     PJ_DECL_LIST_MEMBER(pj_json_elem);
 } pj_json_list;
 
@@ -71,8 +72,9 @@ typedef struct pj_json_list
  */
 struct pj_json_elem
 {
+    /** List members. */
     PJ_DECL_LIST_MEMBER(pj_json_elem);
-    pj_str_t            name;           /**< ELement name.              */
+    pj_str_t            name;           /**< Element name.              */
     pj_json_val_type    type;           /**< Element type.              */
     union
     {

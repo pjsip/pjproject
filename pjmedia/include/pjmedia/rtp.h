@@ -129,7 +129,7 @@ struct pjmedia_rtp_add_hdr_short
  */
 typedef struct pjmedia_rtp_hdr pjmedia_rtp_hdr;
 
-/* RTP additional header. */
+/** RTP additional header. */
 typedef pj_uint32_t pjmedia_rtp_add_hdr;
 
 /**
@@ -156,10 +156,10 @@ typedef struct pjmedia_rtp_ext_hdr pjmedia_rtp_ext_hdr;
  */
 struct pjmedia_rtp_dec_hdr
 {
-    /* RTP extension header output decode */
-    pjmedia_rtp_ext_hdr *ext_hdr;
-    pj_uint32_t *ext;
-    unsigned ext_len;
+    pjmedia_rtp_ext_hdr *ext_hdr;   /**< The RTP extension header.      */
+    pj_uint32_t *ext;               /**< The RTP extension data.        */
+    unsigned ext_len;               /**< Length of the extension data,
+                                         in 32-bit words.               */
 };
 
 /**
@@ -198,8 +198,10 @@ struct pjmedia_rtp_dtmf_event
  */
 typedef struct pjmedia_rtp_dtmf_event pjmedia_rtp_dtmf_event;
 
+/** @cond */
 PJ_STATIC_ASSERT(sizeof(pjmedia_rtp_dtmf_event) == 4,
                  pjmedia_rtp_dtmf_event_must_be_4_bytes);
+/** @endcond */
 
 #pragma pack()
 
@@ -213,7 +215,7 @@ struct pjmedia_rtp_seq_session
     pj_uint32_t     cycles;         /**< Shifted count of seq number cycles */
     pj_uint32_t     base_seq;       /**< Base seq number                    */
     pj_uint32_t     bad_seq;        /**< Last 'bad' seq number + 1          */
-    pj_uint32_t     probation;      /**< Sequ. packets till source is valid */
+    pj_uint32_t     probation;      /**< Sequential packets till source is valid */
 };
 
 /**
@@ -314,7 +316,7 @@ typedef struct pjmedia_rtp_status pjmedia_rtp_status;
  * @param default_pt    Default payload type.
  * @param sender_ssrc   SSRC used for outgoing packets, in host byte order.
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjmedia_rtp_session_init( pjmedia_rtp_session *ses,
                                                int default_pt, 
@@ -327,7 +329,7 @@ PJ_DECL(pj_status_t) pjmedia_rtp_session_init( pjmedia_rtp_session *ses,
  * @param ses           The session.
  * @param settings      RTP session settings.
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjmedia_rtp_session_init2( 
                                     pjmedia_rtp_session *ses,
@@ -346,7 +348,7 @@ PJ_DECL(pj_status_t) pjmedia_rtp_session_init2(
  * @param rtphdr        Upon return will point to RTP packet header.
  * @param hdrlen        Upon return will indicate the size of RTP packet header
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjmedia_rtp_encode_rtp( pjmedia_rtp_session *ses, 
                                              int pt, int m,
@@ -373,7 +375,7 @@ PJ_DECL(pj_status_t) pjmedia_rtp_encode_rtp( pjmedia_rtp_session *ses,
  *                      payload inside the packet.
  * @param payloadlen    Upon return will indicate the size of the payload.
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjmedia_rtp_decode_rtp( pjmedia_rtp_session *ses, 
                                              const void *pkt, int pkt_len,
@@ -403,7 +405,7 @@ PJ_DECL(pj_status_t) pjmedia_rtp_decode_rtp( pjmedia_rtp_session *ses,
  *                      payload inside the packet.
  * @param payloadlen    Upon return will indicate the size of the payload.
  *
- * @return              PJ_SUCCESS if successfull.
+ * @return              PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjmedia_rtp_decode_rtp2(
                                     pjmedia_rtp_session *ses,
@@ -414,7 +416,7 @@ PJ_DECL(pj_status_t) pjmedia_rtp_decode_rtp2(
                                     unsigned *payloadlen);
 
 /**
- * Call this function everytime an RTP packet is received to check whether 
+ * Call this function every time an RTP packet is received to check whether 
  * the packet can be received and to let the RTP session performs its internal
  * calculations.
  *
@@ -430,7 +432,7 @@ PJ_DECL(void) pjmedia_rtp_session_update( pjmedia_rtp_session *ses,
 
 
 /**
- * Call this function everytime an RTP packet is received to check whether 
+ * Call this function every time an RTP packet is received to check whether 
  * the packet can be received and to let the RTP session performs its internal
  * calculations.
  *

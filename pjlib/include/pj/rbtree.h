@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -196,7 +196,7 @@ PJ_DECL(unsigned) pj_rbtree_max_height( pj_rbtree *tree,
                                         pj_rbtree_node *node );
 
 /**
- * Get the minumum tree height from the specified node.
+ * Get the minimum tree height from the specified node.
  * @param tree the tree.
  * @param node the node, or NULL to get the root of the tree.
  * @return the height

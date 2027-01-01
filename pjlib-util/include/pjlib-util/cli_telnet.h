@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2010 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2010-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -28,7 +28,7 @@
 PJ_BEGIN_DECL
 
 /**
- * @ingroup PJLIB_UTIL_CLI_IMP
+ * @addtogroup PJLIB_UTIL_CLI_IMP
  * @{
  *
  */

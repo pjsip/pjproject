@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -330,7 +330,7 @@ typedef struct pjsip_tls_setting
     pj_bool_t   verify_client;
 
     /**
-     * When acting as server (incoming TLS connections), reject inocming
+     * When acting as server (incoming TLS connections), reject incoming
      * connection if client doesn't supply a TLS certificate.
      *
      * This setting corresponds to SSL_VERIFY_FAIL_IF_NO_PEER_CERT flag.
@@ -346,7 +346,7 @@ typedef struct pjsip_tls_setting
     pj_time_val timeout;
 
     /**
-     * Intial timeout interval to be applied to incoming transports
+     * Initial timeout interval to be applied to incoming transports
      * (i.e. server side) when no valid data received after a successful
      * connection.
      *
@@ -428,7 +428,7 @@ typedef struct pjsip_tls_setting
      *
      * @param param         The parameter to the callback.
      * 
-     * @return              Return PJ_TRUE if succesfully verified. 
+     * @return              Return PJ_TRUE if successfully verified. 
      *                      If verification failed, connection will be dropped
      *                      immediately.
      *

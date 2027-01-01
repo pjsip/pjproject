@@ -791,7 +791,7 @@ struct pj_ice_sess
     unsigned             rcand_paired;              /**< # of remote cand
                                                          paired (trickling) */
 
-    /** Array of transport datas */
+    /** Array of transport data */
     pj_ice_msg_data      tp_data[PJ_ICE_MAX_STUN + PJ_ICE_MAX_TURN];
 
     /* List of eearly checks */

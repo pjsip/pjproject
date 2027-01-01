@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2020 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2020-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -26,6 +26,14 @@
 #include <pj/types.h>
 
 PJ_BEGIN_DECL
+
+/**
+ * @defgroup PJMEDIA_VPX_PACKETIZER VP8 and VP9 Packetizer
+ * @ingroup PJMEDIA_VID_CODEC
+ * @brief Packetizes and unpacketizes a VP8 or VP9 bitstream into and from
+ * RTP payloads, for implementing VP8 and VP9 codecs.
+ * @{
+ */
 
 /**
  * Opaque declaration for VPX packetizer.
@@ -117,6 +125,10 @@ PJ_DECL(pj_status_t) pjmedia_vpx_unpacketize(pjmedia_vpx_packetizer *pktz,
                                              const pj_uint8_t *payload,
                                              pj_size_t payload_len,
                                              unsigned  *payload_desc_len);
+
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

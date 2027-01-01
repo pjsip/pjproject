@@ -218,17 +218,17 @@ typedef enum pj_stun_msg_type
     PJ_STUN_BINDING_INDICATION              = 0x0011,
 
     /**
-     * STUN SHARED-SECRET reqeust.
+     * STUN SHARED-SECRET request.
      */
     PJ_STUN_SHARED_SECRET_REQUEST           = 0x0002,
 
     /**
-     * Successful response to STUN SHARED-SECRET reqeust.
+     * Successful response to STUN SHARED-SECRET request.
      */
     PJ_STUN_SHARED_SECRET_RESPONSE          = 0x0102,
 
     /**
-     * Error response to STUN SHARED-SECRET reqeust.
+     * Error response to STUN SHARED-SECRET request.
      */
     PJ_STUN_SHARED_SECRET_ERROR_RESPONSE    = 0x0112,
 
@@ -333,16 +333,16 @@ typedef enum pj_stun_msg_type
 typedef enum pj_stun_attr_type
 {
     PJ_STUN_ATTR_MAPPED_ADDR        = 0x0001,/**< MAPPED-ADDRESS.           */
-    PJ_STUN_ATTR_RESPONSE_ADDR      = 0x0002,/**< RESPONSE-ADDRESS (deprcatd)*/
+    PJ_STUN_ATTR_RESPONSE_ADDR      = 0x0002,/**< RESPONSE-ADDRESS (deprecated)*/
     PJ_STUN_ATTR_CHANGE_REQUEST     = 0x0003,/**< CHANGE-REQUEST (deprecated)*/
     PJ_STUN_ATTR_SOURCE_ADDR        = 0x0004,/**< SOURCE-ADDRESS (deprecated)*/
-    PJ_STUN_ATTR_CHANGED_ADDR       = 0x0005,/**< CHANGED-ADDRESS (deprecatd)*/
+    PJ_STUN_ATTR_CHANGED_ADDR       = 0x0005,/**< CHANGED-ADDRESS (deprecated)*/
     PJ_STUN_ATTR_USERNAME           = 0x0006,/**< USERNAME attribute.       */
     PJ_STUN_ATTR_PASSWORD           = 0x0007,/**< was PASSWORD attribute.   */
     PJ_STUN_ATTR_MESSAGE_INTEGRITY  = 0x0008,/**< MESSAGE-INTEGRITY.        */
     PJ_STUN_ATTR_ERROR_CODE         = 0x0009,/**< ERROR-CODE.               */
     PJ_STUN_ATTR_UNKNOWN_ATTRIBUTES = 0x000A,/**< UNKNOWN-ATTRIBUTES.       */
-    PJ_STUN_ATTR_REFLECTED_FROM     = 0x000B,/**< REFLECTED-FROM (deprecatd)*/
+    PJ_STUN_ATTR_REFLECTED_FROM     = 0x000B,/**< REFLECTED-FROM (deprecated)*/
     PJ_STUN_ATTR_CHANNEL_NUMBER     = 0x000C,/**< TURN CHANNEL-NUMBER       */
     PJ_STUN_ATTR_LIFETIME           = 0x000D,/**< TURN LIFETIME attr.       */
     PJ_STUN_ATTR_MAGIC_COOKIE       = 0x000F,/**< MAGIC-COOKIE attr (deprec)*/
@@ -477,12 +477,14 @@ typedef struct pj_stun_msg_hdr
 } pj_stun_msg_hdr;
 #pragma pack()
 
+/** @cond */
 PJ_STATIC_ASSERT(sizeof(((pj_stun_msg_hdr*)0)->tsx_id[0]) == 1,
                  stun_tsx_id_must_be_a_byte_array);
+/** @endcond */
 
 
 /**
- * This structre describes STUN attribute header. Each attribute is
+ * This structure describes STUN attribute header. Each attribute is
  * TLV encoded, with a 16 bit type, 16 bit length, and variable value.
  * Each STUN attribute ends on a 32 bit boundary:
  *
@@ -575,8 +577,10 @@ typedef struct pj_stun_empty_attr
 
 } pj_stun_empty_attr;
 
+/** @cond */
 PJ_STATIC_ASSERT(sizeof(pj_stun_empty_attr) == sizeof(pj_stun_attr_hdr),
                  pj_stun_empty_attr_must_match_attr_hdr);
+/** @endcond */
 
 
 /**
@@ -1080,7 +1084,7 @@ typedef struct pj_stun_uint_attr pj_stun_even_port_attr;
  * codepoint 17 (User Datagram Protocol).
  * 
  * The RFFU field is set to zero on transmission and ignored on
- * receiption.  It is reserved for future uses.
+ * reception.  It is reserved for future uses.
  */
 typedef struct pj_stun_uint_attr pj_stun_req_transport_attr;
 
@@ -1287,7 +1291,7 @@ PJ_DECL(int) pj_stun_set_padding_char(int chr);
  * @param msg           The message structure to be initialized.
  * @param msg_type      The 14bit message type (see pj_stun_msg_type 
  *                      constants).
- * @param magic         Magic value to be put to the mesage; for requests,
+ * @param magic         Magic value to be put to the message; for requests,
  *                      the value normally should be PJ_STUN_MAGIC.
  * @param tsx_id        Optional transaction ID, or NULL to let the
  *                      function generates a random transaction ID.
@@ -1304,7 +1308,7 @@ PJ_DECL(pj_status_t) pj_stun_msg_init(pj_stun_msg *msg,
  *
  * @param pool          Pool to create the STUN message.
  * @param msg_type      The 14bit message type.
- * @param magic         Magic value to be put to the mesage; for requests,
+ * @param magic         Magic value to be put to the message; for requests,
  *                      the value should be PJ_STUN_MAGIC.
  * @param tsx_id        Optional transaction ID, or NULL to let the
  *                      function generates a random transaction ID.
@@ -1332,7 +1336,7 @@ PJ_DECL(pj_stun_msg*) pj_stun_msg_clone(pj_pool_t *pool,
 /**
  * Create STUN response message. 
  *
- * @param pool          Pool to create the mesage.
+ * @param pool          Pool to create the message.
  * @param req_msg       The request message.
  * @param err_code      STUN error code. If this value is not zero,
  *                      then error response will be created, otherwise
@@ -1725,7 +1729,7 @@ PJ_DECL(pj_status_t) pj_stun_errcode_attr_create(pj_pool_t *pool,
  * Create and add STUN ERROR-CODE attribute to the message.
  *
  * @param pool          The pool to allocate memory from.
- * @param msg           The STUN mesage.
+ * @param msg           The STUN message.
  * @param err_code      STUN error code.
  * @param err_reason    Optional STUN error reason. If NULL is given, the
  *                      standard error reason will be given.

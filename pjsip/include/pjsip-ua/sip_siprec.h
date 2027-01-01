@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2024 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2024 Green and Silver Leaves. (https://github.com/BSVN)
  * Contributed by Soroosh Mohammadi (https://github.com/sorooshm78)
  *
@@ -32,8 +32,8 @@
 #include <pjsip/sip_msg.h>
 
 /**
- * @defgroup PJSIP_SIPREC SIP Session Recording Protocol (siprec)
- * support (RFC 7866 - Session Recording Protocol in SIP)
+ * @defgroup PJSIP_SIPREC SIP Session Recording Protocol (SIPREC, RFC 7866)
+ * @ingroup PJSIP_HIGH_UA
  * @brief SIP Session Recording Protocol support
  * (RFC 7866 - Session Recording Protocol in SIP)
  * @{

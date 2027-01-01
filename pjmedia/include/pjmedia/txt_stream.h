@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024-2025 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2024-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -115,7 +115,7 @@ pjmedia_txt_stream_info_from_sdp( pjmedia_txt_stream_info *si,
                                   unsigned stream_idx);
 
 
-/*
+/**
  * Opaque declaration for text stream.
  */
 typedef struct pjmedia_txt_stream pjmedia_txt_stream;

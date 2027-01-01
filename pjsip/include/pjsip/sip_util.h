@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -37,7 +37,7 @@ PJ_BEGIN_DECL
  * the UAC can use the functionality of this module to add the URI's listed
  * in the Contact header(s) in the response to the target set, and retry 
  * sending the request to the next destination/target. The UAC may retry 
- * this sequentially until one of the target answers with succesful/2xx 
+ * this sequentially until one of the target answers with successful/2xx 
  * response, or one target returns global error/6xx response, or all targets
  * are exhausted.
  *
@@ -639,7 +639,7 @@ typedef struct pjsip_response_addr
  * @param res_addr  On return, it will be initialized with information about
  *                  destination address and transport to send the response.
  *
- * @return          zero (PJ_OK) if successfull.
+ * @return          zero (PJ_OK) if successful.
  */
 PJ_DECL(pj_status_t) pjsip_get_response_addr(pj_pool_t *pool,
                                              pjsip_rx_data *rdata,
@@ -792,7 +792,7 @@ typedef void (*pjsip_endpt_send_callback)(void *token, pjsip_event *e);
  * @param tdata     The transmit data to be sent.
  * @param timeout   Optional timeout for final response to be received, or -1 
  *                  if the transaction should not have a timeout restriction.
- *                  The value is in miliseconds. Note that this is not 
+ *                  The value is in milliseconds. Note that this is not 
  *                  implemented yet, so application needs to use its own timer 
  *                  to handle timeout.
  * @param token     Optional token to be associated with the transaction, and 
@@ -833,7 +833,7 @@ PJ_DECL(pj_status_t) pjsip_endpt_send_request( pjsip_endpoint *endpt,
  * @param tdata     The transmit data to be sent.
  * @param timeout   Optional timeout for final response to be received, or -1
  *                  if the transaction should not have a timeout restriction.
- *                  The value is in miliseconds. Note that this is not
+ *                  The value is in milliseconds. Note that this is not
  *                  implemented yet, so application needs to use its own timer
  *                  to handle timeout.
  * @param token     Optional token to be associated with the transaction, and

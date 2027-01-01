@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -45,13 +45,13 @@ transport-address as the source.
 
 <b>Discovering TURN server</b>.\n
 Client learns the IP address of the TURN
-server either through some privisioning or by querying DNS SRV records
+server either through some provisioning or by querying DNS SRV records
 for TURN service for the specified domain. Client may use UDP or TCP (or
 TLS) to connect to the TURN server.
 
 <b>Authentication</b>.\n
 All TURN operations requires the use of authentication
-(it uses STUN long term autentication method), hence client must be
+(it uses STUN long term authentication method), hence client must be
 configured with the correct credential to use the service.
 
 <b>Allocation</b>.\n
@@ -141,11 +141,11 @@ Please see \ref PJNATH_TURN_SESSION for more information.
 
 \section turn_samples_sec Samples
 
-The \ref turn_client_sample is a sample application to use the
-\ref PJNATH_TURN_SOCK. Also there is a sample TURN server in
-the distribution as well. 
+The TURN client sample, \srcdir{pjnath/src/pjturn-client}, is a sample
+application to use the \ref PJNATH_TURN_SOCK. There is a sample TURN server
+in the distribution as well, \srcdir{pjnath/src/pjturn-srv}.
 
-Also see <b>\ref samples_page</b> for other samples.
+Also see the <A HREF="https://docs.pjsip.org/en/latest/api/pjnath/samples.html">PJNATH samples</A>.
 
  */
 

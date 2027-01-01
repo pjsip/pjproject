@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -50,7 +50,7 @@ PJ_BEGIN_DECL
  * This is applicable for Mac (users must use default audio devices) and
  * iOS (users must use the same built-in audio device).
  *
- * In PJMEDIA, applications wishing to use sofware echo instead can pass
+ * In PJMEDIA, applications wishing to use software echo instead can pass
  * PJMEDIA_ECHO_USE_SW_ECHO when calling pjmedia_snd_port_create2().
  */
 
@@ -78,6 +78,9 @@ typedef pj_int32_t pjmedia_aud_dev_index;
  */
 #define PJMEDIA_AUD_INVALID_DEV     -3
 
+/**
+ * Maximum number of audio device drivers (backends) in the audio subsystem.
+ */
 #define PJMEDIA_AUD_MAX_DRIVERS 16
 
 
@@ -87,36 +90,36 @@ typedef struct pjmedia_aud_stream pjmedia_aud_stream;
 /** Forward declaration for audio device factory */
 typedef struct pjmedia_aud_dev_factory pjmedia_aud_dev_factory;
 
-/* typedef for factory creation function */
+/** Type of the function that creates an audio device factory. */
 typedef pjmedia_aud_dev_factory*
 (*pjmedia_aud_dev_factory_create_func_ptr)(pj_pool_factory*);
 
 
-/* Audio driver structure */
+/** An audio device driver (backend) registered in the audio subsystem. */
 typedef struct pjmedia_aud_driver
 {
-    pjmedia_aud_dev_factory_create_func_ptr create; /* Creation function    */
-    pjmedia_aud_dev_factory *f;           /* Factory instance               */
-    char                     name[32];    /* Driver name                    */
-    unsigned                 dev_cnt;     /* Number of devices              */
-    unsigned                 start_idx;   /* Start index in global list     */
-    int                      rec_dev_idx; /* Default capture device.        */
-    int                      play_dev_idx;/* Default playback device        */
-    int                      dev_idx;     /* Default device.                */
+    pjmedia_aud_dev_factory_create_func_ptr create; /**< Creation function    */
+    pjmedia_aud_dev_factory *f;           /**< Factory instance               */
+    char                     name[32];    /**< Driver name                    */
+    unsigned                 dev_cnt;     /**< Number of devices              */
+    unsigned                 start_idx;   /**< Start index in global list     */
+    int                      rec_dev_idx; /**< Default capture device.        */
+    int                      play_dev_idx;/**< Default playback device        */
+    int                      dev_idx;     /**< Default device.                */
 } pjmedia_aud_driver;
 
 
-/* Audio subsystem structure */
+/** The audio device subsystem. */
 typedef struct pjmedia_aud_subsys
 {
-    unsigned            init_count;     /* How many times init() is called  */
-    pj_pool_factory    *pf;             /* The pool factory.                */
+    unsigned            init_count;     /**< How many times init() is called  */
+    pj_pool_factory    *pf;             /**< The pool factory.                */
 
-    unsigned            drv_cnt;        /* Number of drivers.               */
-    pjmedia_aud_driver  drv[PJMEDIA_AUD_MAX_DRIVERS];/* Array of drivers.   */
+    unsigned            drv_cnt;        /**< Number of drivers.               */
+    pjmedia_aud_driver  drv[PJMEDIA_AUD_MAX_DRIVERS];/**< Array of drivers.   */
 
-    unsigned            dev_cnt;        /* Total number of devices.         */
-    pj_uint32_t         dev_list[PJMEDIA_AUD_DEV_MAX_DEVS];/* Array dev IDs.*/
+    unsigned            dev_cnt;        /**< Total number of devices.         */
+    pj_uint32_t         dev_list[PJMEDIA_AUD_DEV_MAX_DEVS];/**< Array dev IDs.*/
 
 } pjmedia_aud_subsys;
 
@@ -658,7 +661,7 @@ PJ_DECL(pj_status_t) pjmedia_aud_dev_default_param(pjmedia_aud_dev_index id,
  *
  * @param param         Sound device parameters to be used for the stream.
  * @param rec_cb        Callback to be called on every input frame captured.
- * @param play_cb       Callback to be called everytime the sound device needs
+ * @param play_cb       Callback to be called every time the sound device needs
  *                      audio frames to be played back.
  * @param user_data     Arbitrary user data, which will be given back in the
  *                      callbacks.

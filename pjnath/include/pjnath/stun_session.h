@@ -65,7 +65,7 @@ PJ_BEGIN_DECL
  *    the STUN session. Static credential means a static combination of
  *    username and password (and these cannot change during the session
  *    duration), while dynamic credential provides callback to ask the
- *    application about which username/password to use everytime
+ *    application about which username/password to use every time
  *    authentication is about to be performed.
  *    
  *  - <b>client transaction management</b>:\n
@@ -80,7 +80,7 @@ PJ_BEGIN_DECL
  *  - <b>server transaction management</b>:\n
  *    application may ask response to incoming requests to be cached by
  *    the object, and in this case the object will check for cached
- *    response everytime request is received. The cached response will be
+ *    response every time request is received. The cached response will be
  *    deleted once a timer expires.
  *
  * \section using_stun_sess_sec Using the STUN session
@@ -129,7 +129,7 @@ PJ_BEGIN_DECL
  *    to request the application to send the packet.
  *
  *  - <b>handling incoming packet:</b>\n
- *    call #pj_stun_session_on_rx_pkt() everytime the application receives
+ *    call #pj_stun_session_on_rx_pkt() every time the application receives
  *    a STUN packet. This function will decode the packet and process the
  *    packet according to the message, and normally this will cause one
  *    of the callback in the #pj_stun_session_cb to be called to notify
@@ -364,9 +364,11 @@ struct pj_stun_tx_data
 };
 
 /* msg_key is a copy of the message's transaction ID. */
+/** @cond */
 PJ_STATIC_ASSERT(sizeof(((pj_stun_tx_data*)0)->msg_key) ==
                  sizeof(((pj_stun_msg_hdr*)0)->tsx_id),
                  stun_msg_key_must_match_tsx_id);
+/** @endcond */
 
 
 /**
@@ -497,7 +499,7 @@ PJ_DECL(void) pj_stun_session_set_log(pj_stun_session *sess,
  * @param use       Boolean for the setting.
  *
  * @return          The previous configured value of FINGERPRINT
- *                  utilization of the sessoin.
+ *                  utilization of the session.
  */
 PJ_DECL(pj_bool_t) pj_stun_session_use_fingerprint(pj_stun_session *sess,
                                                    pj_bool_t use);

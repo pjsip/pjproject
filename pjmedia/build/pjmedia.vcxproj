@@ -781,7 +781,6 @@
     <ClInclude Include="..\include\pjmedia\config.h" />
     <ClInclude Include="..\include\pjmedia\converter.h" />
     <ClInclude Include="..\include\pjmedia\delaybuf.h" />
-    <ClInclude Include="..\include\pjmedia\doxygen.h" />
     <ClInclude Include="..\include\pjmedia\echo.h" />
     <ClInclude Include="..\include\pjmedia\echo_port.h" />
     <ClInclude Include="..\include\pjmedia\endpoint.h" />

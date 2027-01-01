@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2025 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -51,9 +51,12 @@
 
 /* compilation of crossplatform atomic_slist implementation */
 
+/** Alignment of the list nodes, in bytes (0: no requirement). */
 #   define PJ_ATOMIC_SLIST_ALIGNMENT        0
 
+/** Prefix that aligns a list node declaration. */
 #   define PJ_ATOMIC_SLIST_ALIGN_PREFIX
+/** Suffix that aligns a list node declaration. */
 #   define PJ_ATOMIC_SLIST_ALIGN_SUFFIX
 
 #endif // PJ_ATOMIC_SLIST_IMPLEMENTATION
@@ -73,12 +76,12 @@ PJ_BEGIN_DECL
  * Atomic slist in PJLIB is single-linked list with First In Last Out logic. 
  * Atomic slist is thread safe. Common PJLIB slist implementation uses internal
  * locking mechanism so is thread-safe.
- * Implementation for Windows platform uses locking free Windows embeded single
+ * Implementation for Windows platform uses locking free Windows embedded single
  * linked list implementation. The performance of pj_atomic_slist implementation 
  * for Windows platform is considerably higher than cross-platform.
  * 
  * By default pjlib compile and link os independent "cross-platform" (generic) 
- * implementation. To select implementation you may optionaly define 
+ * implementation. To select implementation you may optionally define 
  * PJ_ATOMIC_SLIST_IMPLEMENTATION as PJ_ATOMIC_SLIST_WIN32 or
  * PJ_ATOMIC_SLIST_GENERIC.
  * The last option is default for all platforms except Windows
@@ -89,10 +92,10 @@ PJ_BEGIN_DECL
  * should be aligned by 8 (for x86) or 16 (for x64) byte.
  * winnt.h define MEMORY_ALLOCATION_ALIGNMENT macro for this purpose.
  * For the same purpose pjsip defines PJ_ATOMIC_SLIST_ALIGNMENT macro
- * calculating value based on curent platform.
+ * calculating value based on current platform.
  * To use MEMORY_ALLOCATION_ALIGNMENT macro in the build system as the value
- * of PJ_ATOMIC_SLIST_ALIGNMENT macro we recomend (this is optional) to add
- * #include <windows.h> to your config_site.h.
+ * of PJ_ATOMIC_SLIST_ALIGNMENT macro we recommend (this is optional) to add
+ * \#include <windows.h> to your config_site.h.
  * For other implementation PJ_ATOMIC_SLIST_ALIGNMENT macro is defined as 0, 
  * which causes pj_pool_aligned_alloc() to use the default pool alignment.
  * 
@@ -215,7 +218,7 @@ PJ_DECL(pj_size_t) pj_atomic_slist_size(/*const*/ pj_atomic_slist *slist);
 /**
  * Allocate storage for slist nodes array or single node from the pool 
  * and initialize it to zero.
- * This is simple wrapper arround pj_pool_aligned_alloc() or pj_pool_calloc()
+ * This is simple wrapper around pj_pool_aligned_alloc() or pj_pool_calloc()
  * that internally handles the slist implementation-specific alignment.
  *
  * @param pool      the pool.

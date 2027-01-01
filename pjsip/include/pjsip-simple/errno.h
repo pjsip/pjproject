@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -22,6 +22,18 @@
 #include <pjsip/sip_errno.h>
 
 PJ_BEGIN_DECL
+
+/**
+ * @file errno.h
+ * @brief PJSIP-SIMPLE specific error codes
+ */
+
+/**
+ * @defgroup PJSIP_SIMPLE_ERRNO PJSIP-SIMPLE Error Codes
+ * @ingroup PJSIP_SIMPLE
+ * @brief Error codes of the event and presence framework
+ * @{
+ */
 
 /**
  * Start of error code relative to PJ_ERRNO_START_USER.
@@ -110,6 +122,9 @@ PJ_BEGIN_DECL
 PJ_DECL(pj_str_t) pjsipsimple_strerror(pj_status_t status, 
                                        char *buffer, pj_size_t bufsize);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

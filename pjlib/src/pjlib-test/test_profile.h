@@ -43,7 +43,7 @@
 
 /**
  * A test size scaled to the target's RAM: one unit per kb_per_unit KB, no
- * less than min and no more than max. A constant expression, usable in #if.
+ * less than min and no more than max. A constant expression, usable in \#if.
  */
 #define PJTEST_RAM_SCALE(kb_per_unit, min, max) \
     ((PJTEST_TARGET_RAM_KB / (kb_per_unit)) < (min) ? (min) : \

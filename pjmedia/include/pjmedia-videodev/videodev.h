@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -28,8 +28,8 @@
 PJ_BEGIN_DECL
 
 /**
- * @defgroup video_device_reference Video Device API Reference
- * @ingroup video_subsystem_api
+ * @defgroup PJMEDIA_VIDEODEV_SUBSYSTEM_API Video Subsystem API Reference
+ * @ingroup video_device_api
  * @brief API Reference
  * @{
  */

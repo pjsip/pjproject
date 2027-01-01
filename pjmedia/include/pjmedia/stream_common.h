@@ -35,13 +35,22 @@
 
 PJ_BEGIN_DECL
 
+/**
+ * @defgroup PJMED_STRM_COMMON Common Stream Definitions
+ * @ingroup PJMED_STRM
+ * @brief Definitions and functions shared by the audio, video and text
+ * streams.
+ * @{
+ */
+
 /*****************************************************************************
  *
  * COMMON MEDIA STREAM
  *
  *****************************************************************************/
 
-/* Tracing jitter buffer operations in a stream session to a CSV file.
+/**
+ * Tracing jitter buffer operations in a stream session to a CSV file.
  * The trace will contain JB operation timestamp, frame info, RTP info, and
  * the JB state right after the operation.
  */
@@ -81,7 +90,7 @@ typedef struct pjmedia_stream_common
 
     unsigned                 frame_size;    /**< Size of encoded base frame.*/
 
-    pj_mutex_t              *jb_mutex;
+    pj_mutex_t              *jb_mutex;      /**< Jitter buffer mutex.       */
     pjmedia_jbuf            *jb;            /**< Jitter buffer.             */
     char                     jb_last_frm;   /**< Last frame type from jb    */
     unsigned                 jb_last_frm_cnt;/**< Last JB frame type counter*/
@@ -97,7 +106,8 @@ typedef struct pjmedia_stream_common
     unsigned                 out_rtcp_pkt_size;
                                             /**< Outgoing RTCP packet size. */
 
-#if defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)
+#if (defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)) || \
+    defined(DOXYGEN)
     pj_uint32_t              rtcp_xr_last_tx;  /**< RTCP XR tx time
                                                     in timestamp.           */
     pj_uint32_t              rtcp_xr_interval; /**< Interval, in timestamp. */
@@ -108,7 +118,8 @@ typedef struct pjmedia_stream_common
                                                     address                 */
 #endif
 
-#if defined(PJMEDIA_STREAM_ENABLE_KA) && PJMEDIA_STREAM_ENABLE_KA!=0
+#if (defined(PJMEDIA_STREAM_ENABLE_KA) && PJMEDIA_STREAM_ENABLE_KA!=0) || \
+    defined(DOXYGEN)
     pj_bool_t                use_ka;           /**< Stream keep-alive with non-
                                                     codec-VAD mechanism is
                                                     enabled?                */
@@ -315,9 +326,8 @@ pjmedia_stream_common_set_avsync(pjmedia_stream_common* stream,
                                  pjmedia_av_sync* av_sync);
 
 
-/* Internal function. */
-
-/* Internal:  * Send RTCP SDES for the media stream. */
+/** @cond */
+/* Internal: send RTCP for the media stream. */
 pj_status_t pjmedia_stream_send_rtcp(pjmedia_stream_common *c_strm,
                                      pj_bool_t with_sdes,
                                      pj_bool_t with_bye,
@@ -325,6 +335,7 @@ pj_status_t pjmedia_stream_send_rtcp(pjmedia_stream_common *c_strm,
                                      pj_bool_t with_fb,
                                      pj_bool_t with_fb_nack,
                                      pj_bool_t with_fb_pli);
+/** @endcond */
 
 
 /*****************************************************************************
@@ -333,7 +344,8 @@ pj_status_t pjmedia_stream_send_rtcp(pjmedia_stream_common *c_strm,
  *
  *****************************************************************************/
 
-#if defined(PJMEDIA_STREAM_ENABLE_KA) && PJMEDIA_STREAM_ENABLE_KA!=0
+#if (defined(PJMEDIA_STREAM_ENABLE_KA) && PJMEDIA_STREAM_ENABLE_KA!=0) || \
+    defined(DOXYGEN)
 
 /**
  * Structure of configuration settings for stream keepalive.
@@ -379,7 +391,7 @@ pjmedia_stream_ka_config_default(pjmedia_stream_ka_config *cfg);
                                          (see #PJMEDIA_STREAM_ENABLE_KA) \
                                          is enabled?                        */ \
     pjmedia_stream_ka_config ka_cfg; \
-                                    /**< Stream send kep-alive settings.    */ \
+                                    /**< Stream send keep-alive settings.    */ \
 
 #else
 
@@ -492,8 +504,8 @@ pjmedia_stream_info_common_from_sdp(pjmedia_stream_info_common *si,
  *
  * @param si            Stream info structure to store the result.
  * @param pool          Pool to allocate memory.
- * @param local         Local SDP media descriptor.
- * @param remote        Remote SDP media descriptor.
+ * @param local_m       Local SDP media descriptor.
+ * @param rem_m         Remote SDP media descriptor.
  *
  * @return              PJ_SUCCESS on success.
  */
@@ -538,6 +550,9 @@ PJ_DECL(pj_status_t) pjmedia_stream_info_parse_fmtp_data(pj_pool_t *pool,
                                                          const pj_str_t *str,
                                                          pjmedia_codec_fmtp *fmtp);
 
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

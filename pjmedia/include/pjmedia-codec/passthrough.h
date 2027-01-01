@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -39,7 +39,7 @@
  *
  * Passthrough codecs are codecs wrapper that does NOT perform encoding 
  * or decoding, it just PACK and PARSE encoded audio data from/into RTP 
- * payload. This will accomodate pjmedia ports which work with encoded
+ * payload. This will accommodate pjmedia ports which work with encoded
  * audio data, e.g: encoded audio files, sound device with capability
  * of playing/recording encoded audio data.
  *
@@ -151,7 +151,7 @@
  *
  * By default, encoding bitrate is 7400bps. This default setting can be 
  * modified using #pjmedia_codec_mgr_set_default_param() by specifying 
- * prefered AMR bitrate in field <tt>info::avg_bps</tt> of 
+ * preferred AMR bitrate in field <tt>info::avg_bps</tt> of 
  * #pjmedia_codec_param. Valid bitrates could be seen in 
  * #pjmedia_codec_amrnb_bitrates.
  *

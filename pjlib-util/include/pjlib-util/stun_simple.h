@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -31,6 +31,18 @@
 PJ_BEGIN_DECL
 
 /**
+ * @defgroup PJLIB_UTIL_STUN_CLIENT Simple STUN Helper
+ * @ingroup PJ_PROTOCOLS
+ * @brief A simple and small footprint STUN resolution helper
+ * @{
+ *
+ * This is the older implementation of STUN client (RFC 3489). Its main
+ * function, pjstun_get_mapped_addr(), retrieves the public IP address of
+ * multiple sockets; the message types and functions before it are the
+ * helpers it is built on. For a complete STUN implementation, see PJNATH.
+ */
+
+/**
  * This enumeration describes STUN message types.
  */
 typedef enum pjstun_msg_type
@@ -49,110 +61,154 @@ typedef enum pjstun_msg_type
  */
 typedef enum pjstun_attr_type
 {
-    PJSTUN_ATTR_MAPPED_ADDR = 1,
-    PJSTUN_ATTR_RESPONSE_ADDR,
-    PJSTUN_ATTR_CHANGE_REQUEST,
-    PJSTUN_ATTR_SOURCE_ADDR,
-    PJSTUN_ATTR_CHANGED_ADDR,
-    PJSTUN_ATTR_USERNAME,
-    PJSTUN_ATTR_PASSWORD,
-    PJSTUN_ATTR_MESSAGE_INTEGRITY,
-    PJSTUN_ATTR_ERROR_CODE,
-    PJSTUN_ATTR_UNKNOWN_ATTRIBUTES,
-    PJSTUN_ATTR_REFLECTED_FROM,
-    PJSTUN_ATTR_XOR_MAPPED_ADDR = 0x0020
+    PJSTUN_ATTR_MAPPED_ADDR = 1,        /**< MAPPED-ADDRESS     */
+    PJSTUN_ATTR_RESPONSE_ADDR,          /**< RESPONSE-ADDRESS   */
+    PJSTUN_ATTR_CHANGE_REQUEST,         /**< CHANGE-REQUEST     */
+    PJSTUN_ATTR_SOURCE_ADDR,            /**< SOURCE-ADDRESS     */
+    PJSTUN_ATTR_CHANGED_ADDR,           /**< CHANGED-ADDRESS    */
+    PJSTUN_ATTR_USERNAME,               /**< USERNAME           */
+    PJSTUN_ATTR_PASSWORD,               /**< PASSWORD           */
+    PJSTUN_ATTR_MESSAGE_INTEGRITY,      /**< MESSAGE-INTEGRITY  */
+    PJSTUN_ATTR_ERROR_CODE,             /**< ERROR-CODE         */
+    PJSTUN_ATTR_UNKNOWN_ATTRIBUTES,     /**< UNKNOWN-ATTRIBUTES */
+    PJSTUN_ATTR_REFLECTED_FROM,         /**< REFLECTED-FROM     */
+    PJSTUN_ATTR_XOR_MAPPED_ADDR = 0x0020 /**< XOR-MAPPED-ADDRESS */
 } pjstun_attr_type;
 
 
-/*
- * This structre describes STUN message header.
+/**
+ * This structure describes STUN message header. The fields are in network
+ * byte order.
  */
 typedef struct pjstun_msg_hdr
 {
-    pj_uint16_t         type;
-    pj_uint16_t         length;
-    pj_uint32_t         tsx[4];
+    pj_uint16_t         type;   /**< Message type (pjstun_msg_type).    */
+    pj_uint16_t         length; /**< Length of the attributes, in bytes. */
+    pj_uint32_t         tsx[4]; /**< 128-bit transaction ID.             */
 } pjstun_msg_hdr;
 
 
-/*
- * This structre describes STUN attribute header.
+/**
+ * This structure describes STUN attribute header. The fields are in network
+ * byte order.
  */
 typedef struct pjstun_attr_hdr
 {
-    pj_uint16_t         type;
-    pj_uint16_t         length;
+    pj_uint16_t         type;   /**< Attribute type (pjstun_attr_type). */
+    pj_uint16_t         length; /**< Length of the value, in bytes.     */
 } pjstun_attr_hdr;
 
 
-/*
- * This structre describes STUN MAPPED-ADDR attribute.
+/**
+ * This structure describes STUN MAPPED-ADDRESS attribute, and the other
+ * address attributes. The fields are in network byte order.
  */
 typedef struct pjstun_mapped_addr_attr
 {
-    pjstun_attr_hdr     hdr;
-    pj_uint8_t          ignored;
-    pj_uint8_t          family;
-    pj_uint16_t         port;
-    pj_uint32_t         addr;
+    pjstun_attr_hdr     hdr;     /**< Attribute header.               */
+    pj_uint8_t          ignored; /**< Unused.                         */
+    pj_uint8_t          family;  /**< Address family; 1 for IPv4.     */
+    pj_uint16_t         port;    /**< Port number.                    */
+    pj_uint32_t         addr;    /**< IPv4 address.                   */
 } pjstun_mapped_addr_attr;
 
+/** RESPONSE-ADDRESS attribute. */
 typedef pjstun_mapped_addr_attr pjstun_response_addr_attr;
+/** CHANGED-ADDRESS attribute. */
 typedef pjstun_mapped_addr_attr pjstun_changed_addr_attr;
+/** SOURCE-ADDRESS attribute. */
 typedef pjstun_mapped_addr_attr pjstun_src_addr_attr;
+/** REFLECTED-FROM attribute. */
 typedef pjstun_mapped_addr_attr pjstun_reflected_form_attr;
 
+/**
+ * This structure describes STUN CHANGE-REQUEST attribute.
+ */
 typedef struct pjstun_change_request_attr
 {
-    pjstun_attr_hdr     hdr;
-    pj_uint32_t         value;
+    pjstun_attr_hdr     hdr;    /**< Attribute header.                  */
+    pj_uint32_t         value;  /**< The change IP and change port flags. */
 } pjstun_change_request_attr;
 
+/**
+ * This structure describes STUN USERNAME attribute.
+ */
 typedef struct pjstun_username_attr
 {
-    pjstun_attr_hdr     hdr;
-    pj_uint32_t         value[1];
+    pjstun_attr_hdr     hdr;      /**< Attribute header.               */
+    pj_uint32_t         value[1]; /**< The value, hdr.length bytes.    */
 } pjstun_username_attr;
 
+/** PASSWORD attribute. */
 typedef pjstun_username_attr pjstun_password_attr;
 
+/**
+ * This structure describes STUN ERROR-CODE attribute.
+ */
 typedef struct pjstun_error_code_attr
 {
-    pjstun_attr_hdr     hdr;
-    pj_uint16_t         ignored;
-    pj_uint8_t          err_class;
-    pj_uint8_t          number;
-    char                reason[4];
+    pjstun_attr_hdr     hdr;       /**< Attribute header.               */
+    pj_uint16_t         ignored;   /**< Unused.                         */
+    pj_uint8_t          err_class; /**< Hundreds digit of the code.     */
+    pj_uint8_t          number;    /**< The code modulo 100.            */
+    char                reason[4]; /**< Reason phrase, variable length. */
 } pjstun_error_code_attr;
 
+/**
+ * This structure describes a parsed STUN message. It points into the
+ * buffer given to pjstun_parse_msg().
+ */
 typedef struct pjstun_msg
 {
-    pjstun_msg_hdr    *hdr;
-    int                 attr_count;
-    pjstun_attr_hdr   *attr[PJSTUN_MAX_ATTR];
+    pjstun_msg_hdr    *hdr;        /**< The message header.             */
+    int                 attr_count; /**< Number of attributes.          */
+    pjstun_attr_hdr   *attr[PJSTUN_MAX_ATTR]; /**< The attributes.      */
 } pjstun_msg;
 
 /* STUN message API (stun.c). */
 
+/**
+ * Create a STUN Binding Request, with no attributes.
+ *
+ * @param pool      Pool to allocate the message from.
+ * @param msg       Receives the message.
+ * @param len       Receives the length of the message, in bytes.
+ * @param id_hi     The third 32-bit word of the transaction ID.
+ * @param id_lo     The fourth 32-bit word of the transaction ID.
+ *
+ * @return          PJ_SUCCESS, or PJ_ENOMEM.
+ */
 PJ_DECL(pj_status_t) pjstun_create_bind_req( pj_pool_t *pool, 
                                               void **msg, pj_size_t *len,
                                               pj_uint32_t id_hi,
                                               pj_uint32_t id_lo);
-PJ_DECL(pj_status_t) pjstun_parse_msg( void *buf, pj_size_t len,
-                                        pjstun_msg *msg);
-PJ_DECL(void*) pjstun_msg_find_attr( pjstun_msg *msg, pjstun_attr_type t);
-
 
 /**
- * @defgroup PJLIB_UTIL_STUN_CLIENT Simple STUN Helper
- * @ingroup PJ_PROTOCOLS
- * @brief A simple and small footprint STUN resolution helper
- * @{
+ * Parse a STUN message. The message keeps pointing into the buffer, which
+ * must stay valid while the message is used. At most PJSTUN_MAX_ATTR
+ * attributes are parsed.
  *
- * This is the older implementation of STUN client, with only one function
- * provided (pjstun_get_mapped_addr()) to retrieve the public IP address
- * of multiple sockets.
+ * @param buf       The received packet.
+ * @param len       The length of the packet, in bytes.
+ * @param msg       Receives the parsed message.
+ *
+ * @return          PJ_SUCCESS, or PJLIB_UTIL_ESTUNINMSGTYPE,
+ *                  PJLIB_UTIL_ESTUNINMSGLEN or PJLIB_UTIL_ESTUNINATTRLEN for
+ *                  an invalid message.
  */
+PJ_DECL(pj_status_t) pjstun_parse_msg( void *buf, pj_size_t len,
+                                        pjstun_msg *msg);
+
+/**
+ * Find an attribute in a parsed STUN message.
+ *
+ * @param msg       The message, from pjstun_parse_msg().
+ * @param t         The attribute type.
+ *
+ * @return          The first attribute of that type, or NULL.
+ */
+PJ_DECL(void*) pjstun_msg_find_attr( pjstun_msg *msg, pjstun_attr_type t);
+
 
 /**
  * This is the main function to request the mapped address of local sockets
@@ -186,7 +242,7 @@ PJ_DECL(void*) pjstun_msg_find_attr( pjstun_msg *msg, pjstun_attr_type t);
  *                      received from all servers AND all servers returned the
  *                      same mapped public address. Otherwise this function may
  *                      return one of the following error codes:
- *                      - PJLIB_UTIL_ESTUNNOTRESPOND: no respons from servers.
+ *                      - PJLIB_UTIL_ESTUNNOTRESPOND: no response from servers.
  *                      - PJLIB_UTIL_ESTUNSYMMETRIC: different mapped addresses
  *                        are returned by servers.
  *                      - etc.
@@ -199,8 +255,8 @@ PJ_DECL(pj_status_t) pjstun_get_mapped_addr( pj_pool_factory *pf,
                                               pj_sockaddr_in mapped_addr[]);
 
 
-/*
- * This structre describes configurable setting for requesting mapped address.
+/**
+ * This structure describes configurable setting for requesting mapped address.
  */
 typedef struct pjstun_setting
 {
@@ -265,7 +321,7 @@ typedef struct pjstun_setting
  *                      received from all servers AND all servers returned the
  *                      same mapped public address. Otherwise this function may
  *                      return one of the following error codes:
- *                      - PJLIB_UTIL_ESTUNNOTRESPOND: no respons from servers.
+ *                      - PJLIB_UTIL_ESTUNNOTRESPOND: no response from servers.
  *                      - PJLIB_UTIL_ESTUNSYMMETRIC: different mapped addresses
  *                        are returned by servers.
  *                      - etc.

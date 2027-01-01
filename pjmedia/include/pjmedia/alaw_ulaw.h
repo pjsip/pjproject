@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -23,12 +23,22 @@
 
 PJ_BEGIN_DECL
 
+/**
+ * @defgroup PJMEDIA_ALAW_ULAW A-law and U-law Conversion
+ * @ingroup PJMEDIA_FRAME_OP
+ * @brief Conversion between 16-bit linear PCM, A-law and U-law samples
+ * (G.711).
+ * @{
+ */
+
 #if defined(PJMEDIA_HAS_ALAW_ULAW_TABLE) && PJMEDIA_HAS_ALAW_ULAW_TABLE!=0
 
+/** @cond */
 extern const pj_uint8_t pjmedia_linear2ulaw_tab[16384];
 extern const pj_uint8_t pjmedia_linear2alaw_tab[16384];
 extern const pj_int16_t pjmedia_ulaw2linear_tab[256];
 extern const pj_int16_t pjmedia_alaw2linear_tab[256];
+/** @endcond */
 
 
 /**
@@ -205,6 +215,10 @@ PJ_INLINE(void) pjmedia_alaw_decode(pj_int16_t *dst, const pj_uint8_t *src,
         *dst++ = pjmedia_alaw2linear(*src++);
     }
 }
+
+/**
+ * @}
+ */
 
 PJ_END_DECL
 

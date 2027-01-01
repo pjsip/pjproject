@@ -48,7 +48,7 @@ PJ_BEGIN_DECL
 /**
  * This enumeration declares SIP methods as described by RFC3261. Additional
  * methods do exist, and they are described by corresponding RFCs for the SIP
- * extentensions. Since they won't alter the characteristic of the processing
+ * extensions. Since they won't alter the characteristic of the processing
  * of the message, they don't need to be explicitly mentioned here.
  */
 typedef enum pjsip_method_e
@@ -803,7 +803,7 @@ PJ_DECL(pj_status_t) pjsip_msg_body_copy( pj_pool_t *pool,
  * @param pool          Pool to use to duplicate the message body.
  * @param body          Source message body to duplicate.
  *
- * @return              The cloned message body on successfull.
+ * @return              The cloned message body on successful.
  */
 PJ_DECL(pjsip_msg_body*) pjsip_msg_body_clone( pj_pool_t *pool,
                                                const pjsip_msg_body *body );
@@ -875,7 +875,7 @@ struct pjsip_msg
     pjsip_hdr hdr;
 
     /** Pointer to message body, or NULL if no message body is attached to
-     *  this mesage. 
+     *  this message. 
      */
     pjsip_msg_body *body;
 };
@@ -1496,7 +1496,7 @@ typedef struct pjsip_ctype_hdr
 
 
 /**
- * Create a nwe Content Type header.
+ * Create a new Content Type header.
  *
  * @param pool  The pool.
  * @return      A new Content-Type header.

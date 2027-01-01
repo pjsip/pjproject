@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -65,7 +65,7 @@ typedef enum pjrpid_activity
  */
 typedef enum pjrpid_element_type
 {
-    /** RPID <person> element */
+    /** RPID \<person\> element */
     PJRPID_ELEMENT_TYPE_PERSON
 
 } pjrpid_element_type;
@@ -105,10 +105,10 @@ PJ_DECL(void) pjrpid_element_dup(pj_pool_t *pool, pjrpid_element *dst,
 /**
  * Add RPID element information into existing PIDF document. This will also
  * add the appropriate XML namespace attributes into the presence's XML
- * node, if the attributes are not already present, and also a <note> element
- * if it is not present. The <note> element is added to the first <tuple>
- * element of the PIDF document, or if there is no <tuple> element found,
- * to the root <presence> element of the document.
+ * node, if the attributes are not already present, and also a \<note\> element
+ * if it is not present. The \<note\> element is added to the first \<tuple\>
+ * element of the PIDF document, or if there is no \<tuple\> element found,
+ * to the root \<presence\> element of the document.
  *
  * @param pres      The PIDF presence document.
  * @param pool      Pool.

@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -324,7 +324,7 @@ PJ_DECL(void) pj_scan_get( pj_scanner *scanner,
 /** 
  * Just like #pj_scan_get(), but additionally performs unescaping when
  * escaped ('%') character is found. The input spec MUST NOT contain the
- * specification for '%' characted.
+ * specification for '%' character.
  *
  * @param scanner   The scanner.
  * @param spec      The spec to match input string.
@@ -355,11 +355,11 @@ PJ_DECL(void) pj_scan_get_quote( pj_scanner *scanner,
  *
  * @param scanner       The scanner.
  * @param begin_quotes  The character array to begin the quotes. For example,
- *                      the two characters " and '.
+ *                      the two characters \" and '.
  * @param end_quotes    The character array to end the quotes. The position
  *                      found in the begin_quotes array will be used to match
  *                      the end quotes. So if the begin_quotes was the array
- *                      of "'< the end_quotes should be "'>. If begin_array
+ *                      of \"'< the end_quotes should be \"'>. If begin_array
  *                      matched the ' then the end_quotes will look for ' to
  *                      match at the end.
  * @param qsize         The size of the begin_quotes and end_quotes arrays.

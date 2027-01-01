@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -46,7 +46,7 @@
  * In order to play digits such as DTMF, the tone generator is equipped
  * with digit map, which contain information about the frequencies of
  * the digits. The default digit map is DTMF (0-9,a-d,*,#), but application
- * may specifiy different digit map to the tone generator by calling
+ * may specify different digit map to the tone generator by calling
  * #pjmedia_tonegen_set_digit_map() function.
  */
 
@@ -61,8 +61,8 @@ typedef struct pjmedia_tone_desc
 {
     short   freq1;          /**< First frequency.                           */
     short   freq2;          /**< Optional second frequency.                 */
-    short   on_msec;        /**< Playback ON duration, in miliseconds.      */
-    short   off_msec;       /**< Playback OFF duration, ini miliseconds.    */
+    short   on_msec;        /**< Playback ON duration, in milliseconds.      */
+    short   off_msec;       /**< Playback OFF duration, ini milliseconds.    */
     short   volume;         /**< Volume (1-32767), or 0 for default, which
                                  PJMEDIA_TONEGEN_VOLUME will be used.       */
     short   flags;          /**< Currently internal flags, must be 0        */
@@ -77,8 +77,8 @@ typedef struct pjmedia_tone_desc
 typedef struct pjmedia_tone_digit
 {
     char    digit;          /**< The ASCI identification for the digit.     */
-    short   on_msec;        /**< Playback ON duration, in miliseconds.      */
-    short   off_msec;       /**< Playback OFF duration, ini miliseconds.    */
+    short   on_msec;        /**< Playback ON duration, in milliseconds.      */
+    short   off_msec;       /**< Playback OFF duration, ini milliseconds.    */
     short   volume;         /**< Volume (1-32767), or 0 for default, which
                                  PJMEDIA_TONEGEN_VOLUME will be used.       */
 } pjmedia_tone_digit;

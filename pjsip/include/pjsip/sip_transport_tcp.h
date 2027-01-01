@@ -114,7 +114,7 @@ typedef struct pjsip_tcp_transport_cfg
 
 
     /**
-     * Intial timeout interval to be applied to incoming transports 
+     * Initial timeout interval to be applied to incoming transports 
      * (i.e. server side) when no valid data received after a successful
      * connection.
      *
@@ -177,7 +177,7 @@ typedef struct pjsip_tcp_transport_cfg
 
 /**
  * Initialize pjsip_tcp_transport_cfg structure with default values for
- * the specifed address family.
+ * the specified address family.
  *
  * @param cfg           The structure to initialize.
  * @param af            Address family to be used.

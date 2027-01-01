@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2012 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -24,18 +24,7 @@
  */
 
 /**
-@mainpage pjsua2 API
-
-This documentation contains the API Reference for pjsua2. Please
-go to <b>Modules</b> section above for navigation.
-
-For more info regarding pjsua2, including some tutorials, please
-see The PJSIP Book.
-*/
-
-
-/**
- * @defgroup PJSUA2_Ref pjsua2 API Reference
+ * @defgroup PJSUA2_Ref PJSUA2 API Reference
  */
 
 /**

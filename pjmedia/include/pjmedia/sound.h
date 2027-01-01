@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -38,7 +38,7 @@ PJ_BEGIN_DECL
  *
  * <strong>Warning: this sound device API has been deprecated
  * and replaced by PJMEDIA Audio Device API. Please see
- * http://trac.pjsip.org/repos/wiki/Audio_Dev_API for more
+ * https://docs.pjsip.org/en/latest/api/pjmedia/pjmedia-audiodev.html for more
  * information.</strong>
  *
  * This section describes lower level abstraction for sound device
@@ -46,7 +46,7 @@ PJ_BEGIN_DECL
  * PJMED_SND_PORT abstraction since it works seamlessly with 
  * @ref PJMEDIA_PORT.
  *
- * The sound hardware abstraction basically runs <b>asychronously</b>,
+ * The sound hardware abstraction basically runs <b>asynchronously</b>,
  * and application must register callbacks to be called to receive/
  * supply audio frames from/to the sound hardware.
  *
@@ -175,7 +175,7 @@ PJ_DECL(const pjmedia_snd_dev_info*) pjmedia_snd_get_dev_info(unsigned index);
  * opened, or otherwise default latency setting will be used, @see
  * PJMEDIA_SND_DEFAULT_REC_LATENCY & PJMEDIA_SND_DEFAULT_PLAY_LATENCY.
  *
- * Choosing latency value is not straightforward, it should accomodate both 
+ * Choosing latency value is not straightforward, it should accommodate both 
  * minimum latency and stability. Lower latency tends to cause sound device 
  * less reliable (producing audio dropouts) on CPU load disturbance. Moreover,
  * the best latency setting may vary based on many aspects, e.g: sound card, 

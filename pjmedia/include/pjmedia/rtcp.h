@@ -64,7 +64,7 @@ typedef struct pjmedia_rtcp_sr
     pj_uint32_t     ntp_sec;        /**< NTP time, seconds part.        */
     pj_uint32_t     ntp_frac;       /**< NTP time, fractions part.      */
     pj_uint32_t     rtp_ts;         /**< RTP timestamp.                 */
-    pj_uint32_t     sender_pcount;  /**< Sender packet cound.           */
+    pj_uint32_t     sender_pcount;  /**< Sender packet count.           */
     pj_uint32_t     sender_bcount;  /**< Sender octet/bytes count.      */
 } pjmedia_rtcp_sr;
 
@@ -119,7 +119,7 @@ typedef struct pjmedia_rtcp_common
  */
 typedef struct pjmedia_rtcp_fb_common
 {
-    pjmedia_rtcp_common rtcp_common;
+    pjmedia_rtcp_common rtcp_common; /**< RTCP common header.   */
     pj_uint32_t     ssrc_src;   /**< SSRC media source      */
 } pjmedia_rtcp_fb_common;
 
@@ -214,13 +214,15 @@ typedef struct pjmedia_rtcp_stat
     pj_uint32_t              rtp_tx_last_ts; /**< Last TX RTP timestamp.    */
     pj_uint16_t              rtp_tx_last_seq;/**< Last TX RTP sequence.     */
 
-#if defined(PJMEDIA_RTCP_STAT_HAS_IPDV) && PJMEDIA_RTCP_STAT_HAS_IPDV!=0
+#if (defined(PJMEDIA_RTCP_STAT_HAS_IPDV) && PJMEDIA_RTCP_STAT_HAS_IPDV!=0) || \
+    defined(DOXYGEN)
     pj_math_stat             rx_ipdv;/**< Statistics of IP packet delay
                                           variation in receiving direction
                                           (in usec).                        */
 #endif
 
-#if defined(PJMEDIA_RTCP_STAT_HAS_RAW_JITTER) && PJMEDIA_RTCP_STAT_HAS_RAW_JITTER!=0
+#if (defined(PJMEDIA_RTCP_STAT_HAS_RAW_JITTER) && \
+     PJMEDIA_RTCP_STAT_HAS_RAW_JITTER!=0) || defined(DOXYGEN)
     pj_math_stat             rx_raw_jitter;/**< Statistic of raw jitter in
                                                 receiving direction 
                                                 (in usec).                  */
@@ -271,7 +273,8 @@ typedef struct pjmedia_rtcp_session
     
     pjmedia_rtcp_stat       stat;       /**< Bidirectional stream stat.     */
 
-#if defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)
+#if (defined(PJMEDIA_HAS_RTCP_XR) && (PJMEDIA_HAS_RTCP_XR != 0)) || \
+    defined(DOXYGEN)
     /**
      * Specify whether RTCP XR processing is enabled on this session.
      */
@@ -292,11 +295,14 @@ typedef struct pjmedia_rtcp_session
 typedef struct pjmedia_rtcp_session_setting
 {
     char            *name;              /**< RTCP session name.         */
-    unsigned         clock_rate;        /**< Sequence.                  */
+    unsigned         clock_rate;        /**< Clock rate.                */
     unsigned         samples_per_frame; /**< Samples per frame, of one
                                              channel.                   */
     unsigned         dec_samples_per_frame; /**< Samples per decoded frame,
-                                             of one channel.            */
+                                             of one channel, if it
+                                             differs from
+                                             samples_per_frame (zero if
+                                             not).                      */
     pj_uint32_t      ssrc;              /**< Sender SSRC.               */
     pj_uint32_t      rtp_ts_base;       /**< Base RTP timestamp.        */
 } pjmedia_rtcp_session_setting;
@@ -380,7 +386,7 @@ PJ_DECL(void) pjmedia_rtcp_fini( pjmedia_rtcp_session *session);
 
 
 /**
- * Call this function everytime an RTP packet is received to let the RTCP
+ * Call this function every time an RTP packet is received to let the RTCP
  * session do its internal calculations.
  *
  * @param session   The session.
@@ -395,7 +401,7 @@ PJ_DECL(void) pjmedia_rtcp_rx_rtp( pjmedia_rtcp_session *session,
 
 
 /**
- * Call this function everytime an RTP packet is received to let the RTCP
+ * Call this function every time an RTP packet is received to let the RTCP
  * session do its internal calculations.
  *
  * @param session   The session.
@@ -440,7 +446,7 @@ PJ_DECL(void) pjmedia_rtcp_rx_rtp_param_default(
 
 
 /**
- * Call this function everytime an RTP packet is received to let the RTCP
+ * Call this function every time an RTP packet is received to let the RTCP
  * session do its internal calculations. Same as pjmedia_rtcp_rx_rtp2(),
  * with the parameters in a struct.
  *
@@ -452,7 +458,7 @@ PJ_DECL(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *session,
 
 
 /**
- * Call this function everytime an RTP packet is sent to let the RTCP session
+ * Call this function every time an RTP packet is sent to let the RTCP session
  * do its internal calculations.
  *
  * @param session   The session.

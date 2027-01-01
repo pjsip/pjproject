@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -205,7 +205,7 @@
  * a function to create this new type of transport (similar to 
  * #pjmedia_transport_udp_create() function).
  *
- * The media transport is expected to run indepently, that is there should
+ * The media transport is expected to run independently, that is there should
  * be no polling like function to poll the transport for incoming RTP/RTCP
  * packets. This normally can be done by registering the media sockets to
  * the media endpoint's IOQueue, which allows the transport to be notified
@@ -550,7 +550,7 @@ typedef struct pjmedia_transport_specific_info
 
 
 /**
- * This structure describes transport informations, including general 
+ * This structure describes transport information, including general 
  * socket information and specific information of single transport or 
  * stacked transports (e.g: SRTP stacked on top of UDP)
  */
@@ -566,6 +566,11 @@ struct pjmedia_transport_info
      * hasn't ever received packet, the address can be invalid (zero).
      */
     pj_sockaddr     src_rtp_name;
+
+    /**
+     * Remote address where RTCP originated from. In case this transport
+     * hasn't ever received RTCP, the address can be invalid (zero).
+     */
     pj_sockaddr     src_rtcp_name;
 
     /**
@@ -581,7 +586,8 @@ struct pjmedia_transport_info
 };
 
 /**
- * This structure describes the data passed when calling #rtp_cb2().
+ * This structure describes the data passed when calling
+ * pjmedia_transport_attach_param::rtp_cb2.
  */
 typedef struct pjmedia_tp_cb_param
 {

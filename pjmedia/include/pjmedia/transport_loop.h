@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -55,12 +55,12 @@ PJ_BEGIN_DECL
  */
 typedef struct pjmedia_loop_tp_setting
 {
-    /* Address family, which can be pj_AF_INET() for IPv4 or
+    /** Address family, which can be pj_AF_INET() for IPv4 or
      * pj_AF_INET6() for IPv6. Default is IPv4 (pj_AF_INET()).
      */
     int         af;
 
-    /* Optional local address which will be returned in the transport info.
+    /** Optional local address which will be returned in the transport info.
      * If the string is empty, the address will be the default loopback
      * address (127.0.0.1 or ::1).
      *
@@ -71,7 +71,7 @@ typedef struct pjmedia_loop_tp_setting
      */
     pj_str_t    addr;
 
-    /* The port number for the RTP socket. The RTCP port number will be
+    /** The port number for the RTP socket. The RTCP port number will be
      * set to one above RTP port. If zero, it will use the default port
      * number (4000).
      *
@@ -79,7 +79,7 @@ typedef struct pjmedia_loop_tp_setting
      */
     int         port;
     
-    /* Setting whether attached streams will receive incoming packets.
+    /** Setting whether attached streams will receive incoming packets.
      * Application can further customize the setting of a particular setting
      * using the API pjmedia_transport_loop_disable_rx().
      *
@@ -87,7 +87,7 @@ typedef struct pjmedia_loop_tp_setting
      */
     pj_bool_t   disable_rx;
 
-    /*
+    /**
      * Max number of attachments (streams) that may share this transport.
      * Default is 4.
      */

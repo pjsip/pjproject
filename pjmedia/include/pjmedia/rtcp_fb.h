@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2018 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2018-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -198,11 +198,13 @@ typedef struct pjmedia_rtcp_fb_rpsi
  */
 typedef struct pjmedia_event_rx_rtcp_fb_data
 {
-    pjmedia_rtcp_fb_cap         cap;
+    pjmedia_rtcp_fb_cap         cap;    /**< The feedback type.         */
+    /** The feedback message, by type. */
     union {
-        pjmedia_rtcp_fb_nack    nack;
-        pjmedia_rtcp_fb_sli     sli;
-        pjmedia_rtcp_fb_rpsi    rpsi;
+        pjmedia_rtcp_fb_nack    nack;   /**< Generic NACK.              */
+        pjmedia_rtcp_fb_sli     sli;    /**< Slice Loss Indication.     */
+        pjmedia_rtcp_fb_rpsi    rpsi;   /**< Reference Picture Selection
+                                             Indication.                */
     } msg;
 
 } pjmedia_event_rx_rtcp_fb_data;

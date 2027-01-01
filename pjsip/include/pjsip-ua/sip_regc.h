@@ -64,7 +64,7 @@ struct pjsip_regc_cbparam
     pjsip_regc          *regc;      /**< Client registration structure.     */
     void                *token;     /**< Arbitrary token set by application */
 
-    /** Error status. If this value is non-PJ_SUCCESS, some error has occured.
+    /** Error status. If this value is non-PJ_SUCCESS, some error has occurred.
      *  Note that even when this contains PJ_SUCCESS the registration might
      *  have failed; in this case the \a code field will contain non
      *  successful (non-2xx status class) code
@@ -239,7 +239,7 @@ PJ_DECL(pj_pool_t*) pjsip_regc_get_pool(pjsip_regc *regc);
  * @param regc      The client registration structure.
  * @param srv_url   Server URL.
  * @param from_url  The person performing the registration, must be a SIP URL type.
- * @param to_url    The address of record for which the registration is targetd, must
+ * @param to_url    The address of record for which the registration is targeted, must
  *                  be a SIP/SIPS URL.
  * @param ccnt      Number of contacts in the array.
  * @param contact   Array of contacts, each contact item must be formatted
@@ -423,8 +423,8 @@ PJ_DECL(pj_status_t) pjsip_regc_add_headers(pjsip_regc *regc,
 /**
  * Create REGISTER request for the specified client registration structure.
  *
- * After successfull registration, application can inspect the contacts in
- * the client registration structure to list what contacts are associaciated
+ * After successful registration, application can inspect the contacts in
+ * the client registration structure to list what contacts are associated
  * with the address of record being targeted in the registration.
  *
  * @param regc      The client registration structure.
@@ -490,7 +490,7 @@ PJ_DECL(pj_status_t) pjsip_regc_unregister_all(pjsip_regc *regc,
  *                  parameters, not URI parameters.  The display name 
  *                  can be tokens, or a quoted string, if a larger 
  *                  character set is desired.
- * @return          PJ_SUCCESS if sucessfull.
+ * @return          PJ_SUCCESS if successful.
  */
 PJ_DECL(pj_status_t) pjsip_regc_update_contact( pjsip_regc *regc,
                                                 int ccnt,
@@ -502,7 +502,7 @@ PJ_DECL(pj_status_t) pjsip_regc_update_contact( pjsip_regc *regc,
  *
  * @param regc      The client registration structure.
  * @param expires   The new expires value.
- * @return          zero on successfull.
+ * @return          zero on successful.
  */
 PJ_DECL(pj_status_t) pjsip_regc_update_expires( pjsip_regc *regc,
                                                 pj_uint32_t expires );

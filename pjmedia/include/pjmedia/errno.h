@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -42,6 +42,7 @@ PJ_BEGIN_DECL
  * Start of error code relative to PJ_ERRNO_START_USER.
  */
 #define PJMEDIA_ERRNO_START       (PJ_ERRNO_START_USER + PJ_ERRNO_SPACE_SIZE)
+/** End of the PJMEDIA error code range. */
 #define PJMEDIA_ERRNO_END         (PJMEDIA_ERRNO_START + PJ_ERRNO_SPACE_SIZE - 1)
 
 
@@ -49,6 +50,7 @@ PJ_BEGIN_DECL
  * Mapping from PortAudio error codes to pjmedia error space.
  */
 #define PJMEDIA_PORTAUDIO_ERRNO_START (PJMEDIA_ERRNO_END-10000)
+/** End of the PortAudio error code range. */
 #define PJMEDIA_PORTAUDIO_ERRNO_END   (PJMEDIA_PORTAUDIO_ERRNO_START + 10000 -1)
 /**
  * Convert PortAudio error code to PJMEDIA error code.
@@ -57,12 +59,13 @@ PJ_BEGIN_DECL
 #define PJMEDIA_ERRNO_FROM_PORTAUDIO(err)   ((int)PJMEDIA_PORTAUDIO_ERRNO_START-err)
 
 
-#if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0)
+#if (defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0)) || defined(DOXYGEN)
 
- /**
+/**
  * Mapping from LibSRTP error codes to pjmedia error space.
  */
 #define PJMEDIA_LIBSRTP_ERRNO_START (PJMEDIA_ERRNO_END-10200)
+/** End of the libsrtp error code range. */
 #define PJMEDIA_LIBSRTP_ERRNO_END   (PJMEDIA_LIBSRTP_ERRNO_START + 200 - 1)
 /**
  * Convert LibSRTP error code to PJMEDIA error code.
@@ -372,7 +375,7 @@ PJ_BEGIN_DECL
 #define PJMEDIA_EINVALIDIP          (PJMEDIA_ERRNO_START+100)    /* 220100 */
 /**
  * @hideinitializer
- * Asymetric codec is not supported.
+ * Asymmetric codec is not supported.
  */
 #define PJMEDIA_EASYMCODEC          (PJMEDIA_ERRNO_START+101)    /* 220101 */
 /**
@@ -576,7 +579,7 @@ PJ_BEGIN_DECL
 #define PJMEDIA_ESNDINSAMPLEFMT     (PJMEDIA_ERRNO_START+203)    /* 220203 */
 
 
-#if defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0)
+#if (defined(PJMEDIA_HAS_SRTP) && (PJMEDIA_HAS_SRTP != 0)) || defined(DOXYGEN)
 /************************************************************
  * SRTP TRANSPORT ERRORS
  ***********************************************************/
@@ -597,7 +600,7 @@ PJ_BEGIN_DECL
 #define PJMEDIA_SRTP_ENOTSUPCRYPTO  (PJMEDIA_ERRNO_START+222)    /* 220222 */
 /**
  * @hideinitializer
- * SRTP SDP contains ambigue answer.
+ * SRTP SDP contains ambiguous answer.
  */
 #define PJMEDIA_SRTP_ESDPAMBIGUEANS (PJMEDIA_ERRNO_START+223)    /* 220223 */
 /**

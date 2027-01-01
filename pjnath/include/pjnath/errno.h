@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -132,7 +132,7 @@
  ***********************************************************/
 /**
  * @hideinitializer
- * STUN object has been destoyed.
+ * STUN object has been destroyed.
  */
 #define PJNATH_ESTUNDESTROYED       (PJNATH_ERRNO_START+60) /* 370060 */
 

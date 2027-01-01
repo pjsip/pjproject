@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2010-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -208,7 +208,7 @@ typedef struct pj_cli_exec_info
     unsigned hint_cnt;
 
     /**
-     * If pj_cli_sess_parse() fails because of a missing argument or ambigous 
+     * If pj_cli_sess_parse() fails because of a missing argument or ambiguous 
      * command/argument, the function returned PJ_CLI_EMISSINGARG or 
      * PJ_CLI_EAMBIGUOUS error. 
      * This field will contain the hint information. This is useful to give 

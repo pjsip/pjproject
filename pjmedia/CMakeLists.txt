@@ -635,7 +635,6 @@ target_sources(pjmedia
       include/pjmedia/config.h
       include/pjmedia/converter.h
       include/pjmedia/delaybuf.h
-      include/pjmedia/doxygen.h
       include/pjmedia/echo.h
       include/pjmedia/echo_port.h
       include/pjmedia/endpoint.h

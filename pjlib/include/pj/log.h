@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -30,7 +30,7 @@
 PJ_BEGIN_DECL
 
 /**
- * @defgroup PJ_MISC Miscelaneous
+ * @defgroup PJ_MISC Miscellaneous
  */
 
 /**
@@ -157,7 +157,7 @@ typedef void pj_log_func(int level, const char *data, int len);
 PJ_DECL(void) pj_log_write(int level, const char *buffer, int len);
 
 
-#if PJ_LOG_MAX_LEVEL >= 1
+#if PJ_LOG_MAX_LEVEL >= 1 || defined(DOXYGEN)
 
 /**
  * Write to log.
@@ -201,7 +201,7 @@ PJ_DECL(pj_log_func*) pj_log_get_log_func(void);
 PJ_DECL(void) pj_log_set_level(int level);
 
 /**
- * Get current maximum log verbositylevel.
+ * Get current maximum log verbosity level.
  *
  * @return          Current log maximum level.
  */
@@ -234,7 +234,7 @@ PJ_DECL(unsigned) pj_log_get_decor(void);
  * Add indentation to log message. Indentation will add PJ_LOG_INDENT_CHAR
  * before the message, and is useful to show the depth of function calls.
  *
- * @param indent    The indentation to add or substract. Positive value
+ * @param indent    The indentation to add or subtract. Positive value
  *                  adds current indent, negative value subtracts current
  *                  indent.
  */
@@ -342,7 +342,7 @@ pj_status_t pj_log_init(void);
  * Add indentation to log message. Indentation will add PJ_LOG_INDENT_CHAR
  * before the message, and is useful to show the depth of function calls.
  *
- * @param indent    The indentation to add or substract. Positive value
+ * @param indent    The indentation to add or subtract. Positive value
  *                  adds current indent, negative value subtracts current
  *                  indent.
  */
@@ -381,7 +381,7 @@ pj_status_t pj_log_init(void);
 #  define pj_log_set_color(level, color)
 
 /**
- * Get current maximum log verbositylevel.
+ * Get current maximum log verbosity level.
  *
  * @return          Current log maximum level.
  */

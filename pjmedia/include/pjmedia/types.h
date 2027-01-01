@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -188,7 +188,7 @@ typedef enum pjmedia_dir
  */
 typedef struct pjmedia_endpt pjmedia_endpt;
 
-/*
+/**
  * Forward declaration for stream (needed by transport).
  */
 typedef struct pjmedia_stream pjmedia_stream;
@@ -217,8 +217,8 @@ typedef enum pjmedia_coord_base
  */
 typedef struct pjmedia_ratio
 {
-    int         num;    /** < Numerator. */
-    int         denum;  /** < Denumerator. */
+    int         num;    /**< Numerator. */
+    int         denum;  /**< Denominator. */
 } pjmedia_ratio;
 
 /**

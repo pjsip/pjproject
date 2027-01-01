@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -60,34 +60,6 @@ PJ_END_DECL
 
 /**
  * @defgroup PJ_FILE_FMT File Formats
- */
-
-/**
- * @mainpage PJLIB-UTIL
- *
- * \n
- * \n
- * \n
- * This is the documentation of PJLIB-UTIL, an auxiliary library providing
- * adjunct functions to PJLIB.
- * 
- * Please go to the <A HREF="modules.htm"><B>Table of Contents</B></A> page
- * for list of modules.
- *
- *
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
- * \n
  */
 
 #endif  /* __PJLIB_UTIL_TYPES_H__ */

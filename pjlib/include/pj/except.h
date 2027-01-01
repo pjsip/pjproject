@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -118,7 +118,7 @@ PJ_BEGIN_DECL
  * CAVEATS:
  *  - unlike C++ exception, the scheme here won't call destructors of local
  *    objects if exception is thrown. Care must be taken when a function
- *    hold some resorce such as pool or mutex etc.
+ *    hold some resource such as pool or mutex etc.
  *  - You CAN NOT make nested exception in one single function without using
  *    a nested PJ_USE_EXCEPTION. Samples:
   \verbatim
@@ -210,7 +210,7 @@ PJ_BEGIN_DECL
  *
  * \subsection PJ_GET_EXCEPTION PJ_GET_EXCEPTION(void)
  * Get the last exception thrown. This macro is normally called inside the
- * \a PJ_CATCH or \a PJ_CATCH_ANY block, altough it can be used anywhere where
+ * \a PJ_CATCH or \a PJ_CATCH_ANY block, although it can be used anywhere where
  * the \a PJ_USE_EXCEPTION definition is in scope.
  *
  * 

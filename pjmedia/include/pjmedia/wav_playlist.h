@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -51,7 +51,7 @@ PJ_BEGIN_DECL
  *                      Each filename's length must be smaller than
  *                      PJ_MAXPATH.
  * @param file_count    Number of files in the array.
- * @param ptime         The duration (in miliseconds) of each frame read
+ * @param ptime         The duration (in milliseconds) of each frame read
  *                      from this port. If the value is zero, the default
  *                      duration (20ms) will be used.
  * @param options       Optional options. Application may specify 
