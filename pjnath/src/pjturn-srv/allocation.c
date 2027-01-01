@@ -100,6 +100,7 @@ static void alloc_err(pj_turn_allocation *alloc, const char *title,
 /* Parse ALLOCATE request */
 static pj_status_t parse_allocate_req(alloc_request *cfg,
                                       pj_stun_session *sess,
+                                      pj_turn_transport *transport,
                                       const pj_stun_rx_data *rdata,
                                       const pj_sockaddr_t *src_addr,
                                       unsigned src_addr_len)
@@ -125,7 +126,7 @@ static pj_status_t parse_allocate_req(alloc_request *cfg,
     if (cfg->bandwidth > MAX_CLIENT_BANDWIDTH) {
         pj_stun_session_respond(sess, rdata,
                                 PJ_STUN_SC_ALLOCATION_QUOTA_REACHED,
-                                "Invalid bandwidth", NULL, PJ_TRUE,
+                                "Invalid bandwidth", transport, PJ_FALSE,
                                 src_addr, src_addr_len);
         return PJ_STATUS_FROM_STUN_CODE(PJ_STUN_SC_ALLOCATION_QUOTA_REACHED);
     }
@@ -136,7 +137,7 @@ static pj_status_t parse_allocate_req(alloc_request *cfg,
     if (attr_req_tp == NULL) {
         pj_stun_session_respond(sess, rdata, PJ_STUN_SC_BAD_REQUEST,
                                 "Missing REQUESTED-TRANSPORT attribute",
-                                NULL, PJ_TRUE, src_addr, src_addr_len);
+                                transport, PJ_FALSE, src_addr, src_addr_len);
         return PJ_STATUS_FROM_STUN_CODE(PJ_STUN_SC_BAD_REQUEST);
     }
 
@@ -145,7 +146,8 @@ static pj_status_t parse_allocate_req(alloc_request *cfg,
     /* Can only support UDP for now */
     if (cfg->tp_type != PJ_TURN_TP_UDP) {
         pj_stun_session_respond(sess, rdata, PJ_STUN_SC_UNSUPP_TRANSPORT_PROTO,
-                                NULL, NULL, PJ_TRUE, src_addr, src_addr_len);
+                                NULL, transport, PJ_FALSE,
+                                src_addr, src_addr_len);
         return PJ_STATUS_FROM_STUN_CODE(PJ_STUN_SC_UNSUPP_TRANSPORT_PROTO);
     }
 
@@ -157,8 +159,8 @@ static pj_status_t parse_allocate_req(alloc_request *cfg,
         /* We don't support RESERVATION-TOKEN for now */
         pj_stun_session_respond(sess, rdata,
                                 PJ_STUN_SC_BAD_REQUEST,
-                                "RESERVATION-TOKEN is not supported", NULL,
-                                PJ_TRUE, src_addr, src_addr_len);
+                                "RESERVATION-TOKEN is not supported",
+                                transport, PJ_FALSE, src_addr, src_addr_len);
         return PJ_STATUS_FROM_STUN_CODE(PJ_STUN_SC_BAD_REQUEST);
     }
 
@@ -169,8 +171,8 @@ static pj_status_t parse_allocate_req(alloc_request *cfg,
         cfg->lifetime = attr_lifetime->value;
         if (cfg->lifetime < MIN_LIFETIME) {
             pj_stun_session_respond(sess, rdata, PJ_STUN_SC_BAD_REQUEST,
-                                    "LIFETIME too short", NULL,
-                                    PJ_TRUE, src_addr, src_addr_len);
+                                    "LIFETIME too short", transport,
+                                    PJ_FALSE, src_addr, src_addr_len);
             return PJ_STATUS_FROM_STUN_CODE(PJ_STUN_SC_BAD_REQUEST);
         }
         if (cfg->lifetime > MAX_LIFETIME)
@@ -222,8 +224,12 @@ static pj_status_t send_allocate_response(pj_turn_allocation *alloc,
                                   &alloc->hkey.clt_addr,
                                   pj_sockaddr_get_len(&alloc->hkey.clt_addr));
 
-    /* Send the response */
-    return pj_stun_session_send_msg(srv_sess, transport, PJ_TRUE,
+    /* Send the response. Cache it only on UDP, as the cache may outlive a
+     * TCP transport.
+     */
+    return pj_stun_session_send_msg(srv_sess, transport,
+                                    transport->listener->tp_type ==
+                                        PJ_TURN_TP_UDP,
                                     PJ_FALSE, &alloc->hkey.clt_addr,
                                     pj_sockaddr_get_len(&alloc->hkey.clt_addr),
                                     tdata);
@@ -291,7 +297,8 @@ PJ_DEF(pj_status_t) pj_turn_allocation_create(pj_turn_transport *transport,
     pj_status_t status;
 
     /* Parse ALLOCATE request */
-    status = parse_allocate_req(&req, srv_sess, rdata, src_addr, src_addr_len);
+    status = parse_allocate_req(&req, srv_sess, transport, rdata, src_addr,
+                                src_addr_len);
     if (status != PJ_SUCCESS)
         return status;
 
@@ -384,7 +391,9 @@ on_error:
     /* Send reply to the ALLOCATE request */
     pj_strerror(status, str_tmp, sizeof(str_tmp));
     pj_stun_session_respond(srv_sess, rdata, PJ_STUN_SC_BAD_REQUEST, str_tmp,
-                            transport, PJ_TRUE, src_addr, src_addr_len);
+                            transport,
+                            transport->listener->tp_type == PJ_TURN_TP_UDP,
+                            src_addr, src_addr_len);
 
     /* Cleanup */
     destroy_allocation(alloc);
@@ -640,7 +649,7 @@ static pj_status_t create_relay(pj_turn_srv *srv,
 
     status = pj_sock_socket(af, sock_type, 0, &relay->tp.sock);
     if (status != PJ_SUCCESS) {
-        pj_bzero(relay, sizeof(*relay));
+        relay->tp.sock = PJ_INVALID_SOCKET;
         return status;
     }
 

@@ -254,7 +254,7 @@ static int synthesize_samples(pjmedia_stream *stream,
     if (stream->dec_buf && samples_per_decode > samples_required) {
         ++stream->plc_cnt;
         frame_out_.buf  = stream->dec_buf;
-        frame_out_.size = stream->dec_buf_size;
+        frame_out_.size = stream->dec_buf_size * BYTES_PER_SAMPLE;
         status = pjmedia_codec_recover(stream->codec,
                                         (unsigned)frame_out_.size,
                                         &frame_out_);
@@ -551,7 +551,7 @@ static pj_status_t get_frame( pjmedia_port *port, pjmedia_frame *frame)
 
                 use_dec_buf = PJ_TRUE;
                 frame_out.buf = stream->dec_buf;
-                frame_out.size = stream->dec_buf_size;
+                frame_out.size = stream->dec_buf_size * BYTES_PER_SAMPLE;
             }
 
             /* The codec may change frame_out.size, also when it fails */
@@ -1732,8 +1732,7 @@ static pj_status_t on_stream_rx_rtp(pjmedia_stream_common *c_strm,
             setting.dec_samples_per_frame =
                 PJMEDIA_SPF(stream->codec_param.info.clock_rate,
                             stream->dec_ptime * 1000 /
-                            stream->dec_ptime_denum,
-                            stream->codec_param.info.channel_cnt);
+                            stream->dec_ptime_denum, 1);
             pjmedia_rtcp_update(&c_strm->rtcp, &setting);
 
             PJ_LOG(4, (c_strm->port.info.name.ptr, "codec decode "
@@ -2104,8 +2103,8 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
         stream->codec_param.info.clock_rate = info->fmt.clock_rate;
         stream->codec_param.info.channel_cnt = info->fmt.channel_cnt;
 
-        /* Allocate decoding buffer as Opus can send a packet duration of
-         * up to 120 ms.
+        /* Allocate decoding buffer for one Opus frame, which can be up to
+         * 60 ms, with one or two channels.
          */
         stream->dec_buf_size = stream->codec_param.info.clock_rate * 120 / 1000;
         stream->dec_buf = (pj_int16_t*)pj_pool_alloc(pool,
@@ -2390,7 +2389,8 @@ PJ_DEF(pj_status_t) pjmedia_stream_create( pjmedia_endpt *endpt,
         rtcp_setting.ssrc = info->ssrc;
         rtcp_setting.rtp_ts_base = pj_ntohl(c_strm->enc->rtp.out_hdr.ts);
         rtcp_setting.clock_rate = info->fmt.clock_rate;
-        rtcp_setting.samples_per_frame = PJMEDIA_AFD_SPF(afd);
+        rtcp_setting.samples_per_frame = PJMEDIA_AFD_SPF(afd) /
+                                         stream->codec_param.info.channel_cnt;
 
 #if defined(PJMEDIA_HANDLE_G722_MPEG_BUG) && (PJMEDIA_HANDLE_G722_MPEG_BUG!=0)
         /* Special case for G.722 */

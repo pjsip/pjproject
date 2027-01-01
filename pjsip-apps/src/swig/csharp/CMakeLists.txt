@@ -192,7 +192,7 @@ if(PJSUA2_MAUI_DIR AND (ANDROID OR IOS))
   # The directories pjsua2maui.csproj looks in
   if(ANDROID)
     set(_pj_platform_dir "${PJSUA2_MAUI_DIR}/Platforms/Android")
-    set(_pj_arch "${ANDROID_ABI}")
+    set(_pj_arch "${CMAKE_ANDROID_ARCH_ABI}")
   else()
     list(LENGTH CMAKE_OSX_ARCHITECTURES _pj_n_archs)
     if(_pj_n_archs GREATER 1)

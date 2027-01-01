@@ -507,9 +507,9 @@ static int get_ip_addr_ver(const pj_str_t *host)
 /*
  * Internal:
  * determine if an IPv6 address is an IPv4-mapped address
- * (::ffff:x.x.x.x).
+ * (::ffff:x.x.x.x). Also used by sip_util.c.
  */
-static pj_bool_t is_ipv4_mapped(const pj_in6_addr *a)
+pj_bool_t pjsip_is_ipv4_mapped(const pj_in6_addr *a)
 {
     static const pj_uint8_t prefix[12] =
         {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
@@ -593,8 +593,10 @@ PJ_DEF(void) pjsip_resolve( pjsip_resolver_t *resolver,
 
     /* Set the transport type if not explicitly specified. 
      * RFC 3263 section 4.1 specify rules to set up this.
+     * Note that an unspecified type may have the IPv6 flag, which has been
+     * taken into the address family above.
      */
-    if (type == PJSIP_TRANSPORT_UNSPECIFIED) {
+    if ((type & ~PJSIP_TRANSPORT_IPV6) == PJSIP_TRANSPORT_UNSPECIFIED) {
         if (ip_addr_ver || (target->addr.port != 0)) {
 #if PJ_HAS_TCP
             if (target->flag & PJSIP_TRANSPORT_SECURE) 
@@ -655,7 +657,7 @@ PJ_DEF(void) pjsip_resolve( pjsip_resolver_t *resolver,
                      */
                     if (status2 == PJ_SUCCESS && count > 0 &&
                         ai[0].ai_addr.addr.sa_family == pj_AF_INET6() &&
-                        !is_ipv4_mapped(&ai[0].ai_addr.ipv6.sin6_addr))
+                        !pjsip_is_ipv4_mapped(&ai[0].ai_addr.ipv6.sin6_addr))
                     {
                         pj_sockaddr_init(pj_AF_INET6(),
                                          &svr_addr.entry[0].addr,
@@ -800,10 +802,11 @@ PJ_DEF(void) pjsip_resolve( pjsip_resolver_t *resolver,
             query->naptr[0].res_type = pj_str("_sip._tcp.");
         else if (type == PJSIP_TRANSPORT_UDP || type == PJSIP_TRANSPORT_UDP6)
             query->naptr[0].res_type = pj_str("_sip._udp.");
-        else if (type == PJSIP_TRANSPORT_LOOP_DGRAM)
-            query->naptr[0].res_type = pj_str("_sip._udp.");
         else {
-            pj_assert(!"Unknown transport type");
+            /* Loop or user defined transport, or a type without transport,
+             * which may come from the remote (e.g. ";transport=sctp") and
+             * will fail when acquiring the transport.
+             */
             query->naptr[0].res_type = pj_str("_sip._udp.");
         }
 

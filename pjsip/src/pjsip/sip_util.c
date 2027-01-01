@@ -1530,6 +1530,80 @@ stateless_send_resolver_callback( pj_status_t status,
     stateless_send_transport_cb( stateless_data, tdata, -PJ_EPENDING);
 }
 
+/* In sip_resolve.c */
+pj_bool_t pjsip_is_ipv4_mapped(const pj_in6_addr *a);
+
+/* Resolution of a host name for an IPv6 only transport selector. */
+struct ip6_only_query
+{
+    pjsip_send_state    *send_state;
+    pjsip_host_info      initial_dest;
+};
+
+/* Resolver callback for the above: if the name has no IPv6 address, use the
+ * initial destination instead.
+ */
+static void ip6_only_resolver_callback(
+                                pj_status_t status,
+                                void *token,
+                                const struct pjsip_server_addresses *addr)
+{
+    struct ip6_only_query *query = (struct ip6_only_query*) token;
+    pjsip_send_state *stateless_data = query->send_state;
+    pjsip_server_addresses ip6_addr;
+    unsigned i;
+
+    /* There may be IPv4 addresses too, e.g. from an external resolver or
+     * without PJ_HAS_IPV6, which the transport selector doesn't accept.
+     * And getaddrinfo() may return IPv4-mapped ones, e.g. on macOS/iOS.
+     */
+    ip6_addr.count = 0;
+    if (status == PJ_SUCCESS && addr) {
+        for (i = 0; i < addr->count; ++i) {
+            const pj_sockaddr *a = &addr->entry[i].addr;
+
+            if (a->addr.sa_family == pj_AF_INET6() &&
+                !pjsip_is_ipv4_mapped(&a->ipv6.sin6_addr))
+            {
+                ip6_addr.entry[ip6_addr.count++] = addr->entry[i];
+            }
+        }
+    }
+
+    /* When cancelled, the DNS resolver is being destroyed */
+    if (ip6_addr.count || status == PJ_ECANCELLED) {
+        stateless_send_resolver_callback(status, stateless_data, &ip6_addr);
+        return;
+    }
+
+    PJ_LOG(5, (THIS_FILE, "No IPv6 address, using initial dest %.*s",
+               (int)query->initial_dest.addr.host.slen,
+               query->initial_dest.addr.host.ptr));
+    pjsip_endpt_resolve(stateless_data->endpt, stateless_data->tdata->pool,
+                        &query->initial_dest, stateless_data,
+                        &stateless_send_resolver_callback);
+}
+
+/*
+ * Get the name to authenticate the destination of a request with, after
+ * pjsip_process_route_set(): the host of the target URI. Its maddr only
+ * tells where to send the request (RFC 5922 section 7.3).
+ */
+static const pj_str_t *get_request_dest_name(const pjsip_tx_data *tdata)
+{
+    const pjsip_route_hdr *route = tdata->saved_strict_route;
+    const pjsip_uri *uri;
+
+    if (!route) {
+        route = (const pjsip_route_hdr*)
+                pjsip_msg_find_hdr(tdata->msg, PJSIP_H_ROUTE, NULL);
+    }
+    uri = route ? (const pjsip_uri*)&route->name_addr :
+                  tdata->msg->line.req.uri;
+
+    return &((const pjsip_sip_uri*)pjsip_uri_get_uri(uri))->host;
+}
+
 /*
  * Send stateless request.
  * The sending process consists of several stages:
@@ -1544,6 +1618,7 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_request_stateless(pjsip_endpoint *endpt,
                                    pjsip_send_callback cb)
 {
     pjsip_host_info dest_info;
+    const pj_str_t *dest_name;
     pjsip_send_state *stateless_data;
     pj_bool_t tp_pinned = PJ_FALSE;
     pj_status_t status;
@@ -1554,6 +1629,7 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_request_stateless(pjsip_endpoint *endpt,
     status = pjsip_process_route_set(tdata, &dest_info);
     if (status != PJ_SUCCESS)
         return status;
+    dest_name = get_request_dest_name(tdata);
 
     /* Keep stateless data. */
     stateless_data = PJ_POOL_ZALLOC_T(tdata->pool, pjsip_send_state);
@@ -1589,9 +1665,9 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_request_stateless(pjsip_endpoint *endpt,
              * the transport's remote name only if it is not available.
              */
             if (tdata->dest_info.name.slen == 0) {
-                if (dest_info.addr.host.slen) {
+                if (dest_name->slen) {
                     pj_strdup(tdata->pool, &tdata->dest_info.name,
-                              &dest_info.addr.host);
+                              dest_name);
                 } else if (tp->remote_name.host.slen) {
                     pj_strdup(tdata->pool, &tdata->dest_info.name,
                               &tp->remote_name.host);
@@ -1621,28 +1697,58 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_request_stateless(pjsip_endpoint *endpt,
     if (tdata->dest_info.addr.count == 0) {
         /* Copy the destination host name to TX data */
         if (!tdata->dest_info.name.slen) {
-            pj_strdup(tdata->pool, &tdata->dest_info.name,
-                      &dest_info.addr.host);
+            pj_strdup(tdata->pool, &tdata->dest_info.name, dest_name);
         } else {
             /* Check if:
              * - User configures transport to use a specific IP version
-             * - The IP version doesn't match with destination info
+             * - The IP version doesn't match with destination info. Note that
+             *   an IPv6 address without transport param has no IPv6 flag.
              */
             if (tdata->tp_sel.type == PJSIP_TPSELECTOR_IP_VER &&
                 ((tdata->tp_sel.u.ip_ver == PJSIP_TPSELECTOR_USE_IPV4_ONLY &&
                   (dest_info.type & PJSIP_TRANSPORT_IPV6) != 0) ||
                  (tdata->tp_sel.u.ip_ver == PJSIP_TPSELECTOR_USE_IPV6_ONLY &&
-                  (dest_info.type & PJSIP_TRANSPORT_IPV6) == 0)))
+                  (dest_info.type & PJSIP_TRANSPORT_IPV6) == 0 &&
+                  !pj_strchr(&dest_info.addr.host, ':'))))
             {
-                PJ_LOG(5, (THIS_FILE, "Using initial dest %.*s",
-                           (int)tdata->dest_info.name.slen,
-                           tdata->dest_info.name.ptr));
-                pj_strdup(tdata->pool, &dest_info.addr.host,
-                          &tdata->dest_info.name);
+                const pj_str_t *host = &dest_info.addr.host;
+                pj_in_addr ip4;
+                /* Compare the names, as the host may be a maddr */
+                pj_bool_t same_dest = pj_stricmp(&tdata->dest_info.name,
+                                                 dest_name) == 0;
+
                 if (tdata->tp_sel.u.ip_ver == PJSIP_TPSELECTOR_USE_IPV4_ONLY) {
                     dest_info.type &= ~PJSIP_TRANSPORT_IPV6;
                 } else {
                     dest_info.type |= PJSIP_TRANSPORT_IPV6;
+                }
+
+                /* Whether a host name has an IPv6 address isn't known until
+                 * it is resolved, so try that before the initial dest.
+                 */
+                if (tdata->tp_sel.u.ip_ver == PJSIP_TPSELECTOR_USE_IPV6_ONLY &&
+                    host->slen && !same_dest &&
+                    pj_inet_pton(pj_AF_INET(), host, &ip4) != PJ_SUCCESS)
+                {
+                    struct ip6_only_query *query;
+
+                    query = PJ_POOL_ZALLOC_T(tdata->pool,
+                                             struct ip6_only_query);
+                    query->send_state = stateless_data;
+                    query->initial_dest = dest_info;
+                    pj_strdup(tdata->pool, &query->initial_dest.addr.host,
+                              &tdata->dest_info.name);
+                    pjsip_endpt_resolve(endpt, tdata->pool, &dest_info, query,
+                                        &ip6_only_resolver_callback);
+                    return PJ_SUCCESS;
+                }
+
+                if (!same_dest) {
+                    PJ_LOG(5, (THIS_FILE, "Using initial dest %.*s",
+                               (int)tdata->dest_info.name.slen,
+                               tdata->dest_info.name.ptr));
+                    pj_strdup(tdata->pool, &dest_info.addr.host,
+                              &tdata->dest_info.name);
                 }
             }
         }
@@ -1803,7 +1909,8 @@ PJ_DEF(pj_status_t) pjsip_endpt_send_raw_to_uri(pjsip_endpoint *endpt,
     }
 
     /* Copy the destination host name to TX data */
-    pj_strdup(tdata->pool, &tdata->dest_info.name, &dest_info.addr.host);
+    pj_strdup(tdata->pool, &tdata->dest_info.name,
+              &((const pjsip_sip_uri*)pjsip_uri_get_uri(uri))->host);
 
     /* Resolve destination host.
      * The processing then resumed when the resolving callback is called.

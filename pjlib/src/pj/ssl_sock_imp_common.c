@@ -315,15 +315,16 @@ static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
     return ssock->param.verify_peer? PJ_EINVAL : PJ_SUCCESS;
 }
 
-/* Update the certificates info after a handshake, unless the application has
- * closed the socket in another thread, which resets the SSL state.
+/* Update the certificates info after a handshake, unless another thread has
+ * reset the SSL state, e.g. the application closed the socket or the peer
+ * disconnected.
  */
 static pj_status_t update_certs_info_if_open(pj_ssl_sock_t *ssock)
 {
     pj_status_t status = PJ_ECANCELLED;
 
     pj_lock_acquire(ssock->write_mutex);
-    if (!ssock->is_closing) {
+    if (!ssock->is_closing && ssock->ssl_state == SSL_STATE_ESTABLISHED) {
         ssl_update_certs_info(ssock);
         status = PJ_SUCCESS;
     }
@@ -360,8 +361,11 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
     if (ssock->handshake_done) {
         if (status == PJ_SUCCESS) {
             update_certs_info_if_open(ssock);
-            if (!pj_list_empty(&ssock->write_pending))
-                flush_delayed_send(ssock);
+            if (!pj_list_empty(&ssock->write_pending) &&
+                flush_delayed_send(ssock) == SSL_SOCK_GONE)
+            {
+                return PJ_FALSE;
+            }
             return PJ_TRUE;
         }
 
@@ -400,7 +404,11 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
     if (ssock->is_server) {
         pj_ssl_sock_t *parent;
         pj_grp_lock_t *parent_grp_lock = ssock->parent->param.grp_lock;
+        pj_grp_lock_t *grp_lock = ssock->param.grp_lock;
         pj_bool_t ret = PJ_TRUE;
+
+        /* The application may close the new socket in the callback */
+        pj_grp_lock_add_ref(grp_lock);
 
         if (status != PJ_SUCCESS) {
             /* Handshake failed in accepting, destroy our self silently. */
@@ -429,10 +437,8 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             }
 
             /* Decrement ref count of parent */
-            if (ssock->parent->param.grp_lock) {
-                pj_grp_lock_dec_ref(ssock->parent->param.grp_lock);
-                ssock->parent = NULL;
-            }
+            ssock->parent = NULL;
+            pj_grp_lock_dec_ref(parent_grp_lock);
 
             /* Originally, this is a workaround for ticket #985. However,
              * a race condition may occur in multiple worker threads
@@ -475,16 +481,13 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             }
 #endif
 
+            pj_grp_lock_dec_ref(grp_lock);
             return PJ_FALSE;
         }
 
-        /* Reset parent, as we don't need it anymore. Do it before the
-         * callback, which may close the new socket: without a group lock,
-         * that destroys it immediately.
-         */
+        /* Reset parent, as we don't need it anymore */
         parent = ssock->parent;
-        if (parent_grp_lock)
-            ssock->parent = NULL;
+        ssock->parent = NULL;
 
         /* Notify application the newly accepted SSL socket */
         if (ssock->param.cb.on_accept_complete2) {
@@ -499,10 +502,9 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
         }
 
         /* Decrement ref count of parent */
-        if (parent_grp_lock)
-            pj_grp_lock_dec_ref(parent_grp_lock);
+        pj_grp_lock_dec_ref(parent_grp_lock);
 
-        if (ret == PJ_FALSE)
+        if (pj_grp_lock_dec_ref(grp_lock) == PJ_EGONE || ret == PJ_FALSE)
             return PJ_FALSE;
     }
 
@@ -663,6 +665,10 @@ static pj_status_t enqueue_ssl_write_buf(pj_ssl_sock_t *ssock,
  * returns the status to the app directly. When PJ_FALSE (called from
  * ssock_on_data_sent), all sync completions fire callbacks because
  * their callers already received PJ_EPENDING.
+ *
+ * Returns SSL_SOCK_GONE if a callback has ended the use of the socket, which
+ * may have been destroyed. This can only happen after the first op has been
+ * sent successfully.
  */
 static pj_status_t drain_send_queue(pj_ssl_sock_t *ssock,
                                     pj_bool_t suppress_first_cb)
@@ -748,9 +754,8 @@ static pj_status_t drain_send_queue(pj_ssl_sock_t *ssock,
                 pj_bool_t ret;
                 ret = (*ssock->param.cb.on_data_sent)(ssock, app_key,
                                                       -(pj_ssize_t)status);
-                if (!ret) {
-                    return first_status;  /* destroyed */
-                }
+                if (!ret)
+                    return SSL_SOCK_GONE;
             }
             break;
         }
@@ -767,9 +772,11 @@ static pj_status_t drain_send_queue(pj_ssl_sock_t *ssock,
         if (ssock->ssl_state == SSL_STATE_HANDSHAKING) {
             pj_status_t hs;
             hs = ssl_do_handshake_and_flush(ssock);
+            if (hs == SSL_SOCK_GONE)
+                return SSL_SOCK_GONE;
             if (hs != PJ_EPENDING) {
                 if (!on_handshake_complete(ssock, hs))
-                    return first_status;
+                    return SSL_SOCK_GONE;
             }
         } else if (app_key != &ssock->handshake_op_key &&
                    app_key != &ssock->shutdown_op_key)
@@ -779,7 +786,7 @@ static pj_status_t drain_send_queue(pj_ssl_sock_t *ssock,
                 ret = (*ssock->param.cb.on_data_sent)(ssock, app_key,
                                                        plain_data_len);
                 if (!ret)
-                    return first_status;  /* destroyed */
+                    return SSL_SOCK_GONE;
             }
         }
 
@@ -789,14 +796,17 @@ static pj_status_t drain_send_queue(pj_ssl_sock_t *ssock,
          * delayed sends can now proceed.
          */
         if (!pj_list_empty(&ssock->write_pending)) {
-            flush_delayed_send(ssock);
+            if (flush_delayed_send(ssock) == SSL_SOCK_GONE)
+                return SSL_SOCK_GONE;
         }
     }
 
     return first_status;
 }
 
-/* Flush SSL write buffer to network socket. */
+/* Flush SSL write buffer to network socket.
+ * Returns SSL_SOCK_GONE if the socket must no longer be used.
+ */
 static pj_status_t flush_ssl_write_buf(pj_ssl_sock_t *ssock,
                                        pj_ioqueue_op_key_t *send_key,
                                        pj_size_t orig_len, unsigned flags)
@@ -818,6 +828,7 @@ static pj_status_t flush_ssl_write_buf(pj_ssl_sock_t *ssock,
 /* ssl_do_handshake_and_flush: common wrapper that calls the backend's
  * ssl_do_handshake() then flushes any handshake data from ssl_write_buf.
  * This unifies error handling across all SSL backends.
+ * Returns SSL_SOCK_GONE if the socket must no longer be used.
  */
 static pj_status_t ssl_do_handshake_and_flush(pj_ssl_sock_t *ssock)
 {
@@ -833,6 +844,8 @@ static pj_status_t ssl_do_handshake_and_flush(pj_ssl_sock_t *ssock)
      */
     flush_status = flush_ssl_write_buf(ssock,
                                        &ssock->handshake_op_key, 0, 0);
+    if (flush_status == SSL_SOCK_GONE)
+        return SSL_SOCK_GONE;
     if (status == PJ_SUCCESS || status == PJ_EPENDING) {
         /* Only override status with flush error when handshake itself
          * was still in progress. Don't mask handshake failure.
@@ -1033,6 +1046,8 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
 
         if (status == PJ_SUCCESS)
             status = ssl_do_handshake_and_flush(ssock);
+        if (status == SSL_SOCK_GONE)
+            return PJ_FALSE;
 
         /* Not pending is either success or failed */
         if (status != PJ_EPENDING)
@@ -1093,9 +1108,14 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
                  * ServerHello during renegotiation). Flush it before
                  * calling ssl_do_handshake which may not produce more.
                  */
-                flush_ssl_write_buf(ssock, &ssock->handshake_op_key,
-                                    0, 0);
+                if (flush_ssl_write_buf(ssock, &ssock->handshake_op_key,
+                                        0, 0) == SSL_SOCK_GONE)
+                {
+                    return PJ_FALSE;
+                }
                 status = ssl_do_handshake_and_flush(ssock);
+                if (status == SSL_SOCK_GONE)
+                    return PJ_FALSE;
                 if (status == PJ_SUCCESS) {
                     /* Renegotiation completed */
 
@@ -1107,6 +1127,8 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
                     //pj_lock_acquire(ssock->write_mutex);
                     status = flush_delayed_send(ssock);
                     //pj_lock_release(ssock->write_mutex);
+                    if (status == SSL_SOCK_GONE)
+                        return PJ_FALSE;
 
                     /* If flushing is ongoing, treat it as success */
                     if (status == PJ_EBUSY)
@@ -1142,7 +1164,11 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
      * write buffer (e.g. renegotiation rejection alert, session
      * ticket, etc.) that must be sent to the peer. Flush them.
      */
-    flush_ssl_write_buf(ssock, &ssock->handshake_op_key, 0, 0);
+    if (flush_ssl_write_buf(ssock, &ssock->handshake_op_key, 0, 0) ==
+                                                            SSL_SOCK_GONE)
+    {
+        return PJ_FALSE;
+    }
 
     /* Flush delayed sends that may have been queued during
      * renegotiation. OpenSSL handles renegotiation transparently
@@ -1151,7 +1177,8 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
      * can proceed.
      */
     if (!pj_list_empty(&ssock->write_pending)) {
-        flush_delayed_send(ssock);
+        if (flush_delayed_send(ssock) == SSL_SOCK_GONE)
+            return PJ_FALSE;
     }
 
     return PJ_TRUE;
@@ -1205,6 +1232,8 @@ static pj_bool_t ssock_on_data_sent (pj_ssl_sock_t *ssock,
         pj_status_t status;
 
         status = ssl_do_handshake_and_flush(ssock);
+        if (status == SSL_SOCK_GONE)
+            return PJ_FALSE;
         if (status != PJ_EPENDING) {
             pj_bool_t ret = on_handshake_complete(ssock, status);
             if (!ret)
@@ -1229,14 +1258,16 @@ static pj_bool_t ssock_on_data_sent (pj_ssl_sock_t *ssock,
 
     /* Drain write_pending (delayed sends from renegotiation) */
     if (!pj_list_empty(&ssock->write_pending)) {
-        flush_delayed_send(ssock);
+        if (flush_delayed_send(ssock) == SSL_SOCK_GONE)
+            return PJ_FALSE;
     }
 
     /* Continue draining the send queue — ssock->sending is still
      * PJ_TRUE from the original drain_send_queue call. Don't
      * suppress callbacks: all remaining ops' callers got PJ_EPENDING.
      */
-    drain_send_queue(ssock, PJ_FALSE);
+    if (drain_send_queue(ssock, PJ_FALSE) == SSL_SOCK_GONE)
+        return PJ_FALSE;
 
     return PJ_TRUE;
 }
@@ -1257,6 +1288,29 @@ static pj_status_t get_localaddr(pj_ssl_sock_t *ssock,
 #endif
 }
 
+
+/* Create a group lock for a socket that was not given any */
+static pj_status_t create_own_grp_lock(pj_ssl_sock_t *ssock)
+{
+    pj_grp_lock_t *glock;
+    pj_status_t status;
+
+    status = pj_grp_lock_create(ssock->pool, NULL, &glock);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    pj_grp_lock_add_ref(glock);
+    status = pj_grp_lock_add_handler(glock, ssock->pool, ssock,
+                                     ssl_on_destroy);
+    if (status != PJ_SUCCESS) {
+        pj_grp_lock_dec_ref(glock);
+        return status;
+    }
+
+    ssock->param.grp_lock = glock;
+    ssock->own_grp_lock = PJ_TRUE;
+    return PJ_SUCCESS;
+}
 
 static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
                                            pj_sock_t newsock,
@@ -1297,13 +1351,20 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
     if (status != PJ_SUCCESS)
         goto on_return;
 
+    ssock->sock = newsock;
+
+    status = create_own_grp_lock(ssock);
+    if (status != PJ_SUCCESS) {
+        pj_ssl_sock_close(ssock);
+        ssock = NULL;
+        goto on_return;
+    }
+
     /* Set parent and add ref count (avoid parent destroy during handshake) */
     ssock->parent = ssock_parent;
-    if (ssock->parent->param.grp_lock)
-        pj_grp_lock_add_ref(ssock->parent->param.grp_lock);
+    pj_grp_lock_add_ref(ssock->parent->param.grp_lock);
 
     /* Update new SSL socket attributes */
-    ssock->sock = newsock;
     ssock->is_server = PJ_TRUE;
     if (ssock_parent->cert) {
         status = pj_ssl_sock_set_certificate(ssock, ssock->pool, 
@@ -1345,22 +1406,6 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
             status = PJ_ENOMEM;
             goto on_return;
         }
-    }
-
-    /* If listener socket has group lock, automatically create group lock
-     * for the new socket.
-     */
-    if (ssock_parent->param.grp_lock) {
-        pj_grp_lock_t *glock;
-
-        status = pj_grp_lock_create(ssock->pool, NULL, &glock);
-        if (status != PJ_SUCCESS)
-            goto on_return;
-
-        pj_grp_lock_add_ref(glock);
-        ssock->param.grp_lock = glock;
-        pj_grp_lock_add_handler(ssock->param.grp_lock, ssock->pool, ssock,
-                                ssl_on_destroy);
     }
 
 #ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
@@ -1414,7 +1459,6 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
                                        PJ_IOQUEUE_ALWAYS_ASYNC);
     if (status != PJ_SUCCESS)
         goto on_return;
-#endif
 
     /* Update local address */
     status = get_localaddr(ssock, &ssock->local_addr, &ssock->addr_len);
@@ -1424,6 +1468,7 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
          */
         pj_sockaddr_cp(&ssock->local_addr, &ssock_parent->local_addr);
     }
+#endif
 
     /* Start handshake timer */
     if (ssock->param.timer_heap && (ssock->param.timeout.sec != 0 ||
@@ -1452,11 +1497,22 @@ static pj_bool_t ssock_on_accept_complete (pj_ssl_sock_t *ssock_parent,
     pj_lock_acquire(ssock->write_mutex);
     ssock->ssl_state = SSL_STATE_HANDSHAKING;
     ssl_set_state(ssock, PJ_TRUE);
+#ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
+    /* Start it only now, as a failure is only reported when handshaking.
+     * The local address is only available after this.
+     */
+    network_start_connection(ssock);
+    if (get_localaddr(ssock, &ssock->local_addr, &ssock->addr_len) !=
+        PJ_SUCCESS)
+    {
+        pj_sockaddr_cp(&ssock->local_addr, &ssock_parent->local_addr);
+    }
+#endif
     status = ssl_do_handshake_and_flush(ssock);
     pj_lock_release(ssock->write_mutex);
 
 on_return:
-    if (ssock && status != PJ_EPENDING) {
+    if (ssock && status != PJ_EPENDING && status != SSL_SOCK_GONE) {
         on_handshake_complete(ssock, status);
     }
 
@@ -1525,6 +1581,8 @@ static pj_bool_t ssock_on_connect_complete (pj_ssl_sock_t *ssock,
     ssl_set_state(ssock, PJ_FALSE);
 
     status = ssl_do_handshake_and_flush(ssock);
+    if (status == SSL_SOCK_GONE)
+        return PJ_FALSE;
     if (status != PJ_EPENDING)
         goto on_return;
 
@@ -1839,6 +1897,10 @@ PJ_DEF(pj_status_t) pj_ssl_sock_close(pj_ssl_sock_t *ssock)
     if (ssock->param.grp_lock) {
         pj_grp_lock_dec_ref(ssock->param.grp_lock);
     } else {
+#ifdef SSL_SOCK_IMP_USE_OWN_NETWORK
+        if (network_defer_destroy(ssock))
+            return PJ_SUCCESS;
+#endif
         ssl_on_destroy(ssock);
     }
 
@@ -2056,16 +2118,22 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_recvfrom2 (pj_ssl_sock_t *ssock,
 }
 
 
-/* Write plain data to SSL and flush the buffer. */
+/* Write plain data to SSL and flush the buffer.
+ * On return, *p_gone is PJ_TRUE if the socket must no longer be used, while
+ * the return value is still the status of sending the data.
+ */
 static pj_status_t ssl_send (pj_ssl_sock_t *ssock,
                              pj_ioqueue_op_key_t *send_key,
                              const void *data,
                              pj_ssize_t size,
-                             unsigned flags)
+                             unsigned flags,
+                             pj_bool_t *p_gone)
 {
     pj_status_t status;
     int nwritten = 0;
     pj_bool_t should_drain = PJ_FALSE;
+
+    *p_gone = PJ_FALSE;
 
     /* Encrypt and enqueue atomically under write_mutex.
      * This eliminates the race between ssl_write and flush that could
@@ -2080,8 +2148,14 @@ static pj_status_t ssl_send (pj_ssl_sock_t *ssock,
                                        &should_drain);
         pj_lock_release(ssock->write_mutex);
 
-        if (should_drain)
+        if (should_drain) {
             status = drain_send_queue(ssock, PJ_TRUE);
+            if (status == SSL_SOCK_GONE) {
+                /* The data itself has been sent */
+                *p_gone = PJ_TRUE;
+                status = PJ_SUCCESS;
+            }
+        }
 
     } else if (status == PJ_ETRYAGAIN) {
         /* Re-negotiation in progress — flush handshake data */
@@ -2095,6 +2169,10 @@ static pj_status_t ssl_send (pj_ssl_sock_t *ssock,
                 status = PJ_EBUSY;
             else
                 status = ds;
+            if (ds == SSL_SOCK_GONE) {
+                *p_gone = PJ_TRUE;
+                status = PJ_EGONE;
+            }
         } else {
             status = PJ_EBUSY;
         }
@@ -2105,7 +2183,9 @@ static pj_status_t ssl_send (pj_ssl_sock_t *ssock,
     return status;
 }
 
-/* Flush delayed data sending in the write pending list. */
+/* Flush delayed data sending in the write pending list.
+ * Returns SSL_SOCK_GONE if the socket must no longer be used.
+ */
 static pj_status_t flush_delayed_send(pj_ssl_sock_t *ssock)
 {
     /* Check for another ongoing flush */
@@ -2127,6 +2207,7 @@ static pj_status_t flush_delayed_send(pj_ssl_sock_t *ssock)
         write_data_t *wp;
         pj_ioqueue_op_key_t *app_key;
         pj_ssize_t plain_data_len;
+        pj_bool_t gone;
         pj_status_t status;
 
         wp = ssock->write_pending.next;
@@ -2140,7 +2221,9 @@ static pj_status_t flush_delayed_send(pj_ssl_sock_t *ssock)
          * key propagates through to the final on_data_sent callback.
          */
         status = ssl_send(ssock, app_key, wp->data.ptr,
-                          plain_data_len, wp->flags);
+                          plain_data_len, wp->flags, &gone);
+        if (gone)
+            return SSL_SOCK_GONE;
 
         if (status == PJ_EPENDING) {
             /* Data encrypted and queued for async sending.
@@ -2176,7 +2259,7 @@ static pj_status_t flush_delayed_send(pj_ssl_sock_t *ssock)
                                                    plain_data_len);
             if (!ret) {
                 /* We've been destroyed. Do NOT touch ssock. */
-                return PJ_SUCCESS;
+                return SSL_SOCK_GONE;
             }
         }
 
@@ -2233,6 +2316,7 @@ PJ_DEF(pj_status_t) pj_ssl_sock_send (pj_ssl_sock_t *ssock,
                                       pj_ssize_t *size,
                                       unsigned flags)
 {
+    pj_bool_t gone;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(ssock && data && size && (*size>0), PJ_EINVAL);
@@ -2251,6 +2335,8 @@ PJ_DEF(pj_status_t) pj_ssl_sock_send (pj_ssl_sock_t *ssock,
         /* Re-negotiation or flushing is on progress, delay sending */
         status = delay_send(ssock, send_key, data, *size, flags);
         goto on_return;
+    } else if (status == SSL_SOCK_GONE) {
+        return PJ_EGONE;
     } else if (status != PJ_SUCCESS) {
         goto on_return;
     }
@@ -2267,8 +2353,8 @@ PJ_DEF(pj_status_t) pj_ssl_sock_send (pj_ssl_sock_t *ssock,
 #endif
 
     /* Write data to SSL */
-    status = ssl_send(ssock, send_key, data, *size, flags);
-    if (status == PJ_EBUSY) {
+    status = ssl_send(ssock, send_key, data, *size, flags, &gone);
+    if (!gone && status == PJ_EBUSY) {
         /* Re-negotiation is on progress, delay sending */
         status = delay_send(ssock, send_key, data, *size, flags);
     }
@@ -2334,12 +2420,22 @@ pj_ssl_sock_start_accept2(pj_ssl_sock_t *ssock,
 
     PJ_ASSERT_RETURN(ssock && pool && localaddr && addr_len, PJ_EINVAL);
 
-    /* Verify new socket parameters */
-    if (newsock_param->grp_lock != ssock->param.grp_lock ||
+    /* Verify new socket parameters. newsock_param may be ssock->param, which
+     * has the listener's own group lock when a failed start is retried.
+     */
+    if ((newsock_param->grp_lock != ssock->param.grp_lock &&
+         (newsock_param->grp_lock || !ssock->own_grp_lock)) ||
         newsock_param->sock_af != ssock->param.sock_af ||
         newsock_param->sock_type != ssock->param.sock_type)
     {
         return PJ_EINVAL;
+    }
+
+    /* Accepted sockets hold a reference to the listener */
+    if (!ssock->param.grp_lock) {
+        status = create_own_grp_lock(ssock);
+        if (status != PJ_SUCCESS)
+            return status;
     }
 
     ssock->is_server = PJ_TRUE;
@@ -2629,6 +2725,8 @@ PJ_DEF(pj_status_t) pj_ssl_sock_renegotiate(pj_ssl_sock_t *ssock)
     status = ssl_renegotiate(ssock);
     if (status == PJ_SUCCESS) {
         status = ssl_do_handshake_and_flush(ssock);
+        if (status == SSL_SOCK_GONE)
+            status = PJ_EGONE;
     }
 
     return status;

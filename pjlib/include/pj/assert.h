@@ -33,6 +33,16 @@
  * @{
  *
  * Assertion and other helper macros for sanity checking.
+ *
+ * Use the run-time assertion macros (pj_assert(), PJ_ASSERT_RETURN(), etc.)
+ * only for programming errors: invalid arguments or configuration from the
+ * application, and internal invariants that the library itself maintains.
+ *
+ * A condition that the network peer, received data, timing or resource
+ * exhaustion can produce must be handled with a normal check (e.g. return
+ * an error, log, or reject the message), not with any assertion macro.
+ * By default, assertions are enabled unless NDEBUG is defined (see
+ * #PJ_DEBUG), and a failed one stops the program.
  */
 
 /**

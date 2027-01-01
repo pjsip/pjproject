@@ -312,15 +312,29 @@ static void tp_state_callback(pjsip_transport *tp,
                               const pjsip_transport_state_info *info);
 
 
-static struct transport_names_t *get_tpname(pjsip_transport_type_e type)
+/*
+ * Get the entry of a transport type, never NULL.
+ *
+ * The type may come from a URI sent by the remote, e.g. SCTP with an IPv6
+ * host, so an unlisted type must not raise an assertion. An IPv6 type that
+ * is not listed has the properties of its IPv4 type, any other type those of
+ * the unspecified type. Sending to such type fails later, when no transport
+ * or factory is found for it.
+ */
+static const struct transport_names_t *get_tpname(pjsip_transport_type_e type)
 {
     unsigned i;
     for (i=0; i<PJ_ARRAY_SIZE(transport_names); ++i) {
         if (transport_names[i].type == type)
             return &transport_names[i];
     }
-    pj_assert(!"Invalid transport type!");
-    return NULL;
+
+    if (type & PJSIP_TRANSPORT_IPV6) {
+        return get_tpname((pjsip_transport_type_e)
+                          (type & ~PJSIP_TRANSPORT_IPV6));
+    }
+
+    return &transport_names[0];
 }
 
 
@@ -1151,9 +1165,11 @@ PJ_DEF(pj_status_t) pjsip_tpmgr_send_raw(pjsip_tpmgr *mgr,
     pjsip_transport *tr;
     pj_status_t status;
  
-    /* Acquire the transport */
-    status = pjsip_tpmgr_acquire_transport(mgr, tp_type, addr, addr_len,
-                                           sel, &tr);
+    /* Acquire the transport, for the server name in tdata if it is set */
+    status = pjsip_tpmgr_acquire_transport2(mgr, tp_type, addr, addr_len, sel,
+                                            tdata && tdata->dest_info.name.slen
+                                                ? tdata : NULL,
+                                            &tr);
     if (status != PJ_SUCCESS)
         return status;
 

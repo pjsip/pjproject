@@ -244,6 +244,8 @@ struct tcp_transport
 {
     pj_turn_transport    base;
     pj_pool_t           *pool;
+    pj_grp_lock_t       *grp_lock;
+    pj_bool_t            is_destroying;
     pj_timer_entry       timer;
 
     pj_turn_allocation  *alloc;
@@ -253,6 +255,8 @@ struct tcp_transport
     pj_ioqueue_key_t    *key;
     struct recv_op       recv_op;
     pj_ioqueue_op_key_t  send_op;
+    char                 tx_pkt[PJ_TURN_MAX_PKT_LEN +
+                                sizeof(pj_turn_channel_data)];
 };
 
 
@@ -267,6 +271,7 @@ static pj_status_t tcp_sendto(pj_turn_transport *tp,
                               const pj_sockaddr_t *addr,
                               int addr_len);
 static void tcp_destroy(struct tcp_transport *tcp);
+static void tcp_on_destroy(void *arg);
 static void tcp_add_ref(pj_turn_transport *tp,
                         pj_turn_allocation *alloc);
 static void tcp_dec_ref(pj_turn_transport *tp,
@@ -296,11 +301,20 @@ static void transport_create(pj_sock_t sock, pj_turn_listener *lis,
 
     pj_timer_entry_init(&tcp->timer, TIMER_NONE, tcp, &timer_callback);
 
+    status = pj_grp_lock_create(pool, NULL, &tcp->grp_lock);
+    if (status != PJ_SUCCESS) {
+        pj_sock_close(sock);
+        pj_pool_release(pool);
+        return;
+    }
+    pj_grp_lock_add_ref(tcp->grp_lock);
+    pj_grp_lock_add_handler(tcp->grp_lock, pool, tcp, &tcp_on_destroy);
+
     /* Register to ioqueue */
     pj_bzero(&cb, sizeof(cb));
     cb.on_read_complete = &tcp_on_read_complete;
-    status = pj_ioqueue_register_sock(pool, lis->server->core.ioqueue, sock,
-                                      tcp, &cb, &tcp->key);
+    status = pj_ioqueue_register_sock2(pool, lis->server->core.ioqueue, sock,
+                                       tcp->grp_lock, tcp, &cb, &tcp->key);
     if (status != PJ_SUCCESS) {
         tcp_destroy(tcp);
         return;
@@ -314,21 +328,24 @@ static void transport_create(pj_sock_t sock, pj_turn_listener *lis,
     tcp->recv_op.pkt.src_addr_len = src_addr_len;
     pj_memcpy(&tcp->recv_op.pkt.src.clt_addr, src_addr, src_addr_len);
 
+    /* The first read may destroy the transport */
+    pj_grp_lock_add_ref(tcp->grp_lock);
     tcp_on_read_complete(tcp->key, &tcp->recv_op.op_key, -PJ_EPENDING);
-    /* Should not access transport from now, it may have been destroyed */
+    pj_grp_lock_dec_ref(tcp->grp_lock);
 }
 
 
 static void tcp_destroy(struct tcp_transport *tcp)
 {
-    /* The shutdown timer may still be scheduled, e.g: when the peer closes
-     * the connection. The entry lives in the pool released below.
-     */
-    if (tcp->timer.id != TIMER_NONE) {
-        pj_timer_heap_cancel(tcp->base.listener->server->core.timer_heap,
-                             &tcp->timer);
-        tcp->timer.id = TIMER_NONE;
+    pj_grp_lock_acquire(tcp->grp_lock);
+    if (tcp->is_destroying) {
+        pj_grp_lock_release(tcp->grp_lock);
+        return;
     }
+    tcp->is_destroying = PJ_TRUE;
+
+    pj_timer_heap_cancel_if_active(tcp->base.listener->server->core.timer_heap,
+                                   &tcp->timer, TIMER_NONE);
 
     if (tcp->key) {
         pj_ioqueue_unregister(tcp->key);
@@ -338,15 +355,18 @@ static void tcp_destroy(struct tcp_transport *tcp)
         pj_sock_close(tcp->sock);
         tcp->sock = 0;
     }
+    pj_grp_lock_release(tcp->grp_lock);
 
-    if (tcp->recv_op.pkt.pool) {
-        pj_pool_release(tcp->recv_op.pkt.pool);
-        tcp->recv_op.pkt.pool = NULL;
-    }
+    pj_grp_lock_dec_ref(tcp->grp_lock);
+}
 
-    if (tcp->pool) {
-        pj_pool_release(tcp->pool);
-    }
+
+static void tcp_on_destroy(void *arg)
+{
+    struct tcp_transport *tcp = (struct tcp_transport*) arg;
+
+    pj_pool_safe_release(&tcp->recv_op.pkt.pool);
+    pj_pool_safe_release(&tcp->pool);
 }
 
 
@@ -357,7 +377,13 @@ static void timer_callback(pj_timer_heap_t *timer_heap,
 
     PJ_UNUSED_ARG(timer_heap);
 
-    tcp_destroy(tcp);
+    /* Skip if the timer was cancelled or rescheduled before we got the lock */
+    pj_grp_lock_acquire(tcp->grp_lock);
+    if (entry->id == TIMER_DESTROY && !pj_timer_entry_running(entry)) {
+        entry->id = TIMER_NONE;
+        tcp_destroy(tcp);
+    }
+    pj_grp_lock_release(tcp->grp_lock);
 }
 
 
@@ -367,6 +393,7 @@ static void tcp_on_read_complete(pj_ioqueue_key_t *key,
 {
     struct tcp_transport *tcp;
     struct recv_op *recv_op = (struct recv_op*) op_key;
+    pj_turn_allocation *alloc;
     pj_status_t status;
 
     tcp = (struct tcp_transport*) pj_ioqueue_get_user_data(key);
@@ -380,13 +407,16 @@ static void tcp_on_read_complete(pj_ioqueue_key_t *key,
 
             tcp_add_ref(&tcp->base, NULL);
 
-            if (tcp->alloc) {
-                pj_turn_allocation_on_rx_client_pkt(tcp->alloc, &recv_op->pkt);
+            pj_grp_lock_acquire(tcp->grp_lock);
+            alloc = tcp->alloc;
+            pj_grp_lock_release(tcp->grp_lock);
+
+            if (alloc) {
+                pj_turn_allocation_on_rx_client_pkt(alloc, &recv_op->pkt);
             } else {
                 pj_turn_srv_on_rx_pkt(tcp->base.listener->server, &recv_op->pkt);
             }
 
-            pj_assert(tcp->ref_cnt > 0);
             tcp_dec_ref(&tcp->base, NULL);
 
         } else if (bytes_read != -PJ_EPENDING) {
@@ -394,24 +424,37 @@ static void tcp_on_read_complete(pj_ioqueue_key_t *key,
              * ourselves.
              * Note: the -PJ_EPENDING is the value passed during init.
              */
-            ++tcp->ref_cnt;
+            tcp_add_ref(&tcp->base, NULL);
 
-            if (tcp->alloc) {
+            pj_grp_lock_acquire(tcp->grp_lock);
+            alloc = tcp->alloc;
+            tcp->alloc = NULL;
+            pj_grp_lock_release(tcp->grp_lock);
+
+            if (alloc) {
                 if (bytes_read != 0) {
                     show_err(tcp->base.obj_name, "TCP socket error", 
                              -bytes_read);
                 } else {
                     PJ_LOG(5,(tcp->base.obj_name, "TCP socket closed"));
                 }
-                pj_turn_allocation_on_transport_closed(tcp->alloc, &tcp->base);
-                tcp->alloc = NULL;
+                pj_turn_allocation_on_transport_closed(alloc, &tcp->base);
             }
 
+            pj_grp_lock_acquire(tcp->grp_lock);
             pj_assert(tcp->ref_cnt > 0);
             if (--tcp->ref_cnt == 0) {
                 tcp_destroy(tcp);
+                pj_grp_lock_release(tcp->grp_lock);
                 return;
             }
+            pj_grp_lock_release(tcp->grp_lock);
+        }
+
+        pj_grp_lock_acquire(tcp->grp_lock);
+        if (tcp->is_destroying) {
+            pj_grp_lock_release(tcp->grp_lock);
+            return;
         }
 
         /* Reset pool */
@@ -428,6 +471,7 @@ static void tcp_on_read_complete(pj_ioqueue_key_t *key,
         status = pj_ioqueue_recv(tcp->key, op_key,
                                  recv_op->pkt.pkt + recv_op->pkt.len, 
                                  &bytes_read, 0);
+        pj_grp_lock_release(tcp->grp_lock);
 
         if (status != PJ_EPENDING && status != PJ_SUCCESS)
             bytes_read = -status;
@@ -447,11 +491,27 @@ static pj_status_t tcp_sendto(pj_turn_transport *tp,
 {
     struct tcp_transport *tcp = (struct tcp_transport*) tp;
     pj_ssize_t length = size;
+    pj_status_t status;
 
     PJ_UNUSED_ARG(addr);
     PJ_UNUSED_ARG(addr_len);
 
-    return pj_ioqueue_send(tcp->key, &tcp->send_op, packet, &length, flag);
+    pj_grp_lock_acquire(tcp->grp_lock);
+    if (tcp->is_destroying) {
+        status = PJ_EINVALIDOP;
+    } else if (size > sizeof(tcp->tx_pkt)) {
+        status = PJ_ETOOBIG;
+    } else if (pj_ioqueue_is_pending(tcp->key, &tcp->send_op)) {
+        status = PJ_EBUSY;
+    } else {
+        /* The send may complete after the caller's buffer is gone */
+        pj_memcpy(tcp->tx_pkt, packet, size);
+        status = pj_ioqueue_send(tcp->key, &tcp->send_op, tcp->tx_pkt,
+                                 &length, flag);
+    }
+    pj_grp_lock_release(tcp->grp_lock);
+
+    return status;
 }
 
 
@@ -460,18 +520,20 @@ static void tcp_add_ref(pj_turn_transport *tp,
 {
     struct tcp_transport *tcp = (struct tcp_transport*) tp;
 
+    pj_grp_lock_acquire(tcp->grp_lock);
     ++tcp->ref_cnt;
 
     if (tcp->alloc == NULL && alloc) {
         tcp->alloc = alloc;
     }
 
-    /* Cancel shutdown timer if it's running */
-    if (tcp->timer.id != TIMER_NONE) {
-        pj_timer_heap_cancel(tcp->base.listener->server->core.timer_heap,
-                             &tcp->timer);
-        tcp->timer.id = TIMER_NONE;
-    }
+    /* Cancel shutdown timer if it's running. Also reset the ID in case the
+     * timer has fired but its callback has yet to get the lock.
+     */
+    pj_timer_heap_cancel_if_active(tcp->base.listener->server->core.timer_heap,
+                                   &tcp->timer, TIMER_NONE);
+    tcp->timer.id = TIMER_NONE;
+    pj_grp_lock_release(tcp->grp_lock);
 }
 
 
@@ -480,18 +542,24 @@ static void tcp_dec_ref(pj_turn_transport *tp,
 {
     struct tcp_transport *tcp = (struct tcp_transport*) tp;
 
+    pj_grp_lock_acquire(tcp->grp_lock);
+    pj_assert(tcp->ref_cnt > 0);
     --tcp->ref_cnt;
 
     if (alloc && alloc == tcp->alloc) {
         tcp->alloc = NULL;
     }
 
-    if (tcp->ref_cnt == 0 && tcp->timer.id == TIMER_NONE) {
+    if (tcp->ref_cnt == 0 && tcp->timer.id == TIMER_NONE &&
+        !tcp->is_destroying)
+    {
         pj_time_val delay = { SHUTDOWN_DELAY, 0 };
-        tcp->timer.id = TIMER_DESTROY;
-        pj_timer_heap_schedule(tcp->base.listener->server->core.timer_heap,
-                               &tcp->timer, &delay);
+        pj_timer_heap_schedule_w_grp_lock(
+                                tcp->base.listener->server->core.timer_heap,
+                                &tcp->timer, &delay, TIMER_DESTROY,
+                                tcp->grp_lock);
     }
+    pj_grp_lock_release(tcp->grp_lock);
 }
 
 #else   /* PJ_HAS_TCP */

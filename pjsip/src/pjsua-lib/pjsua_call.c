@@ -1057,6 +1057,14 @@ pj_status_t pjsua_call_validate_initial_local_offer(
                                             PJ_SUCCESS;
 }
 
+/* The custom Call-ID is only used by make_call() and its string belongs to
+ * the application, so the call must not keep it.
+ */
+static void clear_custom_call_id(pjsua_call *call)
+{
+    pj_bzero(&call->opt.custom_call_id, sizeof(call->opt.custom_call_id));
+}
+
 static pj_status_t apply_call_setting(pjsua_call *call,
                                       const pjsua_call_setting *opt,
                                       const pjmedia_sdp_session *rem_sdp)
@@ -1101,8 +1109,7 @@ static pj_status_t apply_call_setting(pjsua_call *call,
         pjsua_call_cleanup_flag(&call->opt);
     } else {
         call->opt = *opt;
-        /* Only used by pjsua_call_make_call(), the call must not keep it */
-        pj_bzero(&call->opt.custom_call_id, sizeof(call->opt.custom_call_id));
+        clear_custom_call_id(call);
     }
     if (media_app_managed)
         call->opt.flag |= PJSUA_CALL_MEDIA_APP_MANAGED;
@@ -1285,11 +1292,23 @@ PJ_DEF(pj_status_t) pjsua_call_make_call(pjsua_acc_id acc_id,
     return pjsua_call_make_call2(acc_id, dest_uri, &param, p_call_id);
 }
 
-PJ_DEF(pj_status_t) pjsua_call_make_call2(
-                                         pjsua_acc_id acc_id,
-                                         const pj_str_t *dest_uri,
-                                         const pjsua_call_op_param *param,
-                                         pjsua_call_id *p_call_id)
+/* Give a call the user data of the call it replaces or was transferred from.
+ * It is read and stored in one step: once the owner is deleted, see
+ * pjsua_call_release_owner(), no call may still get it.
+ */
+static void inherit_user_data(pjsua_call *call, const pjsua_call *parent)
+{
+    pj_mutex_lock(pjsua_var.call_owner_mutex);
+    call->user_data = parent->user_data;
+    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+}
+
+/* If parent is set, the call takes its user data instead of param's. */
+static pj_status_t make_call(pjsua_acc_id acc_id,
+                             const pj_str_t *dest_uri,
+                             const pjsua_call_op_param *param,
+                             const pjsua_call *parent,
+                             pjsua_call_id *p_call_id)
 {
     const pjsua_call_setting *opt = param ? param->opt : NULL;
     const pjmedia_sdp_session *sdp = param ? param->sdp : NULL;
@@ -1512,9 +1531,13 @@ PJ_DEF(pj_status_t) pjsua_call_make_call2(
     call->secure_level = get_secure_level(acc_id, dest_uri);
 
     /* Attach user data */
-    pj_mutex_lock(pjsua_var.call_owner_mutex);
-    call->user_data = user_data;
-    pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    if (parent) {
+        inherit_user_data(call, parent);
+    } else {
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
+        call->user_data = user_data;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
+    }
 
     /* Store variables required for the callback after the async
      * media transport creation is completed.
@@ -1547,7 +1570,9 @@ PJ_DEF(pj_status_t) pjsua_call_make_call2(
             med_bracket = PJ_TRUE;
         }
         call->med_acc_gen = acc->gen;
+        pj_mutex_lock(pjsua_var.call_owner_mutex);
         call->med_acc_ip_change = acc->ip_change_cnt;
+        pj_mutex_unlock(pjsua_var.call_owner_mutex);
         status = pjsua_media_channel_init(call->index, PJSIP_ROLE_UAC,
                                           call->secure_level, dlg->pool,
                                           NULL, NULL, PJ_TRUE,
@@ -1606,6 +1631,15 @@ on_error:
 
     pj_log_pop_indent();
     return status;
+}
+
+PJ_DEF(pj_status_t) pjsua_call_make_call2(
+                                         pjsua_acc_id acc_id,
+                                         const pj_str_t *dest_uri,
+                                         const pjsua_call_op_param *param,
+                                         pjsua_call_id *p_call_id)
+{
+    return make_call(acc_id, dest_uri, param, NULL, p_call_id);
 }
 
 
@@ -2426,6 +2460,8 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
         /* Get the replaced call instance */
         replaced_call = (pjsua_call*) replaced_dlg->mod_data[pjsua_var.mod.id];
 
+        call->replacing = PJ_TRUE;
+
         /* Copy call setting from the replaced call */
         call->opt = replaced_call->opt;
         pjsua_call_cleanup_flag(&call->opt);
@@ -2446,6 +2482,7 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
                                                          rdata,
                                                          &st_code, &st_text,
                                                          &call->opt);
+            clear_custom_call_id(call);
         }
 
         /* Must specify final response */
@@ -2476,7 +2513,7 @@ pj_bool_t pjsua_call_on_incoming(pjsip_rx_data *rdata)
          * it is needed by PJSUA2 to update its states. While PJSUA app can
          * always override it anytime.
          */
-        pjsua_call_set_user_data(call_id, replaced_call->user_data);
+        inherit_user_data(call, replaced_call);
     }
 
     if (!replaced_dlg) {
@@ -6327,6 +6364,14 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
         return PJ_EPENDING;
     }
 
+    /* Wait for CONFIRMED too when the ACK has not been sent or received,
+     * a re-INVITE is not allowed yet.
+     */
+    if (inv->state == PJSIP_INV_STATE_CONNECTING) {
+        call->reinv_pending = PJ_TRUE;
+        return PJ_EPENDING;
+    }
+
     if (inv->state == PJSIP_INV_STATE_EARLY) {
         if (pjsip_dlg_remote_has_cap(inv->dlg, PJSIP_H_ALLOW, NULL,
                 &ST_UPDATE) == PJSIP_DIALOG_CAP_SUPPORTED &&
@@ -7807,7 +7852,12 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
     }
 
     /* Validate media count in the generated answer */
-    pj_assert(answer->media_count == offer->media_count);
+    if (answer->media_count != offer->media_count) {
+        PJ_LOG(3,(THIS_FILE, "Call %d: unable to answer an offer with %u "
+                  "media, the call has %u", call->index, offer->media_count,
+                  answer->media_count));
+        goto on_return;
+    }
 
     /* Check if offer's conn address is zero */
     for (i = 0; i < answer->media_count; ++i) {
@@ -8097,6 +8147,7 @@ static void pjsua_call_on_create_offer(pjsip_inv_session *inv,
                                        pjmedia_sdp_session **offer)
 {
     pjsua_call *call;
+    pjsua_call_setting opt;
     pj_status_t status;
     unsigned mi;
 
@@ -8152,15 +8203,15 @@ static void pjsua_call_on_create_offer(pjsip_inv_session *inv,
 #endif
 
     pjsua_call_cleanup_flag(&call->opt);
+    opt = call->opt;
 
     if (pjsua_var.ua_cfg.cb.on_call_tx_offer) {
-        (*pjsua_var.ua_cfg.cb.on_call_tx_offer)(call->index, NULL,
-                                                &call->opt);
+        (*pjsua_var.ua_cfg.cb.on_call_tx_offer)(call->index, NULL, &opt);
     }
 
     /* We may need to re-initialize media before creating SDP */
     if (call->med_prov_cnt == 0 || pjsua_var.ua_cfg.cb.on_call_tx_offer) {
-        status = apply_call_setting(call, &call->opt, NULL);
+        status = apply_call_setting(call, &opt, NULL);
         if (status != PJ_SUCCESS)
             goto on_return;
     }
@@ -8435,6 +8486,7 @@ static void on_call_transferred( pjsip_inv_session *inv,
     pjsip_status_code code;
     pjsip_evsub *sub;
     pjsua_call_setting call_opt;
+    pjsua_call_op_param param;
 
     pj_log_push_indent();
 
@@ -8523,6 +8575,12 @@ static void on_call_transferred( pjsip_inv_session *inv,
         pjsip_dlg_respond( inv->dlg, rdata, code, NULL, NULL, NULL);
         goto on_return;
     }
+
+    /* The application may free it before make_call() copies it, e.g. in a
+     * callback for the response or NOTIFY sent below.
+     */
+    tmp = call_opt.custom_call_id;
+    pj_strdup(rdata->tp_info.pool, &call_opt.custom_call_id, &tmp);
 
     PJ_LOG(3,(THIS_FILE, "Call to %.*s is being transferred to %.*s",
               (int)inv->dlg->remote.info_str.slen,
@@ -8645,9 +8703,11 @@ static void on_call_transferred( pjsip_inv_session *inv,
      * While PJSUA app can always override it anytime.
      */
     tmp = pj_str(uri);
-    status = pjsua_call_make_call(existing_call->acc_id, &tmp, &call_opt,
-                                  existing_call->user_data, &msg_data,
-                                  &new_call);
+    pjsua_call_op_param_default(&param);
+    param.opt = &call_opt;
+    param.msg_data = &msg_data;
+    status = make_call(existing_call->acc_id, &tmp, &param, existing_call,
+                       &new_call);
     if (status != PJ_SUCCESS) {
 
         /* Notify xferer about the error (if we have subscription) */

@@ -3626,7 +3626,15 @@ static void handle_incoming_check(pj_ice_sess *ice,
         use_cand = PJ_FALSE;
     }
 
+    /* An early check may be for a component which has been disabled since,
+     * because the remote doesn't have it.
+     */
     comp = find_comp(ice, rcheck->comp_id);
+    if (comp == NULL) {
+        LOG4((ice->obj_name, "Ignored incoming check for disabled comp %d",
+              rcheck->comp_id));
+        return;
+    }
 
     /* Find remote candidate based on the source transport address of 
      * the request.
@@ -4009,9 +4017,13 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
         }
     }
     if (msg_data == NULL) {
-        pj_assert(!"Invalid transport ID");
+        /* With trickle ICE a TURN socket may receive data before its
+         * candidate has been added.
+         */
+        LOG5((ice->obj_name, "Ignored packet from unknown transport %d",
+              transport_id));
         pj_grp_lock_release(ice->grp_lock);
-        return PJ_EINVAL;
+        return PJ_EINVALIDOP;
     }
 
     /* Don't check fingerprint. We only need to distinguish STUN and non-STUN

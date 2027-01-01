@@ -18,6 +18,8 @@
  */
 #include "ssl_sock_test.h"
 
+#define THIS_FILE   "ssl_sock_stress.c"
+
 
 #if INCLUDE_SSLSOCK_TEST
 
@@ -897,6 +899,192 @@ on_return:
     if (pool) pj_pool_release(pool);
 
     return (status == PJ_SUCCESS) ? 0 : -1;
+}
+
+struct renego_close_state
+{
+    pj_pool_t          *pool;
+    pj_ssl_sock_t      *ssock;
+    pj_ioqueue_op_key_t op_key;
+    pj_bool_t           delayed;
+    pj_bool_t           closed;
+    pj_bool_t           cb_after_close;
+};
+
+static pj_bool_t rc_on_data_read(pj_ssl_sock_t *ssock, void *data,
+                                 pj_size_t size, pj_status_t status,
+                                 pj_size_t *remainder)
+{
+    struct renego_close_state *st = (struct renego_close_state*)
+                                    pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(data);
+    PJ_UNUSED_ARG(size);
+    *remainder = 0;
+
+    if (st->closed)
+        st->cb_after_close = PJ_TRUE;
+    return status == PJ_SUCCESS;
+}
+
+static pj_bool_t rc_on_data_sent(pj_ssl_sock_t *ssock,
+                                 pj_ioqueue_op_key_t *op_key,
+                                 pj_ssize_t sent)
+{
+    struct renego_close_state *st = (struct renego_close_state*)
+                                    pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(op_key);
+    PJ_UNUSED_ARG(sent);
+
+    if (st->closed) {
+        st->cb_after_close = PJ_TRUE;
+        return PJ_FALSE;
+    }
+    st->closed = PJ_TRUE;
+    st->ssock = NULL;
+    pj_ssl_sock_close(ssock);
+    return PJ_FALSE;
+}
+
+static pj_bool_t rc_on_accept(pj_ssl_sock_t *ssock, pj_ssl_sock_t *newsock,
+                              const pj_sockaddr_t *src_addr,
+                              int src_addr_len, pj_status_t status)
+{
+    struct renego_close_state *st = (struct renego_close_state*)
+                                    pj_ssl_sock_get_user_data(ssock);
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(src_addr_len);
+
+    if (status == PJ_SUCCESS) {
+        st->ssock = newsock;
+        pj_ssl_sock_start_read(newsock, st->pool, 1024, 0);
+    }
+    return PJ_TRUE;
+}
+
+static pj_bool_t rc_on_connect(pj_ssl_sock_t *ssock, pj_status_t status)
+{
+    struct renego_close_state *st = (struct renego_close_state*)
+                                    pj_ssl_sock_get_user_data(ssock);
+
+    if (status != PJ_SUCCESS)
+        return PJ_FALSE;
+    st->ssock = ssock;
+    pj_ssl_sock_start_read(ssock, st->pool, 1024, 0);
+    return PJ_TRUE;
+}
+
+/* Close a socket in the on_data_sent() callback of a send that has been
+ * delayed by a renegotiation. Without a group lock, this destroys the socket
+ * immediately. OpenSSL only, as GnuTLS does not delay the send.
+ */
+static int close_in_delayed_sent_test(pj_bool_t server_closes,
+                                      pj_bool_t server_renego,
+                                      pj_bool_t with_grp_lock)
+{
+    /* No pool caching, so that ASan can detect any use after free */
+    pj_caching_pool cp;
+    pj_pool_t *pool;
+    pj_ioqueue_t *ioqueue = NULL;
+    pj_ssl_sock_t *serv = NULL, *cli = NULL;
+    pj_ssl_sock_param param;
+    struct renego_close_state st_serv, st_cli;
+    struct renego_close_state *closer = server_closes ? &st_serv : &st_cli;
+    pj_sockaddr addr, listen_addr;
+    pj_str_t loopback = pj_str("127.0.0.1");
+    pj_time_val delay = {0, 10};
+    pj_status_t status;
+    unsigned i;
+    int rc = 0;
+
+    pj_caching_pool_init(&cp, NULL, 0);
+    pool = pj_pool_create(&cp.factory, "sslrenegoclose", 4000, 4000, NULL);
+    pj_bzero(&st_serv, sizeof(st_serv));
+    pj_bzero(&st_cli, sizeof(st_cli));
+    st_serv.pool = st_cli.pool = pool;
+    pj_ioqueue_op_key_init(&closer->op_key, sizeof(closer->op_key));
+
+    PJ_TEST_SUCCESS(pj_ioqueue_create(pool, 4, &ioqueue), NULL,
+                    { rc = -1000; goto on_return; });
+
+    pj_sockaddr_init(PJ_AF_INET, &addr, &loopback, 0);
+    pj_ssl_sock_param_default(&param);
+    param.cb.on_accept_complete2 = &rc_on_accept;
+    param.cb.on_connect_complete = &rc_on_connect;
+    param.cb.on_data_read = &rc_on_data_read;
+    param.cb.on_data_sent = &rc_on_data_sent;
+    param.ioqueue = ioqueue;
+    param.proto = PJ_SSL_SOCK_PROTO_TLS1_2;
+    param.user_data = &st_serv;
+    if (with_grp_lock) {
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &param.grp_lock),
+                        NULL, { rc = -1001; goto on_return; });
+    }
+    listen_addr = addr;
+    status = ssl_test_create_server(pool, &param, "close_delayed_sent",
+                                    &serv, &listen_addr);
+    PJ_TEST_SUCCESS(status, NULL, { rc = -1002; goto on_return; });
+
+    param.user_data = &st_cli;
+    if (with_grp_lock) {
+        PJ_TEST_SUCCESS(pj_grp_lock_create(pool, NULL, &param.grp_lock),
+                        NULL, { rc = -1003; goto on_return; });
+    }
+    PJ_TEST_SUCCESS(pj_ssl_sock_create(pool, &param, &cli), NULL,
+                    { rc = -1004; goto on_return; });
+    status = pj_ssl_sock_start_connect(cli, pool, &addr, &listen_addr,
+                                       pj_sockaddr_get_len(&addr));
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -1005; goto on_return; });
+
+    for (i = 0; i < 1000 && (!st_serv.ssock || !st_cli.ssock); ++i)
+        pj_ioqueue_poll(ioqueue, &delay);
+    PJ_TEST_TRUE(st_serv.ssock && st_cli.ssock, NULL,
+                 { rc = -1006; goto on_return; });
+
+    status = pj_ssl_sock_renegotiate(server_renego ? st_serv.ssock :
+                                                     st_cli.ssock);
+    if (status != PJ_EPENDING)
+        PJ_TEST_SUCCESS(status, NULL, { rc = -1007; goto on_return; });
+
+    /* Send once the closing side takes part in the renegotiation, so that
+     * the send is delayed. A send that completes immediately was too early.
+     */
+    for (i = 0; i < 1000 && !closer->closed; ++i) {
+        if (!closer->delayed) {
+            pj_ssize_t len = 5;
+
+            if (server_closes != server_renego)
+                pj_ioqueue_poll(ioqueue, &delay);
+            status = pj_ssl_sock_send(closer->ssock, &closer->op_key,
+                                      "hello", &len, 0);
+            if (status == PJ_EPENDING)
+                closer->delayed = PJ_TRUE;
+            else
+                PJ_TEST_SUCCESS(status, NULL, { rc = -1008; goto on_return; });
+        }
+        pj_ioqueue_poll(ioqueue, &delay);
+    }
+    PJ_TEST_TRUE(closer->closed, NULL, rc = -1009);
+
+    for (i = 0; i < 10; ++i)
+        pj_ioqueue_poll(ioqueue, &delay);
+    PJ_TEST_TRUE(!closer->cb_after_close, NULL, rc = -1010);
+
+on_return:
+    if (cli && !st_cli.closed)
+        pj_ssl_sock_close(cli);
+    if (st_serv.ssock)
+        pj_ssl_sock_close(st_serv.ssock);
+    if (serv)
+        pj_ssl_sock_close(serv);
+    if (ioqueue)
+        pj_ioqueue_destroy(ioqueue);
+    pj_pool_release(pool);
+    pj_caching_pool_destroy(&cp);
+    return rc;
 }
 #endif /* HAS_CLIENT_RENEGO_TEST */
 
@@ -2231,6 +2419,16 @@ int ssl_sock_stress_test(void)
                 bidir_test_inner(BIDIR_SEND_COUNT / 2));
     RUN_SUBTEST("destroy during renegotiation test",
                 destroy_during_renego_test());
+    RUN_SUBTEST("close in on_data_sent of delayed send, client renegotiation",
+                close_in_delayed_sent_test(PJ_TRUE, PJ_FALSE, PJ_FALSE));
+    RUN_SUBTEST("same, closed by the client",
+                close_in_delayed_sent_test(PJ_FALSE, PJ_FALSE, PJ_FALSE));
+    RUN_SUBTEST("same, with group lock",
+                close_in_delayed_sent_test(PJ_TRUE, PJ_FALSE, PJ_TRUE));
+    RUN_SUBTEST("close in on_data_sent of delayed send, server renegotiation",
+                close_in_delayed_sent_test(PJ_FALSE, PJ_TRUE, PJ_FALSE));
+    RUN_SUBTEST("same, with group lock",
+                close_in_delayed_sent_test(PJ_FALSE, PJ_TRUE, PJ_TRUE));
 #endif
 
 #if HAS_RENEGO_TEST

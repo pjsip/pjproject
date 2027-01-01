@@ -890,15 +890,13 @@ static pj_status_t cmd_mod_account(pj_cli_cmd_val *cval)
 /* Register account */
 static pj_status_t cmd_reg_account()
 {
-    pjsua_acc_set_registration(current_acc, PJ_TRUE);
-    return PJ_SUCCESS;
+    return pjsua_acc_set_registration(current_acc, PJ_TRUE);
 }
 
 /* Unregister account */
 static pj_status_t cmd_unreg_account()
 {
-    pjsua_acc_set_registration(current_acc, PJ_FALSE);
-    return PJ_SUCCESS;
+    return pjsua_acc_set_registration(current_acc, PJ_FALSE);
 }
 
 /* Select account to be used for sending outgoing request */

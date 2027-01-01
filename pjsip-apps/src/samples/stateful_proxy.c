@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -229,7 +229,9 @@ static pj_bool_t proxy_on_rx_request( pjsip_rx_data *rdata )
             /* Send 500/Internal Server Error to UAS transaction */
             pjsip_endpt_create_response(global.endpt, rdata,
                                         500, NULL, &err_res);
-            pjsip_tsx_send_msg(uas_tsx, err_res);
+            status = pjsip_tsx_send_msg(uas_tsx, err_res);
+            if (status != PJ_SUCCESS)
+                pjsip_tx_data_dec_ref(err_res);
 
             return PJ_TRUE;
         }
@@ -240,7 +242,9 @@ static pj_bool_t proxy_on_rx_request( pjsip_rx_data *rdata )
 
             pjsip_endpt_create_response(global.endpt, rdata, 100, NULL, 
                                         &res100);
-            pjsip_tsx_send_msg(uas_tsx, res100);
+            status = pjsip_tsx_send_msg(uas_tsx, res100);
+            if (status != PJ_SUCCESS)
+                pjsip_tx_data_dec_ref(res100);
         }
 
     } else {
@@ -406,6 +410,10 @@ static void tu_on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
             return;
         }
 
+        /* The UAS transaction is gone, e.g. it failed to send a response */
+        if (uac_data->uas_tsx == NULL)
+            return;
+
         /* Create response to be forwarded upstream 
          * (Via will be stripped here) 
          */
@@ -450,7 +458,11 @@ static void tu_on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
         }
 
         /* Forward response with the UAS transaction */
-        pjsip_tsx_send_msg(uac_data->uas_tsx, tdata);
+        status = pjsip_tsx_send_msg(uac_data->uas_tsx, tdata);
+        if (status != PJ_SUCCESS) {
+            app_perror("Error forwarding response", status);
+            pjsip_tx_data_dec_ref(tdata);
+        }
 
     }
 
@@ -487,7 +499,11 @@ static void tu_on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
                 pjsip_tx_data_add_ref(tdata);
                 pjsip_tx_data_invalidate_msg(tdata);
 
-                pjsip_tsx_send_msg(uas_tsx, tdata);
+                status = pjsip_tsx_send_msg(uas_tsx, tdata);
+                if (status != PJ_SUCCESS) {
+                    app_perror("Error sending 408 response", status);
+                    pjsip_tx_data_dec_ref(tdata);
+                }
 
             } else {
                 /* For non-INVITE, just destroy the UAS transaction */

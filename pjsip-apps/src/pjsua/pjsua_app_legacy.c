@@ -1575,13 +1575,13 @@ static void ui_register(char menuin[])
         /*
         * Re-Register.
         */
-        pjsua_acc_set_registration(current_acc, PJ_TRUE);
+        (void)pjsua_acc_set_registration(current_acc, PJ_TRUE);
         break;
     case 'u':
         /*
         * Unregister
         */
-        pjsua_acc_set_registration(current_acc, PJ_FALSE);
+        (void)pjsua_acc_set_registration(current_acc, PJ_FALSE);
         break;
     }
 }

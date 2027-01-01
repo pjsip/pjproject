@@ -9,11 +9,12 @@ on:
   workflow_dispatch:
 
 # Cancel superseded PR runs on the same ref (e.g. a force-push to a PR) so
-# they stop holding CI runner slots. A started master run finishes; a newer
-# push to master replaces only a pending one. Other runs, e.g. on release
-# branches, get a group of their own so every push there gets a full result.
+# they stop holding CI runner slots. A started run on master or a
+# maintenance branch (e.g. 2.18.x) finishes; a newer push there replaces
+# only a pending one. A manual run or a re-run of a push gets a group of its
+# own, so re-running an older commit doesn't replace the head's pending run.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.run_attempt == 1)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -242,8 +243,11 @@ jobs:
         cd ..
       shell: powershell
     - name: config site
-      run:
-        cd pjlib/include/pj; cp config_site_test.h config_site.h; Add-Content config_site.h "#define PJ_HAS_SSL_SOCK 1"
+      run: |
+        cd pjlib/include/pj
+        cp config_site_test.h config_site.h
+        Add-Content config_site.h "#define PJ_HAS_SSL_SOCK 1"
+        Add-Content config_site.h "#define PJSIP_TEST_REQUIRE_SHA256_DIGEST 1"
       shell: powershell
     - name: check VsDevCmd.bat
       run: |

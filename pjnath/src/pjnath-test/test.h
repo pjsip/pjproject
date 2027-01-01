@@ -95,6 +95,7 @@ int ice_rx_data_stop_test(void);
 int ice_stun_ka_fail_test(void);
 int ice_trickle_restart_test(void);
 int ice_use_cand_role_test(void);
+int ice_early_check_comp_test(void);
 int concur_test(void);
 int test_main(int argc, char *argv[]);
 

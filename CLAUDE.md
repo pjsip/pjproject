@@ -117,6 +117,7 @@ https://github.com/pjsip/pjproject_docs
 ### Error Handling
 - Functions return `pj_status_t`. `PJ_SUCCESS` (0) = success.
 - Always check return values. Use `PJ_ASSERT_RETURN()` for preconditions.
+- Assertion macros (`pj_assert()`, `PJ_ASSERT_RETURN()`, etc.) are only for programming errors. Handle anything that the network peer, received data, timing or resource exhaustion can cause with a normal check.
 
 ### Logging
 - `PJ_LOG(level, (sender, format, ...))` — note double parentheses.

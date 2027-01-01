@@ -960,8 +960,9 @@ PJ_DEF(pj_status_t) pjsua_acc_add( const pjsua_acc_config *cfg,
 
     /* If accounts has registration enabled, start registration */
     if (pjsua_var.acc[id].cfg.reg_uri.slen) {
+        /* A failure is logged, and doesn't undo adding the account */
         if (pjsua_var.acc[id].cfg.register_on_acc_add)
-            pjsua_acc_set_registration(id, PJ_TRUE);
+            (void)pjsua_acc_set_registration(id, PJ_TRUE);
     } else {
         /* Otherwise subscribe to MWI, if it's enabled */
         if (pjsua_var.acc[id].cfg.mwi_enabled)
@@ -4792,7 +4793,7 @@ static pj_status_t get_uac_addr_for_sip_uri(pjsua_acc_id acc_id,
 
         /* Create a dummy tdata to inform remote host name to transport */
         pj_bzero(&tdata, sizeof(tdata));
-        pj_strdup(pool, &tdata.dest_info.name, &dinfo.addr.host);
+        pj_strdup(pool, &tdata.dest_info.name, &sip_uri->host);
         port = (pj_uint16_t)dinfo.addr.port;
         if (port == 0) {
             port = (dinfo.flag & PJSIP_TRANSPORT_SECURE) ? 5061 : 5060;
@@ -5479,7 +5480,8 @@ PJ_DEF(pj_status_t) pjsua_acc_set_affinity_addr(pjsua_acc_id acc_id,
                         }
                         pj_bzero(&dummy_tdata, sizeof(dummy_tdata));
                         pj_strdup(tmp_pool, &dummy_tdata.dest_info.name,
-                                  &dinfo.addr.host);
+                                  &((const pjsip_sip_uri*)
+                                    pjsip_uri_get_uri(uri))->host);
                         tdata_ptr = &dummy_tdata;
                     }
                 }

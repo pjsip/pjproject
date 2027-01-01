@@ -20,6 +20,7 @@ PJSIP is a free and open source multimedia communication library written in C wi
 
 - Main repository: https://github.com/pjsip/pjproject
 - Releases: https://github.com/pjsip/pjproject/releases
+- Latest security fixes: on `master` and on the latest release's `.x` branch (e.g. `2.18.x` for 2.18).
 
 
 ## Documentation

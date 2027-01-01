@@ -467,8 +467,12 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_update(
     pj_status_t status;
 
     PJ_ASSERT_RETURN(tp_ice && tp_ice->ice_st, PJ_EINVAL);
-    PJ_ASSERT_RETURN(tp_ice->trickle_ice != PJ_ICE_SESS_TRICKLE_DISABLED,
-                     PJ_EINVALIDOP);
+
+    /* A transport created after the call is confirmed doesn't use trickle ICE,
+     * even when the call does.
+     */
+    if (tp_ice->trickle_ice == PJ_ICE_SESS_TRICKLE_DISABLED)
+        return PJ_EINVALIDOP;
 
     /* ICE may have been stopped, e.g: on ICE mismatch in the remote offer */
     if (!pj_ice_strans_has_sess(tp_ice->ice_st))
@@ -1969,6 +1973,12 @@ static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
         if (rem_sdp) {
             status = create_initial_answer(tp_ice, sdp_pool, sdp_local, 
                                            rem_sdp, media_index);
+        } else if (pj_ice_strans_has_sess(tp_ice->ice_st) == PJ_FALSE) {
+            /* The ICE session is gone when an offer received earlier for this
+             * new media could not be answered, so offer it without ICE.
+             */
+            status = encode_no_ice_in_sdp(tp_ice, sdp_pool, sdp_local, NULL,
+                                          media_index);
         } else {
             status = create_initial_offer(tp_ice, sdp_pool, sdp_local,
                                           media_index);
@@ -2462,6 +2472,16 @@ static pj_status_t transport_attach2  (pjmedia_transport *tp,
     pj_memcpy(&tp_ice->remote_rtp, &att_param->rem_addr, att_param->addr_len);
     pj_memcpy(&tp_ice->remote_rtcp, &att_param->rem_rtcp, att_param->addr_len);
     tp_ice->addr_len = att_param->addr_len;
+
+    /* The RTCP address is not set when the remote address is unspecified,
+     * e.g. on call hold with 0.0.0.0. Guess it from the RTP address then, as
+     * the UDP transport does.
+     */
+    if (tp_ice->remote_rtcp.addr.sa_family == 0) {
+        tp_ice->remote_rtcp = tp_ice->remote_rtp;
+        pj_sockaddr_set_port(&tp_ice->remote_rtcp, (pj_uint16_t)
+                             (pj_sockaddr_get_port(&tp_ice->remote_rtp) + 1));
+    }
 
     /* Init source RTP & RTCP addresses and counter */
     tp_ice->rtp_src_addr = tp_ice->remote_rtp;

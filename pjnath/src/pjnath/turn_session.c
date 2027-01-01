@@ -1527,6 +1527,12 @@ static void on_allocate_success(pj_turn_session *sess,
 
     /* If LIFETIME is zero, this is a deallocation */
     if (lf_attr->value == 0) {
+        if (sess->state != PJ_TURN_STATE_DEALLOCATING) {
+            /* We didn't ask for it, so don't report it as a success */
+            on_session_fail(sess, method, PJNATH_EINSTUNMSG,
+                            pj_cstr(&s, "Error: unexpected zero LIFETIME"));
+            return;
+        }
         set_state(sess, PJ_TURN_STATE_DEALLOCATED);
         sess_shutdown(sess, PJ_SUCCESS);
         return;

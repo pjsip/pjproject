@@ -38,6 +38,9 @@ static pj_status_t get_video_codec_info_param(pjmedia_vid_stream_info *si,
     const pjmedia_vid_codec_info *p_info;
     pj_status_t status;
 
+    if (local_m->desc.fmt_count == 0)
+        return PJMEDIA_EINVALIDPT;
+
     pt = (unsigned)pj_strtoul(&local_m->desc.fmt[0]);
 
     /* Get payload type for receiving direction */

@@ -32,6 +32,10 @@
  *      RPID note: the note of the PIDF NOTIFY must not be kept.
  *   4. A NOTIFY whose body cannot be used must not leave what its parsing
  *      allocated in the subscriber's temporary pool.
+ *   5. Going offline reads the status of the server subscription, which
+ *      has no mutex. The buddy must then see the account offline.
+ *   6. A very large expiration granted to a PUBLISH and a SUBSCRIBE must not
+ *      make the client refresh at once, where long is 32 bits.
  */
 
 #include "test.h"
@@ -522,6 +526,272 @@ on_return:
 
 
 /*****************************************************************************
+ * Sub-test 5: offline_test
+ *****************************************************************************/
+/* Going offline reads the status of the server subscription, which has no
+ * mutex.
+ */
+static int offline_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_buddy_info   info;
+    pjsua_acc_id       acc_id;
+    pjsua_buddy_id     buddy_id;
+    char               bud_uri[64];
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: going offline"));
+
+    pj_bzero(&info, sizeof(info));
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str("sip:pjsua-pres-test@pjsip.org");
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS)
+        return -3610;
+
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pj_ansi_snprintf(bud_uri, sizeof(bud_uri),
+                     "sip:pjsua-pres-test@127.0.0.1:%d", port);
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(bud_uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        pjsua_acc_del(acc_id);
+        return -3620;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_ONLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_ONLINE) {
+        rc = -3630;
+        goto on_return;
+    }
+
+    status = pjsua_acc_set_online_status(acc_id, PJ_FALSE);
+    if (status != PJ_SUCCESS) {
+        rc = -3640;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 50) {
+        pjsua_handle_events(50);
+        if (pjsua_buddy_get_info(buddy_id, &info) == PJ_SUCCESS &&
+            info.status == PJSUA_BUDDY_STATUS_OFFLINE)
+        {
+            break;
+        }
+    }
+    if (info.status != PJSUA_BUDDY_STATUS_OFFLINE) {
+        PJ_LOG(3, (THIS_FILE, "    error: the buddy is still online"));
+        rc = -3650;
+    }
+
+on_return:
+    pjsua_buddy_del(buddy_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsua_acc_del(acc_id);
+    return rc;
+}
+
+
+/*****************************************************************************
+ * Sub-test 6: large_expires_test
+ *****************************************************************************/
+#define LARGE_EXPIRES   0x7FFFFFFF
+
+static struct large_exp_t
+{
+    unsigned    pub_cnt;
+    unsigned    sub_cnt;
+    unsigned    notify_cnt;
+} large_exp;
+
+/* Count the requests, and grant the PUBLISH */
+static pj_bool_t large_exp_on_rx_request(pjsip_rx_data *rdata)
+{
+    const pjsip_method *method = &rdata->msg_info.msg->line.req.method;
+    const pj_str_t STR_PUBLISH = { "PUBLISH", 7 };
+    const pj_str_t STR_ETAG = { "SIP-ETag", 8 };
+    pj_str_t etag = pj_str("1");
+    pjsip_hdr hdr_list;
+
+    if (pjsip_method_cmp(method, pjsip_get_subscribe_method()) == 0) {
+        large_exp.sub_cnt++;
+        return PJ_FALSE;
+    }
+
+    if (pj_stricmp(&method->name, &STR_PUBLISH) != 0)
+        return PJ_FALSE;
+
+    large_exp.pub_cnt++;
+
+    pj_list_init(&hdr_list);
+    pj_list_push_back(&hdr_list,
+                      pjsip_expires_hdr_create(rdata->tp_info.pool,
+                                               LARGE_EXPIRES));
+    pj_list_push_back(&hdr_list,
+                      pjsip_generic_string_hdr_create(rdata->tp_info.pool,
+                                                      &STR_ETAG, &etag));
+    pjsip_endpt_respond_stateless(pjsua_get_pjsip_endpt(), rdata, 200, NULL,
+                                  &hdr_list, NULL);
+    return PJ_TRUE;
+}
+
+/* Grant the large expiration in the response to the SUBSCRIBE */
+static pj_status_t large_exp_on_tx_response(pjsip_tx_data *tdata)
+{
+    const pjsip_cseq_hdr *cseq;
+    pjsip_expires_hdr *expires;
+
+    cseq = PJSIP_MSG_CSEQ_HDR(tdata->msg);
+    expires = (pjsip_expires_hdr*)
+              pjsip_msg_find_hdr(tdata->msg, PJSIP_H_EXPIRES, NULL);
+    if (cseq && expires && expires->ivalue != 0 &&
+        pjsip_method_cmp(&cseq->method, pjsip_get_subscribe_method()) == 0)
+    {
+        expires->ivalue = LARGE_EXPIRES;
+    }
+    return PJ_SUCCESS;
+}
+
+/* And in the NOTIFY */
+static pj_status_t large_exp_on_tx_request(pjsip_tx_data *tdata)
+{
+    const pj_str_t STR_SUB_STATE = { "Subscription-State", 18 };
+    pjsip_sub_state_hdr *sub_state;
+
+    if (pjsip_method_cmp(&tdata->msg->line.req.method,
+                         pjsip_get_notify_method()) != 0)
+    {
+        return PJ_SUCCESS;
+    }
+
+    sub_state = (pjsip_sub_state_hdr*)
+                pjsip_msg_find_hdr_by_name(tdata->msg, &STR_SUB_STATE, NULL);
+    if (sub_state && sub_state->expires_param != PJSIP_EXPIRES_NOT_SPECIFIED) {
+        sub_state->expires_param = LARGE_EXPIRES;
+        large_exp.notify_cnt++;
+    }
+    return PJ_SUCCESS;
+}
+
+static pjsip_module mod_large_exp =
+{
+    NULL, NULL,                         /* prev, next.          */
+    { "mod-pres-large-exp", 18 },       /* Name.                */
+    -1,                                 /* Id                   */
+    PJSIP_MOD_PRIORITY_TSX_LAYER-1,     /* Priority             */
+    NULL,                               /* load()               */
+    NULL,                               /* start()              */
+    NULL,                               /* stop()               */
+    NULL,                               /* unload()             */
+    &large_exp_on_rx_request,           /* on_rx_request()      */
+    NULL,                               /* on_rx_response()     */
+    &large_exp_on_tx_request,           /* on_tx_request.       */
+    &large_exp_on_tx_response,          /* on_tx_response()     */
+    NULL,                               /* on_tsx_state()       */
+};
+
+static int large_expires_test(pjsua_transport_id tp_id, int port)
+{
+    pjsua_acc_config   acc_cfg;
+    pjsua_buddy_config bud_cfg;
+    pjsua_acc_id       acc_id = PJSUA_INVALID_ID;
+    pjsua_buddy_id     buddy_id = PJSUA_INVALID_ID;
+    char               uri[64];
+    pj_status_t        status;
+    unsigned           elapsed;
+    int                rc = 0;
+
+    PJ_LOG(3, (THIS_FILE, "  pjsua pres: large expiration granted"));
+
+    pj_bzero(&large_exp, sizeof(large_exp));
+
+    status = pjsip_endpt_register_module(pjsua_get_pjsip_endpt(),
+                                         &mod_large_exp);
+    if (status != PJ_SUCCESS)
+        return -3700;
+
+    pj_ansi_snprintf(uri, sizeof(uri), "sip:pjsua-pres-test@127.0.0.1:%d",
+                     port);
+
+    pjsua_acc_config_default(&acc_cfg);
+    acc_cfg.id       = pj_str(uri);
+    acc_cfg.register_on_acc_add = PJ_FALSE;
+    acc_cfg.allow_contact_rewrite = PJ_FALSE;
+    acc_cfg.transport_id = tp_id;
+    acc_cfg.publish_enabled = PJ_TRUE;
+
+    status = pjsua_acc_add(&acc_cfg, PJ_TRUE, &acc_id);
+    if (status != PJ_SUCCESS) {
+        rc = -3710;
+        goto on_return;
+    }
+    pjsua_acc_set_online_status(acc_id, PJ_TRUE);
+
+    pjsua_buddy_config_default(&bud_cfg);
+    bud_cfg.uri = pj_str(uri);
+    bud_cfg.subscribe = PJ_TRUE;
+
+    status = pjsua_buddy_add(&bud_cfg, &buddy_id);
+    if (status != PJ_SUCCESS) {
+        rc = -3720;
+        goto on_return;
+    }
+
+    for (elapsed = 0; elapsed < 5000 &&
+                      (large_exp.pub_cnt == 0 || large_exp.notify_cnt == 0);
+         elapsed += 50)
+    {
+        pjsua_handle_events(50);
+    }
+    if (large_exp.pub_cnt == 0 || large_exp.notify_cnt == 0) {
+        rc = -3730;
+        goto on_return;
+    }
+
+    /* No refresh is due. Allow for retransmissions and a changed status. */
+    for (elapsed = 0; elapsed < 2000; elapsed += 50)
+        pjsua_handle_events(50);
+
+    PJ_LOG(3, (THIS_FILE, "    %u PUBLISH and %u SUBSCRIBE requests",
+               large_exp.pub_cnt, large_exp.sub_cnt));
+    if (large_exp.pub_cnt > 5 || large_exp.sub_cnt > 5)
+        rc = -3740;
+
+on_return:
+    if (buddy_id != PJSUA_INVALID_ID)
+        pjsua_buddy_del(buddy_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    if (acc_id != PJSUA_INVALID_ID)
+        pjsua_acc_del(acc_id);
+    for (elapsed = 0; elapsed < 500; elapsed += 50)
+        pjsua_handle_events(50);
+    pjsip_endpt_unregister_module(pjsua_get_pjsip_endpt(), &mod_large_exp);
+    return rc;
+}
+
+
+/*****************************************************************************
  * Main entry point
  *****************************************************************************/
 int pjsua_pres_test(void)
@@ -604,6 +874,10 @@ int pjsua_pres_test(void)
         rc = second_notify_test(tp_id, (int)port, PJ_TRUE);
     if (rc == 0)
         rc = bad_notify_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = offline_test(tp_id, (int)port);
+    if (rc == 0)
+        rc = large_expires_test(tp_id, (int)port);
 
     pjsip_cfg()->endpt.disable_tcp_switch = old_tcp_switch;
 
