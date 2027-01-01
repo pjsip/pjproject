@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2027 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -77,6 +77,8 @@ PJ_DECL(int) pj_rand(void);
  *  - macOS, iOS, the other BSDs and older Android: arc4random_buf().
  *  - Other POSIX systems, including Linux with a C library that lacks
  *    getrandom(): /dev/urandom.
+ *  - Zephyr: sys_csrand_get(), when the application configures a
+ *    CSPRNG generator; otherwise PJ_ENOTSUP.
  *
  * A missing /dev/urandom means PJ_ENOTSUP only on systems other than
  * Linux that lack getrandom(); elsewhere the kernel has a generator, so
