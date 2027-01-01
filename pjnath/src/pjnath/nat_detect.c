@@ -857,11 +857,11 @@ static pj_status_t send_test(nat_detect_session *sess,
 
     /* Randomize tsx id */
     do {
-        magic = pj_rand();
+        pj_rand_bytes(&magic, sizeof(magic));
     } while (magic == PJ_STUN_MAGIC);
 
-    tsx_id[0] = pj_rand();
-    tsx_id[1] = pj_rand();
+    /* Not a secret. An error here would leave the session waiting forever */
+    pj_rand_bytes(tsx_id, sizeof(tsx_id));
     tsx_id[2] = test_id;
 
     /* Create BIND request */

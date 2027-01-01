@@ -315,6 +315,23 @@ static pj_status_t verify_server_name(pj_ssl_sock_t *ssock)
     return ssock->param.verify_peer? PJ_EINVAL : PJ_SUCCESS;
 }
 
+/* Update the certificates info after a handshake, unless the application has
+ * closed the socket in another thread, which resets the SSL state.
+ */
+static pj_status_t update_certs_info_if_open(pj_ssl_sock_t *ssock)
+{
+    pj_status_t status = PJ_ECANCELLED;
+
+    pj_lock_acquire(ssock->write_mutex);
+    if (!ssock->is_closing) {
+        ssl_update_certs_info(ssock);
+        status = PJ_SUCCESS;
+    }
+    pj_lock_release(ssock->write_mutex);
+
+    return status;
+}
+
 /* When handshake completed:
  * - notify application
  * - if handshake failed, reset SSL state
@@ -337,11 +354,38 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
         ssock->timer.id = TIMER_NONE;
     }
 
+    /* Renegotiation: the application has been notified of the connect or
+     * accept, so don't notify it again.
+     */
+    if (ssock->handshake_done) {
+        if (status == PJ_SUCCESS) {
+            update_certs_info_if_open(ssock);
+            if (!pj_list_empty(&ssock->write_pending))
+                flush_delayed_send(ssock);
+            return PJ_TRUE;
+        }
+
+        PJ_PERROR(1,(ssock->pool->obj_name, status, "Renegotiation failed"));
+
+        if (ssock->read_started && ssock->param.cb.on_data_read) {
+            pj_size_t remainder = 0;
+
+            if (!(*ssock->param.cb.on_data_read)(ssock, NULL, 0, status,
+                                                 &remainder))
+            {
+                return PJ_FALSE;
+            }
+        }
+
+        ssl_reset_sock_state(ssock);
+        return PJ_FALSE;
+    }
+
     /* Update certificates info on successful handshake */
     if (status == PJ_SUCCESS) {
-        ssl_update_certs_info(ssock);
-
-        status = verify_server_name(ssock);
+        status = update_certs_info_if_open(ssock);
+        if (status == PJ_SUCCESS)
+            status = verify_server_name(ssock);
         if (status != PJ_SUCCESS) {
             pj_lock_acquire(ssock->write_mutex);
             ssock->handshake_status = status;
@@ -349,8 +393,13 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
         }
     }
 
+    if (status == PJ_SUCCESS)
+        ssock->handshake_done = PJ_TRUE;
+
     /* Accepting */
     if (ssock->is_server) {
+        pj_ssl_sock_t *parent;
+        pj_grp_lock_t *parent_grp_lock = ssock->parent->param.grp_lock;
         pj_bool_t ret = PJ_TRUE;
 
         if (status != PJ_SUCCESS) {
@@ -429,25 +478,29 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
             return PJ_FALSE;
         }
 
+        /* Reset parent, as we don't need it anymore. Do it before the
+         * callback, which may close the new socket: without a group lock,
+         * that destroys it immediately.
+         */
+        parent = ssock->parent;
+        if (parent_grp_lock)
+            ssock->parent = NULL;
+
         /* Notify application the newly accepted SSL socket */
         if (ssock->param.cb.on_accept_complete2) {
-            ret = (*ssock->param.cb.on_accept_complete2) 
-                    (ssock->parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr, 
-                    pj_sockaddr_get_len((pj_sockaddr_t*)&ssock->rem_addr), 
+            ret = (*ssock->param.cb.on_accept_complete2)
+                    (parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr,
+                    pj_sockaddr_get_len((pj_sockaddr_t*)&ssock->rem_addr),
                     status);
         } else if (ssock->param.cb.on_accept_complete) {
             ret = (*ssock->param.cb.on_accept_complete)
-                      (ssock->parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr,
+                      (parent, ssock, (pj_sockaddr_t*)&ssock->rem_addr,
                        pj_sockaddr_get_len((pj_sockaddr_t*)&ssock->rem_addr));
         }
 
-        /* Decrement ref count of parent and reset parent (we don't need it
-         * anymore, right?).
-         */
-        if (ssock->parent->param.grp_lock) {
-            pj_grp_lock_dec_ref(ssock->parent->param.grp_lock);
-            ssock->parent = NULL;
-        }
+        /* Decrement ref count of parent */
+        if (parent_grp_lock)
+            pj_grp_lock_dec_ref(parent_grp_lock);
 
         if (ret == PJ_FALSE)
             return PJ_FALSE;
@@ -455,7 +508,7 @@ static pj_bool_t on_handshake_complete(pj_ssl_sock_t *ssock,
 
     /* Connecting */
     else {
-        /* On failure, reset SSL socket state first, as app may try to 
+        /* On failure, reset SSL socket state first, as app may try to
          * reconnect in the callback.
          */
         if (status != PJ_SUCCESS) {
@@ -975,6 +1028,7 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
 
     /* Check if SSL handshake hasn't finished yet */
     if (ssock->ssl_state == SSL_STATE_HANDSHAKING) {
+        pj_bool_t renego = ssock->handshake_done;
         pj_bool_t ret = PJ_TRUE;
 
         if (status == PJ_SUCCESS)
@@ -984,7 +1038,9 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
         if (status != PJ_EPENDING)
             ret = on_handshake_complete(ssock, status);
 
-        return ret;
+        /* After a renegotiation, application data may already be buffered */
+        if (!renego || !ret || status != PJ_SUCCESS)
+            return ret;
     }
 
     /* See if there is any decrypted data for the application */
@@ -1044,7 +1100,7 @@ static pj_bool_t ssock_on_data_read (pj_ssl_sock_t *ssock,
                     /* Renegotiation completed */
 
                     /* Update certificates */
-                    ssl_update_certs_info(ssock);
+                    update_certs_info_if_open(ssock);
 
                     // Ticket #1573: Don't hold mutex while calling
                     //               PJLIB socket send().
@@ -1947,8 +2003,12 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_read2 (pj_ssl_sock_t *ssock,
     for (i=0; i<ssock->param.async_cnt; ++i) {
         if (ssock->asock_rbuf[i]) {
             pj_size_t remainder = 0;
-            ssock_on_data_read(ssock, ssock->asock_rbuf[i], 0,
-                               PJ_SUCCESS, &remainder);
+            /* The socket may have been destroyed in the callback */
+            if (!ssock_on_data_read(ssock, ssock->asock_rbuf[i], 0,
+                                    PJ_SUCCESS, &remainder))
+            {
+                break;
+            }
         }
     }
 

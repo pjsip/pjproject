@@ -56,6 +56,7 @@ struct pj_websock
     pj_size_t               max_rx_msg_size;
     unsigned                ping_interval;
     pj_ssl_sock_param      *ssl_param;
+    pj_ssl_cert_t          *ssl_cert;
 
     /* Connect params (set by pj_websock_connect) */
     pj_str_t                subprotocol;
@@ -89,6 +90,7 @@ struct pj_websock
 
     /* Partial frame accumulation (frame payload spans multiple reads) */
     pj_bool_t               rx_partial;
+    pj_bool_t               rx_partial_discard;
     pj_websock_opcode       rx_partial_op;
     pj_bool_t               rx_partial_fin;
     pj_size_t               rx_partial_total;
@@ -174,8 +176,8 @@ static pj_bool_t asock_on_data_sent(pj_activesock_t *asock,
  */
 
 /**
- * Encode a WebSocket frame into buf. Returns the total frame size.
- * Client frames are always masked.
+ * Encode a WebSocket frame into buf. Returns the total frame size, or 0 if
+ * the masking key can't be generated. Client frames are always masked.
  */
 static pj_size_t encode_frame(pj_uint8_t *buf, pj_websock_opcode opcode,
                               pj_bool_t fin, const void *payload,
@@ -208,10 +210,8 @@ static pj_size_t encode_frame(pj_uint8_t *buf, pj_websock_opcode opcode,
     }
 
     /* Masking key */
-    mask_key[0] = (pj_uint8_t)(pj_rand() & 0xFF);
-    mask_key[1] = (pj_uint8_t)(pj_rand() & 0xFF);
-    mask_key[2] = (pj_uint8_t)(pj_rand() & 0xFF);
-    mask_key[3] = (pj_uint8_t)(pj_rand() & 0xFF);
+    if (pj_rand_bytes(mask_key, sizeof(mask_key)) != PJ_SUCCESS)
+        return 0;
     pj_memcpy(&buf[pos], mask_key, 4);
     pos += 4;
 
@@ -230,7 +230,8 @@ static pj_size_t encode_frame(pj_uint8_t *buf, pj_websock_opcode opcode,
 /*
  * Parse WebSocket frame header only (2-14 bytes). Does not require the full
  * payload to be present. Returns header size (bytes consumed for header +
- * mask), or 0 if insufficient data for the header itself.
+ * mask), 0 if insufficient data for the header itself, or (pj_size_t)-1 if
+ * the header is invalid/too large to represent.
  */
 static pj_size_t parse_frame_header(const pj_uint8_t *data, pj_size_t len,
                                     pj_bool_t *fin,
@@ -271,9 +272,9 @@ static pj_size_t parse_frame_header(const pj_uint8_t *data, pj_size_t len,
              ((pj_uint32_t)data[8] << 8) |
              (pj_uint32_t)data[9];
         /* Reject frames with upper 32 bits set (>4GB) */
-        if (hi != 0) return 0;
+        if (hi != 0) return (pj_size_t)-1;
         /* On 32-bit platforms, lo could still overflow pj_size_t */
-        if (sizeof(pj_size_t) < 8 && lo > 0x7FFFFFFFU) return 0;
+        if (sizeof(pj_size_t) < 8 && lo > 0x7FFFFFFFU) return (pj_size_t)-1;
         plen = (pj_size_t)lo;
         pos = 10;
     }
@@ -305,7 +306,7 @@ static pj_size_t decode_frame_header(const pj_uint8_t *data, pj_size_t len,
 
     hdr_len = parse_frame_header(data, len, fin, opcode, &has_mask,
                                  mask, payload_len);
-    if (hdr_len == 0)
+    if (hdr_len == 0 || hdr_len == (pj_size_t)-1)
         return 0;
 
     /* Need full payload in buffer */
@@ -340,11 +341,12 @@ static pj_status_t send_handshake(pj_websock *ws)
     pj_uint8_t raw_key[WS_KEY_RAW_LEN];
     int b64_len = sizeof(ws->ws_key_b64);
     unsigned i;
+    pj_status_t status;
 
     /* Generate random key */
-    for (i = 0; i < WS_KEY_RAW_LEN; ++i) {
-        raw_key[i] = (pj_uint8_t)(pj_rand() & 0xFF);
-    }
+    status = pj_rand_bytes(raw_key, sizeof(raw_key));
+    if (status != PJ_SUCCESS)
+        return status;
     pj_base64_encode(raw_key, WS_KEY_RAW_LEN, ws->ws_key_b64, &b64_len);
     ws->ws_key_b64[b64_len] = '\0';
 
@@ -552,6 +554,9 @@ static pj_status_t send_raw_ctl(pj_websock *ws, pj_websock_opcode opcode,
     pj_ssize_t len;
     pj_status_t status;
 
+    PJ_ASSERT_RETURN(payload_len <= sizeof(ws->ctl_buf) - MAX_FRAME_HDR_LEN,
+                     PJ_ETOOBIG);
+
     if (ws->ctl_send_pending) {
         PJ_LOG(4, (THIS_FILE, "Control send still pending, returning EBUSY"));
         return PJ_EBUSY;
@@ -559,6 +564,8 @@ static pj_status_t send_raw_ctl(pj_websock *ws, pj_websock_opcode opcode,
 
     len = (pj_ssize_t)encode_frame(ws->ctl_buf, opcode, PJ_TRUE,
                                    payload, payload_len);
+    if (len == 0)
+        return PJ_EUNKNOWN;
 
 #if PJ_HAS_SSL_SOCK
     if (ws->is_ssl && ws->ssl_sock) {
@@ -897,6 +904,11 @@ static pj_bool_t handle_frame(pj_websock *ws, pj_bool_t fin,
 
     case PJ_WEBSOCK_OP_TEXT:
     case PJ_WEBSOCK_OP_BIN:
+        if (payload_len > ws->frag_buf_size) {
+            PJ_LOG(2, (THIS_FILE, "Message too large, dropping"));
+            ws->frag_len = 0;
+            break;
+        }
         if (fin && ws->frag_len == 0) {
             /* Complete message in single frame */
             if (ws->cb.on_rx_msg)
@@ -958,6 +970,24 @@ static pj_bool_t handle_frame(pj_websock *ws, pj_bool_t fin,
     return ws->destroying ? PJ_FALSE : PJ_TRUE;
 }
 
+/* Fail the connection: send Close if still open, then report it. */
+static void fail_connection(pj_websock *ws, pj_uint16_t code,
+                            const char *reason_str)
+{
+    pj_str_t reason;
+
+    pj_cstr(&reason, reason_str);
+
+    pj_grp_lock_acquire(ws->grp_lock);
+    if (ws->state == PJ_WEBSOCK_STATE_OPEN)
+        send_close_frame(ws, code, &reason);
+    ws->state = PJ_WEBSOCK_STATE_CLOSED;
+    pj_grp_lock_release(ws->grp_lock);
+
+    if (!ws->destroying && ws->cb.on_close)
+        ws->cb.on_close(ws, code, &reason);
+}
+
 static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
                              pj_size_t len, pj_size_t *remainder)
 {
@@ -972,7 +1002,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
         pj_size_t needed = ws->rx_partial_total - ws->rx_partial_got;
         pj_size_t copy = (len < needed) ? len : needed;
 
-        if (ws->rx_partial_buf) {
+        if (!ws->rx_partial_discard) {
             /* Accumulating: copy payload into buffer */
             pj_memcpy(ws->rx_partial_buf + ws->rx_partial_got, data, copy);
         }
@@ -990,7 +1020,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
         /* Frame complete (or fully discarded) */
         ws->rx_partial = PJ_FALSE;
 
-        if (ws->rx_partial_buf) {
+        if (!ws->rx_partial_discard) {
             /* Note: server->client frames are not masked per RFC 6455 */
             if (!handle_frame(ws, ws->rx_partial_fin, ws->rx_partial_op,
                               ws->rx_partial_buf, ws->rx_partial_total))
@@ -1001,6 +1031,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
             PJ_LOG(5, (THIS_FILE, "Discarded oversized frame (%lu bytes)",
                        (unsigned long)ws->rx_partial_total));
         }
+        ws->rx_partial_discard = PJ_FALSE;
     }
 
     while (len > 0) {
@@ -1016,21 +1047,9 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
          * is a protocol error. Check as soon as that byte is available.
          */
         if (len >= 2 && (data[1] & 0x80)) {
-            pj_str_t reason;
-
-            reason.ptr = (char*)"masked frame";
-            reason.slen = 12;
             PJ_LOG(3, (THIS_FILE,
                        "Received masked frame from server; failing connection"));
-
-            pj_grp_lock_acquire(ws->grp_lock);
-            if (ws->state == PJ_WEBSOCK_STATE_OPEN)
-                send_close_frame(ws, 1002 /* protocol error */, &reason);
-            ws->state = PJ_WEBSOCK_STATE_CLOSED;
-            pj_grp_lock_release(ws->grp_lock);
-
-            if (!ws->destroying && ws->cb.on_close)
-                ws->cb.on_close(ws, 1002, &reason);
+            fail_connection(ws, 1002 /* protocol error */, "masked frame");
             return;
         }
 
@@ -1047,6 +1066,14 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
 
             hdr_len = parse_frame_header(data, len, &fin, &opcode,
                                          &has_mask, mask, &payload_len);
+            if (hdr_len == (pj_size_t)-1) {
+                PJ_LOG(2, (THIS_FILE,
+                           "Received frame with unsupported 64-bit length; "
+                           "failing connection"));
+                fail_connection(ws, 1009 /* message too big */,
+                                "frame too large");
+                return;
+            }
             if (hdr_len == 0 || hdr_len >= len) {
                 /* Incomplete header, keep remainder */
                 *remainder = len;
@@ -1067,11 +1094,13 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
                  * now, skip the rest in subsequent reads.
                  */
                 ws->rx_partial = PJ_TRUE;
+                ws->rx_partial_discard = PJ_TRUE;
                 ws->rx_partial_op = opcode;
                 ws->rx_partial_fin = fin;
                 ws->rx_partial_total = payload_len;
                 ws->rx_partial_got = avail_discard;
-                ws->rx_partial_buf = NULL; /* NULL = discard mode */
+                /* Drop the message, as handle_frame() does */
+                ws->frag_len = 0;
                 return;
             }
 
@@ -1093,6 +1122,7 @@ static void process_rx_frame(pj_websock *ws, pj_uint8_t *data,
             pj_memcpy(ws->rx_partial_buf, data + hdr_len, avail);
 
             ws->rx_partial = PJ_TRUE;
+            ws->rx_partial_discard = PJ_FALSE;
             ws->rx_partial_op = opcode;
             ws->rx_partial_fin = fin;
             ws->rx_partial_total = payload_len;
@@ -1257,6 +1287,7 @@ PJ_DEF(pj_status_t) pj_websock_create(pj_pool_t *pool,
         ws->ssl_param = PJ_POOL_ALLOC_T(ws->pool, pj_ssl_sock_param);
         pj_ssl_sock_param_copy(ws->pool, ws->ssl_param, param->ssl_param);
     }
+    ws->ssl_cert = param->ssl_cert;
 
     /* Allocate buffers */
     ws->rx_buf_size = PJ_WEBSOCK_RX_BUF_SIZE;
@@ -1298,10 +1329,12 @@ PJ_DEF(void) pj_websock_connect_param_default(
     pj_bzero(cparam, sizeof(*cparam));
 }
 
-PJ_DEF(pj_status_t) pj_websock_connect(
-                                pj_websock *ws,
-                                const pj_str_t *url,
-                                const pj_websock_connect_param *cparam)
+/* Caller MUST hold ws->grp_lock and a reference to it. The lock is released
+ * while resolving the host name.
+ */
+static pj_status_t start_connect(pj_websock *ws,
+                                 const pj_str_t *url,
+                                 const pj_websock_connect_param *cparam)
 {
     pj_status_t status;
     pj_sockaddr rem_addr;
@@ -1309,16 +1342,17 @@ PJ_DEF(pj_status_t) pj_websock_connect(
     pj_addrinfo ai[1];
     unsigned ai_cnt = 1;
 
-    PJ_ASSERT_RETURN(ws && url, PJ_EINVAL);
+    if (ws->destroying)
+        return PJ_ECANCELLED;
+
     PJ_ASSERT_RETURN(ws->state == PJ_WEBSOCK_STATE_CLOSED, PJ_EINVALIDOP);
 
     /* Close the socket of the previous connection, if any */
-    pj_grp_lock_acquire(ws->grp_lock);
     close_transport(ws);
-    pj_grp_lock_release(ws->grp_lock);
 
     ws->state = PJ_WEBSOCK_STATE_CONNECTING;
     ws->rx_partial = PJ_FALSE;
+    ws->rx_partial_discard = PJ_FALSE;
     ws->handshake_done = PJ_FALSE;
     ws->frag_len = 0;
     ws->send_pending = PJ_FALSE;
@@ -1370,7 +1404,11 @@ PJ_DEF(pj_status_t) pj_websock_connect(
     }
 
     /* Resolve hostname */
+    pj_grp_lock_release(ws->grp_lock);
     status = pj_getaddrinfo(pj_AF_UNSPEC(), &ws->host, &ai_cnt, ai);
+    pj_grp_lock_acquire(ws->grp_lock);
+    if (ws->destroying)
+        return PJ_ECANCELLED;
     if (status != PJ_SUCCESS || ai_cnt == 0) {
         PJ_PERROR(2, (THIS_FILE, status, "Failed to resolve %.*s",
                       (int)ws->host.slen, ws->host.ptr));
@@ -1418,6 +1456,19 @@ PJ_DEF(pj_status_t) pj_websock_connect(
                           "Failed to create SSL socket"));
             ws->state = PJ_WEBSOCK_STATE_CLOSED;
             return status;
+        }
+
+        if (ws->ssl_cert) {
+            status = pj_ssl_sock_set_certificate(ws->ssl_sock, ws->pool,
+                                                 ws->ssl_cert);
+            if (status != PJ_SUCCESS) {
+                PJ_PERROR(2, (THIS_FILE, status,
+                              "Failed to set SSL certificate"));
+                pj_ssl_sock_close(ws->ssl_sock);
+                ws->ssl_sock = NULL;
+                ws->state = PJ_WEBSOCK_STATE_CLOSED;
+                return status;
+            }
         }
 
         {
@@ -1493,6 +1544,27 @@ PJ_DEF(pj_status_t) pj_websock_connect(
     return PJ_SUCCESS;
 }
 
+PJ_DEF(pj_status_t) pj_websock_connect(
+                                pj_websock *ws,
+                                const pj_str_t *url,
+                                const pj_websock_connect_param *cparam)
+{
+    pj_grp_lock_t *grp_lock;
+    pj_status_t status;
+
+    PJ_ASSERT_RETURN(ws && url, PJ_EINVAL);
+
+    /* Another thread may destroy the WebSocket while we are connecting */
+    grp_lock = ws->grp_lock;
+    pj_grp_lock_add_ref(grp_lock);
+    pj_grp_lock_acquire(grp_lock);
+    status = start_connect(ws, url, cparam);
+    pj_grp_lock_release(grp_lock);
+    pj_grp_lock_dec_ref(grp_lock);
+
+    return status;
+}
+
 PJ_DEF(pj_status_t) pj_websock_send(pj_websock *ws,
                                     pj_websock_opcode opcode,
                                     const void *data,
@@ -1526,6 +1598,10 @@ PJ_DEF(pj_status_t) pj_websock_send(pj_websock *ws,
     }
 
     frame_len = encode_frame(ws->tx_buf, opcode, PJ_TRUE, data, len);
+    if (frame_len == 0) {
+        pj_grp_lock_release(ws->grp_lock);
+        return PJ_EUNKNOWN;
+    }
 
     {
         pj_status_t status;

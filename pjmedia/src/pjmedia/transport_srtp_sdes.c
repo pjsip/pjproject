@@ -676,6 +676,7 @@ static pj_status_t sdes_media_start( pjmedia_transport *tp,
     pjmedia_srtp_crypto tmp_tx_crypto;
     pj_bool_t has_crypto_attr = PJ_FALSE;
     int rem_tag;
+    int cs_idx;
     int j;
 
 
@@ -816,6 +817,18 @@ static pj_status_t sdes_media_start( pjmedia_transport *tp,
         {
             DEACTIVATE_MEDIA(pool, m_loc);
             return PJMEDIA_SRTP_ECRYPTONOTMATCH;
+        }
+
+        cs_idx = get_crypto_idx(&tmp_tx_crypto.name);
+        if (cs_idx == -1) {
+            DEACTIVATE_MEDIA(pool, m_loc);
+            return PJMEDIA_SRTP_ENOTSUPCRYPTO;
+        }
+        if (tmp_tx_crypto.key.slen !=
+            (pj_ssize_t)crypto_suites[cs_idx].cipher_key_len)
+        {
+            DEACTIVATE_MEDIA(pool, m_loc);
+            return PJMEDIA_SRTP_EINKEYLEN;
         }
 
         /* Find the crypto from the local crypto. */

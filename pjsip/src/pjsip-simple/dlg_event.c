@@ -569,8 +569,14 @@ static void dlg_event_on_evsub_rx_notify(pjsip_evsub *sub,
     if (rdata->msg_info.msg->body) {
         status = dlg_event_process_rx_notify( dlgev, rdata, p_st_code, p_st_text,
                                               res_hdr );
-        if (status != PJ_SUCCESS)
+        if (status != PJ_SUCCESS) {
+            /* Release what the failed parsing has allocated */
+            pj_mutex_lock(dlgev->mutex);
+            dlgev->is_ts_valid = PJ_FALSE;
+            pj_pool_reset(dlgev->tmp_pool);
+            pj_mutex_unlock(dlgev->mutex);
             return;
+        }
 
     } else {
         unsigned i;

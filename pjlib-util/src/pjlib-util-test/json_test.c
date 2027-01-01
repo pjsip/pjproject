@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2013-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -180,6 +180,45 @@ static int json_verify_write_indent()
 }
 
 
+/* Numbers that don't fit in an int, or that JSON can't represent */
+static int json_verify_write_number()
+{
+    volatile float big = 3e38f;
+    float inf = big * big;
+    struct {
+        float       val;
+        const char *str;
+    } t[8];
+    unsigned i;
+
+    t[0].val = 1.5f;            t[0].str = "1.500000";
+    t[1].val = 2147483520.0f;   t[1].str = "2147483520";
+    t[2].val = 2147483648.0f;   t[2].str = "2147483648.000000";
+    t[3].val = -2147483648.0f;  t[3].str = "-2147483648";
+    t[4].val = -2147483904.0f;  t[4].str = "-2147483904.000000";
+    t[5].val = inf;             t[5].str = "null";
+    t[6].val = -inf;            t[6].str = "null";
+    t[7].val = inf - inf;       t[7].str = "null";
+
+    for (i = 0; i < PJ_ARRAY_SIZE(t); ++i) {
+        pj_json_elem elem;
+        char buf[80];
+        unsigned size = sizeof(buf);
+
+        pj_json_elem_number(&elem, NULL, t[i].val);
+        if (pj_json_write(&elem, buf, &size) ||
+            size != strlen(t[i].str) || pj_memcmp(buf, t[i].str, size))
+        {
+            PJ_LOG(1, (THIS_FILE, "  Error: number %s written wrongly",
+                       t[i].str));
+            return 30 + i;
+        }
+    }
+
+    return 0;
+}
+
+
 int json_test(void)
 {
     int rc;
@@ -193,6 +232,10 @@ int json_test(void)
         return rc;
 
     rc = json_verify_write_indent();
+    if (rc)
+        return rc;
+
+    rc = json_verify_write_number();
     if (rc)
         return rc;
 

@@ -313,6 +313,25 @@ typedef struct transport_srtp
      */
     unsigned             probation_cnt;
 
+    /* The RX context has been reset in this probation period */
+    pj_bool_t            probation_rx_reset;
+
+    /* Remote RTP address given by the attach, and the source of the last
+     * RTP packet that authenticated. Only the remote may reset the RX
+     * context.
+     */
+    pj_sockaddr          rem_rtp_addr;
+    pj_sockaddr          rx_auth_src;
+
+    /* Source of the packet that reset the RX context. Copies of packets
+     * received before the reset would authenticate again, so packets from
+     * other sources are dropped until the next SRTP start or attach.
+     */
+    pj_sockaddr          rx_reset_src;
+
+    /* The first drop after the reset has been logged at level 4 */
+    pj_bool_t            rx_reset_drop_logged;
+
     /* SRTP keying methods. The keying is implemented using media transport
      * abstraction, so it will also be invoked when the SRTP media transport
      * operation is invoked.
@@ -1178,6 +1197,10 @@ PJ_DEF(pj_status_t) pjmedia_transport_srtp_start(
         pjmedia_transport_srtp_stop(tp);
     }
 
+    pj_bzero(&srtp->rx_auth_src, sizeof(srtp->rx_auth_src));
+    pj_bzero(&srtp->rx_reset_src, sizeof(srtp->rx_reset_src));
+    srtp->rx_reset_drop_logged = PJ_FALSE;
+
     status = create_srtp_ctx(srtp, &srtp->srtp_ctx, &srtp->setting, tx, rx);
     if (status == PJ_SUCCESS) {
         if (srtp->srtp_ctx.srtp_tx_ctx && srtp->srtp_ctx.srtp_rx_ctx) {
@@ -1249,6 +1272,63 @@ PJ_DEF(pj_status_t) pjmedia_transport_srtp_stop(pjmedia_transport *srtp)
     return PJ_SUCCESS;
 }
 
+/* Whether a is a valid address equal to b */
+static pj_bool_t sockaddr_match(const pj_sockaddr *a, const pj_sockaddr *b)
+{
+    return (a->addr.sa_family == pj_AF_INET() ||
+            a->addr.sa_family == pj_AF_INET6()) &&
+           pj_sockaddr_cmp(a, b) == 0;
+}
+
+static void save_src_addr(pj_sockaddr *dst, const pj_sockaddr *src)
+{
+    if (src && (src->addr.sa_family == pj_AF_INET() ||
+                src->addr.sa_family == pj_AF_INET6()))
+    {
+        pj_sockaddr_cp(dst, src);
+    }
+}
+
+/* Whether a packet from src may reset the RX context: it must come from
+ * the source of the last authenticated packet or, before any, from the
+ * remote address given by the attach.
+ */
+static pj_bool_t rx_reset_allowed(const transport_srtp *srtp,
+                                  const pj_sockaddr *src)
+{
+    if (!src)
+        return PJ_TRUE;
+    if (srtp->rx_auth_src.addr.sa_family)
+        return sockaddr_match(&srtp->rx_auth_src, src);
+    return sockaddr_match(&srtp->rem_rtp_addr, src);
+}
+
+/* Recreate only the RX context, with the current policy and setting. The
+ * TX context, whose keystream must never be reused, and the separate RTCP
+ * context are kept.
+ */
+static pj_status_t reset_srtp_rx_ctx(transport_srtp *srtp)
+{
+    srtp_context tmp;
+    pj_status_t status;
+
+    pj_bzero(&tmp, sizeof(tmp));
+    status = create_srtp_ctx(srtp, &tmp, &srtp->setting,
+                             &srtp->srtp_ctx.tx_policy,
+                             &srtp->srtp_ctx.rx_policy);
+    if (status != PJ_SUCCESS)
+        return status;
+    if (!tmp.srtp_rx_ctx)
+        return PJ_EINVALIDOP;
+
+    srtp_dealloc(tmp.srtp_tx_ctx);
+    srtp_dealloc(srtp->srtp_ctx.srtp_rx_ctx);
+    srtp->srtp_ctx.srtp_rx_ctx = tmp.srtp_rx_ctx;
+    srtp->rx_roc_retry_alt = PJ_FALSE;
+
+    return PJ_SUCCESS;
+}
+
 
 static pj_status_t start_srtp(transport_srtp *srtp)
 {
@@ -1256,12 +1336,20 @@ static pj_status_t start_srtp(transport_srtp *srtp)
     if (srtp_crypto_empty(&srtp->srtp_ctx.tx_policy_neg) ||
         srtp_crypto_empty(&srtp->srtp_ctx.rx_policy_neg))
     {
-        srtp->bypass_srtp = PJ_TRUE;
-        srtp->peer_use = PJMEDIA_SRTP_DISABLED;
         if (srtp->session_inited) {
             pjmedia_transport_srtp_stop(&srtp->base);
         }
 
+        /* Never fall back to plain RTP when SRTP is mandatory */
+        if (srtp->setting.use == PJMEDIA_SRTP_MANDATORY) {
+            srtp->bypass_srtp = PJ_FALSE;
+            PJ_LOG(4, (srtp->pool->obj_name, "SRTP is mandatory but no "
+                       "SRTP crypto has been negotiated"));
+            return PJMEDIA_SRTP_ESDPREQCRYPTO;
+        }
+
+        srtp->bypass_srtp = PJ_TRUE;
+        srtp->peer_use = PJMEDIA_SRTP_DISABLED;
         PJ_LOG(4, (srtp->pool->obj_name, "SRTP not active"));
         return PJ_SUCCESS;
     }
@@ -1286,6 +1374,7 @@ static pj_status_t start_srtp(transport_srtp *srtp)
 
         /* Reset probation counts */
         srtp->probation_cnt = PROBATION_CNT_INIT;
+        srtp->probation_rx_reset = PJ_FALSE;
 
         PJ_LOG(4, (srtp->pool->obj_name,
                    "SRTP started, keying=%s, crypto=%s",
@@ -1385,6 +1474,14 @@ static pj_status_t transport_attach2(pjmedia_transport *tp,
         srtp->rtcp_cb = param->rtcp_cb;
         srtp->user_data = param->user_data;
         srtp->cb_grp_lock = param->grp_lock;
+
+        if (!sockaddr_match(&param->rem_addr, &srtp->rem_rtp_addr)) {
+            pj_memcpy(&srtp->rem_rtp_addr, &param->rem_addr,
+                      sizeof(pj_sockaddr));
+            pj_bzero(&srtp->rx_auth_src, sizeof(srtp->rx_auth_src));
+        }
+        pj_bzero(&srtp->rx_reset_src, sizeof(srtp->rx_reset_src));
+        srtp->rx_reset_drop_logged = PJ_FALSE;
     }
     pj_lock_release(srtp->mutex);
 
@@ -1714,6 +1811,34 @@ static void srtp_rtp_cb(pjmedia_tp_cb_param *param)
         return;
     }
 
+    if (param->src_addr && srtp->rx_reset_src.addr.sa_family &&
+        !sockaddr_match(&srtp->rx_reset_src, param->src_addr))
+    {
+        char src[PJ_INET6_ADDRSTRLEN+10];
+        char reset_src[PJ_INET6_ADDRSTRLEN+10];
+        pj_bool_t first = !srtp->rx_reset_drop_logged;
+
+        if (first) {
+            srtp->rx_reset_drop_logged = PJ_TRUE;
+            pj_sockaddr_print(&srtp->rx_reset_src, reset_src,
+                              sizeof(reset_src), 3);
+        }
+        pj_lock_release(srtp->mutex);
+
+        if (first) {
+            pj_sockaddr_print(param->src_addr, src, sizeof(src), 3);
+            PJ_LOG(4, (srtp->pool->obj_name, "Dropping RTP from %s: the "
+                       "SRTP RX context was reset on a packet from %s, the "
+                       "only source accepted until SRTP is restarted. "
+                       "Further drops are logged at level 5", src,
+                       reset_src));
+        } else {
+            PJ_LOG(5, (srtp->pool->obj_name, "Dropping RTP from another "
+                       "source after SRTP RX reset"));
+        }
+        return;
+    }
+
     /* Check if multiplexing is allowed and the payload indicates RTCP. */
     if (srtp->use_rtcp_mux) {
         pjmedia_rtp_hdr *hdr = (pjmedia_rtp_hdr *)pkt;
@@ -1756,9 +1881,10 @@ static void srtp_rtp_cb(pjmedia_tp_cb_param *param)
      * comes, SRTP thinks the RTP seq is replayed, so srtp_unprotect()
      * will return err_status_replay_*. Restarting SRTP can resolve this.
      */
-    if (srtp->probation_cnt > 0 &&
+    if (srtp->probation_cnt > 0 && !srtp->probation_rx_reset &&
         (err == srtp_err_status_replay_old ||
-         err == srtp_err_status_replay_fail))
+         err == srtp_err_status_replay_fail) &&
+        rx_reset_allowed(srtp, param->src_addr))
     {
         need_restart = PJ_TRUE;
         PJ_LOG(5, (srtp->pool->obj_name, "Restarting SRTP err=%s",
@@ -1770,7 +1896,10 @@ static void srtp_rtp_cb(pjmedia_tp_cb_param *param)
     /* This could happen if remote changes ssrc, such as due to media
      * restart.
      */
-    if (srtp->probation_cnt > 0 && err == srtp_err_status_no_ctx) {
+    if (srtp->probation_cnt > 0 && !srtp->probation_rx_reset &&
+        err == srtp_err_status_no_ctx &&
+        rx_reset_allowed(srtp, param->src_addr))
+    {
         need_restart = PJ_TRUE;
         PJ_LOG(5, (srtp->pool->obj_name, "Restarting SRTP err=%s ssrc=%u",
                    get_libsrtp_errstr(err), rx_ssrc));
@@ -1791,29 +1920,26 @@ static void srtp_rtp_cb(pjmedia_tp_cb_param *param)
     if (need_restart) {
         /* Handle such condition that stream is updated and SRTP is restarted,
          * but some old packets are still coming so SRTP is learning wrong SSRC
-         * or RTP seq. Restarting SRTP can resolve this.
+         * or RTP seq. Resetting the RX context can resolve this. libsrtp
+         * checks for replay before authentication, so a replay error may
+         * come from anyone: do this only once per probation period.
          */
-        pjmedia_srtp_crypto tx, rx;
         pj_status_t status;
 
-        tx = srtp->srtp_ctx.tx_policy;
-        rx = srtp->srtp_ctx.rx_policy;
+        srtp->probation_rx_reset = PJ_TRUE;
+
         /* If SRTP cannot find the context, reset the SSRC. */
         if (err == srtp_err_status_no_ctx)
             srtp->setting.rx_roc.ssrc = 0;
 
-        /* Stop SRTP first, otherwise srtp_start() will maintain current
-         * roll-over counter.
-         */
-        pjmedia_transport_srtp_stop((pjmedia_transport*)srtp);
-
-        status = pjmedia_transport_srtp_start((pjmedia_transport*)srtp,
-                                              &tx, &rx);
+        status = reset_srtp_rx_ctx(srtp);
         if (status != PJ_SUCCESS) {
             PJ_PERROR(4, (srtp->pool->obj_name, status,
                           "Failed to restart SRTP, err=%s",
                           get_libsrtp_errstr(err)));
-        } else if (!srtp->bypass_srtp) {
+        } else {
+            save_src_addr(&srtp->rx_reset_src, param->src_addr);
+            srtp->rx_reset_drop_logged = PJ_FALSE;
             err = srtp_unprotect(srtp->srtp_ctx.srtp_rx_ctx,
                                  (pj_uint8_t*)pkt, &len);
         }
@@ -1863,6 +1989,7 @@ static void srtp_rtp_cb(pjmedia_tp_cb_param *param)
 
         /* Save SSRC after successful SRTP unprotect */
         srtp->rx_ssrc = rx_ssrc;
+        save_src_addr(&srtp->rx_auth_src, param->src_addr);
 
         /* Settle the ROC retry on the SSRC it belongs to: write back
          * the winning ROC and close the retry window.

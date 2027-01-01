@@ -19,6 +19,7 @@
 #include <pj/rand.h>
 #include <pj/assert.h>
 #include <pj/errno.h>
+#include <pj/log.h>
 #include <pj/os.h>
 #include <pj/compat/rand.h>
 
@@ -54,7 +55,6 @@
        defined(CONFIG_TEST_CSPRNG_GENERATOR)
 #       define CSRAND_ZEPHYR    1
 #       include <zephyr/random/random.h>
-#       include <pj/log.h>
 #   endif
 #elif defined(PJ_HAS_GETRANDOM) && PJ_HAS_GETRANDOM != 0
     /* /dev/urandom stays as the fallback for kernels without the syscall */
@@ -233,4 +233,34 @@ PJ_DEF(pj_status_t) pj_csrand_bytes(void *buf, pj_size_t len)
 #else
     return PJ_ENOTSUP;
 #endif
+}
+
+PJ_DEF(pj_status_t) pj_rand_bytes(void *buf, pj_size_t len)
+{
+    pj_status_t status;
+    pj_size_t i;
+
+    PJ_ASSERT_RETURN(buf || len == 0, PJ_EINVAL);
+
+    status = pj_csrand_bytes(buf, len);
+    if (status == PJ_SUCCESS)
+        return PJ_SUCCESS;
+
+    /* Bits 15 and 31 of pj_rand() can always be zero, see compat/rand.h */
+    for (i=0; i<len; ++i)
+        ((pj_uint8_t*)buf)[i] = (pj_uint8_t)(pj_rand() >> 7);
+
+    if (status == PJ_ENOTSUP) {
+        static pj_bool_t warned;
+
+        if (!warned) {
+            warned = PJ_TRUE;
+            PJ_LOG(3,("rand.c", "Warning: no secure random generator, "
+                      "pj_rand_bytes() uses pj_rand()"));
+        }
+        return PJ_SUCCESS;
+    }
+
+    PJ_PERROR(3,("rand.c", status, "Secure random generator failed"));
+    return status;
 }

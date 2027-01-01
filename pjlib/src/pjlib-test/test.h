@@ -153,6 +153,7 @@ extern int select_test(void);
 extern int udp_ioqueue_test(void);
 extern int udp_ioqueue_unreg_test(void);
 extern int tcp_ioqueue_test(void);
+extern int tcp_ioqueue_destroy_test(void);
 extern int ioqueue_perf_test0(void);
 extern int ioqueue_perf_test1(void);
 extern int ioqueue_stress_test(void);
@@ -173,7 +174,7 @@ extern int echo_srv_sync(void);
 extern int udp_echo_srv_ioqueue(void);
 extern int echo_srv_common_loop(pj_atomic_t *bytes_counter);
 
-#define UT_MAX_TESTS    24
+#define UT_MAX_TESTS    32
 #include "test_util.h"
 
 /* Global vars */

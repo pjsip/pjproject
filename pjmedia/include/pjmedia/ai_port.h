@@ -179,13 +179,35 @@ typedef struct pjmedia_ai_port_param
     pj_bool_t                vad_enabled;
 
     /**
-     * Specify the SSL/TLS parameters for wss:// connections. Set to NULL
-     * to use defaults. Ignored for ws:// connections.
+     * Specify the SSL/TLS parameters for wss:// connections. Ignored for
+     * ws:// connections.
+     *
+     * If NULL, the default parameters are used with
+     * pj_ssl_sock_param.verify_peer set, so the AI service is verified,
+     * since the authentication token passed to pjmedia_ai_port_connect()
+     * is sent over this connection. TLS backends that don't use the
+     * system CA store, e.g. OpenSSL and Mbed TLS, then need the trusted
+     * CA list in \a ssl_cert. Applications that give their own
+     * parameters should set verify_peer too.
      *
      * The parameters are copied, so the caller's pointer does not need
      * to remain valid after pjmedia_ai_port_create() returns.
+     *
+     * Default value is NULL.
      */
     pj_ssl_sock_param       *ssl_param;
+
+    /**
+     * Specify the credential for wss:// connections, e.g. the trusted CA
+     * list used to verify the AI service, see pj_websock_param.ssl_cert.
+     * Ignored for ws:// connections.
+     *
+     * The credential is not copied, so it must remain valid until the
+     * port is destroyed.
+     *
+     * Default value is NULL.
+     */
+    pj_ssl_cert_t           *ssl_cert;
 
 } pjmedia_ai_port_param;
 
