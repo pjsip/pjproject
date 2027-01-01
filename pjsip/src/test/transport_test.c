@@ -320,7 +320,7 @@ int transport_send_recv_test( pjsip_transport_type_e tp_type,
 
     } while (1);
 
-    pjsip_endpt_stop_handle_events(endpt);
+    stop_handle_events();
 
     if (status == PJ_SUCCESS) {
         unsigned usec_rt;
@@ -609,7 +609,7 @@ static int rt_worker_thread(void *arg)
         pjsip_endpt_handle_events(endpt, &poll_delay);
     }
 
-    pjsip_endpt_stop_handle_events(endpt);
+    stop_handle_events();
 
     return 0;
 }

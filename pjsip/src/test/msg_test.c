@@ -1115,6 +1115,20 @@ struct hdr_test_t
         NAME_ADDR ";q=1.15",
         &hdr_test_contact_q4
     },
+    {
+        /* Non-digit in the fraction of Contact q */
+        "Contact", "m",
+        NAME_ADDR ";q=0.5x",
+        NULL,
+        HDR_FLAG_PARSE_FAIL
+    },
+    {
+        /* Signed fraction of Contact q */
+        "Contact", "m",
+        NAME_ADDR ";q=0.-5",
+        NULL,
+        HDR_FLAG_PARSE_FAIL
+    },
 
     {
         /* Content-Length */
@@ -2419,7 +2433,9 @@ static int hdr_print_bound_test(void)
     pjsip_event_hdr *event;
     pjsip_sub_state_hdr *sub_state;
     pjsip_replaces_hdr *replaces;
-    pjsip_hdr *hdrs[3];
+    pjsip_contact_hdr *contact, *neg_contact;
+    pjsip_sip_uri *uri;
+    pjsip_hdr *hdrs[5];
     char buf[BUF_LEN + GUARD];
     unsigned i;
 
@@ -2441,9 +2457,23 @@ static int hdr_print_bound_test(void)
     replaces->to_tag = pj_str("totag");
     replaces->from_tag = pj_str("fromtag");
 
+    uri = pjsip_sip_uri_create(pool, PJ_FALSE);
+    uri->host = pj_str("example.com");
+
+    contact = pjsip_contact_hdr_create(pool);
+    contact->uri = (pjsip_uri*)uri;
+    contact->q1000 = PJ_MAXINT32;
+
+    /* An invalid q value must not be printed */
+    neg_contact = pjsip_contact_hdr_create(pool);
+    neg_contact->uri = (pjsip_uri*)uri;
+    neg_contact->q1000 = -1001;
+
     hdrs[0] = (pjsip_hdr*)event;
     hdrs[1] = (pjsip_hdr*)sub_state;
     hdrs[2] = (pjsip_hdr*)replaces;
+    hdrs[3] = (pjsip_hdr*)contact;
+    hdrs[4] = (pjsip_hdr*)neg_contact;
 
     for (i = 0; i < PJ_ARRAY_SIZE(hdrs); ++i) {
         int full_len, size, len, j;
@@ -2747,7 +2777,16 @@ static int find_msg_test(void)
         { "Content-Length: 4\r\nContent-Length: 0\r\n",  PJSIP_EINVALIDHDR, 0 },
         { "l: 0\r\nSubject: x\r\nContent-Length: 4\r\n", PJSIP_EINVALIDHDR, 0 },
         { "Content-Length: five\r\nl: 4\r\n",            PJSIP_EINVALIDHDR, 0 },
-        { "Content-Length: 4\r\nl: five\r\n",            PJSIP_EINVALIDHDR, 0 }
+        { "Content-Length: 4\r\nl: five\r\n",            PJSIP_EINVALIDHDR, 0 },
+        { "Content\rLength: 9\r\nl: 4\r\n",              PJ_SUCCESS, 4 },
+        /* Line folding */
+        { "l\r\n : 4\r\n",                               PJ_SUCCESS, 4 },
+        { "Content-Length: 0\r\nl\r\n : 4\r\n",          PJSIP_EINVALIDHDR, 0 },
+        { "Content-Length: 0\r\nl\n : 4\r\n",            PJSIP_EINVALIDHDR, 0 },
+        /* Empty line without CR */
+        { "Content-Length: 4\n",                         PJ_SUCCESS, 4 },
+        { "Content-Length: 4\r\n\nbody\r\n",             PJSIP_EINVALIDHDR, 0 },
+        { "Subject: x\r\n\nContent-Length: 4\r\n",       PJSIP_EINVALIDHDR, 0 }
     };
     unsigned i;
 
@@ -2809,6 +2848,12 @@ static int folded_string_test(void)
           "Contact: \"Foo\" <sip:u@example.com>" },
         { "Contact: Foo\r\n Bar\n\t Baz <sip:u@example.com>",
           "Contact: \"Foo Bar Baz\" <sip:u@example.com>" },
+        { "X-Custom: a\r\n b",
+          "X-Custom: a b" },
+        { "X-Custom: a\r\n b\r\n c",
+          "X-Custom: a b c" },
+        { "X-Custom: a\r\n b\n\t c\r\n d\r\n e",
+          "X-Custom: a b c d e" },
         /* Bare CR */
         { "Contact: \"a\rX-Foo: 1\" <sip:u@example.com>",
           "Contact: \"a X-Foo: 1\" <sip:u@example.com>" },

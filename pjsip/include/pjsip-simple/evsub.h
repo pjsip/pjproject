@@ -324,6 +324,10 @@ PJ_DECL(pj_status_t) pjsip_evsub_create_uas( pjsip_dialog *dlg,
  * initialization has failed. For other conditions, application MUST terminate
  * the subscription by sending the appropriate un(SUBSCRIBE) or NOTIFY.
  *
+ * If the subscription was created by an event package, use the terminate
+ * function of the package instead, e.g. #pjsip_pres_terminate(), otherwise
+ * the resources of the package are not released when \a notify is PJ_FALSE.
+ *
  * @param sub           The event subscription.
  * @param notify        Specify whether the state notification callback
  *                      should be called.

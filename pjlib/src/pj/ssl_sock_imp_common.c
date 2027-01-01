@@ -1879,6 +1879,12 @@ PJ_DEF(pj_status_t) pj_ssl_sock_close(pj_ssl_sock_t *ssock)
         ssock->timer.id = TIMER_NONE;
     }
 
+    /* Wait for pj_ssl_sock_start_connect2() in another thread */
+    if (ssock->write_mutex) {
+        pj_lock_acquire(ssock->write_mutex);
+        pj_lock_release(ssock->write_mutex);
+    }
+
     ssl_reset_sock_state(ssock);
 
     /* Fire error callbacks for pending sends synchronously, while
@@ -1946,8 +1952,9 @@ PJ_DEF(pj_status_t) pj_ssl_sock_get_info (pj_ssl_sock_t *ssock,
     /* Protocol */
     info->proto = ssock->param.proto;
 
-    /* Local address */
-    pj_sockaddr_cp(&info->local_addr, &ssock->local_addr);
+    /* Local address, unset until the socket is bound */
+    if (ssock->local_addr.addr.sa_family != 0)
+        pj_sockaddr_cp(&info->local_addr, &ssock->local_addr);
 
     /* Certificates info */
     info->local_cert_info = &ssock->local_cert_info;
@@ -2498,6 +2505,15 @@ pj_ssl_sock_start_accept2(pj_ssl_sock_t *ssock,
     if (status != PJ_SUCCESS)
         goto on_error;
 
+    /* Set local address now, as a connection may be accepted in another
+     * thread as soon as accept is started.
+     */
+    ssock->addr_len = addr_len;
+    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr,
+                                 &ssock->addr_len);
+    if (status != PJ_SUCCESS)
+        pj_sockaddr_cp(&ssock->local_addr, localaddr);
+
     /* Start listening to the address */
     status = pj_sock_listen(ssock->sock, PJ_SOMAXCONN);
     if (status != PJ_SUCCESS)
@@ -2532,13 +2548,6 @@ pj_ssl_sock_start_accept2(pj_ssl_sock_t *ssock,
     status = pj_activesock_start_accept(ssock->asock, pool);
     if (status != PJ_SUCCESS)
         goto on_error;
-
-    /* Update local address */
-    ssock->addr_len = addr_len;
-    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr, 
-                                 &ssock->addr_len);
-    if (status != PJ_SUCCESS)
-        pj_sockaddr_cp(&ssock->local_addr, localaddr);
 #endif
 
     return PJ_SUCCESS;
@@ -2568,6 +2577,31 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect(pj_ssl_sock_t *ssock,
     return pj_ssl_sock_start_connect2(ssock, &param);
 }
 
+/* Must be called with write_mutex held, which holds back the timeout until
+ * the caller is done. Returns PJ_TRUE if the timer is scheduled.
+ */
+static pj_bool_t start_handshake_timer(pj_ssl_sock_t *ssock)
+{
+    pj_status_t status;
+
+    if (!ssock->param.timer_heap ||
+        (ssock->param.timeout.sec == 0 && ssock->param.timeout.msec == 0))
+    {
+        return PJ_FALSE;
+    }
+
+    pj_assert(ssock->timer.id == TIMER_NONE);
+    status = pj_timer_heap_schedule_w_grp_lock(ssock->param.timer_heap,
+                                               &ssock->timer,
+                                               &ssock->param.timeout,
+                                               TIMER_HANDSHAKE_TIMEOUT,
+                                               ssock->param.grp_lock);
+    if (status != PJ_SUCCESS)
+        ssock->timer.id = TIMER_NONE;
+
+    return status == PJ_SUCCESS;
+}
+
 PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
                                pj_ssl_sock_t *ssock,
                                pj_ssl_start_connect_param *connect_param)
@@ -2577,9 +2611,22 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
     status = network_start_connect(ssock, connect_param);
     if (status != PJ_EPENDING)
         goto on_error;
+
+    ssock->is_server = PJ_FALSE;
+
+    /* Start it only now, as a failure is only reported when handshaking,
+     * and may destroy ssock once write_mutex is released.
+     */
+    pj_lock_acquire(ssock->write_mutex);
+    start_handshake_timer(ssock);
+    ssock->ssl_state = SSL_STATE_HANDSHAKING;
+    network_start_connection(ssock);
+    pj_lock_release(ssock->write_mutex);
 #else
     pj_activesock_cb asock_cb;
     pj_activesock_cfg asock_cfg;
+    pj_grp_lock_t *grp_lock;
+    pj_bool_t has_timer;
     
     pj_pool_t *pool = connect_param->pool;
     const pj_sockaddr_t *localaddr = connect_param->localaddr;
@@ -2630,6 +2677,15 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
     if (status != PJ_SUCCESS)
         goto on_error;
 
+    /* Set local address now, as connect may complete, or fail, in another
+     * thread before it is updated below.
+     */
+    ssock->addr_len = addr_len;
+    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr,
+                                 &ssock->addr_len);
+    if (status != PJ_SUCCESS)
+        pj_sockaddr_cp(&ssock->local_addr, localaddr);
+
     /* Create active socket */
     pj_activesock_cfg_default(&asock_cfg);
     asock_cfg.async_cnt = ssock->param.async_cnt;
@@ -2657,8 +2713,61 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
     /* Save remote address */
     pj_sockaddr_cp(&ssock->rem_addr, remaddr);
 
+    /* Finish the setup before starting the connect. Once it is pending,
+     * a failure or timeout reported in another thread may make the
+     * application close the socket, which only write_mutex holds back.
+     * The group lock goes first, as the ioqueue key uses it.
+     */
+    ssock->is_server = PJ_FALSE;
+
+    grp_lock = ssock->param.grp_lock;
+    if (grp_lock)
+        pj_grp_lock_acquire(grp_lock);
+    pj_lock_acquire(ssock->write_mutex);
+
+    has_timer = start_handshake_timer(ssock);
+
     status = pj_activesock_start_connect(ssock->asock, pool, remaddr,
                                          addr_len);
+
+    if (status != PJ_EPENDING && has_timer) {
+        pj_bool_t timed_out;
+
+        if (status == PJ_SUCCESS) {
+            timed_out = !pj_timer_entry_running(&ssock->timer);
+        } else {
+            timed_out = pj_timer_heap_cancel(ssock->param.timer_heap,
+                                             &ssock->timer) == 0;
+            if (!timed_out)
+                ssock->timer.id = TIMER_NONE;
+        }
+
+        /* The timeout is waiting for write_mutex: leave the socket and
+         * the report to it.
+         */
+        if (timed_out)
+            status = PJ_EPENDING;
+    } else if (status == PJ_EPENDING) {
+        /* Update local address */
+        ssock->addr_len = addr_len;
+        pj_sock_getsockname(ssock->sock, &ssock->local_addr,
+                            &ssock->addr_len);
+        /* Note that we may not get an IP address here. This can
+         * happen for example on Windows, where getsockname()
+         * would return 0.0.0.0 if socket has just started the
+         * async connect. In this case, just leave the local
+         * address with 0.0.0.0 for now; it will be updated
+         * once the socket is established.
+         */
+    }
+
+    /* The timeout may close the socket during a synchronous completion */
+    if (status == PJ_SUCCESS && grp_lock)
+        pj_grp_lock_add_ref(grp_lock);
+
+    pj_lock_release(ssock->write_mutex);
+    if (grp_lock)
+        pj_grp_lock_release(grp_lock);
 
     if (status == PJ_SUCCESS) {
         /* Synchronous connect completion. The callback handles
@@ -2667,43 +2776,14 @@ PJ_DEF(pj_status_t) pj_ssl_sock_start_connect2(
          * callback may have destroyed it.
          */
         asock_on_connect_complete(ssock->asock, PJ_SUCCESS);
+        if (grp_lock)
+            pj_grp_lock_dec_ref(grp_lock);
         return PJ_EPENDING;
     } else if (status != PJ_EPENDING) {
         goto on_error;
     }
 
-    /* Update local address */
-    ssock->addr_len = addr_len;
-    status = pj_sock_getsockname(ssock->sock, &ssock->local_addr,
-                                 &ssock->addr_len);
-    /* Note that we may not get an IP address here. This can
-     * happen for example on Windows, where getsockname()
-     * would return 0.0.0.0 if socket has just started the
-     * async connect. In this case, just leave the local
-     * address with 0.0.0.0 for now; it will be updated
-     * once the socket is established.
-     */
-
 #endif
-
-    /* Start timer */
-    if (ssock->param.timer_heap &&
-        (ssock->param.timeout.sec != 0 || ssock->param.timeout.msec != 0))
-    {
-        pj_assert(ssock->timer.id == TIMER_NONE);
-        status = pj_timer_heap_schedule_w_grp_lock(ssock->param.timer_heap,
-                                                   &ssock->timer,
-                                                   &ssock->param.timeout,
-                                                   TIMER_HANDSHAKE_TIMEOUT,
-                                                   ssock->param.grp_lock);
-        if (status != PJ_SUCCESS) {
-            ssock->timer.id = TIMER_NONE;
-            status = PJ_SUCCESS;
-        }
-    }
-
-    /* Update SSL state */
-    ssock->is_server = PJ_FALSE;
 
     return PJ_EPENDING;
 

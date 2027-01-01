@@ -885,8 +885,9 @@ PJ_DEF(pj_status_t) pjsip_dlg_fork( const pjsip_dialog *first_dlg,
     PJ_ASSERT_RETURN( (status/100==1 && status!=100) ||
                       (status/100==2), PJ_EBUG);
 
-    /* To tag must present in the response. */
-    PJ_ASSERT_RETURN(rdata->msg_info.to->tag.slen != 0, PJSIP_EMISSINGTAG);
+    /* To tag must present in the response, but that is up to the remote. */
+    if (rdata->msg_info.to->tag.slen == 0)
+        return PJSIP_EMISSINGTAG;
 
     /* Find Contact header in the response */
     contact = (const pjsip_contact_hdr*)

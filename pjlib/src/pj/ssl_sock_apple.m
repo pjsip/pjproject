@@ -876,8 +876,13 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert,
     } else if (trust && cert && cert->CA_buf.slen) {
         ca_data = CFDataCreate(NULL, (const UInt8 *)cert->CA_buf.ptr,
                                cert->CA_buf.slen);
-        if (!ca_data)
+        if (!ca_data) {
             PJ_LOG(2, (THIS_FILE, "Not enough memory for CA buffer"));
+            status = PJ_ENOMEM;
+        }
+    } else if (trust && cert && cert->CA_path.slen) {
+        PJ_LOG(2, (THIS_FILE, "CA path without CA file is not supported"));
+        status = PJ_ENOTSUP;
     }
     
     if (ca_data) {
@@ -907,12 +912,12 @@ static pj_status_t verify_cert(applessl_sock_t *assock, pj_ssl_cert_t *cert,
         
         err = SecTrustSetAnchorCertificates(trust, ca_array);
         CFRelease(ca_array);
-        if (err != noErr)
-            pj_status_from_err(assock, "SetAnchorCerts", err);
-
-        err = SecTrustSetAnchorCertificatesOnly(trust, true);
-        if (err != noErr)
-            pj_status_from_err(assock, "SetAnchorCertsOnly", err);
+        if (err == noErr)
+            err = SecTrustSetAnchorCertificatesOnly(trust, true);
+        if (err != noErr) {
+            status = pj_status_from_err(assock, "SetAnchorCerts", err);
+            goto on_return;
+        }
     }
 
     /* The server name is verified by the common code, if requested. On
@@ -1403,8 +1408,10 @@ static pj_status_t network_create_params(pj_ssl_sock_t * ssock,
                                                                 metadata);
             }
 
-            /* For client, call on_connect_complete() callback first. */
-            if (!ssock->is_server && ssock->ssl_state == SSL_STATE_NULL) {
+            /* For client, call ssock_on_connect_complete() first, which
+             * allocates the read buffer.
+             */
+            if (!ssock->is_server && !ssock->asock_rbuf) {
                 status = PJ_EGONE;
                 if (assock->connection) {
                     event.type = EVENT_CONNECT;
@@ -1830,8 +1837,6 @@ static pj_status_t network_start_connect(pj_ssl_sock_t *ssock,
     ssock->addr_len = addr_len;
     pj_sockaddr_cp(&ssock->local_addr, localaddr);
 
-    network_start_connection(ssock);
-    
     return PJ_EPENDING;
 }
 

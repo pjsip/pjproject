@@ -2288,6 +2288,42 @@ static pj_status_t call_add_video(pjsua_call *call,
     return status;
 }
 
+/* Clone the active local SDP for a re-offer. The remote may have removed media
+ * lines in its offer, while our media count never decreases, so add them back
+ * as disabled ones to keep the media index the same as in the call.
+ */
+static pj_status_t clone_active_local_sdp(pjsua_call *call,
+                                          pjmedia_sdp_session **p_sdp)
+{
+    pj_pool_t *pool = call->inv->pool_prov;
+    const pjmedia_sdp_session *current_sdp;
+    pjmedia_sdp_session *sdp;
+    pj_status_t status;
+
+    status = pjmedia_sdp_neg_get_active_local(call->inv->neg, &current_sdp);
+    if (status != PJ_SUCCESS)
+        return status;
+
+    sdp = pjmedia_sdp_session_clone(pool, current_sdp);
+    while (sdp->media_count < call->med_cnt) {
+        pjmedia_type type = call->media[sdp->media_count].type;
+        pjmedia_sdp_media *m = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_media);
+
+        if (type == PJMEDIA_TYPE_NONE)
+            type = PJMEDIA_TYPE_UNKNOWN;
+        m->desc.media = pj_str((char*)pjmedia_type_name(type));
+        m->desc.transport = pj_str("RTP/AVP");
+        m->desc.fmt[m->desc.fmt_count++] =
+                            pj_str(type == PJMEDIA_TYPE_VIDEO ? "31" : "0");
+        if (!sdp->conn && sdp->media_count && sdp->media[0]->conn)
+            m->conn = pjmedia_sdp_conn_clone(pool, sdp->media[0]->conn);
+        sdp->media[sdp->media_count++] = m;
+    }
+
+    *p_sdp = sdp;
+    return PJ_SUCCESS;
+}
+
 static pj_status_t add_video_media(pjsua_call *call,
                                    pjmedia_vid_dev_index cap_dev,
                                    pjmedia_dir dir)
@@ -2295,7 +2331,6 @@ static pj_status_t add_video_media(pjsua_call *call,
     pj_pool_t *pool = call->inv->pool_prov;
     pjsua_acc_config *acc_cfg = &pjsua_var.acc[call->acc_id].cfg;
     pjsua_call_media *call_med;
-    const pjmedia_sdp_session *current_sdp;
     pjmedia_sdp_session *sdp;
     pjmedia_sdp_media *sdp_m;
     pjmedia_transport_info tpinfo;
@@ -2318,12 +2353,9 @@ static pj_status_t add_video_media(pjsua_call *call,
         return PJ_EINVALIDOP;
     }
 
-    /* Get active local SDP and clone it */
-    status = pjmedia_sdp_neg_get_active_local(call->inv->neg, &current_sdp);
+    status = clone_active_local_sdp(call, &sdp);
     if (status != PJ_SUCCESS)
         return status;
-
-    sdp = pjmedia_sdp_session_clone(call->inv->pool_prov, current_sdp);
 
     /* Clean up & sync provisional media before using it */
     pjsua_media_prov_revert(call->index);
@@ -2433,8 +2465,8 @@ static pj_status_t modify_video_media(pjsua_call *call,
                                      pj_bool_t remove)
 {
     pjsua_call_media *call_med;
-    const pjmedia_sdp_session *current_sdp;
     pjmedia_sdp_session *sdp;
+    unsigned new_vid_cnt = call->opt.vid_cnt;
     pj_status_t status;
 
     if (pjsua_call_media_is_changing(call)) {
@@ -2458,6 +2490,8 @@ static pj_status_t modify_video_media(pjsua_call *call,
             return PJ_ENOTFOUND;
 
         med_idx = first_active;
+    } else if (med_idx < 0 || med_idx >= (int)call->med_cnt) {
+        return PJ_EINVAL;
     }
 
     /* Clean up & sync provisional media before using it */
@@ -2477,14 +2511,9 @@ static pj_status_t modify_video_media(pjsua_call *call,
         return PJ_SUCCESS;
     }
 
-    /* Get active local SDP and clone it */
-    status = pjmedia_sdp_neg_get_active_local(call->inv->neg, &current_sdp);
+    status = clone_active_local_sdp(call, &sdp);
     if (status != PJ_SUCCESS)
         return status;
-
-    sdp = pjmedia_sdp_session_clone(call->inv->pool_prov, current_sdp);
-
-    pj_assert(med_idx < (int)sdp->media_count);
 
     if (!remove) {
         pjsua_acc_config *acc_cfg = &pjsua_var.acc[call->acc_id].cfg;
@@ -2503,8 +2532,8 @@ static pj_status_t modify_video_media(pjsua_call *call,
                     ++vid_cnt;
                 }
             }
-            if (call->opt.vid_cnt <= vid_cnt)
-                call->opt.vid_cnt++;
+            if (new_vid_cnt <= vid_cnt)
+                ++new_vid_cnt;
         }
 
         status = pjsua_call_media_init(call_med, PJMEDIA_TYPE_VIDEO, NULL,
@@ -2592,12 +2621,16 @@ on_error:
         /* Deactivate the stream */
         pjmedia_sdp_media_deactivate(pool, sdp->media[med_idx]);
 
-        call->opt.vid_cnt--;
+        if (new_vid_cnt > 0)
+            --new_vid_cnt;
     }
 
     status = call_reoffer_sdp(call->index, sdp);
     if (status != PJ_SUCCESS)
         return status;
+
+    /* Only now, as a failed re-offer must not change the setting */
+    call->opt.vid_cnt = new_vid_cnt;
 
     return PJ_SUCCESS;
 }

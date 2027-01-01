@@ -1449,7 +1449,7 @@ static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
         if (add_rtcp_mux) {
             attr = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
             attr->name = STR_RTCP_MUX;
-            m->attr[m->attr_count++] = attr;
+            return pjmedia_sdp_media_add_attr(m, attr);
         }
     }
 

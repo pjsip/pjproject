@@ -215,6 +215,12 @@ PJ_DECL(pj_status_t) pjsip_dlg_event_send_request(pjsip_evsub *sub,
  * Get the dialog event status. Client normally would call this function
  * after receiving NOTIFY request from server.
  *
+ * The strings and the XML node in the returned status belong to the
+ * subscription, and are only valid until the next NOTIFY is processed or the
+ * subscription is terminated. Use them only inside a subscription callback,
+ * or while holding the dialog lock (see #pjsip_dlg_inc_lock()) from before
+ * this function is called, otherwise make a copy while holding the lock.
+ *
  * @param sub       The client or server subscription.
  * @param status    The structure to receive dialog event status.
  *

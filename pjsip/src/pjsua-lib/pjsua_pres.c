@@ -79,6 +79,8 @@ static pj_status_t lock_buddy(const char *title,
 {
     enum { MAX_RETRY=50 };
     pj_bool_t has_pjsua_lock = PJ_FALSE;
+    pjsip_dialog *dlg;
+    pj_status_t status;
     unsigned retry;
 
     PJ_UNUSED_ARG(_unused_);
@@ -96,10 +98,21 @@ static pj_status_t lock_buddy(const char *title,
         lck->flag = LOCK_PJSUA;
         lck->buddy = &pjsua_var.buddy[buddy_id];
 
-        if (lck->buddy->dlg == NULL)
+        /* The subscription callback clears it without PJSUA_LOCK, keep the
+         * dialog valid until it is locked.
+         */
+        pj_enter_critical_section();
+        dlg = lck->buddy->dlg;
+        if (dlg)
+            pj_grp_lock_add_ref(pjsip_dlg_get_lock(dlg));
+        pj_leave_critical_section();
+
+        if (dlg == NULL)
             return PJ_SUCCESS;
 
-        if (pjsip_dlg_try_inc_lock(lck->buddy->dlg) != PJ_SUCCESS) {
+        status = pjsip_dlg_try_inc_lock(dlg);
+        pj_grp_lock_dec_ref(pjsip_dlg_get_lock(dlg));
+        if (status != PJ_SUCCESS) {
             lck->flag = 0;
             lck->buddy = NULL;
             has_pjsua_lock = PJ_FALSE;
@@ -108,7 +121,17 @@ static pj_status_t lock_buddy(const char *title,
             continue;
         }
 
-        lck->dlg = lck->buddy->dlg;
+        /* Cleared or replaced before the dialog was locked */
+        if (lck->buddy->dlg != dlg) {
+            lck->flag = 0;
+            lck->buddy = NULL;
+            has_pjsua_lock = PJ_FALSE;
+            pjsip_dlg_dec_lock(dlg);
+            PJSUA_UNLOCK();
+            continue;
+        }
+
+        lck->dlg = dlg;
         lck->flag = LOCK_DIALOG;
         PJSUA_UNLOCK();
 
@@ -215,6 +238,31 @@ PJ_DEF(pj_status_t) pjsua_enum_buddies( pjsua_buddy_id ids[],
 }
 
 
+/* Copy the string to the buddy info's buffer. If it doesn't fit, truncate it
+ * at a UTF-8 character boundary, or leave it empty.
+ */
+static void copy_to_info_buf(pjsua_buddy_info *info, pj_size_t *total,
+                             pj_str_t *dst, const pj_str_t *src,
+                             pj_bool_t truncate)
+{
+    pj_size_t avail = sizeof(info->buf_) - *total;
+    pj_size_t len = src->slen > 0 ? (pj_size_t)src->slen : 0;
+
+    if (len > avail) {
+        len = truncate ? avail : 0;
+        while (len > 0 && (src->ptr[len] & 0xC0) == 0x80)
+            --len;
+    }
+
+    dst->ptr = info->buf_ + *total;
+    dst->slen = (pj_ssize_t)len;
+    if (len) {
+        pj_memcpy(dst->ptr, src->ptr, len);
+        *total += len;
+    }
+}
+
+
 /*
  * Get detailed buddy info.
  */
@@ -225,6 +273,7 @@ PJ_DEF(pj_status_t) pjsua_buddy_get_info( pjsua_buddy_id buddy_id,
     struct buddy_lock lck;
     pjsua_buddy *buddy;
     pj_status_t status;
+    unsigned i;
 
     PJ_ASSERT_RETURN(pjsua_buddy_is_valid(buddy_id),  PJ_EINVAL);
 
@@ -258,34 +307,6 @@ PJ_DEF(pj_status_t) pjsua_buddy_get_info( pjsua_buddy_id buddy_id,
         info->contact = pj_str("");
     }
 
-    /* Presence status */
-    pj_memcpy(&info->pres_status, &buddy->status, sizeof(pjsip_pres_status));
-
-    /* status and status text */    
-    if (buddy->sub == NULL || buddy->status.info_cnt==0) {
-        info->status = PJSUA_BUDDY_STATUS_UNKNOWN;
-        info->status_text = pj_str("?");
-    } else if (pjsua_var.buddy[buddy_id].status.info[0].basic_open) {
-        info->status = PJSUA_BUDDY_STATUS_ONLINE;
-
-        /* copy RPID information */
-        info->rpid = buddy->status.info[0].rpid;
-
-        if (info->rpid.note.slen)
-            info->status_text = info->rpid.note;
-        else
-            info->status_text = pj_str("Online");
-
-    } else {
-        info->status = PJSUA_BUDDY_STATUS_OFFLINE;
-        info->rpid = buddy->status.info[0].rpid;
-
-        if (info->rpid.note.slen)
-            info->status_text = info->rpid.note;
-        else
-            info->status_text = pj_str("Offline");
-    }
-
     /* monitor pres */
     info->monitor_pres = buddy->monitor;
 
@@ -314,6 +335,41 @@ PJ_DEF(pj_status_t) pjsua_buddy_get_info( pjsua_buddy_id buddy_id,
     } else {
         info->sub_state_name = "NULL";
         info->sub_term_reason = pj_str("");
+    }
+
+    /* Presence status. The strings are in the subscription's pool, which may
+     * be reset or released once the buddy is unlocked, so copy them.
+     */
+    info->pres_status.info_cnt = buddy->status.info_cnt;
+    for (i = 0; i < buddy->status.info_cnt; ++i) {
+        info->pres_status.info[i] = buddy->status.info[i];
+        copy_to_info_buf(info, &total, &info->pres_status.info[i].rpid.id,
+                         &buddy->status.info[i].rpid.id, PJ_FALSE);
+        copy_to_info_buf(info, &total, &info->pres_status.info[i].contact,
+                         &buddy->status.info[i].contact, PJ_FALSE);
+        copy_to_info_buf(info, &total, &info->pres_status.info[i].id,
+                         &buddy->status.info[i].id, PJ_FALSE);
+        copy_to_info_buf(info, &total, &info->pres_status.info[i].rpid.note,
+                         &buddy->status.info[i].rpid.note, PJ_TRUE);
+    }
+
+    /* status and status text */
+    if (buddy->sub == NULL || buddy->status.info_cnt==0) {
+        info->status = PJSUA_BUDDY_STATUS_UNKNOWN;
+        info->status_text = pj_str("?");
+    } else {
+        pj_bool_t online = info->pres_status.info[0].basic_open;
+
+        info->status = online ? PJSUA_BUDDY_STATUS_ONLINE :
+                                PJSUA_BUDDY_STATUS_OFFLINE;
+
+        /* copy RPID information */
+        info->rpid = info->pres_status.info[0].rpid;
+
+        if (info->rpid.note.slen)
+            info->status_text = info->rpid.note;
+        else
+            info->status_text = pj_str(online ? "Online" : "Offline");
     }
 
     unlock_buddy(&lck);
@@ -936,6 +992,49 @@ static pjsip_module mod_pjsua_pres =
 };
 
 
+/* Lock the dialog of a server subscription. Called with the PJSUA lock held
+ * by the calling function, and returns with it held.
+ *
+ * The subscription's callback takes the PJSUA lock with the dialog locked, so
+ * the dialog mustn't be waited for with the PJSUA lock held. The lock is
+ * released while the dialog is busy, so the account and the subscription may
+ * be gone afterwards: returns PJ_EINVALIDOP then.
+ *
+ * Only one level is released, as an outer frame, e.g. the caller of an
+ * application callback, may rely on its own. If there is one, the holder of
+ * the dialog may be waiting for it: returns PJ_ETIMEDOUT after a while.
+ */
+static pj_status_t lock_srv_pres(pjsua_acc *acc, pjsua_srv_pres *uapres)
+{
+    pj_time_val start, now;
+    unsigned retry;
+
+    pj_gettickcount(&start);
+
+    for (retry = 0; ; ++retry) {
+        if (!acc->valid ||
+            pj_list_find_node(&acc->pres_srv_list, uapres) == NULL)
+        {
+            return PJ_EINVALIDOP;
+        }
+
+        if (pjsip_dlg_try_inc_lock(uapres->dlg) == PJ_SUCCESS)
+            return PJ_SUCCESS;
+
+        pj_gettickcount(&now);
+        PJ_TIME_VAL_SUB(now, start);
+        if (PJ_TIME_VAL_MSEC(now) >= PJSUA_ACQUIRE_CALL_TIMEOUT) {
+            PJ_LOG(2,(THIS_FILE, "Timed-out trying to lock the server "
+                                 "subscription to %s", uapres->remote));
+            return PJ_ETIMEDOUT;
+        }
+
+        PJSUA_UNLOCK();
+        pj_thread_sleep(retry/10);
+        PJSUA_LOCK();
+    }
+}
+
 /* Callback called when *server* subscription state has changed. */
 static void pres_evsub_on_srv_state( pjsip_evsub *sub, pjsip_event *event)
 {
@@ -1116,15 +1215,17 @@ static pj_bool_t pres_on_rx_request(pjsip_rx_data *rdata)
         return PJ_TRUE;
     }
 
-    /* Subscription has been created, decrement & release dlg lock */
-    pjsip_dlg_dec_lock(dlg);
+    /* Subscription has been created. Keep the dialog locked until we're done:
+     * once accepted, the subscription may end in another thread, e.g. at once
+     * when it expires immediately, see lock_srv_pres().
+     */
 
     /* Set dialog's transport based on acc's config. */
     pjsua_init_tpselector(acc_id, &tp_sel);
     pjsip_dlg_set_transport(dlg, &tp_sel);
 
     /* Attach our data to the subscription: */
-    uapres = PJ_POOL_ALLOC_T(dlg->pool, pjsua_srv_pres);
+    uapres = PJ_POOL_ZALLOC_T(dlg->pool, pjsua_srv_pres);
     uapres->sub = sub;
     uapres->remote = (char*) pj_pool_alloc(dlg->pool, PJSIP_MAX_URL_SIZE);
     uapres->acc_id = acc_id;
@@ -1181,6 +1282,7 @@ static pj_bool_t pres_on_rx_request(pjsip_rx_data *rdata)
             pj_list_erase(uapres);
             pjsip_pres_terminate(sub, PJ_FALSE);
             PJSUA_UNLOCK();
+            pjsip_dlg_dec_lock(dlg);
             pj_log_pop_indent();
             return PJ_FALSE;
         }
@@ -1200,6 +1302,7 @@ static pj_bool_t pres_on_rx_request(pjsip_rx_data *rdata)
         pj_list_erase(uapres);
         pjsip_pres_terminate(sub, PJ_FALSE);
         PJSUA_UNLOCK();
+        pjsip_dlg_dec_lock(dlg);
         pj_log_pop_indent();
         return PJ_TRUE;
     }
@@ -1212,6 +1315,7 @@ static pj_bool_t pres_on_rx_request(pjsip_rx_data *rdata)
         pj_list_erase(uapres);
         pjsip_pres_terminate(sub, PJ_FALSE);
         PJSUA_UNLOCK();
+        pjsip_dlg_dec_lock(dlg);
         pj_log_pop_indent();
         return PJ_FALSE;
     }
@@ -1224,6 +1328,7 @@ static pj_bool_t pres_on_rx_request(pjsip_rx_data *rdata)
 
     /* Done: */
     PJSUA_UNLOCK();
+    pjsip_dlg_dec_lock(dlg);
     pj_log_pop_indent();
     return PJ_TRUE;
 }
@@ -1243,6 +1348,7 @@ PJ_DEF(pj_status_t) pjsua_pres_notify( pjsua_acc_id acc_id,
     pjsua_acc *acc;
     pjsip_pres_status pres_status;
     pjsua_buddy_id buddy_id;
+    pjsip_dialog *dlg;
     pjsip_tx_data *tdata;
     pj_status_t status;
 
@@ -1263,13 +1369,14 @@ PJ_DEF(pj_status_t) pjsua_pres_notify( pjsua_acc_id acc_id,
 
     acc = &pjsua_var.acc[acc_id];
 
-    /* Check that the server presence subscription is still valid */
-    if (pj_list_find_node(&acc->pres_srv_list, srv_pres) == NULL) {
-        /* Subscription has been terminated */
+    /* Lock the server presence subscription, if it is still valid */
+    status = lock_srv_pres(acc, srv_pres);
+    if (status != PJ_SUCCESS) {
         PJSUA_UNLOCK();
         pj_log_pop_indent();
-        return PJ_EINVALIDOP;
+        return status;
     }
+    dlg = srv_pres->dlg;
 
     /* Set our online status: */
     pj_bzero(&pres_status, sizeof(pres_status));
@@ -1308,6 +1415,7 @@ PJ_DEF(pj_status_t) pjsua_pres_notify( pjsua_acc_id acc_id,
                      status);
         pj_list_erase(srv_pres);
         pjsip_pres_terminate(srv_pres->sub, PJ_FALSE);
+        pjsip_dlg_dec_lock(dlg);
         PJSUA_UNLOCK();
         pj_log_pop_indent();
         return status;
@@ -1315,7 +1423,8 @@ PJ_DEF(pj_status_t) pjsua_pres_notify( pjsua_acc_id acc_id,
 
 
     /* Subscribe to buddy's presence if we're not subscribed */
-    buddy_id = find_buddy(srv_pres->dlg->remote.info->uri);
+    buddy_id = find_buddy(dlg->remote.info->uri);
+    pjsip_dlg_dec_lock(dlg);
     if (buddy_id != PJSUA_INVALID_ID) {
         pjsua_buddy *b = &pjsua_var.buddy[buddy_id];
         if (b->monitor && b->sub == NULL) {
@@ -1602,49 +1711,106 @@ void pjsua_pres_unpublish(pjsua_acc *acc, unsigned flags)
     }
 }
 
+/* Notify a subscriber that we're no longer available, and terminate the
+ * subscription. Its dialog must be locked.
+ */
+static void end_srv_pres(pjsip_evsub *sub, unsigned flags)
+{
+    pjsip_pres_status pres_status;
+    pj_str_t reason = { "noresource", 10 };
+    pjsip_tx_data *tdata;
+
+    if (pjsip_pres_get_status(sub, &pres_status) == PJ_SUCCESS) {
+        pres_status.info[0].basic_open = PJ_FALSE;
+        pjsip_pres_set_status(sub, &pres_status);
+    }
+
+    if (flags & PJSUA_DESTROY_NO_TX_MSG) {
+        pjsip_pres_terminate(sub, PJ_FALSE);
+    } else if (pjsip_pres_notify(sub, PJSIP_EVSUB_STATE_TERMINATED, NULL,
+                                 &reason, &tdata)==PJ_SUCCESS)
+    {
+        pjsip_pres_send_request(sub, tdata);
+    }
+}
+
+
+/* End a subscription that was busy when its account was deleted. We have a
+ * reference to it, which also keeps its dialog and uapres.
+ */
+static void end_srv_pres_timer_cb(void *user_data)
+{
+    pjsua_srv_pres *uapres = (pjsua_srv_pres*)user_data;
+    pjsip_evsub *sub = uapres->sub;
+    pjsip_dialog *dlg = uapres->dlg;
+
+    /* Don't wait here either, an outer frame may hold the PJSUA lock */
+    if (pjsip_dlg_try_inc_lock(dlg) == PJ_SUCCESS) {
+        end_srv_pres(sub, 0);
+        pjsip_dlg_dec_lock(dlg);
+    } else if (pjsua_schedule_timer2(&end_srv_pres_timer_cb, uapres,
+                                     100) == PJ_SUCCESS)
+    {
+        return;
+    }
+    pjsip_evsub_dec_ref(sub);
+}
+
+
+/* Terminate the server subscriptions of the account */
+void pjsua_pres_end_srv_subs(int acc_id, unsigned flags)
+{
+    pjsua_acc *acc = &pjsua_var.acc[acc_id];
+
+    /* The list may change in each round, see lock_srv_pres() */
+    while (acc->valid && !pj_list_empty(&acc->pres_srv_list)) {
+        pjsua_srv_pres *uapres = acc->pres_srv_list.next;
+        pjsip_evsub *sub;
+        pjsip_dialog *dlg;
+        pj_status_t status;
+
+        status = lock_srv_pres(acc, uapres);
+        if (status == PJ_EINVALIDOP)
+            continue;
+
+        sub = uapres->sub;
+        dlg = uapres->dlg;
+
+        if (status == PJ_SUCCESS) {
+            end_srv_pres(sub, flags);
+        } else if ((flags & PJSUA_DESTROY_NO_TX_MSG) == 0) {
+            /* Still busy, do it later */
+            pjsip_evsub_add_ref(sub);
+            if (pjsua_schedule_timer2(&end_srv_pres_timer_cb, uapres,
+                                      100) != PJ_SUCCESS)
+            {
+                pjsip_evsub_dec_ref(sub);
+            }
+        }
+
+        /* Forget the subscription if the callback hasn't done it, as the
+         * account might be reused later.
+         */
+        if (pj_list_find_node(&acc->pres_srv_list, uapres)) {
+            pjsip_evsub_set_mod_data(sub, pjsua_var.mod.id, NULL);
+            pj_list_erase(uapres);
+        }
+
+        if (status == PJ_SUCCESS)
+            pjsip_dlg_dec_lock(dlg);
+    }
+}
+
+
 /* Terminate server subscription for the account */
 void pjsua_pres_delete_acc(int acc_id, unsigned flags)
 {
     pjsua_acc *acc = &pjsua_var.acc[acc_id];
-    pjsua_srv_pres *uapres;
 
-    uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
-
-    /* Notify all subscribers that we're no longer available */
-    while (uapres != &acc->pres_srv_list) {
-        
-        pjsip_pres_status pres_status;
-        pj_str_t reason = { "noresource", 10 };
-        pjsua_srv_pres *next;
-        pjsip_tx_data *tdata;
-
-        next = uapres->next;
-
-        pjsip_pres_get_status(uapres->sub, &pres_status);
-        
-        pres_status.info[0].basic_open = pjsua_var.acc[acc_id].online_status;
-        pjsip_pres_set_status(uapres->sub, &pres_status);
-
-        if ((flags & PJSUA_DESTROY_NO_TX_MSG) == 0) {
-            if (pjsip_pres_notify(uapres->sub,
-                                  PJSIP_EVSUB_STATE_TERMINATED, NULL,
-                                  &reason, &tdata)==PJ_SUCCESS)
-            {
-                pjsip_pres_send_request(uapres->sub, tdata);
-            }
-        } else {
-            pjsip_pres_terminate(uapres->sub, PJ_FALSE);
-        }
-
-        uapres = next;
-    }
-
-    /* Clear server presence subscription list because account might be reused
-     * later. */
-    pj_list_init(&acc->pres_srv_list);
+    pjsua_pres_end_srv_subs(acc_id, flags);
 
     /* Terminate presence publication, if any */
-    if (acc->cfg.publish_enabled)
+    if (acc->valid && acc->cfg.publish_enabled)
         pjsua_pres_unpublish(acc, flags);
 }
 
@@ -1656,14 +1822,39 @@ void pjsua_pres_update_acc(int acc_id, pj_bool_t force)
     pjsua_acc_config *acc_cfg = &pjsua_var.acc[acc_id].cfg;
     pjsua_srv_pres *uapres;
 
-    uapres = pjsua_var.acc[acc_id].pres_srv_list.next;
+    PJSUA_LOCK();
 
-    while (uapres != &acc->pres_srv_list) {
-        
+    /* The list may change in each round below, see lock_srv_pres(), so mark
+     * the subscriptions to be checked first.
+     */
+    uapres = acc->pres_srv_list.next;
+    for (; acc->valid && uapres != &acc->pres_srv_list; uapres = uapres->next)
+    {
+        uapres->update = PJ_TRUE;
+        if (force)
+            uapres->update_force = PJ_TRUE;
+    }
+
+    while (acc->valid) {
         pjsip_pres_status pres_status;
+        pjsip_evsub *sub;
+        pjsip_dialog *dlg;
         pjsip_tx_data *tdata;
+        pj_bool_t always, notify = PJ_FALSE;
 
-        pjsip_pres_get_status(uapres->sub, &pres_status);
+        uapres = acc->pres_srv_list.next;
+        while (uapres != &acc->pres_srv_list && !uapres->update)
+            uapres = uapres->next;
+        if (uapres == &acc->pres_srv_list)
+            break;
+
+        always = uapres->update_force;
+        uapres->update = uapres->update_force = PJ_FALSE;
+
+        if (lock_srv_pres(acc, uapres) != PJ_SUCCESS)
+            continue;
+        sub = uapres->sub;
+        dlg = uapres->dlg;
 
         /* Only send NOTIFY once subscription is active. Some subscriptions
          * may still be in NULL (when app is adding a new buddy while in the
@@ -1671,24 +1862,34 @@ void pjsua_pres_update_acc(int acc_id, pj_bool_t force)
          * being requested) state and we don't send NOTIFY to these subs until
          * the user accepted the request.
          */
-        if (pjsip_evsub_get_state(uapres->sub)==PJSIP_EVSUB_STATE_ACTIVE &&
-            (force || pres_status.info[0].basic_open != acc->online_status)) 
+        if (pjsip_evsub_get_state(sub)==PJSIP_EVSUB_STATE_ACTIVE &&
+            pjsip_pres_get_status(sub, &pres_status)==PJ_SUCCESS &&
+            (always || pres_status.info[0].basic_open != acc->online_status))
         {
 
             pres_status.info[0].basic_open = acc->online_status;
             pj_memcpy(&pres_status.info[0].rpid, &acc->rpid, 
                       sizeof(pjrpid_element));
 
-            pjsip_pres_set_status(uapres->sub, &pres_status);
-
-            if (pjsip_pres_current_notify(uapres->sub, &tdata)==PJ_SUCCESS) {
-                pjsua_process_msg_data(tdata, NULL);
-                pjsip_pres_send_request(uapres->sub, tdata);
-            }
+            pjsip_pres_set_status(sub, &pres_status);
+            notify = PJ_TRUE;
         }
 
-        uapres = uapres->next;
+        /* There may be many subscriptions, so don't keep the PJSUA lock
+         * while sending. The dialog lock keeps this one valid.
+         */
+        PJSUA_UNLOCK();
+
+        if (notify && pjsip_pres_current_notify(sub, &tdata)==PJ_SUCCESS) {
+            pjsua_process_msg_data(tdata, NULL);
+            pjsip_pres_send_request(sub, tdata);
+        }
+
+        pjsip_dlg_dec_lock(dlg);
+        PJSUA_LOCK();
     }
+
+    PJSUA_UNLOCK();
 
     /* Send PUBLISH if required. We only do this when we have a PUBLISH
      * session. If we don't have a PUBLISH session, then it could be
@@ -1749,6 +1950,23 @@ static void buddy_resubscribe(pjsua_buddy *buddy, pj_bool_t resched,
         if (pjsua_schedule_timer(&buddy->timer, &delay)==PJ_SUCCESS)
             buddy->timer.id = PJ_TRUE;
     }
+}
+
+/* Forget the subscription of a buddy, its dialog, and the status, whose
+ * strings belong to the subscription.
+ */
+static void detach_buddy_sub(pjsua_buddy *buddy)
+{
+    buddy->sub = NULL;
+    buddy->status.info_cnt = 0;
+    pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
+
+    /* Clear the dialog last, as lock_buddy() then no longer waits for its
+     * lock. It may be reading the pointer without that lock.
+     */
+    pj_enter_critical_section();
+    buddy->dlg = NULL;
+    pj_leave_critical_section();
 }
 
 /* Callback called when *client* subscription state has changed. */
@@ -1896,10 +2114,9 @@ static void pjsua_evsub_on_state( pjsip_evsub *sub, pjsip_event *event)
 
         /* Clear subscription */
         if (pjsip_evsub_get_state(sub) == PJSIP_EVSUB_STATE_TERMINATED) {
-            buddy->sub = NULL;
-            buddy->status.info_cnt = 0;
-            pj_bzero(&buddy->dlg_ev_status, sizeof(buddy->dlg_ev_status));
-            buddy->dlg = NULL;
+            /* The application may have subscribed again in the callback */
+            if (buddy->sub == sub)
+                detach_buddy_sub(buddy);
             pjsip_evsub_set_mod_data(sub, pjsua_var.mod.id, NULL);
         }
 
@@ -2020,6 +2237,19 @@ static void pjsua_evsub_on_rx_dlg_event_notify(pjsip_evsub *sub,
     PJ_UNUSED_ARG(p_body);
 }
 
+/* Terminate the subscription of a buddy without calling the callback */
+static void terminate_buddy_sub(pjsua_buddy *buddy, pj_bool_t presence)
+{
+    pjsip_evsub *sub = buddy->sub;
+
+    detach_buddy_sub(buddy);
+    pjsip_evsub_set_mod_data(sub, pjsua_var.mod.id, NULL);
+    if (presence)
+        pjsip_pres_terminate(sub, PJ_FALSE);
+    else
+        pjsip_dlg_event_terminate(sub, PJ_FALSE);
+}
+
 static void subscribe_buddy(pjsua_buddy_id buddy_id,
                             pj_bool_t presence)
 {
@@ -2035,6 +2265,7 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     pj_status_t status;
     const char *sub_str = presence? "presence": "dialog event";
     pjsip_dialog *dlg;
+    pjsip_evsub *sub;
 
     /* Event subscription callback. */
     pj_bzero(&pres_callback, sizeof(pres_callback));
@@ -2132,13 +2363,14 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     }
 
     if (status != PJ_SUCCESS) {
-        buddy->sub = NULL;
+        dlg = buddy->dlg;
+        detach_buddy_sub(buddy);
         pjsua_perror(THIS_FILE, "Unable to create subscription client", 
                      status);
         /* This should destroy the dialog since there's no session
          * referencing it
          */
-        pjsip_dlg_dec_lock(buddy->dlg);
+        pjsip_dlg_dec_lock(dlg);
         if (tmp_pool) pj_pool_release(tmp_pool);
         pj_log_pop_indent();
         return;
@@ -2184,8 +2416,7 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     }
     if (status != PJ_SUCCESS) {
         pjsip_dlg_dec_lock(buddy->dlg);
-        pjsip_pres_terminate(buddy->sub, PJ_FALSE);
-        buddy->sub = NULL;
+        terminate_buddy_sub(buddy, presence);
         pjsua_perror(THIS_FILE, "Unable to create initial SUBSCRIBE", 
                      status);
         if (tmp_pool) pj_pool_release(tmp_pool);
@@ -2197,10 +2428,12 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
 
     /* Send request. Note that if the send operation fails sync-ly, e.g:
      * gethostbyname() error, tsx callback may have been invoked which may
-     * get the subscription terminated and the buddy states reset, we need
-     * to be prepared for such scenario here.
+     * get the subscription terminated and the buddy states reset, or the
+     * application may have subscribed again in the callback, we need to be
+     * prepared for such scenario here.
      */
     dlg = buddy->dlg;
+    sub = buddy->sub;
 
     if (presence) {
         status = pjsip_pres_send_request(buddy->sub, tdata);
@@ -2209,9 +2442,8 @@ static void subscribe_buddy(pjsua_buddy_id buddy_id,
     }
     if (status != PJ_SUCCESS) {
         pjsip_dlg_dec_lock(dlg);
-        if (buddy->sub)
-            pjsip_pres_terminate(buddy->sub, PJ_FALSE);
-        buddy->sub = NULL;
+        if (buddy->sub == sub)
+            terminate_buddy_sub(buddy, presence);
         pjsua_perror(THIS_FILE, "Unable to send initial SUBSCRIBE", 
                      status);
         if (tmp_pool) pj_pool_release(tmp_pool);
@@ -2231,6 +2463,7 @@ static void unsubscribe_buddy(pjsua_buddy_id buddy_id,
     pjsip_tx_data *tdata;
     pj_status_t status;
     const char *sub_str = presence? "presence": "dialog event";
+    pjsip_evsub *sub;
 
     buddy = &pjsua_var.buddy[buddy_id];
 
@@ -2238,13 +2471,14 @@ static void unsubscribe_buddy(pjsua_buddy_id buddy_id,
         return;
 
     if (pjsip_evsub_get_state(buddy->sub) == PJSIP_EVSUB_STATE_TERMINATED) {
-        buddy->sub = NULL;
+        detach_buddy_sub(buddy);
         return;
     }
 
     PJ_LOG(5,(THIS_FILE, "Buddy %d: unsubscribing %s..", buddy_id, sub_str));
     pj_log_push_indent();
 
+    sub = buddy->sub;
     if (presence) {
         status = pjsip_pres_initiate( buddy->sub, 0, &tdata);
     } else {
@@ -2258,13 +2492,9 @@ static void unsubscribe_buddy(pjsua_buddy_id buddy_id,
             status = pjsip_dlg_event_send_request(buddy->sub, tdata);            
     }
 
-    if (status != PJ_SUCCESS && buddy->sub) {
-        if (presence) {
-            pjsip_pres_terminate(buddy->sub, PJ_FALSE);
-        } else {
-            pjsip_dlg_event_terminate(buddy->sub, PJ_FALSE);
-        }
-        buddy->sub = NULL;
+    /* The callback may have cleared or replaced the subscription */
+    if (status != PJ_SUCCESS && buddy->sub == sub) {
+        terminate_buddy_sub(buddy, presence);
         pjsua_perror(THIS_FILE, "Unable to unsubscribe", status);
     }
 
@@ -2780,9 +3010,10 @@ void pjsua_pres_shutdown(unsigned flags)
     }
 
     for (i=0; i<PJ_ARRAY_SIZE(pjsua_var.acc); ++i) {
-        if (!pjsua_var.acc[i].valid)
-            continue;
-        pjsua_pres_delete_acc(i, flags);
+        PJSUA_LOCK();
+        if (pjsua_var.acc[i].valid)
+            pjsua_pres_delete_acc(i, flags);
+        PJSUA_UNLOCK();
     }
 
     for (i=0; i<PJ_ARRAY_SIZE(pjsua_var.buddy); ++i) {

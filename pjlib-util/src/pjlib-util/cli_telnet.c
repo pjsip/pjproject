@@ -21,6 +21,7 @@
 #include <pj/activesock.h>
 #include <pj/assert.h>
 #include <pj/errno.h>
+#include <pj/lock.h>
 #include <pj/log.h>
 #include <pj/os.h>
 #include <pj/pool.h>
@@ -275,6 +276,7 @@ typedef struct cli_telnet_sess
     pj_bool_t               authorized;
     pj_ioqueue_op_key_t     op_key;
     pj_mutex_t              *smutex;
+    pj_grp_lock_t           *grp_lock;
     cmd_parse_state         parse_state;
     cli_telnet_sess_option  telnet_option[MAX_CLI_TELNET_OPTIONS];
     cmd_history             *history;
@@ -1488,6 +1490,15 @@ static pj_status_t telnet_sess_send2(cli_telnet_sess *sess,
     return telnet_sess_send(sess, &s);
 }
 
+/* Group lock handler, called when the ioqueue no longer uses the session */
+static void telnet_sess_on_destroy(void *arg)
+{
+    cli_telnet_sess *sess = (cli_telnet_sess *)arg;
+
+    pj_mutex_destroy(sess->smutex);
+    pj_pool_release(sess->pool);
+}
+
 static void telnet_sess_destroy(pj_cli_sess *sess)
 {
     cli_telnet_sess *tsess = (cli_telnet_sess *)sess;
@@ -1501,8 +1512,9 @@ static void telnet_sess_destroy(pj_cli_sess *sess)
     tsess->is_closing = PJ_TRUE;
     pj_mutex_unlock(tsess->smutex);
     pj_activesock_close(tsess->asock);
-    pj_mutex_destroy(tsess->smutex);
-    pj_pool_release(tsess->pool);
+
+    /* With IOCP, the callback of a cancelled send is called later */
+    pj_grp_lock_dec_ref(tsess->grp_lock);
 }
 
 static void telnet_fe_write_log(pj_cli_front_end *fe, int level,
@@ -1591,17 +1603,20 @@ static pj_bool_t telnet_sess_on_data_sent(pj_activesock_t *asock,
 
     PJ_UNUSED_ARG(op_key);
 
+    pj_mutex_lock(sess->smutex);
+
     /* Closing the socket cancels the pending send and calls this callback */
-    if (sess->is_closing)
+    if (sess->is_closing) {
+        pj_mutex_unlock(sess->smutex);
         return PJ_FALSE;
+    }
 
     if (sent <= 0) {
+        pj_mutex_unlock(sess->smutex);
         TRACE_((THIS_FILE, "Error On data send"));
         pj_cli_sess_end_session(&sess->base);
         return PJ_FALSE;
     }
-
-    pj_mutex_lock(sess->smutex);
 
     /* The send on sess->sbuf has completed; sbuf is free to reuse. */
     sess->sending = PJ_FALSE;
@@ -1758,6 +1773,7 @@ static pj_bool_t telnet_fe_on_accept(pj_activesock_t *asock,
     pj_pool_t *pool;
     cli_telnet_sess *sess = NULL;
     pj_activesock_cb asock_cb;
+    pj_activesock_cfg asock_cfg;
 
     PJ_UNUSED_ARG(src_addr);
     PJ_UNUSED_ARG(src_addr_len);
@@ -1811,8 +1827,18 @@ static pj_bool_t telnet_fe_on_accept(pj_activesock_t *asock,
     if (sstatus != PJ_SUCCESS)
         goto on_exit;
 
+    sstatus = pj_grp_lock_create_w_handler(pool, NULL, sess,
+                                           &telnet_sess_on_destroy,
+                                           &sess->grp_lock);
+    if (sstatus != PJ_SUCCESS)
+        goto on_exit;
+
+    pj_grp_lock_add_ref(sess->grp_lock);
+
+    pj_activesock_cfg_default(&asock_cfg);
+    asock_cfg.grp_lock = sess->grp_lock;
     sstatus = pj_activesock_create(pool, newsock, pj_SOCK_STREAM(),
-                                   NULL, fe->cfg.ioqueue,
+                                   &asock_cfg, fe->cfg.ioqueue,
                                    &asock_cb, sess, &sess->asock);
     if (sstatus != PJ_SUCCESS) {
         TRACE_((THIS_FILE, "Failure creating active socket"));
@@ -1856,15 +1882,19 @@ static pj_bool_t telnet_fe_on_accept(pj_activesock_t *asock,
     return PJ_TRUE;
 
 on_exit:
+    sess->is_closing = PJ_TRUE;
     if (sess->asock)
         pj_activesock_close(sess->asock);
     else
         pj_sock_close(newsock);
 
-    if (sess->smutex)
-        pj_mutex_destroy(sess->smutex);
-
-    pj_pool_release(pool);
+    if (sess->grp_lock) {
+        pj_grp_lock_dec_ref(sess->grp_lock);
+    } else {
+        if (sess->smutex)
+            pj_mutex_destroy(sess->smutex);
+        pj_pool_release(pool);
+    }
 
     return PJ_TRUE;
 }

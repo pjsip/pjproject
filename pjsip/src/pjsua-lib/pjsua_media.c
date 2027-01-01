@@ -3664,15 +3664,14 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
             label_attr = pjmedia_sdp_media_find_attr(
                             rem_sdp->media[mi], &STR_LABEL_ATTR, NULL);
             if (label_attr) {
-                m->attr[m->attr_count++] = pjmedia_sdp_attr_create_label(pool,
-                                                            &label_attr->value);
+                pjmedia_sdp_media_add_attr(m,
+                    pjmedia_sdp_attr_create_label(pool, &label_attr->value));
             }
         }
 
         /* Add ssrc and cname attribute */
-        m->attr[m->attr_count++] = pjmedia_sdp_attr_create_ssrc(pool,
-                                                                call_med->ssrc,
-                                                                &call->cname);
+        pjmedia_sdp_media_add_attr(m,
+            pjmedia_sdp_attr_create_ssrc(pool, call_med->ssrc, &call->cname));
 
         /* Give to transport */
         status = pjmedia_transport_encode_sdp(call_med->tp, pool,
@@ -4106,12 +4105,12 @@ pj_status_t pjsua_media_channel_deinit(pjsua_call_id call_id)
         pjmedia_av_sync_destroy(call->av_sync);
     call->av_sync = NULL;
 
-    /* Stop trickle ICE timer */
-    if (call->trickle_ice.trickling > PJSUA_OP_STATE_NULL) {
-        call->trickle_ice.trickling = PJSUA_OP_STATE_NULL;
-        pjsua_cancel_timer(&call->trickle_ice.timer);
-    }
+    /* Stop trickle ICE timer, it may be retransmitting 18x even though
+     * trickling has not been started.
+     */
+    call->trickle_ice.trickling = PJSUA_OP_STATE_NULL;
     call->trickle_ice.enabled = PJ_FALSE;
+    pjsua_cancel_timer(&call->trickle_ice.timer);
     call->trickle_ice.pending_info = PJ_FALSE;
     call->trickle_ice.remote_sup = PJ_FALSE;
     call->trickle_ice.retrans18x_count = 0;
@@ -5283,6 +5282,9 @@ media_sorted:
 
             /* Close the media transport */
             close_call_med_tp(call_med);
+
+            /* No longer active, e.g. it can't be resumed by the app */
+            call_med->dir = PJMEDIA_DIR_NONE;
             continue;
 #if 0
             /* Something is wrong */

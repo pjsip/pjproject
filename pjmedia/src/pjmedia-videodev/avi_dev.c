@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,6 +32,9 @@
 #define DEFAULT_WIDTH           640
 #define DEFAULT_HEIGHT          480
 #define DEFAULT_FPS             25
+
+/* Input padding for codecs, see pjmedia_vid_codec_decode() */
+#define DEC_INPUT_PADDING       64
 
 typedef struct avi_dev_strm avi_dev_strm;
 
@@ -466,7 +469,8 @@ PJ_DEF(pj_status_t) pjmedia_avi_dev_alloc( pjmedia_vid_dev_factory *f,
         if (status != PJ_SUCCESS)
             goto on_error;
 
-        adi->enc_buf = pj_pool_alloc(adi->pool, vafp.framebytes);
+        adi->enc_buf = pj_pool_alloc(adi->pool, vafp.framebytes +
+                                                DEC_INPUT_PADDING);
         adi->enc_buf_size = vafp.framebytes;
     }
 

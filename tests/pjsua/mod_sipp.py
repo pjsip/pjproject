@@ -20,6 +20,7 @@
 ##
 ##   The custom driver may also set SIPP_TRANSPORT, the SIPp transport
 ##   mode (-t option), e.g: "t1" for TCP. SIPp uses UDP if it is not set.
+##   It may set SKIP to True to skip the test, e.g: in a build without video.
 import ctypes
 import time
 import sys
@@ -57,6 +58,7 @@ SIPP_BG_MODE = False
 PJSUA_INST_PARAM = []
 PJSUA_EXPECTS = []
 SIPP_TRANSPORT = ""
+SKIP = False
 
 # Default PJSUA param if test driver is not available:
 # - no-tcp as SIPp is on UDP here (a custom driver may set SIPP_TRANSPORT)
@@ -99,6 +101,8 @@ if os.access(SIPP_SCEN_XML[:-4]+".py", os.R_OK):
         PJSUA_EXPECTS = cfg_file.PJSUA_EXPECTS
     if hasattr(cfg_file, 'SIPP_TRANSPORT'):
         SIPP_TRANSPORT = cfg_file.SIPP_TRANSPORT
+    if hasattr(cfg_file, 'SKIP'):
+        SKIP = cfg_file.SKIP
 else:
     # Generate default test driver
     if os.path.basename(SIPP_SCEN_XML)[0:3] == "uas":
@@ -305,4 +309,5 @@ def TEST_FUNC(t):
 # Here where it all comes together
 test = TestParam(SIPP_SCEN_XML[:-4],
                  PJSUA_INST_PARAM,
-                 TEST_FUNC)
+                 TEST_FUNC,
+                 skip=SKIP)

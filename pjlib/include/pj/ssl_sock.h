@@ -64,9 +64,12 @@ typedef struct pj_ssl_sock_t pj_ssl_sock_t;
  *   \a ocsp_resp_buf are not supported.
  * - The Apple backends take \a cert_file or \a cert_buf: on iOS a PKCS#12
  *   bundle holding the private key; on Mac PKCS#12, a PEM sequence or a DER
- *   certificate, with the private key looked up in the keychain. The CA
- *   fields are honoured, \a privkey_pass is the import passphrase, and the
- *   other \a privkey_* fields are ignored with a log message.
+ *   certificate, with the private key looked up in the keychain. The CA, from
+ *   \a CA_file or \a CA_buf, must be in DER format, and \a CA_path is only the
+ *   directory of \a CA_file. If the CA cannot be loaded, the verification of
+ *   the peer certificate fails with #PJ_SSL_CERT_EUNKNOWN. \a privkey_pass is
+ *   the import passphrase, and the other \a privkey_* fields are ignored with
+ *   a log message.
  * - Schannel honours only the lookup criteria: the certificate is found in
  *   the Windows certificate store, not loaded from supplied fields.
  */
@@ -1135,7 +1138,8 @@ typedef struct pj_ssl_sock_info
     pj_ssl_cipher cipher;
 
     /**
-     * Describes local address.
+     * Describes local address. This will be zeroed (address family is 0)
+     * if the socket has not been bound.
      */
     pj_sockaddr local_addr;
 
